@@ -440,7 +440,7 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # 性能门禁(三个引擎)
 node bench/pack_check.mjs     # npm 包文件白名单
-python3 bench/wheel_check.py  # Python wheel 与 sdist 白名单(需要:pip install build twine)
+python3 bench/wheel_check.py --no-isolation  # Python wheel 与 sdist 白名单(先执行:pip install --require-hashes -r tools/release-requirements.txt)
 bash tests/e2e/run.sh         # 三种语言的安装往返 — 仅限一次性容器(会启动本地服务)
 ```
 

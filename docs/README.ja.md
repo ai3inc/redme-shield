@@ -440,7 +440,7 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # 性能ゲート(3 エンジン)
 node bench/pack_check.mjs     # npm tarball の許可リスト
-python3 bench/wheel_check.py  # Python wheel と sdist の許可リスト(必要: pip install build twine)
+python3 bench/wheel_check.py --no-isolation  # Python wheel と sdist の許可リスト(先に: pip install --require-hashes -r tools/release-requirements.txt)
 bash tests/e2e/run.sh         # 3 言語のインストール往復 — 使い捨てコンテナ内のみ(ローカルサーバーを起動します)
 ```
 

@@ -438,7 +438,7 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # 성능 게이트(세 엔진)
 node bench/pack_check.mjs     # npm tarball 허용 목록
-python3 bench/wheel_check.py  # Python wheel·sdist 허용 목록(필요: pip install build twine)
+python3 bench/wheel_check.py --no-isolation  # Python wheel·sdist 허용 목록(먼저: pip install --require-hashes -r tools/release-requirements.txt)
 bash tests/e2e/run.sh         # 세 언어의 설치 왕복 — 일회용 컨테이너에서만(로컬 서버를 띄웁니다)
 ```
 

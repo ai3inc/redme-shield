@@ -525,7 +525,7 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # performance gate (3 engines)
 node bench/pack_check.mjs     # npm tarball allow-list
-python3 bench/wheel_check.py  # Python wheel and sdist allow-lists (needs: pip install build twine)
+python3 bench/wheel_check.py --no-isolation  # Python wheel and sdist allow-lists (first: pip install --require-hashes -r tools/release-requirements.txt)
 bash tests/e2e/run.sh         # install round trip for the three languages — in a disposable container only (it starts local servers)
 ```
 
