@@ -44,6 +44,33 @@ DLP_EXTRA_US = {
 }
 DLP_OFF_US = {"node": 15, "python": 60, "go": 20}  # a request and its response with the check off (the response writer does nothing)
 GO_DLP = {"10k_json": "10kJSON", "1m_html": "1mHTML", "sse_piece": "SSEPiece", "vault64_10k_json": "Vault6410kJSON", "not_target": "NotTarget"}
+# Follow-up pages. With the section in force an ordinary request may cost at most 1.5 times the plain request plus
+# the same slack as above (one more string comparison). Writing one page, and refusing a request for one once a limit
+# is reached, each have a limit in microseconds. And while requests for pages arrive all the time (twenty between
+# every two ordinary requests), the ordinary request stays within 1.5 times its usual p99 plus a slack.
+MAZE_PAGE_US = {"node": 300, "go": 300, "python": 2000}
+MAZE_REFUSED_US = {"node": 15, "go": 20, "python": 60}
+MAZE_FLOOD_FACTOR = 1.5
+MAZE_FLOOD_SLACK = {"node": 20, "python": 60, "go": 2}
+
+
+def _maze_gate(impl, by, problems):
+    """`by` maps a scenario name to {"p50_us", "p99_us"} (Go: both are the mean)."""
+    need = ("normal", "normal_maze_on", "maze_page", "maze_refused", "normal_under_maze_flood")
+    missing = [sc for sc in need if sc not in by]
+    if missing:
+        problems.append(f"{impl}/{missing[0]}: benchmark missing")
+        return
+    base = by["normal"]
+    if by["normal_maze_on"]["p50_us"] > base["p50_us"] * FLEET_FACTOR + FLEET_SLACK[impl]:
+        problems.append(f"{impl}/normal_maze_on: p50 {by['normal_maze_on']['p50_us']}us is more than {FLEET_FACTOR}x the plain request ({base['p50_us']}us) + {FLEET_SLACK[impl]}us")
+    if by["maze_page"]["p50_us"] > MAZE_PAGE_US[impl]:
+        problems.append(f"{impl}/maze_page: p50 {by['maze_page']['p50_us']}us (limit {MAZE_PAGE_US[impl]})")
+    if by["maze_refused"]["p50_us"] > MAZE_REFUSED_US[impl]:
+        problems.append(f"{impl}/maze_refused: p50 {by['maze_refused']['p50_us']}us (limit {MAZE_REFUSED_US[impl]})")
+    limit = base["p99_us"] * MAZE_FLOOD_FACTOR + MAZE_FLOOD_SLACK[impl]
+    if by["normal_under_maze_flood"]["p99_us"] > limit:
+        problems.append(f"{impl}/normal_under_maze_flood: p99 {by['normal_under_maze_flood']['p99_us']}us is more than {MAZE_FLOOD_FACTOR}x the plain request ({base['p99_us']}us) + {MAZE_FLOOD_SLACK[impl]}us")
 
 
 def _dlp_gate(impl, cost, problems):
@@ -91,15 +118,18 @@ def _once(last=False):
         if by["normal_fleet2000"]["p50_us"] > base * FLEET_FACTOR + FLEET_SLACK[impl]:
             problems.append(f"{impl}/normal_fleet2000: p50 {by['normal_fleet2000']['p50_us']}us is more than {FLEET_FACTOR}x the plain request ({base}us) + {FLEET_SLACK[impl]}us")
         _dlp_gate(impl, lambda state, sc: by.get(f"dlp_{state}_{sc}", {}).get("p50_us"), problems)
+        _maze_gate(impl, by, problems)
         for r in rows:
             if r["scenario"].startswith("email_") and r.get("ms", 0) > ADVERSARIAL_MS:
                 problems.append(f"{impl}/{r['scenario']}: {r['ms']}ms (limit {ADVERSARIAL_MS}ms)")
     if "--skip-go" not in sys.argv:
         godir = os.path.join(ROOT, "go")
-        txt = subprocess.check_output(["go", "test", "-run", "^$", "-bench", ".", "-skip", "DLP", "-benchtime", "50000x"], cwd=godir, env=env, text=True)
+        txt = subprocess.check_output(["go", "test", "-run", "^$", "-bench", ".", "-skip", "DLP|MazeFlood", "-benchtime", "50000x"], cwd=godir, env=env, text=True)
         # The response-check benchmarks write up to 1 MiB per operation: fewer rounds.
         txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*(10kJSON|SSEPiece|NotTarget)", "-benchtime", "20000x"], cwd=godir, env=env, text=True)
         txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*1mHTML", "-benchtime", "300x"], cwd=godir, env=env, text=True)
+        # Stopping and starting the timer around the requests that are not measured is slow: fewer rounds.
+        txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "MazeFlood", "-benchtime", "5000x"], cwd=godir, env=env, text=True)
         for m in re.finditer(r"^Benchmark(\w+?)(?:-\d+)?\s+\d+\s+([\d.]+) ns/op(?:\s+(\d+) B/op\s+(\d+) allocs/op)?", txt, re.M):
             name, us = m.group(1), float(m.group(2)) / 1000
             out.append({"impl": "go", "scenario": name, "mean_us": round(us, 3), "bytes_op": int(m.group(3) or 0), "allocs_op": int(m.group(4) or 0)})
@@ -112,6 +142,8 @@ def _once(last=False):
         elif go["NormalFleet2000"] > go["Normal"] * FLEET_FACTOR + FLEET_SLACK["go"]:
             problems.append(f"go/NormalFleet2000: {go['NormalFleet2000']}us/op is more than {FLEET_FACTOR}x the plain request ({go['Normal']}us) + {FLEET_SLACK['go']}us")
         _dlp_gate("go", lambda state, sc: go.get(f"DLP{state.capitalize()}{GO_DLP[sc]}"), problems)
+        names = {"normal": "Normal", "normal_maze_on": "NormalMazeOn", "maze_page": "MazePage", "maze_refused": "MazeRefused", "normal_under_maze_flood": "MazeFloodNormal"}
+        _maze_gate("go", {sc: {"p50_us": go[name], "p99_us": go[name]} for sc, name in names.items() if name in go}, problems)
     if "--json" in sys.argv:
         with open(sys.argv[sys.argv.index("--json") + 1], "w", encoding="utf-8") as fh:
             json.dump(out, fh, indent=1)

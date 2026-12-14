@@ -138,6 +138,77 @@ def main():
             raise RuntimeError("the benchmark policy was not applied")
         out.append(run("normal_fleet2000", ShieldWSGIMiddleware(_app, shield=fleet_s), base_env))
         out.append(run("fleet_refused", ShieldWSGIMiddleware(_app, shield=fleet_s), lambda i: base_env(i, peer=f"45.0.{(i >> 6) & 31}.{(i & 63) + 1}")))
+    # Follow-up pages (skipped when the engine under test predates them). `normal_maze_on`: an ordinary request while
+    # the section is in force (one more string comparison). `maze_page`: one page written for a quarantined address.
+    # `maze_refused`: the same request once a limit is reached (the ordinary refusal). `normal_under_maze_flood`: an
+    # ordinary request with twenty requests for pages between every two of them.
+    if getattr(local, "_maze_try", None):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "maze_vectors.json"), encoding="utf-8") as fh:
+            mv = json.load(fh)
+        wide = {"per_ip_min": 120, "global_min": 6000, "session_reqs": 2000}
+        section = dict(mv["section"], limits=wide)
+
+        def mk_maze():
+            s = Shield(seed=mv["seed"], url=mv["url"], maze_limits=wide)
+            if s._maze_try(section, stack="python").get("mode") != "on":
+                raise RuntimeError("the benchmark section was not applied")
+            return s
+
+        on_s = mk_maze()
+        out.append(run("normal_maze_on", ShieldWSGIMiddleware(_app, shield=on_s), base_env))
+        # Pages: 512 quarantined addresses, links of layers 1 to 3, the clock moved so that no limit is reached.
+        page_s = mk_maze()
+        clock = [0.0]
+
+        def tick():
+            clock[0] += 1.0
+            return clock[0]
+
+        page_s._mz_clock = tick
+        ips = [f"45.{70 + (i >> 6)}.{i & 63}.7" for i in range(512)]
+        t0 = int(time.time()) - 7200
+
+        def links_for(s):
+            out_links = []
+            for i, ip in enumerate(ips):
+                s._quarantine_ip(ip)
+                out_links.append(s._maze["prefix"] + s._maze_token(t0, s._orig(ip), "%08x" % i, 1 + i % 3, i))
+            return out_links
+
+        links = links_for(page_s)
+        out.append(run("maze_page", ShieldWSGIMiddleware(_app, shield=page_s), lambda i: base_env(i, path=links[i & 511], query="", peer=ips[i & 511]), n=min(N, 20000)))
+        if page_s.stats()["maze"]["refused_cap"] != 0 or page_s.stats()["maze"]["served"] < 1000:
+            raise RuntimeError(f"the benchmark pages were not served: {page_s.stats()['maze']}")
+        cap_s = mk_maze()
+        cap_links = links_for(cap_s)
+        out.append(run("maze_refused", ShieldWSGIMiddleware(_app, shield=cap_s), lambda i: base_env(i, path=cap_links[0], query="", peer=ips[0])))
+        if cap_s.stats()["maze"]["refused_cap"] < 1000:
+            raise RuntimeError("the benchmark refusals did not happen")
+        flood_s = mk_maze()
+        flood_links = links_for(flood_s)
+        flood_mw = ShieldWSGIMiddleware(_app, shield=flood_s)
+        k = [0]
+
+        def between():
+            for _ in range(20):
+                k[0] += 1
+                flood_mw(base_env(0, path=flood_links[k[0] & 511], query="", peer=ips[k[0] & 511]), _sr)
+
+        n = min(N, 5000)
+        for i in range(500):
+            between()
+            flood_mw(base_env(i), _sr)
+        ts = [0.0] * n
+        pc = time.perf_counter_ns
+        for i in range(n):
+            between()
+            env = base_env(i)
+            a = pc()
+            flood_mw(env, _sr)
+            ts[i] = (pc() - a) / 1000.0
+        ts.sort()
+        out.append({"impl": "python", "scenario": "normal_under_maze_flood", "n": n, "p50_us": round(ts[n // 2], 2), "p99_us": round(ts[min(n - 1, int(n * 0.99))], 2),
+                    "mean_us": round(sum(ts) / n, 2), "maze_requests": k[0], "maze_served": flood_s.stats()["maze"]["served"], "maze_refused": flood_s.stats()["maze"]["refused_cap"]})
     # Response check (6.4.0+; skipped when the engine under test predates it). Each row is the cost of one request AND
     # its response through the WSGI middleware. `dlp_off_*` is an engine with the check off, `dlp_on_*` the same
     # response with the check in swap mode and nothing to find; bench/check.py limits the difference.

@@ -43,6 +43,22 @@ def generate(doc, gen):
         for _ in range(gen["fleet_deep"]):
             v = [v]
         d["policy"]["fleet"]["deep"] = v
+    maze = d.get("policy", {}).get("maze") if isinstance(d.get("policy"), dict) else None
+    central = "https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_%016x"
+    if "maze_tpl_count" in gen:
+        maze["tpl"] = [{"id": "t%d" % i, "layer": 4, "ct": "bin", "shape": "drip", "label": "made-up.bin"} for i in range(gen["maze_tpl_count"])]
+    if "maze_fields" in gen:
+        maze["tpl"][0]["fields"] = [["f%d" % i, "id"] for i in range(gen["maze_fields"])]
+    if "maze_words" in gen:
+        maze["words"] = [chr(97 + i % 26) + chr(97 + (i // 26) % 26) + "x" for i in range(gen["maze_words"])]
+    if "maze_central" in gen:
+        maze["central"] = [central % i for i in range(gen["maze_central"])]
+    if "maze_notice" in gen:
+        maze["notice"] = "a" * gen["maze_notice"]
+    if "maze_big" in gen:
+        maze["tpl"] = [{"id": "t%d" % i, "layer": 1, "ct": "json", "shape": "doc", "title": "Made-up", "fields": [["f%02d" % k + "x" * 37, "id"] for k in range(24)]} for i in range(64)]
+    if "chain_count" in gen:
+        d["policy"]["chain"]["oast"] = [".zz%d.example" % i for i in range(gen["chain_count"])]
     return d
 
 
@@ -68,6 +84,13 @@ class TestPolicyVectors(unittest.TestCase):
                     self.assertEqual(r["sections"]["fleet"], e["fleet"])
                 if "fleet_size" in e:
                     self.assertEqual(len(r["sections"]["fleet"]), e["fleet_size"])
+                if "maze" in e:
+                    m = r["sections"]["maze"]
+                    self.assertEqual({"mode": m["mode"], "tpl": [t["id"] for t in m["tpl"]], "limits": m["limits"], "words": len(m["words"]),
+                                      "central": len(m["central"]), "notice": len(m["notice"])}, e["maze"])
+                if "chain" in e:
+                    got = r["sections"]["chain"]["oast"]
+                    self.assertEqual(len(got) if isinstance(e["chain"], int) else got, e["chain"])
 
     def test_numbers_that_are_not_finite_are_refused(self):
         doc = json.loads('{"policy": {"rev": 1, "fleet": {"x": NaN, "q": []}}}')
@@ -182,17 +205,20 @@ class TestCapabilities(PolicyCase):
         h = self.server()
         h.s.refresh_now()
         h.s._call("POST", "/v1/events", b"{}")
-        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;usage1")
+        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;chain1;usage1")
         self.assertEqual(len(h.other), 1)
         self.assertNotIn("x-shield-caps", h.other[0][1])
         h.restore()
-        for kw, want in (({"fleet": "off"}, "p2;usage1"), ({"usage": False}, "p2;fleet1"), ({"policy": "off"}, "usage1"),
-                         ({"quarantine_scope": "ip+ua"}, "p2;usage1"), ({"policy": "off", "usage": False}, None)):
+        for kw, want in (({"fleet": "off"}, "p2;chain1;usage1"), ({"usage": False}, "p2;fleet1;chain1"), ({"policy": "off"}, "usage1"),
+                         ({"quarantine_scope": "ip+ua"}, "p2;chain1;usage1"), ({"policy": "off", "usage": False}, None),
+                         ({"chain": "off"}, "p2;fleet1;usage1"), ({"maze": "on"}, "p2;fleet1;maze1;chain1;usage1"),
+                         ({"maze": "on", "quarantine_scope": "ip+ua"}, "p2;chain1;usage1")):
             h = self.server(**kw)
             h.s.refresh_now()
             self.assertEqual(h.list_headers[0].get("x-shield-caps"), want, kw)
             h.restore()
-        for env, want in (({"REDME_SHIELD_FLEET": "off"}, "p2;usage1"), ({"REDME_SHIELD_USAGE": "0"}, "p2;fleet1"), ({"REDME_SHIELD_POLICY": "off"}, "usage1")):
+        for env, want in (({"REDME_SHIELD_FLEET": "off"}, "p2;chain1;usage1"), ({"REDME_SHIELD_USAGE": "0"}, "p2;fleet1;chain1"), ({"REDME_SHIELD_POLICY": "off"}, "usage1"),
+                          ({"REDME_SHIELD_CHAIN": "off"}, "p2;fleet1;usage1"), ({"REDME_SHIELD_MAZE": "observe"}, "p2;fleet1;maze1;chain1;usage1")):
             os.environ.update(env)
             try:
                 h = self.server()
@@ -602,7 +628,7 @@ class TestDoctor(unittest.TestCase):
     def test_plan_rows(self):
         until = int(time.time()) + 600
         caps, rows = self.ask({"ip": [], "ent": {"plan": "pro"}, "policy": {"rev": 3, "fleet": {"q": [["45.1.2.3", until]]}}}, True)
-        self.assertEqual(caps, "p2;fleet1;dlp1")
+        self.assertEqual(caps, "p2;fleet1;dlp1;maze1;chain1")
         self.assertEqual([(r["level"], r["msg"]) for r in rows], [("info", "Plan: pro. Policy sections received: fleet.")])
         _, rows = self.ask({"ip": [], "ent": {"plan": "ultra"}, "policy": {"rev": 3, "fleet": {"q": [["10.0.0.1", until]]}}}, True)
         self.assertEqual([(r["level"], r["msg"]) for r in rows], [("warn", "Plan: ultra. Policy sections received: none. Not applied (failed a local check): fleet (private_address).")])

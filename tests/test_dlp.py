@@ -344,7 +344,7 @@ class TestSwitches(Paired):
         self.addCleanup(h.restore)
         h.doc = dlp_doc()
         h.s.refresh_now()
-        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;usage1")
+        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;chain1;usage1")
         self.assertIsNone(h.s._dlp)
         st = h.s.stats()
         self.assertEqual((st["dlp"]["enabled"], st["dlp"]["local"], st["dlp"]["mode"]), (False, "off", "off"))
@@ -357,7 +357,7 @@ class TestSwitches(Paired):
     def test_the_lower_of_the_local_setting_and_the_policy(self):
         for local, policy, want in (("swap", "swap", "swap"), ("detect", "swap", "detect"), ("swap", "detect", "detect"), ("swap", "off", "off"), ("detect", "detect", "detect")):
             h = self.paired({"mode": policy}, dlp=local)
-            self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;dlp1;usage1")
+            self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;dlp1;chain1;usage1")
             self.assertEqual(h.s.stats()["dlp"]["mode"], want, (local, policy))
             for call in (wsgi, asgi):
                 r = call(h.s)

@@ -586,7 +586,7 @@ func TestDLPOffByDefault(t *testing.T) {
 	h := newRuleServer(Options{Seed: v.Seed})
 	h.doc = dlpDoc(v, nil)
 	h.sh.RefreshNow()
-	if h.listCaps[0] != "p2;fleet1;usage1" {
+	if h.listCaps[0] != "p2;fleet1;chain1;usage1" {
 		t.Fatalf("caps %q", h.listCaps[0])
 	}
 	st := h.sh.Stats()
@@ -602,7 +602,7 @@ func TestDLPTheLowerOfTheLocalSettingAndThePolicy(t *testing.T) {
 	v := loadDLPVectors(t)
 	for _, c := range [][3]string{{"swap", "swap", "swap"}, {"detect", "swap", "detect"}, {"swap", "detect", "detect"}, {"swap", "off", "off"}, {"detect", "detect", "detect"}} {
 		h := dlpPaired(t, v, Options{DLP: c[0]}, map[string]any{"mode": c[1]})
-		if h.listCaps[0] != "p2;fleet1;dlp1;usage1" || h.sh.Stats().DLP.Mode != c[2] {
+		if h.listCaps[0] != "p2;fleet1;dlp1;chain1;usage1" || h.sh.Stats().DLP.Mode != c[2] {
 			t.Fatalf("%v: caps %q mode %q", c, h.listCaps[0], h.sh.Stats().DLP.Mode)
 		}
 		sink := dlpServe(h.sh, dlpReq{extra: map[string]string{"Content-Length": fmt.Sprint(len(dlpBodyT))}})

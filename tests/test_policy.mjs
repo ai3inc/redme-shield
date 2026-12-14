@@ -34,6 +34,15 @@ function generate(doc, gen) {
     for (let i = 0; i < gen.fleet_deep; i++) v = [v];
     d.policy.fleet.deep = v;
   }
+  const maze = d.policy && d.policy.maze;
+  const central = (i) => `https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_${i.toString(16).padStart(16, '0')}`;
+  if (gen.maze_tpl_count !== undefined) maze.tpl = Array.from({ length: gen.maze_tpl_count }, (_, i) => ({ id: `t${i}`, layer: 4, ct: 'bin', shape: 'drip', label: 'made-up.bin' }));
+  if (gen.maze_fields !== undefined) maze.tpl[0].fields = Array.from({ length: gen.maze_fields }, (_, i) => [`f${i}`, 'id']);
+  if (gen.maze_words !== undefined) maze.words = Array.from({ length: gen.maze_words }, (_, i) => `${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + (Math.floor(i / 26) % 26))}x`);
+  if (gen.maze_central !== undefined) maze.central = Array.from({ length: gen.maze_central }, (_, i) => central(i));
+  if (gen.maze_notice !== undefined) maze.notice = 'a'.repeat(gen.maze_notice);
+  if (gen.maze_big !== undefined) maze.tpl = Array.from({ length: 64 }, (_, i) => ({ id: `t${i}`, layer: 1, ct: 'json', shape: 'doc', title: 'Made-up', fields: Array.from({ length: 24 }, (_x, k) => [`f${String(k).padStart(2, '0')}${'x'.repeat(37)}`, 'id']) }));
+  if (gen.chain_count !== undefined) d.policy.chain.oast = Array.from({ length: gen.chain_count }, (_, i) => `.zz${i}.example`);
   return d;
 }
 
@@ -52,6 +61,8 @@ for (const c of V.policy) {
     assert.deepEqual(r.rejected, e.rejected || {});
     if (e.fleet) assert.deepEqual(r.sections.fleet, e.fleet);
     if (e.fleet_size !== undefined) assert.equal(r.sections.fleet.length, e.fleet_size);
+    if (e.maze) { const m = r.sections.maze; assert.deepEqual({ mode: m.mode, tpl: m.tpl.map((t) => t.id), limits: m.limits, words: m.words.length, central: m.central.length, notice: m.notice.length }, e.maze); }
+    if (e.chain !== undefined) assert.deepEqual(typeof e.chain === 'number' ? r.sections.chain.oast.length : r.sections.chain.oast, e.chain);
     if (e.dlp) assert.deepEqual({ mode: r.sections.dlp.mode, rules: r.sections.dlp.rules.map((x) => `${x.id}:${x.kind}:${x.act}`), dropped: r.sections.dlp.dropped }, e.dlp);
   });
 }
@@ -100,15 +111,15 @@ test('capabilities: sent with rule updates only, and they follow the local switc
     await settle();
     h.s.event('login', { ip: '45.1.2.3' });
     await settle();
-    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;usage1');
+    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;chain1;usage1');
     assert.ok(h.otherHeaders.length >= 1);
     for (const x of h.otherHeaders) assert.equal(x['x-shield-caps'], undefined, `${x.path} must not carry capabilities`);
   } finally { h.restore(); }
-  for (const [opts, want] of [[{ fleet: 'off' }, 'p2;usage1'], [{ usage: false }, 'p2;fleet1'], [{ policy: 'off' }, 'usage1'], [{ quarantineScope: 'ip+ua' }, 'p2;usage1'], [{ policy: 'off', usage: false }, undefined]]) {
+  for (const [opts, want] of [[{ fleet: 'off' }, 'p2;chain1;usage1'], [{ usage: false }, 'p2;fleet1;chain1'], [{ policy: 'off' }, 'usage1'], [{ quarantineScope: 'ip+ua' }, 'p2;chain1;usage1'], [{ chain: 'off' }, 'p2;fleet1;usage1'], [{ maze: 'on' }, 'p2;fleet1;maze1;chain1;usage1'], [{ maze: 'on', quarantineScope: 'ip+ua' }, 'p2;chain1;usage1'], [{ policy: 'off', usage: false }, undefined]]) {
     h = ruleServer(opts);
     try { await settle(); assert.equal(h.listHeaders[0]['x-shield-caps'], want, JSON.stringify(opts)); } finally { h.restore(); }
   }
-  for (const [env, want] of [[{ REDME_SHIELD_FLEET: 'off' }, 'p2;usage1'], [{ REDME_SHIELD_USAGE: '0' }, 'p2;fleet1'], [{ REDME_SHIELD_POLICY: 'off' }, 'usage1']]) {
+  for (const [env, want] of [[{ REDME_SHIELD_FLEET: 'off' }, 'p2;chain1;usage1'], [{ REDME_SHIELD_USAGE: '0' }, 'p2;fleet1;chain1'], [{ REDME_SHIELD_POLICY: 'off' }, 'usage1'], [{ REDME_SHIELD_CHAIN: 'off' }, 'p2;fleet1;usage1'], [{ REDME_SHIELD_MAZE: 'observe' }, 'p2;fleet1;maze1;chain1;usage1']]) {
     Object.assign(process.env, env);
     h = ruleServer();
     try { await settle(); assert.equal(h.listHeaders[0]['x-shield-caps'], want, JSON.stringify(env)); } finally { h.restore(); for (const k of Object.keys(env)) delete process.env[k]; }
@@ -546,7 +557,7 @@ test('doctor: shows the plan and the policy sections of a signed answer, says wh
   try {
     const until = NOW() + 600;
     let r = await ask({ ip: [], ent: { plan: 'pro' }, policy: { rev: 3, fleet: { q: [['45.1.2.3', until]] } } }, true);
-    assert.equal(r.caps, 'p2;fleet1;dlp1');
+    assert.equal(r.caps, 'p2;fleet1;dlp1;maze1;chain1');
     assert.deepEqual(r.rows, [{ level: 'info', area: 'plan', msg: 'Plan: pro. Policy sections received: fleet.', fix: '' }]);
     r = await ask({ ip: [], ent: { plan: 'ultra' }, policy: { rev: 3, fleet: { q: [['10.0.0.1', until]] } } }, true);
     assert.deepEqual(r.rows, [{ level: 'warn', area: 'plan', msg: 'Plan: ultra. Policy sections received: none. Not applied (failed a local check): fleet (private_address).', fix: '' }]);

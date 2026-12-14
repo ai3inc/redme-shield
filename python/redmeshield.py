@@ -43,12 +43,14 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from email.utils import formatdate, parsedate_to_datetime
 
 __all__ = [
     "Shield", "ShieldMiddleware", "ShieldWSGIMiddleware", "canonical_email", "collect_runtime_sbom", "email_hash",
-    "rule_is_too_broad", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION", "__version__",
+    "rule_is_too_broad", "callback_host", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
+    "__version__",
 ]
 # VERSION is the wire-compatible family tag sent in payloads since 6.0.0; SDK_VERSION is the exact release,
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
@@ -1703,6 +1705,560 @@ def _dlp_clear(s) -> None:
     s._dlp = None
 
 
+# ---- Follow-up pages for a quarantined client (the `maze` policy section) ---------------------------------------------
+# A decoy can carry one more line: a link, signed for the address that was given the decoy. When that address
+# (already quarantined by then) follows the link, it gets another made-up document with more links, and so on: a
+# client that keeps following them spends its requests and its time on pages that lead nowhere. That is all this
+# does. It only ever answers a request that reached this server; it connects to nothing and sends nothing anywhere.
+#
+# Who gets such a page: a quarantined address, alone (not narrowed to a forwarded client or a User-Agent), holding
+# a link this installation signed in the last 24 hours. "Quarantined" is the local quarantine of this process, or
+# the link itself while it is younger than a quarantine lasts and signed for this very address: it is only ever
+# put into a decoy for an address that was quarantined in the same moment, so it says that another worker with the
+# same seed holds that quarantine. Known crawlers, the allow-list, `is_protected` callers, private addresses and
+# requests with the QA token never get a page, and a link that does not verify is passed to the application
+# without a trace. Following a link quarantines nobody.
+#
+# It is off unless the operator switches it on (`maze` / REDME_SHIELD_MAZE) and the rule server sends the section,
+# and a policy can only lower what the operator chose. A policy describes pages as data: a shape and a format from
+# the fixed lists below, field names and field kinds. The renderers below are the only code that writes a page;
+# there is no markup, script or address in a policy, and a link in a page can only point back into these pages.
+# Every limit has a fixed maximum here (_MAZE_LIMITS); over a limit the answer is the ordinary refusal.
+# A slow download is written only where a waiting response holds no worker (the ASGI middleware, on asyncio). The
+# WSGI middleware never writes one: a link to one gets an ordinary page there.
+_MAZE_CAP = "maze1"
+_CHAIN_CAP = "chain1"
+_MAZE_MODES = ("off", "observe", "on")
+_MAZE_TPL_MAX = 64
+_MAZE_FIELDS_MAX = 24
+_MAZE_WORDS_MAX = 512
+_MAZE_CENTRAL_MAX = 32
+_MAZE_SECTION_BYTES = 64 * 1024
+# name: (lowest, fixed maximum, value used when the operator names none)
+_MAZE_LIMITS = {
+    "conc": (1, 64, 8),                    # slow downloads in progress at once
+    "per_ip_min": (1, 120, 30),            # pages per address per minute
+    "global_min": (1, 6000, 600),          # pages per process per minute
+    "max_bytes": (1024, 262144, 65536),    # bytes in one answer
+    "drip_ms": (0, 60000, 20000),          # how long a slow download may last
+    "drip_bps": (64, 2048, 512),           # its bytes per second
+    "session_reqs": (1, 2000, 400),        # pages per decoy link
+}
+_MAZE_STARTS_PER_S = 100                   # pages per process per second, whatever the minute limit says
+_MAZE_TOKEN_LEN = 47
+_MAZE_TOKEN_TTL_S = 86400
+_MAZE_TRACK = 4096                         # addresses and links counted at once
+_MAZE_TOKEN_RX = re.compile(r"[0-9a-f]{24}[1-4][0-9a-f]{22}")
+_MAZE_TAIL_RX = re.compile(r"/[a-z0-9_.-]{1,40}")
+_MAZE_NAME_RX = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+_MAZE_ID_RX = re.compile(r"[A-Za-z0-9_.-]{1,24}")
+_MAZE_WORD_RX = re.compile(r"[a-z]{1,16}")
+_MAZE_SALT_RX = re.compile(r"[0-9a-z]{8,32}")
+_MAZE_TITLE_RX = re.compile(r"[A-Za-z0-9 _.,:()/#+-]{1,80}")
+_MAZE_NOTICE_RX = re.compile(r"[\x20-\x7e]{0,400}")
+_MAZE_CENTRAL_RX = re.compile(r"(https://[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?(?::[0-9]{1,5})?)/c/tr1_[0-9a-f]{10}_[0-9a-f]{8}_[0-9a-f]{8}_zc_[0-9a-f]{16}")
+_MAZE_SHAPE_CTS = {"list": ("json", "yaml", "xml", "html"), "kv": ("dotenv", "ini", "yaml", "json", "xml"), "doc": ("html", "json", "yaml", "xml"), "drip": ("bin",)}
+_MAZE_CTS = {"json": "application/json; charset=utf-8", "dotenv": "text/plain; charset=utf-8", "yaml": "text/plain; charset=utf-8",
+             "ini": "text/plain; charset=utf-8", "xml": "application/xml; charset=utf-8", "html": "text/html; charset=utf-8", "bin": "application/octet-stream"}
+_MAZE_STACKS = ("any", "node", "python", "go", "php", "ruby", "java")
+_MAZE_KINDS = ("id", "word2", "ts", "int", "link", "canary_key", "canary_uri", "central", "hex")
+_MAZE_ARG = {"link": (1, 4), "hex": (4, 64), "int": (1, 10 ** 9)}
+_MAZE_TPL_KEYS = {"list": ("fields", "n", "wrap", "next"), "kv": ("keys", "title"), "doc": ("fields", "title"), "drip": ("label",)}
+_MAZE_BASE_KEYS = ("id", "layer", "ct", "shape", "st")
+_MAZE_SECTION_KEYS = ("mode", "salt", "limits", "notice", "tpl", "words", "central")
+# Path words: two of them, chosen by the installation's own key, make the path under which these pages live.
+_MAZE_PATH_WORDS = (
+    "ops svc core data sync mgmt node pool vault stage build batch queue store cache relay audit index meta state shard backup export report "
+    "config deploy cluster service internal private system console control gateway storage archive records account billing project release runtime monitor metrics "
+    "events tasks jobs logs bucket volume portal manage panel tools infra platform registry secrets settings staging support tenant").split(" ")
+# Which decoys get the link line, and how a comment starts in each ('=' is a NAME=value line).
+_MAZE_DECOY_LINK = {"env": "=", "aws_credentials": "# ", "ci": "# ", "kube": "# ", "npmrc": "# ", "php": "// ", "sql": "-- ", "ssh": "# ", "git_config": "# "}
+_MAZE_URI_FORMS = ("postgres://app:{T}@db.internal:5432/app", "redis://default:{T}@cache.internal:6379/0",
+                   "https://deploy:{T}@git.internal/platform/app.git", "amqp://svc:{T}@queue.internal:5672/main")
+_MAZE_HEADERS = (("Cache-Control", "private, no-store"), ("X-Robots-Tag", "noindex, nofollow"), ("Content-Security-Policy", "default-src 'none'"),
+                 ("X-Content-Type-Options", "nosniff"))
+
+
+def _maze_json_len(v) -> int:
+    """The length of a value as compact JSON with every character outside ASCII written as an escape: the size a
+    section is measured by, the same number in every engine and on the rule server."""
+    if v is None:
+        return 4
+    if v is True:
+        return 4
+    if v is False:
+        return 5
+    if isinstance(v, int):
+        return len(str(v))
+    if isinstance(v, float):
+        return len(str(int(v))) if v.is_integer() else len(repr(v))
+    if isinstance(v, str):
+        n = 2
+        for ch in v:
+            c = ord(ch)
+            if c == 34 or c == 92:
+                n += 2
+            elif c < 32:
+                n += 2 if c in (8, 9, 10, 12, 13) else 6
+            elif c <= 127:
+                n += 1
+            else:
+                n += 6 if c <= 0xFFFF else 12
+        return n
+    if isinstance(v, list):
+        return 2 + max(0, len(v) - 1) + sum(_maze_json_len(x) for x in v)
+    return 2 + max(0, len(v) - 1) + sum(_maze_json_len(k) + 1 + _maze_json_len(x) for k, x in v.items())
+
+
+def _maze_pairs_fault(v) -> str:
+    """A list of [name, kind] or [name, kind, n]: '' when well formed, 'drop' when a kind is not known, else a reason."""
+    if not isinstance(v, list) or not v or len(v) > _MAZE_FIELDS_MAX:
+        return "bad_fields"
+    seen = set()
+    for p in v:
+        if not isinstance(p, list) or len(p) not in (2, 3) or not isinstance(p[0], str) or not isinstance(p[1], str):
+            return "bad_fields"
+        if not _MAZE_NAME_RX.fullmatch(p[0]) or p[0] in seen:
+            return "bad_name"
+        seen.add(p[0])
+        if p[1] not in _MAZE_KINDS:
+            return "drop"
+        if len(p) == 3:
+            rng = _MAZE_ARG.get(p[1])
+            if rng is None or _policy_int(p[2], rng[0], rng[1]) is None:
+                return "bad_fields"
+    return ""
+
+
+def _maze_tpl_fault(t) -> str:
+    """One page description: '' when usable, 'drop' when it names a kind this release does not know (it is left out
+    and the section stays), else the reason the whole section is refused."""
+    if not isinstance(t, dict):
+        return "bad_tpl"
+    if not isinstance(t.get("id"), str) or not _MAZE_ID_RX.fullmatch(t["id"]):
+        return "bad_name"
+    if _policy_int(t.get("layer"), 1, 4) is None:
+        return "bad_tpl"
+    shape, ct, st = t.get("shape"), t.get("ct"), t.get("st", "any")
+    if not isinstance(shape, str) or not isinstance(ct, str) or not isinstance(st, str):
+        return "bad_tpl"
+    if shape not in _MAZE_SHAPE_CTS or ct not in _MAZE_CTS or st not in _MAZE_STACKS:
+        return "drop"
+    if ct not in _MAZE_SHAPE_CTS[shape]:
+        return "bad_tpl"
+    for k in t:
+        if k not in _MAZE_BASE_KEYS and k not in _MAZE_TPL_KEYS[shape]:
+            return "bad_key"
+    if shape == "drip":
+        return "" if isinstance(t.get("label"), str) and _MAZE_NAME_RX.fullmatch(t["label"]) else "bad_name"
+    if "title" in t and (not isinstance(t["title"], str) or not _MAZE_TITLE_RX.fullmatch(t["title"])):
+        return "bad_name"
+    for k in ("wrap", "next"):
+        if k in t and (not isinstance(t[k], str) or not _MAZE_NAME_RX.fullmatch(t[k])):
+            return "bad_name"
+    f = _maze_pairs_fault(t.get("keys") if shape == "kv" else t.get("fields"))
+    if f:
+        return f
+    if shape == "list":
+        n = t.get("n")
+        if not isinstance(n, list) or len(n) != 2:
+            return "bad_tpl"
+        n0, n1 = _policy_int(n[0], 1, 64), _policy_int(n[1], 1, 64)
+        if n0 is None or n1 is None or n0 > n1:
+            return "bad_tpl"
+    if shape == "doc" and "title" not in t:
+        return "bad_tpl"
+    return ""
+
+
+def _validate_maze(sec, now: int = 0) -> dict:
+    """The `maze` section. One fault refuses the whole section; a page description with an unknown kind is left out
+    alone. A limit above this engine's fixed maximum is cut to it.
+    Value: {mode, salt, limits, notice, tpl, words, central}."""
+    if not isinstance(sec, dict):
+        return {"reason": "bad_type"}
+    for k in sec:
+        if k not in _MAZE_SECTION_KEYS:
+            return {"reason": "bad_key"}
+    if _maze_json_len(sec) > _MAZE_SECTION_BYTES:
+        return {"reason": "too_large"}
+    if sec.get("mode") not in ("observe", "on"):
+        return {"reason": "bad_mode"}
+    if not isinstance(sec.get("salt"), str) or not _MAZE_SALT_RX.fullmatch(sec["salt"]):
+        return {"reason": "bad_salt"}
+    if not isinstance(sec.get("limits"), dict):
+        return {"reason": "bad_limits"}
+    limits = {}
+    for k, v in sec["limits"].items():
+        if k not in _MAZE_LIMITS:
+            return {"reason": "bad_limits"}
+        iv = _policy_int(v, _MAZE_LIMITS[k][0], _POLICY_MAX_INT)
+        if iv is None:
+            return {"reason": "bad_limits"}
+        limits[k] = min(iv, _MAZE_LIMITS[k][1])
+    notice = sec.get("notice", "")
+    if not isinstance(notice, str) or not _MAZE_NOTICE_RX.fullmatch(notice):
+        return {"reason": "bad_notice"}
+    if not isinstance(sec.get("tpl"), list):
+        return {"reason": "bad_tpl"}
+    if len(sec["tpl"]) > _MAZE_TPL_MAX:
+        return {"reason": "too_many"}
+    tpl, ids = [], set()
+    for t in sec["tpl"]:
+        f = _maze_tpl_fault(t)
+        if f == "drop":
+            continue
+        if f:
+            return {"reason": f}
+        if t["id"] in ids:
+            return {"reason": "bad_tpl"}
+        ids.add(t["id"])
+        rows = t.get("keys") if t["shape"] == "kv" else t.get("fields")
+        n = t.get("n")
+        tpl.append({
+            "id": t["id"], "layer": int(t["layer"]), "ct": t["ct"], "shape": t["shape"], "st": t.get("st", "any"),
+            "title": t["title"] if isinstance(t.get("title"), str) else "", "wrap": t["wrap"] if isinstance(t.get("wrap"), str) else "items",
+            "next": t["next"] if isinstance(t.get("next"), str) else "next", "label": t["label"] if isinstance(t.get("label"), str) else "",
+            "n": (int(n[0]), int(n[1])) if isinstance(n, list) else (1, 1),
+            "fields": [(p[0], p[1], int(p[2]) if len(p) == 3 else 0) for p in rows] if isinstance(rows, list) else [],
+        })
+    if not tpl:
+        return {"reason": "no_templates"}
+    words = sec.get("words")
+    if not isinstance(words, list) or not (8 <= len(words) <= _MAZE_WORDS_MAX) or any(not isinstance(w, str) or not _MAZE_WORD_RX.fullmatch(w) for w in words):
+        return {"reason": "bad_words"}
+    central = sec.get("central", [])
+    if not isinstance(central, list) or len(central) > _MAZE_CENTRAL_MAX:
+        return {"reason": "bad_central"}
+    for u in central:
+        if not isinstance(u, str) or len(u) > 200 or not _MAZE_CENTRAL_RX.fullmatch(u):
+            return {"reason": "bad_central"}
+    if len(set(central)) != len(central):
+        return {"reason": "bad_central"}
+    return {"value": {"mode": sec["mode"], "salt": sec["salt"], "limits": limits, "notice": notice, "tpl": tpl, "words": list(words), "central": list(central)}}
+
+
+# The `chain` section: literal host-name endings, each with a leading dot, at least two labels and a first label of
+# three characters or more. Used only to recognise a call-back host in a request a rule has already acted on.
+_CHAIN_MAX = 64
+_CHAIN_SUFFIX_RX = re.compile(r"\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}")
+
+
+def _validate_chain(sec, now: int = 0) -> dict:
+    if not isinstance(sec, dict):
+        return {"reason": "bad_type"}
+    for k in sec:
+        if k != "oast":
+            return {"reason": "bad_key"}
+    o = sec.get("oast", [])
+    if not isinstance(o, list):
+        return {"reason": "bad_type"}
+    if len(o) > _CHAIN_MAX:
+        return {"reason": "too_many"}
+    for s in o:
+        if not isinstance(s, str) or len(s) > 100 or not _CHAIN_SUFFIX_RX.fullmatch(s) or len(s[1:].split(".")[0]) < 3:
+            return {"reason": "bad_entry"}
+    if len(set(o)) != len(o):
+        return {"reason": "bad_entry"}
+    return {"value": {"oast": list(o)}}
+
+
+# A host name as it may be reported: lower-case labels and a top-level name of letters, or a public IPv4 address.
+_CB_HOST_RX = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}")
+_CB_IPV4_RX = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}")
+_CB_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-.")
+_CB_PCT_RX = re.compile(r"%([0-9a-fA-F]{2})")
+
+
+def _cb_host_ok(h: str) -> bool:
+    if not h or len(h) > 253:
+        return False
+    if _CB_IPV4_RX.fullmatch(h):
+        a = _parse_ip(h)
+        return a is not None and str(a) == h and not _is_protected_ip(a)
+    return _CB_HOST_RX.fullmatch(h) is not None
+
+
+def _cb_host_at(t: str, i: int) -> str:
+    j = i
+    n = len(t)
+    while j < n and j - i <= 253 and t[j] in _CB_HOST_CHARS:
+        j += 1
+    h = t[i:j].rstrip(".")
+    return h if _cb_host_ok(h) else ""
+
+
+def _cb_unescape(m) -> str:
+    c = int(m.group(1), 16)
+    if 32 <= c < 127:
+        return chr(c)
+    return "\n" if c in (10, 13) else m.group(0)
+
+
+def callback_host(path: str, query: str = "", suffixes=()) -> dict | None:
+    """The call-back host named in an attack request, or None. Looked for only in the path and query of a request a
+    rule has already acted on, and only in three fixed forms: a `${jndi:<scheme>://host` lookup, a host under one of
+    the endings in `suffixes` (from the `chain` policy section), and `curl` / `wget` followed by a host right after a
+    shell separator. An ordinary parameter that carries an address (`?url=`, `?redirect_uri=`) is never read.
+    Returns {"h": host, "k": "jndi" | "oast" | "cmdi"}."""
+    t = f"{str(path or '')[:_MAX_PATH]}?{str(query or '')[:_MAX_QUERY]}"
+    if "%" in t:
+        t = _CB_PCT_RX.sub(_cb_unescape, t)
+    t = _ascii_lower(t)
+    n = len(t)
+    i = t.find("${jndi:")
+    tries = 0
+    while i >= 0 and tries < 4:
+        j = i + 7
+        s0 = j
+        while j < n and j - s0 < 8 and "a" <= t[j] <= "z":
+            j += 1
+        if j - s0 >= 2 and t.startswith("://", j):
+            h = _cb_host_at(t, j + 3)
+            if h:
+                return {"h": h, "k": "jndi"}
+        i = t.find("${jndi:", i + 7)
+        tries += 1
+    for sfx in list(suffixes)[:_CHAIN_MAX]:
+        at = t.find(sfx)
+        tries = 0
+        while at >= 0 and tries < 4:
+            end = at + len(sfx)
+            if end >= n or t[end] not in _CB_HOST_CHARS:
+                b = at
+                while b > 0 and at - b < 200 and t[b - 1] in _CB_HOST_CHARS:
+                    b -= 1
+                h = t[b:end].lstrip(".-")
+                if len(h) > len(sfx) - 1 and _cb_host_ok(h):
+                    return {"h": h, "k": "oast"}
+            at = t.find(sfx, at + 1)
+            tries += 1
+    for tool in ("curl", "wget"):
+        at = t.find(tool)
+        tries = 0
+        while at >= 0 and tries < 4:
+            b = at
+            while b > 0 and t[b - 1] in " +":
+                b -= 1
+            lead = t[b - 1] if b > 0 else ""
+            sep = lead in (";", "|", "`", "\n") or (lead == "(" and b > 1 and t[b - 2] == "$") or (lead == "&" and b > 1 and t[b - 2] == "&")
+            j = at + 4
+            j0 = j
+            while True:
+                if j < n and t[j] in " +":
+                    j += 1
+                elif t.startswith("${ifs}", j):
+                    j += 6
+                elif t.startswith("$ifs", j):
+                    j += 4
+                else:
+                    break
+            if sep and j > j0:
+                if t.startswith("http://", j):
+                    j += 7
+                elif t.startswith("https://", j):
+                    j += 8
+                h = _cb_host_at(t, j)
+                if h:
+                    return {"h": h, "k": "cmdi"}
+            at = t.find(tool, at + 4)
+            tries += 1
+    return None
+
+
+_ASCII_LOWER = {c: c + 32 for c in range(65, 91)}
+
+
+def _ascii_lower(s: str) -> str:
+    """Lower case for A-Z only, so that positions in the text stay what they are in every engine."""
+    return s.lower() if s.isascii() else s.translate(_ASCII_LOWER)
+
+
+class _MazeRng:
+    """Numbers for a page: a small generator seeded from the installation key, the policy salt and the link, so that
+    a page is the same on every worker and in every engine, and different for every installation and every link."""
+    __slots__ = ("a",)
+
+    def __init__(self, seed: bytes):
+        self.a = int.from_bytes(seed[:4], "big")
+
+    def next(self) -> int:
+        a = self.a = (self.a + 0x6D2B79F5) & 0xFFFFFFFF
+        t = ((a ^ (a >> 15)) * (a | 1)) & 0xFFFFFFFF
+        t ^= (t + (((t ^ (t >> 7)) * (t | 61)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        return (t ^ (t >> 14)) & 0xFFFFFFFF
+
+    def take(self, n: int) -> bytes:
+        """The next `n` bytes of a slow download: four from every number, a last incomplete group cut short."""
+        out = bytearray()
+        while len(out) < n:
+            out += self.next().to_bytes(4, "big")
+        return bytes(out[:n])
+
+
+_MAZE_TEXT_ESC = {ord("&"): "&#38;", ord("<"): "&#60;", ord(">"): "&#62;", ord('"'): "&#34;", ord("'"): "&#39;"}
+_MAZE_JSON_ESC = {ord('"'): '\\"', ord("\\"): "\\\\"}
+
+
+def _maze_render(m: dict, tok: dict, stream: bool, hb, mint, canary_for):
+    """Writes one page. `m` is the section in force (see Shield._maze_apply), `tok` the link. Returns None when there
+    is no page for the link, else {id, layer, content_type, body} or, for a slow download,
+    {id, layer, content_type, label, drip: {total, bps, ms, seed}}."""
+    pick = m["pick"][1 if stream else 0]
+    cands = pick[tok["layer"]]
+    if not cands:
+        return None
+    tp = cands[tok["cur"] % len(cands)]
+    lim = m["lim"]
+    seed = hb(f"mr|{m['salt']}|{tok['head']}")
+    if tp["shape"] == "drip":
+        return {"id": tp["id"], "layer": tp["layer"], "content_type": _MAZE_CTS["bin"], "label": tp["label"],
+                "drip": {"total": min(lim["max_bytes"], (lim["drip_ms"] * lim["drip_bps"]) // 1000), "bps": lim["drip_bps"], "ms": lim["drip_ms"], "seed": seed}}
+    rng = _MazeRng(seed).next
+    words = m["words"]
+    nwords = len(words)
+    prefix = m["prefix"]
+    central = m["central"]
+
+    def link(layer: int, cur: int) -> str:
+        cc = pick[layer]
+        to = cc[cur % len(cc)] if cc else None
+        return prefix + mint(tok, layer, cur) + (("/" + to["label"].lower()) if to is not None and to["shape"] == "drip" else "")
+
+    def canary() -> str:
+        return canary_for("%03x" % (rng() & 0xFFF))
+
+    def uri() -> str:
+        form = _MAZE_URI_FORMS[rng() % len(_MAZE_URI_FORMS)]
+        return form.replace("{T}", canary())
+
+    def value(kind: str, n: int):
+        # (text, is a number)
+        if kind == "id":
+            return str(100000 + rng() % 900000), True
+        if kind == "int":
+            return str(rng() % ((n or 10000) + 1)), True
+        if kind == "word2":
+            a = words[rng() % nwords]
+            return a + "-" + words[rng() % nwords], False
+        if kind == "ts":
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(tok["t"] - rng() % 7776000)), False
+        if kind == "hex":
+            want = n or 16
+            s = ""
+            while len(s) < want:
+                s += "%08x" % rng()
+            return s[:want], False
+        if kind == "link":
+            layer = n or min(tp["layer"] + 1, 4)
+            return link(layer, rng() & 0xFFFFFF), False
+        if kind == "canary_key":
+            return canary(), False
+        if kind == "central" and central:
+            return central[rng() % len(central)] + "/" + tok["orig"], False
+        if kind in ("central", "canary_uri"):  # without a usable central address the field is filled like `canary_uri`
+            return uri(), False
+        return "", False
+
+    def row(fields):
+        out = []
+        for f in fields:
+            v = value(f[1], f[2])
+            out.append((f[0], v[0], v[1], f[1] == "link"))
+        return out
+
+    ct = tp["ct"]
+    notice = "" if tp["shape"] == "list" else m["notice"]
+    cap = lim["max_bytes"]
+
+    def json_pair(p):
+        return f'"{p[0]}":{p[1]}' if p[2] else f'"{p[0]}":"{p[1]}"'
+
+    def yaml_pair(p):
+        return f"{p[0]}: {p[1]}" if p[2] else f'{p[0]}: "{p[1]}"'
+
+    def cell(p):
+        return f'<a href="{p[1]}" rel="nofollow">{p[1]}</a>' if p[3] else p[1]
+
+    def html_head(title):
+        return f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>{title}</title></head><body>\n<h1>{title}</h1>\n'
+
+    if tp["shape"] == "list":
+        count = tp["n"][0] + rng() % (tp["n"][1] - tp["n"][0] + 1)
+        items = []
+        size = 0
+        for k in range(count):
+            r = row(tp["fields"])
+            if ct == "json":
+                one = "{" + ",".join(json_pair(p) for p in r) + "}"
+            elif ct == "yaml":
+                one = "".join(("    " if x else "  - ") + yaml_pair(p) + "\n" for x, p in enumerate(r))
+            elif ct == "xml":
+                one = "  <item>\n" + "".join(f'    <entry name="{p[0]}">{p[1]}</entry>\n' for p in r) + "  </item>\n"
+            else:
+                one = "<tr>" + "".join(f"<td>{cell(p)}</td>" for p in r) + "</tr>\n"
+            if k and size + len(one) > cap - 512:
+                break
+            size += len(one) + 1
+            items.append(one)
+        more = link(tp["layer"], (tok["cur"] + len(cands)) & 0xFFFFFF)
+        if ct == "json":
+            body = f'{{"{tp["wrap"]}":[{",".join(items)}],"{tp["next"]}":"{more}"}}\n'
+        elif ct == "yaml":
+            body = f'{tp["wrap"]}:\n{"".join(items)}{tp["next"]}: "{more}"\n'
+        elif ct == "xml":
+            body = f'<?xml version="1.0" encoding="UTF-8"?>\n<list name="{tp["wrap"]}">\n{"".join(items)}  <next name="{tp["next"]}">{more}</next>\n</list>\n'
+        else:
+            body = (html_head(tp["wrap"]) + "<table>\n<tr>" + "".join(f"<th>{f[0]}</th>" for f in tp["fields"]) + "</tr>\n" + "".join(items)
+                    + f'</table>\n<p><a href="{more}" rel="nofollow">{tp["next"]}</a></p>\n</body></html>\n')
+    else:
+        r = row(tp["fields"])
+        title = tp["title"]
+        if ct == "json":
+            names = {f[0] for f in tp["fields"]}
+            parts = []
+            if title and "title" not in names:
+                parts.append(f'"title":"{title}"')
+            if notice and "notice" not in names:
+                parts.append(f'"notice":"{notice.translate(_MAZE_JSON_ESC)}"')
+            parts.extend(json_pair(p) for p in r)
+            body = "{" + ",".join(parts) + "}\n"
+        elif ct == "yaml":
+            body = (f"# {title}\n" if title else "") + (f"# {notice}\n" if notice else "") + "".join(yaml_pair(p) + "\n" for p in r)
+        elif ct == "dotenv":
+            body = (f"# {title}\n" if title else "") + (f"# {notice}\n" if notice else "") + "".join(f"{p[0]}={p[1]}\n" for p in r)
+        elif ct == "ini":
+            body = (f"; {notice}\n" if notice else "") + f"[{title or 'default'}]\n" + "".join(f"{p[0]} = {p[1]}\n" for p in r)
+        elif ct == "xml":
+            body = ('<?xml version="1.0" encoding="UTF-8"?>\n<document' + (f' title="{title}"' if title else "") + ">\n"
+                    + (f"  <notice>{notice.translate(_MAZE_TEXT_ESC)}</notice>\n" if notice else "")
+                    + "".join(f'  <entry name="{p[0]}">{p[1]}</entry>\n' for p in r) + "</document>\n")
+        else:
+            body = (html_head(title) + (f"<p>{notice.translate(_MAZE_TEXT_ESC)}</p>\n" if notice else "") + "<ul>\n"
+                    + "".join(f"<li>{p[0]}: {cell(p)}</li>\n" for p in r) + "</ul>\n</body></html>\n")
+    if len(body) > cap:
+        body = body[:cap]
+    return {"id": tp["id"], "layer": tp["layer"], "content_type": _MAZE_CTS[ct], "body": body.encode("ascii", "replace")}
+
+
+def _maze_usage(s):
+    w = s._mz["win"]
+    s._mz["win"] = {"served": 0, "bytes": 0, "refused_cap": 0}
+    return w if (w["served"] or w["refused_cap"]) else None
+
+
+def _maze_clear(s) -> None:
+    s._maze = None
+
+
+def _chain_apply(s, value) -> None:
+    s._chain = {"oast": tuple(value["oast"])}
+
+
+def _chain_clear(s) -> None:
+    s._chain = None
+
+
 # The sections this engine can enforce. A handler is the only code that reads its section:
 #   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
 #   enabled   (shield) -> bool: the local switch. A section that is off is neither announced nor applied;
@@ -1728,6 +2284,21 @@ _POLICY_SECTIONS = {
         "apply": lambda s, value: s._dlp_apply(value),
         "clear": _dlp_clear,
         "usage": _dlp_usage,
+    },
+    "maze": {
+        "cap": _MAZE_CAP,
+        "enabled": lambda s: s._maze_on,
+        "validate": _validate_maze,
+        "apply": lambda s, value: s._maze_apply(value),
+        "clear": _maze_clear,
+        "usage": _maze_usage,
+    },
+    "chain": {
+        "cap": _CHAIN_CAP,
+        "enabled": lambda s: s._chain_on,
+        "validate": _validate_chain,
+        "apply": _chain_apply,
+        "clear": _chain_clear,
     },
 }
 
@@ -1889,6 +2460,9 @@ class Shield:
         dlp_allow_paths: list[str] | None = None,
         dlp_env: bool | None = None,
         dlp_no_store: bool = True,
+        maze: str | None = None,
+        maze_limits: dict | None = None,
+        chain: str | None = None,
         test_token: str | None = None,
         telemetry_paths: str | None = None,
         seed: str | None = None,
@@ -2055,6 +2629,30 @@ class Shield:
         self._dlp_n: dict = {"scanned": 0, "hits": 0, "swapped": 0, "untracked": 0, "masked": 0, "partial": 0,
                              "skipped": {"budget": 0, "binary": 0, "size": 0, "error": 0}, "by_class": {}, "win": {"scanned": 0, "hits": 0, "swapped": 0, "skipped_budget": 0}}
         self._dlp_seen: dict = {}
+        # Follow-up pages (see _maze_render): off unless switched on here. maze="observe" only counts the requests
+        # that would have been answered, maze="on" answers them; a policy can lower this, never raise it.
+        # `maze_limits` lowers or raises single limits, each within its fixed maximum (_MAZE_LIMITS). Where quarantine
+        # is narrowed to address + User-Agent nobody qualifies, so it stays off.
+        want = (maze if maze is not None else (os.environ.get("REDME_SHIELD_MAZE") or "")).strip().lower()
+        self._maze_cap = want if want in _MAZE_MODES else "off"
+        self._maze_on = policy_on and self._maze_cap != "off" and not scope_ua
+        given = maze_limits if isinstance(maze_limits, dict) else {}
+        self._maze_local: dict = {}
+        for _k, (_lo, _hi, _dflt) in _MAZE_LIMITS.items():
+            _v = _policy_int(given.get(_k), _lo, _POLICY_MAX_INT)
+            self._maze_local[_k] = min(_v, _hi) if _v is not None else _dflt
+        self._maze: dict | None = None
+        self._mz: dict = {"active": 0, "served": 0, "bytes": 0, "refused": 0, "observed": 0, "rotated": 0, "sess": {}, "per_ip": {},
+                          "minute": [0.0, 0], "second": [0.0, 0], "told": {}, "tokens": 10.0, "refill": 0.0,
+                          "win": {"served": 0, "bytes": 0, "refused_cap": 0}}
+        self._mz_clock = time.monotonic   # seconds, monotonic
+        self._mz_wall = time.time         # Unix seconds
+        self._mz_stack = "python"
+        # Reports that tie addresses together (see callback_host and the `chain` section): which address a returned
+        # canary had been given to, and the call-back host in an attack request. REDME_SHIELD_CHAIN=off switches it off.
+        self._chain_on = policy_on and not _is_off(chain, "REDME_SHIELD_CHAIN")
+        self._chain: dict | None = None
+        self._chain_n = {"callbacks": 0}
         self._pol: dict = {"on": policy_on, "enabled": [], "rev": None, "seq": None, "ok_at": 0.0, "confirmable": False, "ent": None,
                            "applied": [], "rejected": {}, "refresh": 0.0}
         caps = []
@@ -2222,6 +2820,9 @@ class Shield:
         """A canary is `<prefix>_<nonce><mac>`: the prefix and the MAC key come from the seed (different for every
         installation), the nonce from the requester and the path (so each requester gets its own stable value, and
         the token says nothing about when it was issued)."""
+        # While the `chain` section is in force a canary also says who it was given to (see _canary_for).
+        if self._chain is not None and ip:
+            return self._canary_for(ip, "1" if path == "dlp" else "0", self._h(f"n|{ip}|{path}")[:3])
         nonce = self._h(f"n|{ip}|{path}")[:12]
         if ip:
             if len(self._issued) >= 4096:
@@ -2231,14 +2832,32 @@ class Shield:
         # worker can tell, when it comes back, that it is one of those (reported as `kind: "dlp"`).
         return self._pfx_u + nonce + self._h(f"{'md' if path == 'dlp' else 'm'}|{nonce}")[:20]
 
+    def _orig(self, ip: str) -> str:
+        """The mark of an address: the first 8 characters of a keyed hash. It says "the same address as before" to
+        this installation and nothing to anyone else."""
+        return self._h("o|" + ip)[:8]
+
+    def _canary_for(self, ip: str, kind: str, x3: str) -> str:
+        """The second canary form, `<prefix>_<mark of the address it is given to><kind><3 characters><mac>`: any
+        worker that shares the seed can tell who received it without a table. Kinds: 0 decoy, 1 replaced value,
+        2 follow-up page."""
+        nonce = self._orig(ip) + kind + x3
+        # (The canaries of follow-up pages are many, and each names its receiver itself: they are not put into the table.)
+        if kind != "2":
+            if len(self._issued) >= 4096:
+                self._issued.pop(next(iter(self._issued)), None)
+            self._issued[nonce] = ip
+        return self._pfx_u + nonce + self._h("m2|" + nonce)[:20]
+
     def mint_canary(self, ip: str | None, kind: str = "env") -> str:
         a = _parse_ip(ip)
         return self._token(str(a) if a is not None else "", (kind or "env").lower()[:64])
 
     def _canary_in(self, text: str, budget: list | None = None) -> str:
         """Searched for by position: every `<prefix>_` occurrence (up to 32 within the first 64 KB) is checked.
-        Returns the nonce of a valid token (12 characters; followed by `d` when the token is one that replaced a
-        value in a response), or ''."""
+        Returns the nonce of a valid token, or ''. The nonce has 12 characters and may be followed by one more:
+        `d` a token that replaced a value in a response; `o`, `p`, `z` a token of the second form (it starts with the
+        mark of the address it was given to) from a decoy, a replaced value, a follow-up page."""
         t = text[:_CANARY_SCAN_BYTES] if len(text) > _CANARY_SCAN_BYTES else text
         pu = self._pfx_u
         i = t.find(pu)
@@ -2252,6 +2871,8 @@ class Shield:
                     return nonce
                 if hmac.compare_digest(body[12:], self._h(f"md|{nonce}")[:20]):
                     return nonce + "d"
+                if hmac.compare_digest(body[12:], self._h(f"m2|{nonce}")[:20]):
+                    return nonce + ("p" if nonce[8] == "1" else "z" if nonce[8] == "2" else "o")
             i = t.find(pu, i + 5)
             budget[0] -= 1
         return ""
@@ -2492,7 +3113,7 @@ class Shield:
         parts = dom.split(".")[-8:]
         return any(".".join(parts[i:]) in self._disposable for i in range(len(parts) - 1))
 
-    def _render_decoy(self, kind: str, ip: str, path: str):
+    def _render_decoy(self, kind: str, ip: str, path: str, link: bool = False):
         k = kind if kind in _DECOY_KINDS else _LEGACY_KINDS.get(kind, "env")
         content_type, variants = _DECOY_KINDS[k]
         tpl = variants[int(self._h(f"tpl|{path}")[:2], 16) % len(variants)]
@@ -2505,6 +3126,10 @@ class Shield:
                 body = body.replace("{H}", self._h(f"h|{path}")[:40])
             if "{N}" in body:
                 body = body.replace("{N}", f"{_NOTICE_PREFIX[k]}{self._decoy_notice}\n" if self._decoy_notice and k in _NOTICE_PREFIX else "")
+        # The link goes only to an address that is in the quarantine at this moment.
+        mz = self._maze
+        if link and mz is not None and k in _MAZE_DECOY_LINK and self._q_hit(self._local_quarantine, ip):
+            body += self._maze_link(mz, k, ip, path)
         raw_body = body.encode("utf-8")
         # Served the way a static file is: a stable validator and modification date (the same on every request and
         # on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
@@ -3122,7 +3747,7 @@ class Shield:
 
     def decide_request(
         self, method: str, path: str, query: str = "", host: str = "", client_ip: str | None = None,
-        headers: dict | None = None, *, client_scope: str | None = None, req=None, _lower: bool = False, _pre=None,
+        headers: dict | None = None, *, client_scope: str | None = None, req=None, _lower: bool = False, _pre=None, _stream: bool = False,
     ) -> tuple[int, str, bytes] | None:
         if self.disabled:
             return None
@@ -3131,16 +3756,17 @@ class Shield:
         c["requests"] = n + 1
         if _pre is None:
             _pre = (_parse_ip(client_ip), _parse_ip(client_scope) if client_scope else None)
+        # `_stream` is set by the ASGI middleware of this module only: it can write a response piece by piece.
         if n & 31:
-            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower)
+            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower, _stream)
         t0 = time.perf_counter_ns()
         try:
-            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower)
+            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower, _stream)
         finally:
             self._samples[c["sample_n"] & 511] = (time.perf_counter_ns() - t0) / 1000.0
             c["sample_n"] += 1
 
-    def _decide(self, method, path, query, host, a, sc, headers, req, lower):
+    def _decide(self, method, path, query, host, a, sc, headers, req, lower, stream=False):
         c = self._c
         hdr = headers or {}
         if not lower and hdr:
@@ -3181,24 +3807,47 @@ class Shield:
                 self._seen("canary_seen", sa, pl, "cookie")
         elif canary and self._may_act("canary", a, sa, sc, ssc, pl, req, test):
             if not test:
+                issued = self._issued.get(canary[0][:12])
+                # With the `chain` section in force a report also says which address the canary had been given to (its
+                # mark, never the address), what kind of canary it is, and the call-back host if the request names one.
+                tag = canary[0][12:]
+                tie = None
+                if self._chain is not None:
+                    orig = canary[0][:8] if tag in ("o", "p", "z") else (self._orig(issued) if issued else "")
+                    tie = {"orig": orig, "ckind": "dlp" if tag in ("d", "p") else "maze" if tag == "z" else "decoy"} if orig else {}
+                    cb = self._callback(pl, q)
+                    if cb:
+                        tie["cb"] = cb
                 if canary[1] == "credential":
                     if self._quarantine_ip(sa, min(self.quarantine_ttl * 2, 86400.0), q_scope):
                         self._seen("quarantine", sa, pl, "canary")
-                    issued = self._issued.get(canary[0][:12])
                     self._seen("canary_trip", sa, pl, (f"issued to {'a requester' if self._mask_ips else issued}") if issued else "canary")
                     detail = {"path": shape_path(pl, self._path_words), "ua": ua[:160], "narrow": narrow}
-                    if len(canary[0]) == 13:  # the canary is one that replaced a value in a response of this application
+                    if tag in ("d", "p"):  # the canary is one that replaced a value in a response of this application
                         detail["kind"] = "dlp"
+                    if tie:
+                        detail.update(tie)
                     self._auto_event("canary_trip", sa, detail)
                 else:
                     # Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
                     self._cv["canary_seen"] += 1
                     self._seen("canary_seen", sa, pl, canary[1])
+                    # Reported to the rule server only when it ties two addresses together and no browser assembled the
+                    # request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
+                    if tie and tie.get("orig") and canary[1] != "browser" and not (hdr.get("sec-fetch-site") or hdr.get("origin")):
+                        self._auto_event("canary_seen", sa, {"path": shape_path(pl, self._path_words), "where": canary[1], "narrow": narrow, **tie})
             self._count("canary", pl, hdr, test, enforce)
             if enforce:
                 if not test:
                     c["blocked"] += 1
                 return self._forbidden
+
+        # 1b. A follow-up page for a quarantined address that follows the link out of a decoy (see _maze_gate).
+        mz = self._maze
+        if mz is not None and len(pl) >= mz["plen"] + _MAZE_TOKEN_LEN and pl.startswith(mz["prefix"]):
+            page = self._maze_gate(mz, method, pl, a, sa, sc, ssc, narrow, req, test, stream)
+            if page is not None:
+                return page
 
         # 2. Local quarantine and the paired blocklist.
         ip_rule = self._ip_rule(a, sa, sc, ssc, not ssc and not test)
@@ -3264,13 +3913,17 @@ class Shield:
                     self._seen("decoy_hit", sa, pl, kind)
                     if self._quarantine_ip(sa, self.quarantine_ttl, q_scope):
                         self._seen("quarantine", sa, pl, "decoy")
-                    self._auto_event("decoy_hit", sa, {"path": pl[:120], "kind": kind, "ua": ua[:160], "narrow": narrow})
+                    detail = {"path": pl[:120], "kind": kind, "ua": ua[:160], "narrow": narrow}
+                    cb = self._callback(pl, q) if self._chain is not None else None
+                    if cb:
+                        detail["cb"] = cb
+                    self._auto_event("decoy_hit", sa, detail)
                     self._record_probe("decoy_hit", method, host, pl, q, 200, sa, ua)
                 self._count("decoy", pl, hdr, test, deceive)
                 if deceive:
                     if not test:
                         c["deceived"] += 1
-                    return self._render_decoy(kind, sa, pl)
+                    return self._render_decoy(kind, sa, pl, mz is not None and not test and not narrow)
         c["passed"] += 1
         u = self._use
         if u["on"] and host and len(u["hosts"]) < _USAGE_MAX_HOSTS and host not in u["seen"]:
@@ -3324,6 +3977,13 @@ class Shield:
                     "responses": self._dlp_n["scanned"], "hits": self._dlp_n["hits"], "swapped": self._dlp_n["swapped"],
                     "swapped_untracked": self._dlp_n["untracked"], "masked": self._dlp_n["masked"], "partial": self._dlp_n["partial"],
                     "skipped": dict(self._dlp_n["skipped"]), "by_class": dict(self._dlp_n["by_class"])},
+            "maze": {"enabled": self._maze_on, "local": self._maze_cap, "mode": self._maze["mode"] if self._maze is not None else "off",
+                     "templates": self._maze["templates"] if self._maze is not None else 0, "prefix": self._maze["prefix"] if self._maze is not None else None,
+                     "limits": dict(self._maze["lim"]) if self._maze is not None else dict(self._maze_local),
+                     "served": self._mz["served"], "bytes": self._mz["bytes"], "refused_cap": self._mz["refused"], "observed": self._mz["observed"],
+                     "rotations": self._mz["rotated"], "active": self._mz["active"], "sessions": len(self._mz["sess"])},
+            "chain": {"enabled": self._chain_on, "active": self._chain is not None, "suffixes": len(self._chain["oast"]) if self._chain is not None else 0,
+                      "callbacks": self._chain_n["callbacks"]},
             "crawlers": self._crawler_stats(),
             "client_ip": {"observed": {"single_hop": self._obs["single"], "chain": self._obs["chain"], "distinct_clients": len(self._obs["distinct"]), "cdn_headers": self._obs["cdn"]}, "explicit": self._explicit_proxy, "trust_proxy": self.trust_proxy, "hops": self.trust_proxy_hops,
                           "trusted_proxies": len(self._trusted_proxies) if self._trusted_proxies is not None else 0,
@@ -3410,6 +4070,242 @@ class Shield:
             self._warned.discard("cloud_recovered")
             self._log("warn", "cloud_degraded", f"Cloud unreachable ({detail}). Local decoys, canaries, quarantine and the last received lists stay enforced; telemetry is paused and the connection is re-tested with backoff.")
             self._notify({"type": "cloud_degraded", "reason": str(detail)})
+
+    # ---- follow-up pages -----------------------------------------------------------------------------------------
+
+    def _maze_apply(self, value: dict) -> None:
+        """A validated `maze` section comes into force at the lower of the local setting and the mode it names, with
+        every limit the lowest of the local value, the policy's and the fixed maximum."""
+        mode = _MAZE_MODES[min(_MAZE_MODES.index(self._maze_cap), _MAZE_MODES.index(value["mode"]))]
+        if mode == "off":
+            self._maze = None
+            return
+        lim = {k: min(self._maze_local[k], value["limits"].get(k, self._maze_local[k]), _MAZE_LIMITS[k][1]) for k in _MAZE_LIMITS}
+        # A central address is used only when it is on the rule server this engine is connected to.
+        origin = ""
+        try:
+            u = urllib.parse.urlsplit(self.base)
+            if u.scheme == "https" and u.hostname:
+                host = u.hostname.lower()
+                if ":" in host:
+                    host = f"[{host}]"
+                origin = f"https://{host}" + (f":{u.port}" if u.port and u.port != 443 else "")
+        except Exception:
+            origin = ""
+        central = [u for u in value["central"] if _MAZE_CENTRAL_RX.fullmatch(u).group(1) == origin] if origin else []
+        # Which page descriptions answer a link of each layer: the layer itself, else the nearest lower one, else the
+        # nearest higher one. [0] where a response cannot be written piece by piece (no slow download), [1] where it can.
+        slow = lim["drip_ms"] >= 1000 and (lim["drip_ms"] * lim["drip_bps"]) // 1000 >= 1
+        pick = []
+        for stream in (False, slow):
+            out: list = [[], [], [], [], []]
+            for layer in range(1, 5):
+                for cand in [layer] + list(range(layer - 1, 0, -1)) + list(range(layer + 1, 5)):
+                    c = [t for t in value["tpl"] if t["layer"] == cand and t["st"] in ("any", self._mz_stack) and (stream or t["shape"] != "drip")]
+                    if c:
+                        out[layer] = c
+                        break
+            pick.append(out)
+        b = hmac.new(self._ck, b"maze-prefix", hashlib.sha256).digest()
+        w1 = _MAZE_PATH_WORDS[b[0] % len(_MAZE_PATH_WORDS)]
+        w2 = _MAZE_PATH_WORDS[b[1] % len(_MAZE_PATH_WORDS)]
+        prefix = f"/{w1}/{w2}/"
+        self._maze = {"mode": mode, "salt": value["salt"], "notice": value["notice"], "words": value["words"], "central": central, "lim": lim,
+                      "pick": pick, "slow": slow, "templates": len(value["tpl"]), "prefix": prefix, "plen": len(prefix), "w1": w1, "w2": w2,
+                      "starts_s": min(_MAZE_STARTS_PER_S, -(-lim["global_min"] // 6))}
+
+    def _maze_try(self, section, mode: str = "on", stack: str = "python", chain=None) -> dict:
+        """For tests: puts a `maze` section in force the way a signed policy would, without a rule server. `mode` is
+        the local setting, `stack` the runtime mark page descriptions are chosen by. Returns {reason} when the
+        section is refused, else {mode, prefix} (mode 'off' when the local setting or the section switches it off)."""
+        v = _validate_maze(section)
+        if "reason" in v:
+            return {"reason": v["reason"]}
+        self._maze_cap = mode if mode in _MAZE_MODES else "off"
+        self._mz_stack = stack
+        self._maze_apply(v["value"])
+        if chain:
+            c = _validate_chain(chain)
+            if "reason" in c:
+                return {"reason": c["reason"]}
+            self._chain = {"oast": tuple(c["value"]["oast"])}
+        return {"mode": self._maze["mode"] if self._maze is not None else "off", "prefix": self._maze["prefix"] if self._maze is not None else None}
+
+    def _maze_drip_head(self, drip: dict, n: int) -> bytes:
+        """For tests: the first `n` bytes a slow download decided by decide_request() would send."""
+        return _MazeRng(drip["seed"]).take(n)
+
+    def _maze_token(self, t: int, orig: str, sid: str, layer: int, cur: int) -> str:
+        """A link: `<issued (8 hex, Unix seconds)><mark of the address (8)><session (8)><layer (1)><cursor (6 hex)><mac (16)>`."""
+        head = "%08x%s%s%d%06x" % (t, orig, sid, layer, cur)
+        return head + self._h("mt|" + head)[:16]
+
+    def _maze_parse(self, pl: str, at: int):
+        seg = pl[at:at + _MAZE_TOKEN_LEN]
+        if not _MAZE_TOKEN_RX.fullmatch(seg):
+            return None
+        if len(pl) > at + _MAZE_TOKEN_LEN and not _MAZE_TAIL_RX.fullmatch(pl[at + _MAZE_TOKEN_LEN:]):
+            return None
+        head = seg[:31]
+        if not hmac.compare_digest(seg[31:], self._h("mt|" + head)[:16]):
+            return None
+        return {"t": int(head[:8], 16), "orig": head[8:16], "sid": head[16:24], "layer": ord(head[24]) - 48, "cur": int(head[25:31], 16), "head": head}
+
+    def _maze_link(self, mz: dict, k: str, ip: str, path: str) -> str:
+        """The line a decoy gets: a link signed for the address the decoy is given to, with the time it was given."""
+        t = int(self._mz_wall())
+        sid = self._h(f"ms|{ip}|{path}|{t}")[:8]
+        href = mz["prefix"] + self._maze_token(t, self._orig(ip), sid, 1, int(self._h("mc|" + sid)[:6], 16))
+        lead = _MAZE_DECOY_LINK[k]
+        return f"{mz['w1'].upper()}_{mz['w2'].upper()}_URL={href}\n" if lead == "=" else f"{lead}{mz['w1']} {mz['w2']}: {href}\n"
+
+    def _maze_tell(self, kind: str, ip: str, tok: dict, layer: int, sess, now: float, observe: bool) -> None:
+        """Told to `on_event` and reported, at most once per address in ten seconds: which link, how far, how much so
+        far. Nothing of a page is part of it. These reports have a budget of their own (10, one more a second), so
+        that they cannot use up the budget of decoy and canary reports."""
+        N = self._mz
+        key = f"{kind}|{ip}"
+        last = N["told"].get(key)
+        if last is not None and now - last < 10.0:
+            return
+        if len(N["told"]) >= 1024:
+            N["told"].clear()
+        N["told"][key] = now
+        shown = ip
+        if self._mask_ips and ip:
+            shown = re.sub(r"\.\d+$", ".x", ip) if ":" not in ip else ":".join(ip.split(":")[:3]) + "::x"
+        evt = {"type": kind, "ip": shown, "session": tok["sid"], "layer": layer, "requests": sess[0] if sess else 0}
+        if observe:
+            evt["mode"] = "observe"
+        self._notify(evt)
+        N["tokens"] = min(10.0, N["tokens"] + (now - N["refill"]))
+        N["refill"] = now
+        if N["tokens"] < 1.0 or not self.cloud_enabled or not self._cloud_ready():
+            if self.cloud_enabled:
+                self._c["dropped_events"] += 1
+            return
+        N["tokens"] -= 1.0
+        detail = {"orig": tok["orig"], "sid": tok["sid"], "layer": layer, "n": sess[0] if sess else 0, "b": sess[1] if sess else 0,
+                  "s": max(0, int(round(now - sess[2]))) if sess else 0, "narrow": False}
+        if observe:
+            detail["mode"] = "observe"
+        self.event(kind, ip=ip, detail=detail)
+
+    def _maze_session(self, sid: str, now: float) -> list:
+        sessions = self._mz["sess"]
+        sess = sessions.get(sid)
+        if sess is None:
+            if len(sessions) >= _MAZE_TRACK:
+                sessions.pop(next(iter(sessions)), None)
+            sess = sessions[sid] = [0, 0, now]   # pages, bytes, first seen
+        return sess
+
+    def _maze_gate(self, mz: dict, method: str, pl: str, a, sa: str, sc, ssc: str, narrow: bool, req, test: bool, stream: bool):
+        """Decides a request under the path of the follow-up pages. Returns a page, the ordinary refusal when a limit
+        is reached, or None: the request goes on as if this did not exist (which, for a quarantined address, is the
+        ordinary refusal one step later)."""
+        tok = self._maze_parse(pl, mz["plen"])
+        if tok is None or test:
+            return None
+        wall = int(self._mz_wall())
+        if tok["t"] > wall + 300 or wall - tok["t"] > _MAZE_TOKEN_TTL_S:
+            return None
+        # The same order as every rule: private addresses, the allow-list, known crawlers and `is_protected` callers first.
+        if a is None or _is_protected_ip(a) or not self._may_act("maze", a, sa, sc, ssc, pl, req, False):
+            return None
+        N = self._mz
+        now = self._mz_clock()
+        if narrow:
+            return None
+        own = tok["orig"] == self._orig(sa)
+        # Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
+        held = self._q_hit(self._local_quarantine, sa) or (own and wall - tok["t"] < (120.0 if self._escalate else self.quarantine_ttl))
+        if not held:
+            # Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
+            if not own:
+                N["rotated"] += 1
+                self._maze_tell("maze_rotate", sa, tok, tok["layer"], N["sess"].get(tok["sid"]), now, False)
+            return None
+        if method != "GET" and method != "HEAD":
+            return None
+        with self._lock:
+            sess = self._maze_session(tok["sid"], now)
+        if not own:
+            N["rotated"] += 1
+            self._maze_tell("maze_rotate", sa, tok, tok["layer"], sess, now, False)
+        if mz["mode"] != "on" or self.mode != "enforce" or self.mirage_mode != "deceive":
+            N["observed"] += 1
+            sess[0] += 1
+            self._maze_tell("maze_step", sa, tok, tok["layer"], sess, now, True)
+            return None
+        # Limits, cheapest first. Over any of them: the ordinary refusal.
+        lim = mz["lim"]
+        with self._lock:
+            sec, minute = N["second"], N["minute"]
+            if now - sec[0] >= 1.0:
+                sec[0], sec[1] = now, 0
+            if now - minute[0] >= 60.0:
+                minute[0], minute[1] = now, 0
+            per = N["per_ip"].get(sa)
+            if per is None or now - per[0] >= 60.0:
+                if per is None and len(N["per_ip"]) >= _MAZE_TRACK:
+                    N["per_ip"].pop(next(iter(N["per_ip"])), None)
+                per = N["per_ip"][sa] = [now, 0]
+            ok = sec[1] < mz["starts_s"] and minute[1] < lim["global_min"] and per[1] < lim["per_ip_min"] and sess[0] < lim["session_reqs"]
+            if ok:
+                # counted before the page is written, so that requests arriving together cannot all pass
+                sec[1] += 1
+                minute[1] += 1
+                per[1] += 1
+                sess[0] += 1
+        page = None
+        if ok:
+            page = _maze_render(
+                mz, tok, bool(stream and mz["slow"]),
+                lambda label: hmac.new(self._ck, label.encode("utf-8"), hashlib.sha256).digest(),
+                lambda frm, layer, cur: self._maze_token(frm["t"], frm["orig"], frm["sid"], layer, cur),
+                lambda x3: self._canary_for(sa, "2", x3))
+            if page is not None and "drip" in page and method == "GET":
+                # Counted as in progress from here on (the ASGI middleware releases it when the response is over).
+                with self._lock:
+                    if N["active"] >= lim["conc"]:
+                        page = None
+                    else:
+                        N["active"] += 1
+                        page["drip"]["held"] = True
+            if page is None:
+                with self._lock:
+                    sec[1] -= 1
+                    minute[1] -= 1
+                    per[1] -= 1
+                    sess[0] -= 1
+        if page is None:
+            N["refused"] += 1
+            N["win"]["refused_cap"] += 1
+            return self._forbidden
+        size = page["drip"]["total"] if "drip" in page else len(page["body"])
+        sess[1] += size
+        N["served"] += 1
+        N["win"]["served"] += 1
+        if "drip" not in page:
+            N["bytes"] += size
+            N["win"]["bytes"] += size
+        self._maze_tell("maze_step", sa, tok, page["layer"], sess, now, False)
+        if "drip" in page:
+            d = _decision(200, page["content_type"], b"", list(_MAZE_HEADERS) + [("Content-Disposition", f'attachment; filename="{page["label"]}"')])
+            d.drip = page["drip"]
+            return d
+        return _decision(200, page["content_type"], page["body"], list(_MAZE_HEADERS))
+
+    def _callback(self, pl: str, q: str):
+        """The call-back host in an attack request (see callback_host), counted."""
+        try:
+            cb = callback_host(pl, q, self._chain["oast"])
+        except Exception:
+            cb = None
+        if cb:
+            self._chain_n["callbacks"] += 1
+        return cb
 
     def _dlp_build(self, value: dict, mode: str, vault) -> _DlpEngine:
         if self._dlp_key is None:
@@ -3957,6 +4853,16 @@ class Shield:
 _REASONS = {200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 503: "Service Unavailable"}
 
 
+def _on_asyncio() -> bool:
+    """True when the caller runs on an asyncio event loop (a slow download is written with its timers only)."""
+    try:
+        import asyncio
+        asyncio.get_running_loop()
+        return True
+    except Exception:
+        return False
+
+
 class ShieldMiddleware:
     """1-line ASGI middleware for FastAPI, Starlette, Litestar, or Quart.
 
@@ -3989,11 +4895,14 @@ class ShieldMiddleware:
             path = scope.get("path", "/")
             query = (scope.get("query_string") or b"").decode("latin1")
             host = headers.get("host", "")
-            decision = sh.decide_request(method, path, query, host, None, headers, req=scope, _lower=True, _pre=pre)
+            decision = sh.decide_request(method, path, query, host, None, headers, req=scope, _lower=True, _pre=pre,
+                                         _stream=sh._maze is not None and _on_asyncio())
             if decision is not None:
                 code, ct, body = decision
                 extra = getattr(decision, "headers", None) or []
                 out = [(k.lower().encode("latin1"), v.encode("latin1")) for k, v in extra]
+                if getattr(decision, "drip", None) is not None:
+                    return await self._maze_drip(decision, out, method, receive, send)
                 etag = next((v for k, v in extra if k == "ETag"), None)
                 if etag and headers.get("if-none-match") == etag:
                     await send({"type": "http.response.start", "status": 304, "headers": out})
@@ -4033,6 +4942,54 @@ class ShieldMiddleware:
             except Exception:
                 pass
 
+
+    async def _maze_drip(self, decision, out, method, receive, send):
+        """A slow download: one piece a second from the event loop, so nothing waits in a thread and no worker is
+        held. It ends the moment the client is gone, and is given up shortly after the time limit whatever the client
+        does (a client that does not read makes `send` wait; that wait has the same limit)."""
+        import asyncio
+        sh = self.shield
+        N = sh._mz
+        d = decision.drip
+        watch = None
+        try:
+            loop = asyncio.get_running_loop()
+            end_at = loop.time() + d["ms"] / 1000.0 + 2.0
+            await asyncio.wait_for(send({"type": "http.response.start", "status": decision[0], "headers": out + [(b"content-type", decision[1].encode("latin1"))]}), d["ms"] / 1000.0 + 2.0)
+            if method == "HEAD" or d["total"] <= 0:
+                await send({"type": "http.response.body", "body": b""})
+                return
+
+            async def gone():
+                while True:
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        return
+
+            watch = asyncio.ensure_future(gone())
+            rng = _MazeRng(d["seed"])
+            sent = 0
+            while sent < d["total"]:
+                piece = rng.take(min(d["bps"], d["total"] - sent))
+                sent += len(piece)
+                await asyncio.wait_for(send({"type": "http.response.body", "body": piece, "more_body": True}), max(0.05, end_at - loop.time()))
+                N["bytes"] += len(piece)
+                N["win"]["bytes"] += len(piece)
+                if sent >= d["total"]:
+                    break
+                done, _pending = await asyncio.wait({watch}, timeout=1.0)
+                if done or loop.time() >= end_at:
+                    return
+            await asyncio.wait_for(send({"type": "http.response.body", "body": b"", "more_body": False}), max(0.05, end_at - loop.time()))
+        except Exception:
+            pass  # the connection is gone, or the time is up
+        finally:
+            if d.get("held"):
+                d["held"] = False
+                with sh._lock:
+                    N["active"] -= 1
+            if watch is not None:
+                watch.cancel()
 
     async def _dlp_run(self, eng, scope, receive, send, status_holder, client_ip, path):
         """Runs the application with the response check between it and the server. Whether the response is looked at

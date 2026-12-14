@@ -44,6 +44,15 @@ type policyVectors struct {
 			Rejected map[string]string `json:"rejected"`
 			Fleet    *[][]any          `json:"fleet"`
 			FleetN   *int              `json:"fleet_size"`
+			Maze     *struct {
+				Mode    string           `json:"mode"`
+				Tpl     []string         `json:"tpl"`
+				Limits  map[string]int64 `json:"limits"`
+				Words   int              `json:"words"`
+				Central int              `json:"central"`
+				Notice  int              `json:"notice"`
+			} `json:"maze"`
+			Chain json.RawMessage `json:"chain"`
 		} `json:"expect"`
 	} `json:"policy"`
 	Hosts [][2]string `json:"hosts"`
@@ -97,6 +106,43 @@ func generatePolicyDoc(doc map[string]any, gen map[string]int, now int64) []byte
 				v = []any{v}
 			}
 			fleet["deep"] = v
+		}
+		maze, _ := policy["maze"].(map[string]any)
+		central := func(i int) string {
+			return fmt.Sprintf("https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_%016x", i)
+		}
+		list := func(n int, one func(i int) any) []any {
+			out := make([]any, 0, n)
+			for i := 0; i < n; i++ {
+				out = append(out, one(i))
+			}
+			return out
+		}
+		if n, ok := gen["maze_tpl_count"]; ok {
+			maze["tpl"] = list(n, func(i int) any {
+				return map[string]any{"id": fmt.Sprintf("t%d", i), "layer": 4, "ct": "bin", "shape": "drip", "label": "made-up.bin"}
+			})
+		}
+		if n, ok := gen["maze_fields"]; ok {
+			maze["tpl"].([]any)[0].(map[string]any)["fields"] = list(n, func(i int) any { return []any{fmt.Sprintf("f%d", i), "id"} })
+		}
+		if n, ok := gen["maze_words"]; ok {
+			maze["words"] = list(n, func(i int) any { return string([]byte{byte(97 + i%26), byte(97 + (i/26)%26), 'x'}) })
+		}
+		if n, ok := gen["maze_central"]; ok {
+			maze["central"] = list(n, func(i int) any { return central(i) })
+		}
+		if n, ok := gen["maze_notice"]; ok {
+			maze["notice"] = strings.Repeat("a", n)
+		}
+		if _, ok := gen["maze_big"]; ok {
+			maze["tpl"] = list(64, func(i int) any {
+				return map[string]any{"id": fmt.Sprintf("t%d", i), "layer": 1, "ct": "json", "shape": "doc", "title": "Made-up",
+					"fields": list(24, func(k int) any { return []any{fmt.Sprintf("f%02d", k) + strings.Repeat("x", 37), "id"} })}
+			})
+		}
+		if n, ok := gen["chain_count"]; ok {
+			policy["chain"].(map[string]any)["oast"] = list(n, func(i int) any { return fmt.Sprintf(".zz%d.example", i) })
 		}
 	}
 	raw, _ := json.Marshal(doc)
@@ -163,6 +209,27 @@ func TestPolicyVectors(t *testing.T) {
 		}
 		if !reflect.DeepEqual(r.Rejected, wantRej) {
 			t.Errorf("%s: rejected %v, want %v", c.Name, r.Rejected, wantRej)
+		}
+		if e.Maze != nil {
+			m, _ := r.Sections["maze"].(*MazeSection)
+			if m == nil || m.Mode != e.Maze.Mode || !reflect.DeepEqual(m.TemplateIDs(), e.Maze.Tpl) || !reflect.DeepEqual(m.Limits, e.Maze.Limits) ||
+				len(m.Words) != e.Maze.Words || len(m.Central) != e.Maze.Central || len(m.Notice) != e.Maze.Notice {
+				t.Errorf("%s: maze %+v, want %+v", c.Name, m, *e.Maze)
+			}
+		}
+		if e.Chain != nil {
+			ch, _ := r.Sections["chain"].(*ChainSection)
+			var wantN int
+			var wantList []string
+			if ch == nil {
+				t.Errorf("%s: no chain section", c.Name)
+			} else if json.Unmarshal(e.Chain, &wantN) == nil {
+				if len(ch.OAST) != wantN {
+					t.Errorf("%s: %d endings, want %d", c.Name, len(ch.OAST), wantN)
+				}
+			} else if _ = json.Unmarshal(e.Chain, &wantList); !reflect.DeepEqual(append([]string{}, ch.OAST...), append([]string{}, wantList...)) {
+				t.Errorf("%s: chain %v, want %v", c.Name, ch.OAST, wantList)
+			}
 		}
 		rows, _ := r.Sections["fleet"].([]FleetEntry)
 		if e.FleetN != nil && len(rows) != *e.FleetN {
@@ -288,7 +355,7 @@ func TestPolicyCapabilitiesFollowTheLocalSwitches(t *testing.T) {
 	h := newRuleServer(Options{})
 	h.sh.RefreshNow()
 	h.sh.sendEvent(eventItem{kind: "login", ip: "45.1.2.3"})
-	if h.listCaps[0] != "p2;fleet1;usage1" {
+	if h.listCaps[0] != "p2;fleet1;chain1;usage1" {
 		t.Fatalf("caps %q", h.listCaps[0])
 	}
 	if len(h.other) != 1 || h.other[0].Header.Get("X-Shield-Caps") != "" {
@@ -298,8 +365,10 @@ func TestPolicyCapabilitiesFollowTheLocalSwitches(t *testing.T) {
 		o    Options
 		want string
 	}{
-		{Options{Fleet: "off"}, "p2;usage1"}, {Options{Usage: "off"}, "p2;fleet1"}, {Options{Usage: "0"}, "p2;fleet1"}, {Options{Policy: "off"}, "usage1"},
-		{Options{QuarantineScope: "ip+ua"}, "p2;usage1"}, {Options{Policy: "off", Usage: "off"}, ""},
+		{Options{Fleet: "off"}, "p2;chain1;usage1"}, {Options{Usage: "off"}, "p2;fleet1;chain1"}, {Options{Usage: "0"}, "p2;fleet1;chain1"}, {Options{Policy: "off"}, "usage1"},
+		{Options{QuarantineScope: "ip+ua"}, "p2;chain1;usage1"}, {Options{Policy: "off", Usage: "off"}, ""},
+		{Options{Chain: "off"}, "p2;fleet1;usage1"}, {Options{Maze: "on"}, "p2;fleet1;maze1;chain1;usage1"}, {Options{Maze: "observe"}, "p2;fleet1;maze1;chain1;usage1"},
+		{Options{Maze: "on", QuarantineScope: "ip+ua"}, "p2;chain1;usage1"},
 	} {
 		h := newRuleServer(c.o)
 		h.sh.RefreshNow()

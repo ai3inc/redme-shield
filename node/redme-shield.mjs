@@ -1292,6 +1292,393 @@ class DlpEngine {
   }
 }
 
+// ---- Follow-up pages for a quarantined client (the `maze` policy section) ---------------------------------------------
+// A decoy can carry one more line: a link, signed for the address that was given the decoy. When that address
+// (already quarantined by then) follows the link, it gets another made-up document with more links, and so on: a
+// client that keeps following them spends its requests and its time on pages that lead nowhere. That is all this
+// does. It only ever answers a request that reached this server; it connects to nothing and sends nothing anywhere.
+//
+// Who gets such a page: a quarantined address, alone (not narrowed to a forwarded client or a User-Agent), holding
+// a link this installation signed in the last 24 hours. "Quarantined" is the local quarantine of this process, or
+// the link itself while it is younger than a quarantine lasts and signed for this very address: it is only ever
+// put into a decoy for an address that was quarantined in the same moment, so it says that another worker with the
+// same seed holds that quarantine. Known crawlers, the allow-list, `isProtected` callers, private addresses and
+// requests with the QA token never get a page, and a link that does not verify is passed to the application
+// without a trace. Following a link quarantines nobody.
+//
+// It is off unless the operator switches it on (`maze` / REDME_SHIELD_MAZE) and the rule server sends the section,
+// and a policy can only lower what the operator chose. A policy describes pages as data: a shape and a format from
+// the fixed lists below, field names and field kinds. The renderers below are the only code that writes a page;
+// there is no markup, script or address in a policy, and a link in a page can only point back into these pages.
+// Every limit has a fixed maximum here (MAZE_LIMITS); over a limit the answer is the ordinary refusal.
+const MAZE_CAP = 'maze1';
+const CHAIN_CAP = 'chain1';
+const MAZE_MODES = ['off', 'observe', 'on'];
+const MAZE_TPL_MAX = 64;
+const MAZE_FIELDS_MAX = 24;
+const MAZE_WORDS_MAX = 512;
+const MAZE_CENTRAL_MAX = 32;
+const MAZE_SECTION_BYTES = 64 * 1024;
+// name: [lowest, fixed maximum, value used when the operator names none]
+const MAZE_LIMITS = {
+  conc: [1, 64, 8],                    // slow downloads in progress at once
+  per_ip_min: [1, 120, 30],            // pages per address per minute
+  global_min: [1, 6000, 600],          // pages per process per minute
+  max_bytes: [1024, 262144, 65536],    // bytes in one answer
+  drip_ms: [0, 60000, 20000],          // how long a slow download may last
+  drip_bps: [64, 2048, 512],           // its bytes per second
+  session_reqs: [1, 2000, 400],        // pages per decoy link
+};
+const MAZE_LIMIT_NAMES = Object.keys(MAZE_LIMITS);
+const MAZE_STARTS_PER_S = 100;         // pages per process per second, whatever the minute limit says
+const MAZE_TOKEN_LEN = 47;
+const MAZE_TOKEN_TTL_S = 86400;
+const MAZE_TRACK = 4096;               // addresses and links counted at once
+const MAZE_TOKEN_RX = /^[0-9a-f]{24}[1-4][0-9a-f]{22}$/;
+const MAZE_TAIL_RX = /^\/[a-z0-9_.-]{1,40}$/;
+const MAZE_NAME_RX = /^[A-Za-z0-9_.-]{1,40}$/;
+const MAZE_ID_RX = /^[A-Za-z0-9_.-]{1,24}$/;
+const MAZE_WORD_RX = /^[a-z]{1,16}$/;
+const MAZE_SALT_RX = /^[0-9a-z]{8,32}$/;
+const MAZE_TITLE_RX = /^[A-Za-z0-9 _.,:()/#+-]{1,80}$/;
+const MAZE_NOTICE_RX = /^[\x20-\x7e]{0,400}$/;
+const MAZE_CENTRAL_RX = /^(https:\/\/[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?(?::[0-9]{1,5})?)\/c\/tr1_[0-9a-f]{10}_[0-9a-f]{8}_[0-9a-f]{8}_zc_[0-9a-f]{16}$/;
+const MAZE_SHAPE_CTS = { list: ['json', 'yaml', 'xml', 'html'], kv: ['dotenv', 'ini', 'yaml', 'json', 'xml'], doc: ['html', 'json', 'yaml', 'xml'], drip: ['bin'] };
+const MAZE_CTS = { json: 'application/json; charset=utf-8', dotenv: 'text/plain; charset=utf-8', yaml: 'text/plain; charset=utf-8', ini: 'text/plain; charset=utf-8', xml: 'application/xml; charset=utf-8', html: 'text/html; charset=utf-8', bin: 'application/octet-stream' };
+const MAZE_STACKS = ['any', 'node', 'python', 'go', 'php', 'ruby', 'java'];
+const MAZE_KINDS = ['id', 'word2', 'ts', 'int', 'link', 'canary_key', 'canary_uri', 'central', 'hex'];
+const MAZE_ARG = { link: [1, 4], hex: [4, 64], int: [1, 1e9] };
+const MAZE_TPL_KEYS = { list: ['fields', 'n', 'wrap', 'next'], kv: ['keys', 'title'], doc: ['fields', 'title'], drip: ['label'] };
+const MAZE_BASE_KEYS = ['id', 'layer', 'ct', 'shape', 'st'];
+const MAZE_SECTION_KEYS = ['mode', 'salt', 'limits', 'notice', 'tpl', 'words', 'central'];
+// Path words: two of them, chosen by the installation's own key, make the path under which these pages live.
+const MAZE_PATH_WORDS = ('ops svc core data sync mgmt node pool vault stage build batch queue store cache relay audit index meta state shard backup export report '
+  + 'config deploy cluster service internal private system console control gateway storage archive records account billing project release runtime monitor metrics '
+  + 'events tasks jobs logs bucket volume portal manage panel tools infra platform registry secrets settings staging support tenant').split(' ');
+// Which decoys get the link line, and how a comment starts in each ('=' is a NAME=value line).
+const MAZE_DECOY_LINK = { env: '=', aws_credentials: '# ', ci: '# ', kube: '# ', npmrc: '# ', php: '// ', sql: '-- ', ssh: '# ', git_config: '# ' };
+const MAZE_URI_FORMS = ['postgres://app:{T}@db.internal:5432/app', 'redis://default:{T}@cache.internal:6379/0', 'https://deploy:{T}@git.internal/platform/app.git', 'amqp://svc:{T}@queue.internal:5672/main'];
+const MAZE_HEADERS = Object.freeze({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' });
+
+// The length of a value as compact JSON with every character outside ASCII written as an escape: the size a
+// section is measured by, the same number in every engine and on the rule server.
+function mazeJsonLen(v) {
+  if (v === null) return 4;
+  if (typeof v === 'boolean') return v ? 4 : 5;
+  if (typeof v === 'number') return String(v).length;
+  if (typeof v === 'string') {
+    let n = 2;
+    for (let i = 0; i < v.length; i++) {
+      const c = v.charCodeAt(i);
+      n += c === 34 || c === 92 ? 2 : c < 32 ? (c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 2 : 6) : c < 127 || c === 127 ? 1 : 6;
+    }
+    return n;
+  }
+  if (Array.isArray(v)) {
+    let n = 2 + Math.max(0, v.length - 1);
+    for (let i = 0; i < v.length; i++) n += mazeJsonLen(v[i]);
+    return n;
+  }
+  const keys = Object.keys(v);
+  let n = 2 + Math.max(0, keys.length - 1);
+  for (const k of keys) n += mazeJsonLen(k) + 1 + mazeJsonLen(v[k]);
+  return n;
+}
+
+// A list of [name, kind] or [name, kind, n]: '' when well formed, 'drop' when a kind is not known, else a reason.
+function mazePairsFault(v) {
+  if (!Array.isArray(v) || !v.length || v.length > MAZE_FIELDS_MAX) return 'bad_fields';
+  const seen = new Set();
+  for (const p of v) {
+    if (!Array.isArray(p) || (p.length !== 2 && p.length !== 3) || typeof p[0] !== 'string' || typeof p[1] !== 'string') return 'bad_fields';
+    if (!MAZE_NAME_RX.test(p[0]) || seen.has(p[0])) return 'bad_name';
+    seen.add(p[0]);
+    if (!MAZE_KINDS.includes(p[1])) return 'drop';
+    if (p.length === 3) {
+      const range = hasOwn(MAZE_ARG, p[1]) ? MAZE_ARG[p[1]] : null;
+      if (!range || !policyInt(p[2], range[0], range[1])) return 'bad_fields';
+    }
+  }
+  return '';
+}
+
+// One page description: '' when usable, 'drop' when it names a kind this release does not know (it is left out and
+// the section stays), else the reason the whole section is refused.
+function mazeTplFault(t) {
+  if (!isRecordObject(t)) return 'bad_tpl';
+  if (typeof t.id !== 'string' || !MAZE_ID_RX.test(t.id)) return 'bad_name';
+  if (!policyInt(t.layer, 1, 4)) return 'bad_tpl';
+  const shape = t.shape;
+  const ct = t.ct;
+  const st = hasOwn(t, 'st') ? t.st : 'any';
+  if (typeof shape !== 'string' || typeof ct !== 'string' || typeof st !== 'string') return 'bad_tpl';
+  if (!hasOwn(MAZE_SHAPE_CTS, shape) || !hasOwn(MAZE_CTS, ct) || !MAZE_STACKS.includes(st)) return 'drop';
+  if (!MAZE_SHAPE_CTS[shape].includes(ct)) return 'bad_tpl';
+  for (const k of Object.keys(t)) if (!MAZE_BASE_KEYS.includes(k) && !MAZE_TPL_KEYS[shape].includes(k)) return 'bad_key';
+  if (shape === 'drip') return typeof t.label === 'string' && MAZE_NAME_RX.test(t.label) ? '' : 'bad_name';
+  if (hasOwn(t, 'title') && (typeof t.title !== 'string' || !MAZE_TITLE_RX.test(t.title))) return 'bad_name';
+  for (const k of ['wrap', 'next']) if (hasOwn(t, k) && (typeof t[k] !== 'string' || !MAZE_NAME_RX.test(t[k]))) return 'bad_name';
+  const f = mazePairsFault(shape === 'kv' ? t.keys : t.fields);
+  if (f) return f;
+  if (shape === 'list') {
+    const n = t.n;
+    if (!Array.isArray(n) || n.length !== 2 || !policyInt(n[0], 1, 64) || !policyInt(n[1], 1, 64) || n[0] > n[1]) return 'bad_tpl';
+  }
+  if (shape === 'doc' && !hasOwn(t, 'title')) return 'bad_tpl';
+  return '';
+}
+
+// The `maze` section. One fault refuses the whole section; a page description with an unknown kind is left out
+// alone. A limit above this engine's fixed maximum is cut to it. Value: { mode, salt, limits, notice, tpl, words, central }.
+function validateMaze(sec) {
+  if (!isRecordObject(sec)) return { reason: 'bad_type' };
+  for (const k of Object.keys(sec)) if (!MAZE_SECTION_KEYS.includes(k)) return { reason: 'bad_key' };
+  if (mazeJsonLen(sec) > MAZE_SECTION_BYTES) return { reason: 'too_large' };
+  if (sec.mode !== 'observe' && sec.mode !== 'on') return { reason: 'bad_mode' };
+  if (typeof sec.salt !== 'string' || !MAZE_SALT_RX.test(sec.salt)) return { reason: 'bad_salt' };
+  if (!isRecordObject(sec.limits)) return { reason: 'bad_limits' };
+  const limits = {};
+  for (const k of Object.keys(sec.limits)) {
+    if (!hasOwn(MAZE_LIMITS, k) || !policyInt(sec.limits[k], MAZE_LIMITS[k][0], POLICY_MAX_INT)) return { reason: 'bad_limits' };
+    limits[k] = Math.min(sec.limits[k], MAZE_LIMITS[k][1]);
+  }
+  const notice = hasOwn(sec, 'notice') ? sec.notice : '';
+  if (typeof notice !== 'string' || !MAZE_NOTICE_RX.test(notice)) return { reason: 'bad_notice' };
+  if (!Array.isArray(sec.tpl)) return { reason: 'bad_tpl' };
+  if (sec.tpl.length > MAZE_TPL_MAX) return { reason: 'too_many' };
+  const tpl = [];
+  const ids = new Set();
+  for (const t of sec.tpl) {
+    const f = mazeTplFault(t);
+    if (f === 'drop') continue;
+    if (f) return { reason: f };
+    if (ids.has(t.id)) return { reason: 'bad_tpl' };
+    ids.add(t.id);
+    const rows = t.shape === 'kv' ? t.keys : t.fields;
+    tpl.push({
+      id: t.id, layer: t.layer, ct: t.ct, shape: t.shape, st: hasOwn(t, 'st') ? t.st : 'any',
+      title: typeof t.title === 'string' ? t.title : '', wrap: typeof t.wrap === 'string' ? t.wrap : 'items', next: typeof t.next === 'string' ? t.next : 'next',
+      label: typeof t.label === 'string' ? t.label : '', n: Array.isArray(t.n) ? [t.n[0], t.n[1]] : [1, 1],
+      fields: Array.isArray(rows) ? rows.map((p) => [p[0], p[1], p.length === 3 ? p[2] : 0]) : [],
+    });
+  }
+  if (!tpl.length) return { reason: 'no_templates' };
+  const words = sec.words;
+  if (!Array.isArray(words) || words.length < 8 || words.length > MAZE_WORDS_MAX || words.some((w) => typeof w !== 'string' || !MAZE_WORD_RX.test(w))) return { reason: 'bad_words' };
+  const central = hasOwn(sec, 'central') ? sec.central : [];
+  if (!Array.isArray(central) || central.length > MAZE_CENTRAL_MAX) return { reason: 'bad_central' };
+  for (const u of central) if (typeof u !== 'string' || u.length > 200 || !MAZE_CENTRAL_RX.test(u)) return { reason: 'bad_central' };
+  if (new Set(central).size !== central.length) return { reason: 'bad_central' };
+  return { value: { mode: sec.mode, salt: sec.salt, limits, notice, tpl, words: words.slice(), central: central.slice() } };
+}
+
+// The `chain` section: literal host-name endings, each with a leading dot, at least two labels and a first label of
+// three characters or more. Used only to recognise a call-back host in a request a rule has already acted on.
+const CHAIN_MAX = 64;
+const CHAIN_SUFFIX_RX = /^\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
+function validateChain(sec) {
+  if (!isRecordObject(sec)) return { reason: 'bad_type' };
+  for (const k of Object.keys(sec)) if (k !== 'oast') return { reason: 'bad_key' };
+  const o = hasOwn(sec, 'oast') ? sec.oast : [];
+  if (!Array.isArray(o)) return { reason: 'bad_type' };
+  if (o.length > CHAIN_MAX) return { reason: 'too_many' };
+  for (const s of o) if (typeof s !== 'string' || s.length > 100 || !CHAIN_SUFFIX_RX.test(s) || s.slice(1).split('.')[0].length < 3) return { reason: 'bad_entry' };
+  if (new Set(o).size !== o.length) return { reason: 'bad_entry' };
+  return { value: { oast: o.slice() } };
+}
+
+// A host name as it may be reported: lower-case labels and a top-level name of letters, or a public IPv4 address.
+const CB_HOST_RX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
+const CB_IPV4_RX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const CB_HOST_CHAR = (c) => (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45 || c === 46;
+function cbHostOk(h) {
+  if (!h || h.length > 253) return false;
+  if (CB_IPV4_RX.test(h)) { const ip = cleanIp(h); return ip === h && !isProtectedIp(ip); }
+  return CB_HOST_RX.test(h);
+}
+function cbHostAt(t, i) {
+  let j = i;
+  while (j < t.length && j - i <= 253 && CB_HOST_CHAR(t.charCodeAt(j))) j++;
+  let h = t.slice(i, j);
+  while (h.endsWith('.')) h = h.slice(0, -1);
+  return cbHostOk(h) ? h : '';
+}
+
+/**
+ * The call-back host named in an attack request, or null. Looked for only in the path and query of a request a
+ * rule has already acted on, and only in three fixed forms: a `${jndi:<scheme>://host` lookup, a host under one of
+ * the endings in `suffixes` (from the `chain` policy section), and `curl` / `wget` followed by a host right after a
+ * shell separator. An ordinary parameter that carries an address (`?url=`, `?redirect_uri=`) is never read.
+ * Returns { h: host, k: 'jndi' | 'oast' | 'cmdi' }.
+ */
+export function callbackHost(path, query = '', suffixes = []) {
+  let t = `${String(path || '').slice(0, MAX_PATH)}?${String(query || '').slice(0, MAX_QUERY)}`;
+  if (t.indexOf('%') >= 0) t = t.replace(/%([0-9a-fA-F]{2})/g, (m, x) => { const c = parseInt(x, 16); return c >= 32 && c < 127 ? String.fromCharCode(c) : c === 10 || c === 13 ? '\n' : m; });
+  t = t.replace(/[A-Z]+/g, (m) => m.toLowerCase());
+  let i = t.indexOf('${jndi:');
+  for (let n = 0; i >= 0 && n < 4; n++) {
+    let j = i + 7;
+    const s0 = j;
+    while (j < t.length && j - s0 < 8 && t.charCodeAt(j) >= 97 && t.charCodeAt(j) <= 122) j++;
+    if (j - s0 >= 2 && t.startsWith('://', j)) { const h = cbHostAt(t, j + 3); if (h) return { h, k: 'jndi' }; }
+    i = t.indexOf('${jndi:', i + 7);
+  }
+  for (let s = 0; s < suffixes.length && s < CHAIN_MAX; s++) {
+    const sfx = suffixes[s];
+    let at = t.indexOf(sfx);
+    for (let n = 0; at >= 0 && n < 4; n++) {
+      const end = at + sfx.length;
+      if (end >= t.length || !CB_HOST_CHAR(t.charCodeAt(end))) {
+        let b = at;
+        while (b > 0 && at - b < 200 && CB_HOST_CHAR(t.charCodeAt(b - 1))) b--;
+        let h = t.slice(b, end);
+        while (h.startsWith('.') || h.startsWith('-')) h = h.slice(1);
+        if (h.length > sfx.length - 1 && cbHostOk(h)) return { h, k: 'oast' };
+      }
+      at = t.indexOf(sfx, at + 1);
+    }
+  }
+  for (const tool of ['curl', 'wget']) {
+    let at = t.indexOf(tool);
+    for (let n = 0; at >= 0 && n < 4; n++) {
+      let b = at;
+      while (b > 0 && (t.charCodeAt(b - 1) === 32 || t.charCodeAt(b - 1) === 43)) b--;
+      const lead = b > 0 ? t[b - 1] : '';
+      const sep = lead === ';' || lead === '|' || lead === '`' || lead === '\n' || (lead === '(' && b > 1 && t[b - 2] === '$') || (lead === '&' && b > 1 && t[b - 2] === '&');
+      let j = at + 4;
+      const j0 = j;
+      for (;;) {
+        if (t.charCodeAt(j) === 32 || t.charCodeAt(j) === 43) j++;
+        else if (t.startsWith('${ifs}', j)) j += 6;
+        else if (t.startsWith('$ifs', j)) j += 4;
+        else break;
+      }
+      if (sep && j > j0) {
+        if (t.startsWith('http://', j)) j += 7; else if (t.startsWith('https://', j)) j += 8;
+        const h = cbHostAt(t, j);
+        if (h) return { h, k: 'cmdi' };
+      }
+      at = t.indexOf(tool, at + 4);
+    }
+  }
+  return null;
+}
+
+// Numbers for a page: a small generator seeded from the installation key, the policy salt and the link, so that a
+// page is the same on every worker and in every engine, and different for every installation and every link.
+function mazeRng(seed) {
+  let a = seed.readUInt32BE(0);
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+}
+const mazeHex = (n, width) => n.toString(16).padStart(width, '0');
+// The next `n` bytes of a slow download: four from every number, a last incomplete group cut short.
+function mazeBytes(rng, n) {
+  const buf = Buffer.allocUnsafe(n);
+  for (let i = 0; i < n; i += 4) {
+    const x = rng();
+    buf[i] = x >>> 24;
+    if (i + 1 < n) buf[i + 1] = (x >>> 16) & 255;
+    if (i + 2 < n) buf[i + 2] = (x >>> 8) & 255;
+    if (i + 3 < n) buf[i + 3] = x & 255;
+  }
+  return buf;
+}
+const mazeTextEsc = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const mazeJsonEsc = (s) => s.replace(/["\\]/g, (c) => `\\${c}`);
+
+// Writes one page. `m` is the section in force (see Shield._mazeApply), `c` the request: { tok, stream, hb, mint,
+// canary, prefix }. Returns null when there is no page for the link, else { id, layer, contentType, body } or, for
+// a slow download, { id, layer, contentType, label, drip: { total, bps, ms, seed } }.
+function mazeRender(m, c) {
+  const tok = c.tok;
+  const pick = m.pick[c.stream ? 1 : 0];
+  const cands = pick[tok.layer];
+  if (!cands.length) return null;
+  const tp = cands[tok.cur % cands.length];
+  const seed = c.hb(`mr|${m.salt}|${tok.head}`);
+  if (tp.shape === 'drip') {
+    return { id: tp.id, layer: tp.layer, contentType: MAZE_CTS.bin, label: tp.label, drip: { total: Math.min(m.lim.max_bytes, Math.floor((m.lim.drip_ms * m.lim.drip_bps) / 1000)), bps: m.lim.drip_bps, ms: m.lim.drip_ms, seed } };
+  }
+  const rng = mazeRng(seed);
+  const words = m.words;
+  const link = (layer, cur) => {
+    const cc = pick[layer];
+    const to = cc.length ? cc[cur % cc.length] : null;
+    return `${c.prefix}${c.mint(tok, layer, cur)}${to && to.shape === 'drip' ? `/${to.label.toLowerCase()}` : ''}`;
+  };
+  const canary = () => c.canary(mazeHex(rng() & 0xfff, 3));
+  const uri = () => { const form = MAZE_URI_FORMS[rng() % MAZE_URI_FORMS.length]; return form.replace('{T}', canary()); };
+  // [text, is a number]
+  const value = (kind, n) => {
+    switch (kind) {
+      case 'id': return [String(100000 + (rng() % 900000)), true];
+      case 'int': return [String(rng() % ((n || 10000) + 1)), true];
+      case 'word2': { const a = words[rng() % words.length]; return [`${a}-${words[rng() % words.length]}`, false]; }
+      case 'ts': return [`${new Date((tok.t - (rng() % 7776000)) * 1000).toISOString().slice(0, 19)}Z`, false];
+      case 'hex': { let s = ''; const want = n || 16; while (s.length < want) s += mazeHex(rng(), 8); return [s.slice(0, want), false]; }
+      case 'link': { const layer = n || Math.min(tp.layer + 1, 4); return [link(layer, rng() & 0xffffff), false]; }
+      case 'canary_key': return [canary(), false];
+      case 'central': if (m.central.length) return [`${m.central[rng() % m.central.length]}/${tok.orig}`, false];
+      // falls through: without a usable central address the field is filled like `canary_uri`
+      case 'canary_uri': return [uri(), false];
+      default: return ['', false];
+    }
+  };
+  const row = (fields) => fields.map((f) => { const v = value(f[1], f[2]); return [f[0], v[0], v[1], f[1] === 'link']; });
+  const ct = tp.ct;
+  const notice = tp.shape === 'list' ? '' : m.notice;
+  const cap = m.lim.max_bytes;
+  let body = '';
+  const jsonPair = (p) => `"${p[0]}":${p[2] ? p[1] : `"${p[1]}"`}`;
+  const yamlPair = (p) => `${p[0]}: ${p[2] ? p[1] : `"${p[1]}"`}`;
+  const xmlPair = (p, pad) => `${pad}<entry name="${p[0]}">${p[1]}</entry>\n`;
+  const cell = (p) => (p[3] ? `<a href="${p[1]}" rel="nofollow">${p[1]}</a>` : p[1]);
+  const htmlHead = (title) => `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>${title}</title></head><body>\n<h1>${title}</h1>\n`;
+  if (tp.shape === 'list') {
+    const count = tp.n[0] + (rng() % (tp.n[1] - tp.n[0] + 1));
+    const items = [];
+    let size = 0;
+    for (let k = 0; k < count; k++) {
+      const r = row(tp.fields);
+      let one;
+      if (ct === 'json') one = `{${r.map(jsonPair).join(',')}}`;
+      else if (ct === 'yaml') one = r.map((p, x) => `${x ? '    ' : '  - '}${yamlPair(p)}\n`).join('');
+      else if (ct === 'xml') one = `  <item>\n${r.map((p) => xmlPair(p, '    ')).join('')}  </item>\n`;
+      else one = `<tr>${r.map((p) => `<td>${cell(p)}</td>`).join('')}</tr>\n`;
+      if (k && size + one.length > cap - 512) break;
+      size += one.length + 1;
+      items.push(one);
+    }
+    const more = link(tp.layer, (tok.cur + cands.length) & 0xffffff);
+    if (ct === 'json') body = `{"${tp.wrap}":[${items.join(',')}],"${tp.next}":"${more}"}\n`;
+    else if (ct === 'yaml') body = `${tp.wrap}:\n${items.join('')}${tp.next}: "${more}"\n`;
+    else if (ct === 'xml') body = `<?xml version="1.0" encoding="UTF-8"?>\n<list name="${tp.wrap}">\n${items.join('')}  <next name="${tp.next}">${more}</next>\n</list>\n`;
+    else body = `${htmlHead(tp.wrap)}<table>\n<tr>${tp.fields.map((f) => `<th>${f[0]}</th>`).join('')}</tr>\n${items.join('')}</table>\n<p><a href="${more}" rel="nofollow">${tp.next}</a></p>\n</body></html>\n`;
+  } else {
+    const r = row(tp.fields);
+    const names = new Set(tp.fields.map((f) => f[0]));
+    if (ct === 'json') {
+      const parts = [];
+      if (tp.title && !names.has('title')) parts.push(`"title":"${tp.title}"`);
+      if (notice && !names.has('notice')) parts.push(`"notice":"${mazeJsonEsc(notice)}"`);
+      for (const p of r) parts.push(jsonPair(p));
+      body = `{${parts.join(',')}}\n`;
+    } else if (ct === 'yaml') body = `${tp.title ? `# ${tp.title}\n` : ''}${notice ? `# ${notice}\n` : ''}${r.map((p) => `${yamlPair(p)}\n`).join('')}`;
+    else if (ct === 'dotenv') body = `${tp.title ? `# ${tp.title}\n` : ''}${notice ? `# ${notice}\n` : ''}${r.map((p) => `${p[0]}=${p[1]}\n`).join('')}`;
+    else if (ct === 'ini') body = `${notice ? `; ${notice}\n` : ''}[${tp.title || 'default'}]\n${r.map((p) => `${p[0]} = ${p[1]}\n`).join('')}`;
+    else if (ct === 'xml') body = `<?xml version="1.0" encoding="UTF-8"?>\n<document${tp.title ? ` title="${tp.title}"` : ''}>\n${notice ? `  <notice>${mazeTextEsc(notice)}</notice>\n` : ''}${r.map((p) => xmlPair(p, '  ')).join('')}</document>\n`;
+    else body = `${htmlHead(tp.title)}${notice ? `<p>${mazeTextEsc(notice)}</p>\n` : ''}<ul>\n${r.map((p) => `<li>${p[0]}: ${cell(p)}</li>\n`).join('')}</ul>\n</body></html>\n`;
+  }
+  if (body.length > cap) body = body.slice(0, cap);
+  return { id: tp.id, layer: tp.layer, contentType: MAZE_CTS[ct], body };
+}
+
 // The sections this engine can enforce. A handler is the only code that reads its section:
 //   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
 //   enabled   (shield) => boolean: the local switch. A section that is off is neither announced nor applied;
@@ -1317,6 +1704,21 @@ const POLICY_SECTIONS = {
     apply: (s, value) => s._dlpApply(value),
     clear: (s) => { s._dlp = null; },
     usage: (s) => { const w = s._dlpN.win; s._dlpN.win = { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 }; return w.scanned || w.hits ? w : null; },
+  },
+  maze: {
+    cap: MAZE_CAP,
+    enabled: (s) => s._mazeOn,
+    validate: validateMaze,
+    apply: (s, value) => s._mazeApply(value),
+    clear: (s) => { s._maze = null; },
+    usage: (s) => { const w = s._mz.win; s._mz.win = { served: 0, bytes: 0, refused_cap: 0 }; return w.served || w.refused_cap ? w : null; },
+  },
+  chain: {
+    cap: CHAIN_CAP,
+    enabled: (s) => s._chainOn,
+    validate: validateChain,
+    apply: (s, value) => { s._chain = { oast: value.oast }; },
+    clear: (s) => { s._chain = null; },
   },
 };
 
@@ -1495,6 +1897,31 @@ export class Shield {
       this._dlpN = { scanned: 0, hits: 0, swapped: 0, untracked: 0, masked: 0, partial: 0, skipped: { budget: 0, binary: 0, size: 0, error: 0 }, byClass: Object.create(null), win: { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 } };
       this._dlpSeen = new Map();
     }
+    // Follow-up pages (see mazeRender): off unless switched on here. `maze: 'observe'` only counts the requests
+    // that would have been answered, `maze: 'on'` answers them; a policy can lower this, never raise it.
+    // `mazeLimits` lowers or raises single limits, each within its fixed maximum (MAZE_LIMITS). Where quarantine is
+    // narrowed to address + User-Agent nobody qualifies, so it stays off.
+    {
+      const want = String(opts.maze ?? process.env.REDME_SHIELD_MAZE ?? '').trim().toLowerCase();
+      this._mazeCap = MAZE_MODES.includes(want) ? want : 'off';
+      this._mazeOn = policyOn && this._mazeCap !== 'off' && !scopeUa;
+      const given = isRecordObject(opts.mazeLimits) ? opts.mazeLimits : {};
+      this._mazeLocal = {};
+      for (const k of MAZE_LIMIT_NAMES) {
+        const [lo, hi, dflt] = MAZE_LIMITS[k];
+        this._mazeLocal[k] = policyInt(given[k], lo, POLICY_MAX_INT) ? Math.min(given[k], hi) : dflt;
+      }
+      this._maze = null;
+      this._mz = { active: 0, served: 0, bytes: 0, refused: 0, observed: 0, rotated: 0, sess: new Map(), perIp: new Map(), minute: { t: 0, n: 0 }, second: { t: 0, n: 0 }, drips: new Set(), told: new Map(), tokens: 10, refill: 0, win: { served: 0, bytes: 0, refused_cap: 0 } };
+      this._mzClock = nowMs;                       // ms, monotonic
+      this._mzWall = () => Date.now() / 1000;      // Unix seconds
+      this._mzStack = 'node';
+    }
+    // Reports that tie addresses together (see callbackHost and the `chain` section): which address a returned
+    // canary had been given to, and the call-back host in an attack request. REDME_SHIELD_CHAIN=off switches it off.
+    this._chainOn = policyOn && !isOff(opts.chain, 'REDME_SHIELD_CHAIN');
+    this._chain = null;
+    this._chainN = { callbacks: 0 };
     this._pol = { on: policyOn, enabled: new Set(), rev: null, seq: null, okAt: 0, confirmable: false, ent: null, applied: [], rejected: {}, refreshMs: 0 };
     const caps = [];
     if (policyOn) {
@@ -1637,6 +2064,7 @@ export class Shield {
     clearInterval(this._t1);
     clearInterval(this._t2);
     if (this._vis?.timer) { clearTimeout(this._vis.timer); this._vis.timer = null; }
+    if (this._mz) for (const stop of [...this._mz.drips]) { try { stop(); } catch { /* never break the host app */ } }
   }
 
   _log(level, code, msg) {
@@ -1663,6 +2091,8 @@ export class Shield {
   // installation), the nonce from the requester and the path (so each requester gets its own stable value, and the
   // token says nothing about when it was issued).
   _token(ip, path) {
+    // While the `chain` section is in force a canary also says who it was given to (see _canaryFor).
+    if (this._chain !== null && ip) return this._canaryFor(ip, path === 'dlp' ? '1' : '0', this._h(`n|${ip}|${path}`).slice(0, 3));
     const nonce = this._h(`n|${ip}|${path}`).slice(0, 12);
     if (ip) {
       if (this._issued.size >= 4096) this._issued.delete(this._issued.keys().next().value);
@@ -1673,13 +2103,32 @@ export class Shield {
     return `${this._pfxU}${nonce}${this._h(`${path === 'dlp' ? 'md' : 'm'}|${nonce}`).slice(0, 20)}`;
   }
 
+  // The mark of an address: the first 8 characters of a keyed hash. It says "the same address as before" to this
+  // installation and nothing to anyone else.
+  _orig(ip) {
+    return this._h(`o|${ip}`).slice(0, 8);
+  }
+
+  // The second canary form, `<prefix>_<mark of the address it is given to><kind><3 characters><mac>`: any worker
+  // that shares the seed can tell who received it without a table. Kinds: 0 decoy, 1 replaced value, 2 follow-up page.
+  _canaryFor(ip, kind, x3) {
+    const nonce = `${this._orig(ip)}${kind}${x3}`;
+    // (The canaries of follow-up pages are many, and each names its receiver itself: they are not put into the table.)
+    if (kind !== '2') {
+      if (this._issued.size >= 4096) this._issued.delete(this._issued.keys().next().value);
+      this._issued.set(nonce, ip);
+    }
+    return `${this._pfxU}${nonce}${this._h(`m2|${nonce}`).slice(0, 20)}`;
+  }
+
   mintCanary(ip, kind = 'env') {
     return this._token(cleanIp(ip), String(kind || 'env').toLowerCase().slice(0, 64));
   }
 
   // Searched for by position: every `<prefix>_` occurrence (up to CANARY_MAX_WINDOWS within the first
-  // CANARY_SCAN_BYTES) is checked. Returns the nonce of a valid token (12 characters; followed by `d` when the
-  // token is one that replaced a value in a response), or ''.
+  // CANARY_SCAN_BYTES) is checked. Returns the nonce of a valid token, or ''. The nonce has 12 characters and may be
+  // followed by one more: `d` a token that replaced a value in a response; `o`, `p`, `z` a token of the second form
+  // (it starts with the mark of the address it was given to) from a decoy, a replaced value, a follow-up page.
   _canaryIn(text, budget = { n: CANARY_MAX_WINDOWS }) {
     const t = text.length > CANARY_SCAN_BYTES ? text.slice(0, CANARY_SCAN_BYTES) : text;
     const pu = this._pfxU;
@@ -1691,6 +2140,7 @@ export class Shield {
         const got = Buffer.from(body.slice(12));
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m|${nonce}`).slice(0, 20)))) return nonce;
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`md|${nonce}`).slice(0, 20)))) return `${nonce}d`;
+        if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m2|${nonce}`).slice(0, 20)))) return `${nonce}${nonce[8] === '1' ? 'p' : nonce[8] === '2' ? 'z' : 'o'}`;
       }
       i = t.indexOf(pu, i + pu.length);
     }
@@ -1893,7 +2343,7 @@ export class Shield {
     return this.mode === 'enforce' ? hit : false;
   }
 
-  _renderDecoy(kind, ip, path) {
+  _renderDecoy(kind, ip, path, link = false) {
     const k = DECOY_KINDS[kind] ? kind : (LEGACY_KINDS[kind] || 'env');
     const [contentType, variants] = DECOY_KINDS[k];
     const tpl = variants[parseInt(this._h(`tpl|${path}`).slice(0, 2), 16) % variants.length];
@@ -1904,6 +2354,8 @@ export class Shield {
       if (body.indexOf('{H}') >= 0) body = body.split('{H}').join(this._h(`h|${path}`).slice(0, 40));
       if (body.indexOf('{N}') >= 0) body = body.split('{N}').join(this._decoyNotice && NOTICE_PREFIX[k] ? `${NOTICE_PREFIX[k]}${this._decoyNotice}\n` : '');
     }
+    // The link goes only to an address that is in the quarantine at this moment.
+    if (link && this._maze !== null && hasOwn(MAZE_DECOY_LINK, k) && this._qHit(this._quarantine, ip)) body += this._mazeLink(this._maze, k, ip, path);
     // Served the way a static file is: a stable validator and modification date (the same on every request and
     // on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
     const lm = new Date((1_700_000_000 + (parseInt(this._h(`lm|${path}`).slice(0, 6), 16) % 34_560_000)) * 1000).toUTCString();
@@ -2408,21 +2860,22 @@ export class Shield {
     else if (this._topPaths.size < 64) this._topPaths.set(key, 1);
   }
 
-  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null } = {}) {
+  // `_stream` is set by the middleware of this module only: it can write a response piece by piece.
+  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null, _stream = false } = {}) {
     if (this.disabled) return null;
     const c = this._c;
     const sample = (c.requests++ & 31) === 0;
     const t0 = sample ? process.hrtime.bigint() : 0n;
     let dec = null;
     try {
-      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req);
+      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req, _stream === true);
     } finally {
       if (sample) this._samples[c.sampleN++ & 511] = Number(process.hrtime.bigint() - t0) / 1000;
     }
     return dec;
   }
 
-  _decide(method, path, query, host, clientIp, clientScope, headers, req) {
+  _decide(method, path, query, host, clientIp, clientScope, headers, req, stream = false) {
     let pl = String(path || '/');
     if (pl.length > MAX_PATH) pl = pl.slice(0, MAX_PATH);
     pl = pl.toLowerCase();
@@ -2451,20 +2904,40 @@ export class Shield {
       }
     } else if (canary && this._mayAct('canary', ip, scope, pl, req, test)) {
       if (!test) {
+        const issued = this._issued.get(canary.nonce.slice(0, 12));
+        // With the `chain` section in force a report also says which address the canary had been given to (its
+        // mark, never the address), what kind of canary it is, and the call-back host if the request names one.
+        const tag = canary.nonce.slice(12);
+        let tie = null;
+        if (this._chain !== null) {
+          const orig = tag === 'o' || tag === 'p' || tag === 'z' ? canary.nonce.slice(0, 8) : issued ? this._orig(issued) : '';
+          tie = orig ? { orig, ckind: tag === 'd' || tag === 'p' ? 'dlp' : tag === 'z' ? 'maze' : 'decoy' } : {};
+          const cb = this._callback(pl, q);
+          if (cb) tie.cb = cb;
+        }
         if (canary.where === 'credential') {
           if (this._quarantineIp(ip, Math.min(this.quarantineTtlMs * 2, 86_400_000), qScope)) this._seen('quarantine', ip, pl, 'canary');
-          const issued = this._issued.get(canary.nonce.slice(0, 12));
           this._seen('canary_trip', ip, pl, issued ? `issued to ${this._maskIps ? 'a requester' : issued}` : 'canary');
           // `kind: "dlp"`: the canary is one that replaced a value in a response of this application.
-          this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160), narrow, ...(canary.nonce.length === 13 ? { kind: 'dlp' } : {}) });
+          this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160), narrow, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : {}), ...tie });
         } else {
           // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
           this._cv.canarySeen++;
           this._seen('canary_seen', ip, pl, canary.where);
+          // Reported to the rule server only when it ties two addresses together and no browser assembled the
+          // request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
+          if (tie && tie.orig && canary.where !== 'browser' && !sentByBrowser(headers)) this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: canary.where, narrow, ...tie });
         }
       }
       this._count('canary', pl, headers, test, enforce);
       if (enforce) { if (!test) this._c.blocked++; return this._forbidden; }
+    }
+
+    // 1b. A follow-up page for a quarantined address that follows the link out of a decoy (see _mazeGate).
+    const mz = this._maze;
+    if (mz !== null && pl.length >= mz.plen + MAZE_TOKEN_LEN && pl.startsWith(mz.prefix)) {
+      const page = this._mazeGate(mz, method, pl, ip, scope, narrow, req, test, stream);
+      if (page) return page;
     }
 
     // 2. Local quarantine and the paired blocklist.
@@ -2523,11 +2996,12 @@ export class Shield {
         if (!test) {
           this._seen('decoy_hit', ip, pl, kind);
           if (this._quarantineIp(ip, this.quarantineTtlMs, qScope)) this._seen('quarantine', ip, pl, 'decoy');
-          this._autoEvent('decoy_hit', ip, { path: pl.slice(0, 120), kind, ua: ua.slice(0, 160), narrow });
+          const cb = this._chain !== null ? this._callback(pl, q) : null;
+          this._autoEvent('decoy_hit', ip, { path: pl.slice(0, 120), kind, ua: ua.slice(0, 160), narrow, ...(cb ? { cb } : {}) });
           this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua);
         }
         this._count('decoy', pl, headers, test, deceive);
-        if (deceive) { if (!test) this._c.deceived++; return this._renderDecoy(kind, ip, pl); }
+        if (deceive) { if (!test) this._c.deceived++; return this._renderDecoy(kind, ip, pl, mz !== null && !test && !narrow); }
       }
     }
     this._c.passed++;
@@ -2561,10 +3035,11 @@ export class Shield {
         const headers = req.headers || {};
         const host = String(headers.host || '');
         const who = this.resolveClient(req.socket?.remoteAddress || '', headers, req.ip || '');
-        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req });
+        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req, _stream: true });
         if (dec) {
           const h = dec.headers;
           if (h) for (const k in h) res.setHeader(k, h[k]);
+          if (dec.drip) return this._mazeDrip(req, res, dec);
           if (h && h.ETag && headers['if-none-match'] === h.ETag) {
             res.statusCode = 304;
             return res.end();
@@ -2587,6 +3062,238 @@ export class Shield {
       } catch { /* Strict fail-open */ }
       return next();
     };
+  }
+
+  // ---- follow-up pages ---------------------------------------------------------------------------------------------
+
+  // A validated `maze` section comes into force at the lower of the local setting and the mode it names, with
+  // every limit the lowest of the local value, the policy's and the fixed maximum.
+  _mazeApply(value) {
+    const mode = MAZE_MODES[Math.min(MAZE_MODES.indexOf(this._mazeCap), MAZE_MODES.indexOf(value.mode))];
+    if (mode === 'off') { this._maze = null; return; }
+    const lim = {};
+    for (const k of MAZE_LIMIT_NAMES) lim[k] = Math.min(this._mazeLocal[k], hasOwn(value.limits, k) ? value.limits[k] : this._mazeLocal[k], MAZE_LIMITS[k][1]);
+    // A central address is used only when it is on the rule server this engine is connected to.
+    let origin = '';
+    try { const u = new URL(this.base); origin = u.protocol === 'https:' ? u.origin.toLowerCase() : ''; } catch { origin = ''; }
+    const central = origin ? value.central.filter((u) => MAZE_CENTRAL_RX.exec(u)[1] === origin) : [];
+    // Which page descriptions answer a link of each layer: the layer itself, else the nearest lower one, else the
+    // nearest higher one. [0] where a response cannot be written piece by piece (no slow download), [1] where it can.
+    const slow = lim.drip_ms >= 1000 && Math.floor((lim.drip_ms * lim.drip_bps) / 1000) >= 1;
+    const pick = [false, slow].map((stream) => {
+      const out = [[], [], [], [], []];
+      for (let layer = 1; layer <= 4; layer++) {
+        const order = [layer];
+        for (let l = layer - 1; l >= 1; l--) order.push(l);
+        for (let l = layer + 1; l <= 4; l++) order.push(l);
+        for (const l of order) {
+          const c = value.tpl.filter((t) => t.layer === l && (t.st === 'any' || t.st === this._mzStack) && (stream || t.shape !== 'drip'));
+          if (c.length) { out[layer] = c; break; }
+        }
+      }
+      return out;
+    });
+    const b = crypto.createHmac('sha256', this._ck).update('maze-prefix').digest();
+    const w1 = MAZE_PATH_WORDS[b[0] % MAZE_PATH_WORDS.length];
+    const w2 = MAZE_PATH_WORDS[b[1] % MAZE_PATH_WORDS.length];
+    const prefix = `/${w1}/${w2}/`;
+    this._maze = { mode, salt: value.salt, notice: value.notice, words: value.words, central, lim, pick, slow, templates: value.tpl.length, prefix, plen: prefix.length, w1, w2, startsS: Math.min(MAZE_STARTS_PER_S, Math.ceil(lim.global_min / 6)) };
+  }
+
+  // For tests: puts a `maze` section in force the way a signed policy would, without a rule server. `mode` is the
+  // local setting, `stack` the runtime mark page descriptions are chosen by. Returns { reason } when the section is
+  // refused, else { mode, prefix } (mode 'off' when the local setting or the section switches it off).
+  _mazeTry(section, { mode = 'on', stack = 'node', chain = null } = {}) {
+    const v = validateMaze(section);
+    if (v.reason) return { reason: v.reason };
+    this._mazeCap = MAZE_MODES.includes(mode) ? mode : 'off';
+    this._mzStack = stack;
+    this._mazeApply(v.value);
+    if (chain) { const c = validateChain(chain); if (c.reason) return { reason: c.reason }; this._chain = { oast: c.value.oast }; }
+    return { mode: this._maze ? this._maze.mode : 'off', prefix: this._maze ? this._maze.prefix : null };
+  }
+
+  // For tests: the first `n` bytes a slow download decided by decideRequest() would send.
+  _mazeDripHead(drip, n) {
+    return mazeBytes(mazeRng(drip.seed), n);
+  }
+
+  // A link: `<issued (8 hex, Unix seconds)><mark of the address (8)><session (8)><layer (1)><cursor (6 hex)><mac (16)>`.
+  _mazeToken(t, orig, sid, layer, cur) {
+    const head = `${mazeHex(t, 8)}${orig}${sid}${layer}${mazeHex(cur, 6)}`;
+    return `${head}${this._h(`mt|${head}`).slice(0, 16)}`;
+  }
+
+  _mazeParse(pl, at) {
+    const seg = pl.slice(at, at + MAZE_TOKEN_LEN);
+    if (!MAZE_TOKEN_RX.test(seg)) return null;
+    if (pl.length > at + MAZE_TOKEN_LEN && !MAZE_TAIL_RX.test(pl.slice(at + MAZE_TOKEN_LEN))) return null;
+    const head = seg.slice(0, 31);
+    if (!crypto.timingSafeEqual(Buffer.from(seg.slice(31)), Buffer.from(this._h(`mt|${head}`).slice(0, 16)))) return null;
+    return { t: parseInt(head.slice(0, 8), 16), orig: head.slice(8, 16), sid: head.slice(16, 24), layer: head.charCodeAt(24) - 48, cur: parseInt(head.slice(25, 31), 16), head };
+  }
+
+  // The line a decoy gets: a link signed for the address the decoy is given to, with the time it was given.
+  _mazeLink(mz, k, ip, path) {
+    const t = Math.trunc(this._mzWall());
+    const sid = this._h(`ms|${ip}|${path}|${t}`).slice(0, 8);
+    const href = `${mz.prefix}${this._mazeToken(t, this._orig(ip), sid, 1, parseInt(this._h(`mc|${sid}`).slice(0, 6), 16))}`;
+    const lead = MAZE_DECOY_LINK[k];
+    return lead === '=' ? `${mz.w1.toUpperCase()}_${mz.w2.toUpperCase()}_URL=${href}\n` : `${lead}${mz.w1} ${mz.w2}: ${href}\n`;
+  }
+
+  // Told to `onEvent` and reported, at most once per address in ten seconds: which link, how far, how much so far.
+  // Nothing of a page is part of it. These reports have a budget of their own (10, one more a second), so that
+  // they cannot use up the budget of decoy and canary reports.
+  _mazeTell(kind, ip, tok, layer, sess, now, observe) {
+    const N = this._mz;
+    const key = `${kind}|${ip}`;
+    const last = N.told.get(key);
+    if (last !== undefined && now - last < 10_000) return;
+    if (N.told.size >= 1024) N.told.clear();
+    N.told.set(key, now);
+    const shownIp = this._maskIps && ip ? (ip.indexOf(':') < 0 ? ip.replace(/\.\d+$/, '.x') : `${ip.split(':').slice(0, 3).join(':')}::x`) : ip;
+    this._notify({ type: kind, ip: shownIp, session: tok.sid, layer, requests: sess ? sess.n : 0, ...(observe ? { mode: 'observe' } : {}) });
+    N.tokens = Math.min(10, N.tokens + ((now - N.refill) / 1000));
+    N.refill = now;
+    if (N.tokens < 1 || !this.cloudEnabled || !this._cloudReady()) { if (this.cloudEnabled) this._c.droppedEvents++; return; }
+    N.tokens -= 1;
+    this.event(kind, { ip, detail: { orig: tok.orig, sid: tok.sid, layer, n: sess ? sess.n : 0, b: sess ? sess.b : 0, s: sess ? Math.max(0, Math.round((now - sess.t0) / 1000)) : 0, narrow: false, ...(observe ? { mode: 'observe' } : {}) } });
+  }
+
+  _mazeSession(sid, now) {
+    const N = this._mz;
+    let sess = N.sess.get(sid);
+    if (!sess) {
+      if (N.sess.size >= MAZE_TRACK) N.sess.delete(N.sess.keys().next().value);
+      sess = { n: 0, b: 0, t0: now };
+      N.sess.set(sid, sess);
+    }
+    return sess;
+  }
+
+  // Decides a request under the path of the follow-up pages. Returns a page, the ordinary refusal when a limit is
+  // reached, or null: the request goes on as if this did not exist (which, for a quarantined address, is the
+  // ordinary refusal one step later).
+  _mazeGate(mz, method, pl, ip, scope, narrow, req, test, stream) {
+    const tok = this._mazeParse(pl, mz.plen);
+    if (!tok || test) return null;
+    const wall = Math.trunc(this._mzWall());
+    if (tok.t > wall + 300 || wall - tok.t > MAZE_TOKEN_TTL_S) return null;
+    // The same order as every rule: private addresses, the allow-list, known crawlers and `isProtected` callers first.
+    if (!ip || isProtectedIp(ip) || !this._mayAct('maze', ip, scope, pl, req, false)) return null;
+    const N = this._mz;
+    const now = this._mzClock();
+    if (narrow) return null;
+    const own = tok.orig === this._orig(ip);
+    // Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
+    const held = this._qHit(this._quarantine, ip) || (own && wall - tok.t < (this._escalate ? 120 : this.quarantineTtlMs / 1000));
+    if (!held) {
+      // Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
+      if (!own) { N.rotated++; this._mazeTell('maze_rotate', ip, tok, tok.layer, N.sess.get(tok.sid), now, false); }
+      return null;
+    }
+    if (method !== 'GET' && method !== 'HEAD') return null;
+    const sess = this._mazeSession(tok.sid, now);
+    if (!own) { N.rotated++; this._mazeTell('maze_rotate', ip, tok, tok.layer, sess, now, false); }
+    if (mz.mode !== 'on' || this.mode !== 'enforce' || this.mirageMode !== 'deceive') {
+      N.observed++;
+      sess.n++;
+      this._mazeTell('maze_step', ip, tok, tok.layer, sess, now, true);
+      return null;
+    }
+    // Limits, cheapest first. Over any of them: the ordinary refusal.
+    const lim = mz.lim;
+    const sec = N.second;
+    const min = N.minute;
+    if (now - sec.t >= 1000) { sec.t = now; sec.n = 0; }
+    if (now - min.t >= 60_000) { min.t = now; min.n = 0; }
+    let per = N.perIp.get(ip);
+    if (!per || now - per.t >= 60_000) {
+      if (!per && N.perIp.size >= MAZE_TRACK) N.perIp.delete(N.perIp.keys().next().value);
+      per = { t: now, n: 0 };
+      N.perIp.set(ip, per);
+    }
+    let page = null;
+    if (sec.n < mz.startsS && min.n < lim.global_min && per.n < lim.per_ip_min && sess.n < lim.session_reqs) {
+      page = mazeRender(mz, {
+        tok, stream: stream && mz.slow, prefix: mz.prefix,
+        hb: (label) => crypto.createHmac('sha256', this._ck).update(label).digest(),
+        mint: (from, layer, cur) => this._mazeToken(from.t, from.orig, from.sid, layer, cur),
+        canary: (x3) => this._canaryFor(ip, '2', x3),
+      });
+    }
+    if (page && page.drip && method === 'GET' && N.active >= lim.conc) page = null;
+    if (!page) { N.refused++; N.win.refused_cap++; return this._forbidden; }
+    sec.n++; min.n++; per.n++; sess.n++;
+    const bytes = page.drip ? page.drip.total : Buffer.byteLength(page.body);
+    sess.b += bytes;
+    N.served++; N.win.served++;
+    if (!page.drip) { N.bytes += bytes; N.win.bytes += bytes; }
+    this._mazeTell('maze_step', ip, tok, page.layer, sess, now, false);
+    if (page.drip) return { status: 200, contentType: page.contentType, body: '', headers: { ...MAZE_HEADERS, 'Content-Disposition': `attachment; filename="${page.label}"` }, drip: page.drip };
+    return { status: 200, contentType: page.contentType, body: page.body, headers: MAZE_HEADERS };
+  }
+
+  // A slow download: one piece a second, written from a timer, so nothing waits and no worker is held. A piece is
+  // written only when the previous one has left the buffer; the timer and the count are released the moment the
+  // connection closes, and the response is cut off shortly after the time limit whatever the client does.
+  _mazeDrip(req, res, dec) {
+    const N = this._mz;
+    const d = dec.drip;
+    res.statusCode = dec.status;
+    res.setHeader('Content-Type', dec.contentType);
+    if (req.method === 'HEAD' || d.total <= 0) return res.end();
+    const rng = mazeRng(d.seed);
+    let sent = 0;
+    let timer = null;
+    let stalled = false;
+    let over = false;
+    const finish = (how) => {
+      if (over) return;
+      over = true;
+      if (timer) clearTimeout(timer);
+      clearTimeout(limit);
+      N.active--;
+      N.drips.delete(stop);
+      res.removeListener('close', onClose);
+      res.removeListener('drain', onDrain);
+      try { if (how === 'end') res.end(); else if (how === 'cut') res.destroy(); } catch { /* the connection is gone */ }
+    };
+    const stop = () => finish('cut');
+    const onClose = () => finish('gone');
+    const arm = () => { timer = setTimeout(step, 1000); timer.unref?.(); };
+    const onDrain = () => { if (stalled && !over) { stalled = false; arm(); } };
+    const step = () => {
+      timer = null;
+      if (over) return;
+      try {
+        if (res.destroyed || res.writableEnded) return finish('gone');
+        const n = Math.min(d.bps, d.total - sent);
+        const buf = mazeBytes(rng, n);
+        sent += n;
+        N.bytes += n; N.win.bytes += n;
+        const flowing = res.write(buf);
+        if (sent >= d.total) return finish('end');
+        if (flowing) arm(); else stalled = true;
+      } catch { finish('cut'); }
+    };
+    const limit = setTimeout(() => finish('cut'), d.ms + 2000);
+    limit.unref?.();
+    N.active++;
+    N.drips.add(stop);
+    res.on('close', onClose);
+    res.on('drain', onDrain);
+    step();
+    return undefined;
+  }
+
+  // The call-back host in an attack request (see callbackHost), counted.
+  _callback(pl, q) {
+    let cb = null;
+    try { cb = callbackHost(pl, q, this._chain.oast); } catch { cb = null; }
+    if (cb) this._chainN.callbacks++;
+    return cb;
   }
 
   _dlpBuild(value, mode, vault) {
@@ -2814,6 +3521,12 @@ export class Shield {
         envValues: this._dlpVault ? this._dlpVault.size : 0, responses: this._dlpN.scanned, hits: this._dlpN.hits, swapped: this._dlpN.swapped,
         swappedUntracked: this._dlpN.untracked, masked: this._dlpN.masked, partial: this._dlpN.partial, skipped: { ...this._dlpN.skipped }, byClass: { ...this._dlpN.byClass },
       },
+      maze: {
+        enabled: this._mazeOn, local: this._mazeCap, mode: this._maze ? this._maze.mode : 'off', templates: this._maze ? this._maze.templates : 0,
+        prefix: this._maze ? this._maze.prefix : null, limits: this._maze ? { ...this._maze.lim } : { ...this._mazeLocal },
+        served: this._mz.served, bytes: this._mz.bytes, refusedCap: this._mz.refused, observed: this._mz.observed, rotations: this._mz.rotated, active: this._mz.active, sessions: this._mz.sess.size,
+      },
+      chain: { enabled: this._chainOn, active: this._chain !== null, suffixes: this._chain ? this._chain.oast.length : 0, callbacks: this._chainN.callbacks },
       crawlers: this._crawlerStats(),
       clientIp: { observed: { singleHop: this._obs.single, chain: this._obs.chain, distinctClients: this._obs.distinct.size, cdnHeaders: this._obs.cdn }, explicit: this._explicitProxy, trustProxy: this.trustProxy, hops: this.trustProxyHops, trustedProxies: this._trustedProxies ? this._trustedProxies.size : 0, header: this.clientIpHeader || null },
       cloud: {

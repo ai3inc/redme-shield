@@ -278,7 +278,7 @@ test('off by default: nothing is announced, a policy that arrives anyway is not 
   try {
     h.doc = dlpDoc();
     await h.s.refreshNow();
-    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;usage1');
+    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;chain1;usage1');
     assert.equal(h.s._dlp, null);
     const st = h.s.stats();
     assert.deepEqual([st.dlp.enabled, st.dlp.local, st.dlp.mode], [false, 'off', 'off']);
@@ -296,7 +296,7 @@ test('switched on locally: announced, and a signed policy comes into force at th
   for (const [localMode, policyMode, want] of [['swap', 'swap', 'swap'], ['detect', 'swap', 'detect'], ['swap', 'detect', 'detect'], ['swap', 'off', 'off'], ['detect', 'detect', 'detect']]) {
     const h = await paired({ dlp: localMode }, { mode: policyMode });
     try {
-      assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;dlp1;usage1');
+      assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;dlp1;chain1;usage1');
       assert.equal(h.s.stats().dlp.mode, want, `${localMode} + ${policyMode}`);
       const r = respond(h.s, { url: '/me', body: BODY });
       assert.equal(r.body === BODY, want !== 'swap');

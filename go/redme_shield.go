@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	neturl "net/url"
 	"os"
 	"regexp"
 	"runtime"
@@ -1527,6 +1528,8 @@ type Event struct {
 	Class   string // dlp_hit: the kind of value found (Rule is the rule, Reason what was done: detect, swap, untracked or mask)
 	N       int    // dlp_hit: how many, since the last report for this rule and path
 	Status  int    // dlp_hit: the status code of the response
+	// maze_step, maze_rotate (follow-up pages): IP is the address, Rule the mark of the decoy link the pages were
+	// reached from, N the pages it has been given so far, Status the layer (1-4), Reason "observe" when only counted.
 }
 
 // Options configures a Shield. The zero value of every field keeps the 6.0 default.
@@ -1561,6 +1564,20 @@ type Options struct {
 	DLPEnv bool
 	// DLPKeepCaching: do not add "Cache-Control: private, no-store" to a response in which a value was replaced.
 	DLPKeepCaching bool
+	// Maze switches the follow-up pages on: with "on", a decoy carries a signed link, and a quarantined address that
+	// follows it is answered with further made-up pages instead of the plain refusal, so a client that keeps
+	// following them spends more requests and time. "observe" only counts the requests that would have been
+	// answered. Default "off" (also REDME_SHIELD_MAZE). Needs a paired rule server that sends the page descriptions;
+	// it can lower this setting, never raise it. Only requests that reach this server are answered.
+	Maze string
+	// MazeLimits lowers or raises single limits of the follow-up pages, each cut to a fixed maximum: "conc" 64 (slow
+	// downloads at once), "per_ip_min" 120, "global_min" 6000, "max_bytes" 262144, "drip_ms" 60000, "drip_bps" 2048,
+	// "session_reqs" 2000. Defaults: 8, 30, 600, 65536, 20000, 512, 400. Over a limit the answer is the ordinary refusal.
+	MazeLimits map[string]int
+	// Chain "off": do not report which address a returned canary had been given to (as a keyed mark, never the
+	// address), nor the call-back host named in an attack request (also REDME_SHIELD_CHAIN=off). Both are reported
+	// only when the paired workspace has the feature.
+	Chain          string
 	TestToken      string
 	TelemetryPaths string // "words" (default) or "shape": telemetry never carries path words
 	// Seed is the installation secret (also REDME_SHIELD_SEED, 16+ characters). Canary prefix and key derive from it,
@@ -1594,6 +1611,7 @@ type decision struct {
 	ct   string
 	body []byte
 	hdr  [][2]string
+	drip *mazeDrip // a slow download: the middleware writes it piece by piece
 }
 
 type burstState struct {
@@ -1637,6 +1655,7 @@ type eventItem struct {
 	narrow int8           // decoy and canary hits: 1 = the quarantine names the address alone, 2 = it was narrowed
 	trap   string         // canary hits: "dlp" when the canary is one that replaced a value in a response
 	detail map[string]any // when set, sent as it is
+	extra  map[string]any // added to the detail: the mark of the address a canary was given to, a call-back host
 }
 
 type cloudState struct {
@@ -1758,6 +1777,19 @@ type Shield struct {
 	dlp            atomic.Pointer[dlpEngine] // the policy in force (nil = the check is off)
 	dlpN           dlpCounters
 
+	mazeOn          bool
+	mazeLocal       string // the local setting: "off", "observe" or "on"
+	mazeLimitsLocal map[string]int64
+	maze            atomic.Pointer[mazeState] // the policy in force (nil = no follow-up pages)
+	mz              mazeCounters
+	mzClock         func() time.Duration // monotonic
+	mzWall          func() int64         // Unix seconds
+	mzSleep         func(context.Context, time.Duration) bool
+	mzStack         string
+	chainOn         bool
+	chain           atomic.Pointer[chainState] // the policy in force (nil = nothing of it is reported)
+	cCallbacks      atomic.Int64
+
 	fleetOn   bool
 	fleet     map[netip.Addr]time.Time // guarded by mu
 	cFleet    atomic.Int64
@@ -1813,6 +1845,8 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.DLP = os.Getenv("REDME_SHIELD_DLP")
 	o.DLPAllowPaths = envList("REDME_SHIELD_DLP_ALLOW_PATHS")
 	o.DLPEnv = envFlag("REDME_SHIELD_DLP_ENV")
+	o.Maze = os.Getenv("REDME_SHIELD_MAZE")
+	o.Chain = os.Getenv("REDME_SHIELD_CHAIN")
 	o.TestToken = os.Getenv("REDME_SHIELD_TEST_TOKEN")
 	o.TelemetryPaths = os.Getenv("REDME_SHIELD_TELEMETRY_PATHS")
 	o.Seed = os.Getenv("REDME_SHIELD_SEED")
@@ -2217,6 +2251,14 @@ func (s *Shield) h(label string) string {
 // installation), the nonce from the requester and the path (so each requester gets its own stable value, and the token
 // says nothing about when it was issued).
 func (s *Shield) token(ip, path string) string {
+	// While the `chain` section is in force a canary also says who it was given to (see canaryFor).
+	if ip != "" && s.chain.Load() != nil {
+		kind := "0"
+		if path == "dlp" {
+			kind = "1"
+		}
+		return s.canaryFor(ip, kind, s.h("n|" + ip + "|" + path)[:3])
+	}
 	nonce := s.h("n|" + ip + "|" + path)[:12]
 	if ip != "" {
 		s.mu.Lock()
@@ -2264,8 +2306,9 @@ func isHex32(b string) bool {
 }
 
 // canaryIn searches by position: every "<prefix>_" occurrence (up to canaryMaxWindows within the first
-// canaryScanBytes) is checked. It returns the nonce of a valid token (12 characters; followed by "d" when the token
-// is one that replaced a value in a response), or "".
+// canaryScanBytes) is checked. It returns the nonce of a valid token, or "". The nonce has 12 characters and may be
+// followed by one more: "d" a token that replaced a value in a response; "o", "p", "z" a token of the second form (it
+// starts with the mark of the address it was given to) from a decoy, a replaced value, a follow-up page.
 func (s *Shield) canaryIn(t string, budget *int) string {
 	if len(t) > canaryScanBytes {
 		t = t[:canaryScanBytes]
@@ -2286,6 +2329,15 @@ func (s *Shield) canaryIn(t string, budget *int) string {
 				}
 				if hmac.Equal([]byte(body[12:]), []byte(s.h("md|" + body[:12])[:20])) {
 					return body[:12] + "d"
+				}
+				if hmac.Equal([]byte(body[12:]), []byte(s.h("m2|" + body[:12])[:20])) {
+					switch body[8] {
+					case '1':
+						return body[:12] + "p"
+					case '2':
+						return body[:12] + "z"
+					}
+					return body[:12] + "o"
 				}
 			}
 		}
@@ -2984,7 +3036,7 @@ func cut(s string, n int) string {
 	return s
 }
 
-func (s *Shield) renderDecoy(kind, ip, path string) decision {
+func (s *Shield) renderDecoy(kind, ip, path string, link *mazeState, addr netip.Addr) decision {
 	k := kind
 	if _, ok := decoyKinds[k]; !ok {
 		if k = legacyKinds[kind]; k == "" {
@@ -3010,6 +3062,10 @@ func (s *Shield) renderDecoy(kind, ip, path string) decision {
 			}
 			body = strings.ReplaceAll(body, "{N}", n)
 		}
+	}
+	// The link goes only to an address that is in the quarantine at this moment.
+	if link != nil && mazeDecoyLink[k] != "" && s.heldLocally(addr) {
+		body += s.mazeLink(link, k, ip, path)
 	}
 	// Served the way a static file is: a stable validator and modification date (the same on every request and on
 	// every instance that shares the seed). "private" keeps shared caches and CDNs from storing it.
@@ -3268,13 +3324,41 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 		}
 	} else if nonce != "" && s.mayAct("canary", ip, scope, pl, r, test) {
 		if !test {
+			s.mu.RLock()
+			issued := s.issued[cut(nonce, 12)]
+			s.mu.RUnlock()
+			// With the `chain` section in force a report also says which address the canary had been given to (its
+			// mark, never the address), what kind of canary it is, and the call-back host if the request names one.
+			tag := ""
+			if len(nonce) == 13 {
+				tag = nonce[12:]
+			}
+			var tie map[string]any
+			if s.chain.Load() != nil {
+				tie = map[string]any{}
+				orig := ""
+				if tag == "o" || tag == "p" || tag == "z" {
+					orig = nonce[:8]
+				} else if issued != "" {
+					orig = s.orig(issued)
+				}
+				if orig != "" {
+					tie["orig"] = orig
+					tie["ckind"] = "decoy"
+					if tag == "d" || tag == "p" {
+						tie["ckind"] = "dlp"
+					} else if tag == "z" {
+						tie["ckind"] = "maze"
+					}
+				}
+				if cb := s.callback(pl, r.URL.RawQuery); cb != nil {
+					tie["cb"] = cb
+				}
+			}
 			if where == "credential" {
 				if s.quarantineKey(ip, scope, uaKey, s.quarantineTTL*2) {
 					s.seen("quarantine", ipStr, pl, "canary")
 				}
-				s.mu.RLock()
-				issued := s.issued[cut(nonce, 12)]
-				s.mu.RUnlock()
 				rule := "canary"
 				if issued != "" {
 					if s.maskIPs {
@@ -3284,14 +3368,20 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				}
 				s.seen("canary_trip", ipStr, pl, rule)
 				trap := ""
-				if len(nonce) == 13 { // the canary is one that replaced a value in a response of this application
+				if tag == "d" || tag == "p" { // the canary is one that replaced a value in a response of this application
 					trap = "dlp"
 				}
-				s.autoEventK("canary_trip", ipStr, ShapePath(pl, s.pathWords), cut(ua, 160), narrow, trap)
+				s.autoEventE("canary_trip", ipStr, ShapePath(pl, s.pathWords), cut(ua, 160), narrow, trap, tie)
 			} else {
 				// Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
 				s.cCanarySeen.Add(1)
 				s.seen("canary_seen", ipStr, pl, where)
+				// Reported to the rule server only when it ties two addresses together and no browser assembled the
+				// request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
+				if tie["orig"] != nil && where != "browser" && r.Header.Get("Sec-Fetch-Site") == "" && r.Header.Get("Origin") == "" {
+					tie["where"] = where
+					s.autoEventE("canary_seen", ipStr, ShapePath(pl, s.pathWords), "", narrow, "", tie)
+				}
 			}
 		}
 		s.count("canary", pl, r, test, enforce)
@@ -3300,6 +3390,14 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				s.cBlocked.Add(1)
 			}
 			return s.forbidden, ip, scope
+		}
+	}
+
+	// 1b. A follow-up page for a quarantined address that follows the link out of a decoy (see mazeGate).
+	mz := s.maze.Load()
+	if mz != nil && len(pl) >= len(mz.prefix)+mazeTokenLen && strings.HasPrefix(pl, mz.prefix) {
+		if page := s.mazeGate(mz, r, pl, ip, scope, ipStr, narrow == 2, test, true); page.code != 0 {
+			return page, ip, scope
 		}
 	}
 
@@ -3413,14 +3511,22 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				if s.quarantineKey(ip, scope, uaKey, s.quarantineTTL) {
 					s.seen("quarantine", ipStr, pl, "decoy")
 				}
-				s.autoEventN("decoy_hit", ipStr, cut(pl, 120), cut(ua, 160), "", narrow)
+				var tie map[string]any
+				if cb := s.callback(pl, r.URL.RawQuery); cb != nil {
+					tie = map[string]any{"cb": cb}
+				}
+				s.autoEventE("decoy_hit", ipStr, cut(pl, 120), cut(ua, 160), narrow, "", tie)
 			}
 			s.count("decoy", pl, r, test, deceive)
 			if deceive {
 				if !test {
 					s.cDeceived.Add(1)
 				}
-				return s.renderDecoy(kind, ipStr, pl), ip, scope
+				link := mz
+				if test || narrow == 2 {
+					link = nil
+				}
+				return s.renderDecoy(kind, ipStr, pl, link, ip), ip, scope
 			}
 		}
 	}
@@ -3461,6 +3567,10 @@ func (s *Shield) Middleware(next http.Handler) http.Handler {
 			s.sampleN++
 			s.mu.Unlock()
 		}()
+		if dec.drip != nil {
+			s.mazeDripWrite(w, r, dec)
+			return
+		}
 		if dec.code != 0 {
 			h := w.Header()
 			etag := ""
@@ -3563,6 +3673,29 @@ type Stats struct {
 		Addresses int   `json:"addresses"`
 		Refused   int64 `json:"refused"`
 	} `json:"fleet"`
+	// Maze: the follow-up pages. What is in force and how much was served.
+	Maze struct {
+		Enabled    bool             `json:"enabled"`
+		Local      string           `json:"local"`
+		Mode       string           `json:"mode"`
+		Templates  int              `json:"templates"`
+		Prefix     string           `json:"prefix"`
+		Limits     map[string]int64 `json:"limits"`
+		Served     int64            `json:"served"`
+		Bytes      int64            `json:"bytes"`
+		RefusedCap int64            `json:"refused_cap"`
+		Observed   int64            `json:"observed"`
+		Rotations  int64            `json:"rotations"`
+		Active     int64            `json:"active"`
+		Sessions   int              `json:"sessions"`
+	} `json:"maze"`
+	// Chain: the reports that tie addresses together. Whether the section is in force, and call-back hosts found.
+	Chain struct {
+		Enabled   bool  `json:"enabled"`
+		Active    bool  `json:"active"`
+		Suffixes  int   `json:"suffixes"`
+		Callbacks int64 `json:"callbacks"`
+	} `json:"chain"`
 	// DLP: the response check. What is in force and what it found; values are never part of this.
 	DLP struct {
 		Enabled          bool             `json:"enabled"`
@@ -3693,6 +3826,25 @@ func (s *Shield) Stats() Stats {
 			d.ByClass[k] = v
 		}
 		c.mu.Unlock()
+	}
+	{
+		m, c := &st.Maze, &s.mz
+		m.Enabled, m.Local, m.Mode, m.Limits = s.mazeOn, s.mazeLocal, "off", map[string]int64{}
+		src := s.mazeLimitsLocal
+		if in := s.maze.Load(); in != nil {
+			m.Mode, m.Templates, m.Prefix, src = in.mode, in.templates, in.prefix, in.limits
+		}
+		for k, v := range src {
+			m.Limits[k] = v
+		}
+		m.Served, m.Bytes, m.RefusedCap, m.Observed, m.Rotations, m.Active = c.served.Load(), c.bytes.Load(), c.refused.Load(), c.observed.Load(), c.rotated.Load(), c.active.Load()
+		c.mu.Lock()
+		m.Sessions = len(c.sess)
+		c.mu.Unlock()
+		st.Chain.Enabled, st.Chain.Callbacks = s.chainOn, s.cCallbacks.Load()
+		if ch := s.chain.Load(); ch != nil {
+			st.Chain.Active, st.Chain.Suffixes = true, len(ch.oast)
+		}
 	}
 	st.Cloud.Policy = s.policyStats()
 	st.Cloud.Usage.Enabled, st.Cloud.Usage.Reports = s.use.on, s.use.sent.Load()
@@ -4007,7 +4159,1500 @@ func init() {
 				return w
 			},
 		},
+		{
+			name:     "maze",
+			cap:      mazeCap,
+			enabled:  func(s *Shield) bool { return s.mazeOn },
+			validate: validateMaze,
+			apply:    func(s *Shield, v any) { s.mazeApply(v.(*MazeSection)) },
+			clear:    func(s *Shield) { s.maze.Store(nil) },
+			usage: func(s *Shield) any {
+				c := &s.mz
+				w := map[string]int64{"served": c.winServed.Swap(0), "bytes": c.winBytes.Swap(0), "refused_cap": c.winRefused.Swap(0)}
+				if w["served"] == 0 && w["refused_cap"] == 0 {
+					return nil
+				}
+				return w
+			},
+		},
+		{
+			name:     "chain",
+			cap:      chainCap,
+			enabled:  func(s *Shield) bool { return s.chainOn },
+			validate: validateChain,
+			apply:    func(s *Shield, v any) { s.chain.Store(&chainState{oast: v.(*ChainSection).OAST}) },
+			clear:    func(s *Shield) { s.chain.Store(nil) },
+		},
 	}
+}
+
+// ---- Follow-up pages for a quarantined client (the `maze` policy section) -------------------------------------------
+//
+// A decoy can carry one more line: a link, signed for the address that was given the decoy. When that address
+// (already quarantined by then) follows the link, it gets another made-up document with more links, and so on: a
+// client that keeps following them spends its requests and its time on pages that lead nowhere. That is all this
+// does. It only ever answers a request that reached this server; it connects to nothing and sends nothing anywhere.
+//
+// Who gets such a page: a quarantined address, alone (not narrowed to a forwarded client or a User-Agent), holding
+// a link this installation signed in the last 24 hours. "Quarantined" is the local quarantine of this process, or
+// the link itself while it is younger than a quarantine lasts and signed for this very address: it is only ever
+// put into a decoy for an address that was quarantined in the same moment, so it says that another worker with the
+// same seed holds that quarantine. Known crawlers, the allow-list, IsProtected callers, private addresses and
+// requests with the QA token never get a page, and a link that does not verify is passed to the application
+// without a trace. Following a link quarantines nobody.
+//
+// It is off unless the operator switches it on (Options.Maze / REDME_SHIELD_MAZE) and the rule server sends the
+// section, and a policy can only lower what the operator chose. A policy describes pages as data: a shape and a
+// format from the fixed lists below, field names and field kinds. The renderers below are the only code that writes
+// a page; there is no markup, script or address in a policy, and a link in a page can only point back into these
+// pages. Every limit has a fixed maximum here (mazeLimits); over a limit the answer is the ordinary refusal.
+const (
+	mazeCap          = "maze1"
+	chainCap         = "chain1"
+	mazeTplMax       = 64
+	mazeFieldsMax    = 24
+	mazeWordsMax     = 512
+	mazeCentralMax   = 32
+	mazeSectionBytes = 64 * 1024
+	mazeStartsPerS   = 100 // pages per process per second, whatever the minute limit says
+	mazeTokenLen     = 47
+	mazeTokenTTL     = 86400
+	mazeTrack        = 4096 // addresses and links counted at once
+	chainMax         = 64
+)
+
+// mazeLimits: name -> lowest, fixed maximum, value used when the operator names none.
+var mazeLimits = map[string][3]int64{
+	"conc":         {1, 64, 8},            // slow downloads in progress at once
+	"per_ip_min":   {1, 120, 30},          // pages per address per minute
+	"global_min":   {1, 6000, 600},        // pages per process per minute
+	"max_bytes":    {1024, 262144, 65536}, // bytes in one answer
+	"drip_ms":      {0, 60000, 20000},     // how long a slow download may last
+	"drip_bps":     {64, 2048, 512},       // its bytes per second
+	"session_reqs": {1, 2000, 400},        // pages per decoy link
+}
+
+var (
+	mazeModes      = []string{"off", "observe", "on"}
+	mazeNameRx     = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,40}$`)
+	mazeIDRx       = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,24}$`)
+	mazeWordRx     = regexp.MustCompile(`^[a-z]{1,16}$`)
+	mazeSaltRx     = regexp.MustCompile(`^[0-9a-z]{8,32}$`)
+	mazeTitleRx    = regexp.MustCompile(`^[A-Za-z0-9 _.,:()/#+-]{1,80}$`)
+	mazeNoticeRx   = regexp.MustCompile(`^[\x20-\x7e]{0,400}$`)
+	mazeCentralRx  = regexp.MustCompile(`^(https://[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?(?::[0-9]{1,5})?)/c/tr1_[0-9a-f]{10}_[0-9a-f]{8}_[0-9a-f]{8}_zc_[0-9a-f]{16}$`)
+	chainSuffixRx  = regexp.MustCompile(`^\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$`)
+	cbHostRx       = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$`)
+	cbIPv4Rx       = regexp.MustCompile(`^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$`)
+	mazeShapeCTs   = map[string][]string{"list": {"json", "yaml", "xml", "html"}, "kv": {"dotenv", "ini", "yaml", "json", "xml"}, "doc": {"html", "json", "yaml", "xml"}, "drip": {"bin"}}
+	mazeCTs        = map[string]string{"json": "application/json; charset=utf-8", "dotenv": "text/plain; charset=utf-8", "yaml": "text/plain; charset=utf-8", "ini": "text/plain; charset=utf-8", "xml": "application/xml; charset=utf-8", "html": "text/html; charset=utf-8", "bin": "application/octet-stream"}
+	mazeStacks     = []string{"any", "node", "python", "go", "php", "ruby", "java"}
+	mazeKinds      = []string{"id", "word2", "ts", "int", "link", "canary_key", "canary_uri", "central", "hex"}
+	mazeArg        = map[string][2]int64{"link": {1, 4}, "hex": {4, 64}, "int": {1, 1000000000}}
+	mazeTplKeys    = map[string][]string{"list": {"fields", "n", "wrap", "next"}, "kv": {"keys", "title"}, "doc": {"fields", "title"}, "drip": {"label"}}
+	mazeBaseKeys   = []string{"id", "layer", "ct", "shape", "st"}
+	mazeSectionKey = []string{"mode", "salt", "limits", "notice", "tpl", "words", "central"}
+	// Path words: two of them, chosen by the installation's own key, make the path under which these pages live.
+	mazePathWords = strings.Split("ops svc core data sync mgmt node pool vault stage build batch queue store cache relay audit index meta state shard backup export report "+
+		"config deploy cluster service internal private system console control gateway storage archive records account billing project release runtime monitor metrics "+
+		"events tasks jobs logs bucket volume portal manage panel tools infra platform registry secrets settings staging support tenant", " ")
+	// Which decoys get the link line, and how a comment starts in each ("=" is a NAME=value line).
+	mazeDecoyLink = map[string]string{"env": "=", "aws_credentials": "# ", "ci": "# ", "kube": "# ", "npmrc": "# ", "php": "// ", "sql": "-- ", "ssh": "# ", "git_config": "# "}
+	mazeURIForms  = []string{"postgres://app:{T}@db.internal:5432/app", "redis://default:{T}@cache.internal:6379/0", "https://deploy:{T}@git.internal/platform/app.git", "amqp://svc:{T}@queue.internal:5672/main"}
+	mazeHeaders   = [][2]string{{"Cache-Control", "private, no-store"}, {"X-Robots-Tag", "noindex, nofollow"}, {"Content-Security-Policy", "default-src 'none'"}, {"X-Content-Type-Options", "nosniff"}}
+	mazeTextEsc   = strings.NewReplacer("&", "&#38;", "<", "&#60;", ">", "&#62;", `"`, "&#34;", "'", "&#39;")
+	mazeJSONEsc   = strings.NewReplacer(`"`, `\"`, `\`, `\\`)
+)
+
+func strIn(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// mazeJSONLen is the length of a value as compact JSON with every character outside ASCII written as an escape: the
+// size a section is measured by, the same number in every engine and on the rule server.
+func mazeJSONLen(v any) int {
+	switch x := v.(type) {
+	case nil:
+		return 4
+	case bool:
+		if x {
+			return 4
+		}
+		return 5
+	case float64:
+		if x == math.Trunc(x) && math.Abs(x) < 1e15 {
+			return len(strconv.FormatInt(int64(x), 10))
+		}
+		return len(strconv.FormatFloat(x, 'g', -1, 64))
+	case string:
+		n := 2
+		for _, c := range x {
+			switch {
+			case c == '"' || c == '\\':
+				n += 2
+			case c < 32:
+				if c == 8 || c == 9 || c == 10 || c == 12 || c == 13 {
+					n += 2
+				} else {
+					n += 6
+				}
+			case c <= 127:
+				n++
+			case c <= 0xFFFF:
+				n += 6
+			default:
+				n += 12
+			}
+		}
+		return n
+	case []any:
+		n := 2
+		if len(x) > 1 {
+			n += len(x) - 1
+		}
+		for _, e := range x {
+			n += mazeJSONLen(e)
+		}
+		return n
+	case map[string]any:
+		n := 2
+		if len(x) > 1 {
+			n += len(x) - 1
+		}
+		for k, e := range x {
+			n += mazeJSONLen(k) + 1 + mazeJSONLen(e)
+		}
+		return n
+	}
+	return 0
+}
+
+type mazeField struct {
+	name, kind string
+	n          int
+}
+
+type mazeTpl struct {
+	id, ct, shape, st, title, wrap, next, label string
+	layer                                       int
+	n                                           [2]int
+	fields                                      []mazeField
+}
+
+// MazeSection is a `maze` policy section that passed the checks.
+type MazeSection struct {
+	Mode    string
+	Salt    string
+	Notice  string
+	Limits  map[string]int64
+	Words   []string
+	Central []string
+	tpl     []mazeTpl
+}
+
+// TemplateIDs lists the page descriptions of the section, in order.
+func (m *MazeSection) TemplateIDs() []string {
+	out := make([]string, 0, len(m.tpl))
+	for i := range m.tpl {
+		out = append(out, m.tpl[i].id)
+	}
+	return out
+}
+
+// mazePairsFault: a list of [name, kind] or [name, kind, n]. "" when well formed, "drop" when a kind is not known,
+// else a reason.
+func mazePairsFault(v any) (string, []mazeField) {
+	list, ok := v.([]any)
+	if !ok || len(list) == 0 || len(list) > mazeFieldsMax {
+		return "bad_fields", nil
+	}
+	seen := map[string]bool{}
+	out := make([]mazeField, 0, len(list))
+	for _, e := range list {
+		p, ok := e.([]any)
+		if !ok || (len(p) != 2 && len(p) != 3) {
+			return "bad_fields", nil
+		}
+		name, ok1 := p[0].(string)
+		kind, ok2 := p[1].(string)
+		if !ok1 || !ok2 {
+			return "bad_fields", nil
+		}
+		if !mazeNameRx.MatchString(name) || seen[name] {
+			return "bad_name", nil
+		}
+		seen[name] = true
+		if !strIn(mazeKinds, kind) {
+			return "drop", nil
+		}
+		f := mazeField{name: name, kind: kind}
+		if len(p) == 3 {
+			rng, has := mazeArg[kind]
+			n, okN := policyInt(p[2], rng[0], rng[1])
+			if !has || !okN {
+				return "bad_fields", nil
+			}
+			f.n = int(n)
+		}
+		out = append(out, f)
+	}
+	return "", out
+}
+
+// mazeTplFault checks one page description: "" when usable, "drop" when it names a kind this release does not know
+// (it is left out and the section stays), else the reason the whole section is refused.
+func mazeTplFault(v any) (string, mazeTpl) {
+	var tp mazeTpl
+	t, ok := v.(map[string]any)
+	if !ok {
+		return "bad_tpl", tp
+	}
+	id, ok := t["id"].(string)
+	if !ok || !mazeIDRx.MatchString(id) {
+		return "bad_name", tp
+	}
+	layer, ok := policyInt(t["layer"], 1, 4)
+	if !ok {
+		return "bad_tpl", tp
+	}
+	shape, ok1 := t["shape"].(string)
+	ct, ok2 := t["ct"].(string)
+	st, ok3 := "any", true
+	if raw, has := t["st"]; has {
+		st, ok3 = raw.(string)
+	}
+	if !ok1 || !ok2 || !ok3 {
+		return "bad_tpl", tp
+	}
+	cts, known := mazeShapeCTs[shape]
+	if _, knownCT := mazeCTs[ct]; !known || !knownCT || !strIn(mazeStacks, st) {
+		return "drop", tp
+	}
+	if !strIn(cts, ct) {
+		return "bad_tpl", tp
+	}
+	for k := range t {
+		if !strIn(mazeBaseKeys, k) && !strIn(mazeTplKeys[shape], k) {
+			return "bad_key", tp
+		}
+	}
+	tp = mazeTpl{id: id, layer: int(layer), ct: ct, shape: shape, st: st, wrap: "items", next: "next", n: [2]int{1, 1}}
+	if shape == "drip" {
+		label, ok := t["label"].(string)
+		if !ok || !mazeNameRx.MatchString(label) {
+			return "bad_name", tp
+		}
+		tp.label = label
+		return "", tp
+	}
+	if raw, has := t["title"]; has {
+		title, ok := raw.(string)
+		if !ok || !mazeTitleRx.MatchString(title) {
+			return "bad_name", tp
+		}
+		tp.title = title
+	}
+	for _, k := range []string{"wrap", "next"} {
+		if raw, has := t[k]; has {
+			name, ok := raw.(string)
+			if !ok || !mazeNameRx.MatchString(name) {
+				return "bad_name", tp
+			}
+			if k == "wrap" {
+				tp.wrap = name
+			} else {
+				tp.next = name
+			}
+		}
+	}
+	rows := t["fields"]
+	if shape == "kv" {
+		rows = t["keys"]
+	}
+	f, fields := mazePairsFault(rows)
+	if f != "" {
+		return f, tp
+	}
+	tp.fields = fields
+	if shape == "list" {
+		n, ok := t["n"].([]any)
+		if !ok || len(n) != 2 {
+			return "bad_tpl", tp
+		}
+		n0, ok0 := policyInt(n[0], 1, 64)
+		n1, ok1 := policyInt(n[1], 1, 64)
+		if !ok0 || !ok1 || n0 > n1 {
+			return "bad_tpl", tp
+		}
+		tp.n = [2]int{int(n0), int(n1)}
+	}
+	if _, has := t["title"]; shape == "doc" && !has {
+		return "bad_tpl", tp
+	}
+	return "", tp
+}
+
+// validateMaze checks the `maze` section. One fault refuses the whole section; a page description with an unknown
+// kind is left out alone. A limit above this engine's fixed maximum is cut to it.
+func validateMaze(secAny any, _ int64) (any, string) {
+	sec, ok := secAny.(map[string]any)
+	if !ok {
+		return nil, "bad_type"
+	}
+	for k := range sec {
+		if !strIn(mazeSectionKey, k) {
+			return nil, "bad_key"
+		}
+	}
+	if mazeJSONLen(sec) > mazeSectionBytes {
+		return nil, "too_large"
+	}
+	m := &MazeSection{Limits: map[string]int64{}}
+	if mode, _ := sec["mode"].(string); mode == "observe" || mode == "on" {
+		m.Mode = mode
+	} else {
+		return nil, "bad_mode"
+	}
+	if salt, ok := sec["salt"].(string); ok && mazeSaltRx.MatchString(salt) {
+		m.Salt = salt
+	} else {
+		return nil, "bad_salt"
+	}
+	lim, ok := sec["limits"].(map[string]any)
+	if !ok {
+		return nil, "bad_limits"
+	}
+	for k, v := range lim {
+		rng, known := mazeLimits[k]
+		n, okN := policyInt(v, rng[0], policyMaxInt)
+		if !known || !okN {
+			return nil, "bad_limits"
+		}
+		if n > rng[1] {
+			n = rng[1]
+		}
+		m.Limits[k] = n
+	}
+	if raw, has := sec["notice"]; has {
+		notice, ok := raw.(string)
+		if !ok || !mazeNoticeRx.MatchString(notice) {
+			return nil, "bad_notice"
+		}
+		m.Notice = notice
+	}
+	tpl, ok := sec["tpl"].([]any)
+	if !ok {
+		return nil, "bad_tpl"
+	}
+	if len(tpl) > mazeTplMax {
+		return nil, "too_many"
+	}
+	ids := map[string]bool{}
+	for _, t := range tpl {
+		f, tp := mazeTplFault(t)
+		if f == "drop" {
+			continue
+		}
+		if f != "" {
+			return nil, f
+		}
+		if ids[tp.id] {
+			return nil, "bad_tpl"
+		}
+		ids[tp.id] = true
+		m.tpl = append(m.tpl, tp)
+	}
+	if len(m.tpl) == 0 {
+		return nil, "no_templates"
+	}
+	words, ok := sec["words"].([]any)
+	if !ok || len(words) < 8 || len(words) > mazeWordsMax {
+		return nil, "bad_words"
+	}
+	for _, w := range words {
+		ws, ok := w.(string)
+		if !ok || !mazeWordRx.MatchString(ws) {
+			return nil, "bad_words"
+		}
+		m.Words = append(m.Words, ws)
+	}
+	m.Central = []string{}
+	if raw, has := sec["central"]; has {
+		central, ok := raw.([]any)
+		if !ok || len(central) > mazeCentralMax {
+			return nil, "bad_central"
+		}
+		seen := map[string]bool{}
+		for _, u := range central {
+			us, ok := u.(string)
+			if !ok || len(us) > 200 || !mazeCentralRx.MatchString(us) {
+				return nil, "bad_central"
+			}
+			m.Central = append(m.Central, us)
+		}
+		for _, us := range m.Central {
+			if seen[us] {
+				return nil, "bad_central"
+			}
+			seen[us] = true
+		}
+	}
+	return m, ""
+}
+
+// ChainSection is a `chain` policy section that passed the checks: literal host-name endings, each with a leading
+// dot, at least two labels and a first label of three characters or more. Used only to recognise a call-back host
+// in a request a rule has already acted on.
+type ChainSection struct{ OAST []string }
+
+func validateChain(secAny any, _ int64) (any, string) {
+	sec, ok := secAny.(map[string]any)
+	if !ok {
+		return nil, "bad_type"
+	}
+	for k := range sec {
+		if k != "oast" {
+			return nil, "bad_key"
+		}
+	}
+	out := &ChainSection{OAST: []string{}}
+	raw, has := sec["oast"]
+	if !has {
+		return out, ""
+	}
+	o, ok := raw.([]any)
+	if !ok {
+		return nil, "bad_type"
+	}
+	if len(o) > chainMax {
+		return nil, "too_many"
+	}
+	seen := map[string]bool{}
+	for _, e := range o {
+		s, ok := e.(string)
+		if !ok || len(s) > 100 || !chainSuffixRx.MatchString(s) || len(strings.SplitN(s[1:], ".", 2)[0]) < 3 {
+			return nil, "bad_entry"
+		}
+		out.OAST = append(out.OAST, s)
+	}
+	for _, s := range out.OAST {
+		if seen[s] {
+			return nil, "bad_entry"
+		}
+		seen[s] = true
+	}
+	return out, ""
+}
+
+func cbHostChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+}
+
+// cbHostOK: a host name as it may be reported: lower-case labels and a top-level name of letters, or a public IPv4 address.
+func cbHostOK(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	if cbIPv4Rx.MatchString(h) {
+		a, err := netip.ParseAddr(h)
+		return err == nil && a.String() == h && !isProtected(a)
+	}
+	return cbHostRx.MatchString(h)
+}
+
+func cbHostAt(t string, i int) string {
+	j := i
+	for j < len(t) && j-i <= 253 && cbHostChar(t[j]) {
+		j++
+	}
+	h := strings.TrimRight(t[i:j], ".")
+	if cbHostOK(h) {
+		return h
+	}
+	return ""
+}
+
+// CallbackHost returns the call-back host named in an attack request and its kind ("jndi", "oast" or "cmdi"), or
+// "", "". It is looked for only in the path and query of a request a rule has already acted on, and only in three
+// fixed forms: a `${jndi:<scheme>://host` lookup, a host under one of the endings in suffixes (from the `chain`
+// policy section), and curl / wget followed by a host right after a shell separator. An ordinary parameter that
+// carries an address (?url=, ?redirect_uri=) is never read.
+func CallbackHost(path, query string, suffixes []string) (host, kind string) {
+	raw := cut(path, maxPath) + "?" + cut(query, maxQuery)
+	b := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '%' && i+2 < len(raw) {
+			if v, err := strconv.ParseUint(raw[i+1:i+3], 16, 8); err == nil && isHexDigit(raw[i+1]) && isHexDigit(raw[i+2]) {
+				if v >= 32 && v < 127 {
+					c = byte(v)
+					i += 2
+				} else if v == 10 || v == 13 {
+					c = '\n'
+					i += 2
+				}
+			}
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		b = append(b, c)
+	}
+	t := string(b)
+	n := len(t)
+	i := strings.Index(t, "${jndi:")
+	for tries := 0; i >= 0 && tries < 4; tries++ {
+		j := i + 7
+		s0 := j
+		for j < n && j-s0 < 8 && t[j] >= 'a' && t[j] <= 'z' {
+			j++
+		}
+		if j-s0 >= 2 && strings.HasPrefix(t[j:], "://") {
+			if h := cbHostAt(t, j+3); h != "" {
+				return h, "jndi"
+			}
+		}
+		next := strings.Index(t[i+7:], "${jndi:")
+		if next < 0 {
+			break
+		}
+		i += 7 + next
+	}
+	for si, sfx := range suffixes {
+		if si >= chainMax {
+			break
+		}
+		at := strings.Index(t, sfx)
+		for tries := 0; at >= 0 && tries < 4; tries++ {
+			end := at + len(sfx)
+			if end >= n || !cbHostChar(t[end]) {
+				st := at
+				for st > 0 && at-st < 200 && cbHostChar(t[st-1]) {
+					st--
+				}
+				h := strings.TrimLeft(t[st:end], ".-")
+				if len(h) > len(sfx)-1 && cbHostOK(h) {
+					return h, "oast"
+				}
+			}
+			next := strings.Index(t[at+1:], sfx)
+			if next < 0 {
+				break
+			}
+			at += 1 + next
+		}
+	}
+	for _, tool := range []string{"curl", "wget"} {
+		at := strings.Index(t, tool)
+		for tries := 0; at >= 0 && tries < 4; tries++ {
+			st := at
+			for st > 0 && (t[st-1] == ' ' || t[st-1] == '+') {
+				st--
+			}
+			sep := false
+			if st > 0 {
+				lead := t[st-1]
+				sep = lead == ';' || lead == '|' || lead == '`' || lead == '\n' || (lead == '(' && st > 1 && t[st-2] == '$') || (lead == '&' && st > 1 && t[st-2] == '&')
+			}
+			j := at + 4
+			j0 := j
+			for {
+				if j < n && (t[j] == ' ' || t[j] == '+') {
+					j++
+				} else if strings.HasPrefix(t[minInt(j, n):], "${ifs}") {
+					j += 6
+				} else if strings.HasPrefix(t[minInt(j, n):], "$ifs") {
+					j += 4
+				} else {
+					break
+				}
+			}
+			if sep && j > j0 && j <= n {
+				if strings.HasPrefix(t[j:], "http://") {
+					j += 7
+				} else if strings.HasPrefix(t[j:], "https://") {
+					j += 8
+				}
+				if h := cbHostAt(t, j); h != "" {
+					return h, "cmdi"
+				}
+			}
+			next := -1
+			if at+4 <= n {
+				next = strings.Index(t[at+4:], tool)
+			}
+			if next < 0 {
+				break
+			}
+			at += 4 + next
+		}
+	}
+	return "", ""
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// mazeRng: numbers for a page. A small generator seeded from the installation key, the policy salt and the link, so
+// that a page is the same on every worker and in every engine, and different for every installation and every link.
+type mazeRng struct{ a uint32 }
+
+func newMazeRng(seed []byte) *mazeRng { return &mazeRng{a: binary.BigEndian.Uint32(seed[:4])} }
+
+func (r *mazeRng) next() uint32 {
+	r.a += 0x6D2B79F5
+	t := r.a
+	t = (t ^ (t >> 15)) * (t | 1)
+	t ^= t + (t^(t>>7))*(t|61)
+	return t ^ (t >> 14)
+}
+
+// take returns the next n bytes of a slow download: four from every number, a last incomplete group cut short.
+func (r *mazeRng) take(n int) []byte {
+	out := make([]byte, 0, n+4)
+	for len(out) < n {
+		out = binary.BigEndian.AppendUint32(out, r.next())
+	}
+	return out[:n]
+}
+
+type mazeLim struct{ conc, perIPMin, globalMin, maxBytes, dripMS, dripBPS, sessionReqs int64 }
+
+// mazeState is the section in force.
+type mazeState struct {
+	mode, salt, notice, prefix, w1, w2 string
+	words, central                     []string
+	lim                                mazeLim
+	limits                             map[string]int64
+	pick                               [2][5][]*mazeTpl
+	slow                               bool
+	templates                          int
+	startsS                            int64
+}
+
+type mazeToken struct {
+	t          int64
+	orig, sid  string
+	layer, cur int
+	head       string
+}
+
+type mazeDrip struct {
+	total, bps int
+	ms         int
+	seed       []byte
+	held       bool // counted as in progress; released when the response is over
+}
+
+type mazePage struct {
+	id, ct, label string
+	layer         int
+	body          []byte
+	drip          *mazeDrip
+}
+
+type mazeSess struct {
+	n, b int64
+	t0   time.Duration
+}
+
+type mazeWin struct {
+	t time.Duration
+	n int64
+}
+
+type mazeCounters struct {
+	active, served, bytes, refused, observed, rotated atomic.Int64
+	winServed, winBytes, winRefused                   atomic.Int64
+	mu                                                sync.Mutex // guards everything below
+	sess                                              map[string]*mazeSess
+	perIP                                             map[string]*mazeWin
+	minute, second                                    mazeWin
+	told                                              map[string]time.Duration
+	tokens                                            float64
+	refill                                            time.Duration
+}
+
+type chainState struct{ oast []string }
+
+// mazeRender writes one page. Returns nil when there is no page for the link.
+func (s *Shield) mazeRender(m *mazeState, tok *mazeToken, stream bool, ipStr string) *mazePage {
+	si := 0
+	if stream {
+		si = 1
+	}
+	pick := &m.pick[si]
+	cands := pick[tok.layer]
+	if len(cands) == 0 {
+		return nil
+	}
+	tp := cands[tok.cur%len(cands)]
+	mac := hmac.New(sha256.New, s.ck)
+	mac.Write([]byte("mr|" + m.salt + "|" + tok.head))
+	seed := mac.Sum(nil)
+	if tp.shape == "drip" {
+		total := m.lim.dripMS * m.lim.dripBPS / 1000
+		if total > m.lim.maxBytes {
+			total = m.lim.maxBytes
+		}
+		return &mazePage{id: tp.id, layer: tp.layer, ct: mazeCTs["bin"], label: tp.label, drip: &mazeDrip{total: int(total), bps: int(m.lim.dripBPS), ms: int(m.lim.dripMS), seed: seed}}
+	}
+	rng := newMazeRng(seed)
+	words := m.words
+	nw := uint32(len(words))
+	link := func(layer, cur int) string {
+		cc := pick[layer]
+		out := m.prefix + s.mazeToken(tok.t, tok.orig, tok.sid, layer, cur)
+		if len(cc) > 0 {
+			if to := cc[cur%len(cc)]; to.shape == "drip" {
+				out += "/" + strings.ToLower(to.label)
+			}
+		}
+		return out
+	}
+	canary := func() string { return s.canaryFor(ipStr, "2", fmt.Sprintf("%03x", rng.next()&0xfff)) }
+	uri := func() string {
+		form := mazeURIForms[rng.next()%uint32(len(mazeURIForms))]
+		return strings.Replace(form, "{T}", canary(), 1)
+	}
+	// text, is a number
+	value := func(kind string, n int) (string, bool) {
+		switch kind {
+		case "id":
+			return strconv.FormatUint(uint64(100000+rng.next()%900000), 10), true
+		case "int":
+			if n == 0 {
+				n = 10000
+			}
+			return strconv.FormatUint(uint64(rng.next()%uint32(n+1)), 10), true
+		case "word2":
+			a := words[rng.next()%nw]
+			return a + "-" + words[rng.next()%nw], false
+		case "ts":
+			return time.Unix(tok.t-int64(rng.next()%7776000), 0).UTC().Format("2006-01-02T15:04:05Z"), false
+		case "hex":
+			if n == 0 {
+				n = 16
+			}
+			var sb strings.Builder
+			for sb.Len() < n {
+				fmt.Fprintf(&sb, "%08x", rng.next())
+			}
+			return sb.String()[:n], false
+		case "link":
+			layer := n
+			if layer == 0 {
+				layer = tp.layer + 1
+				if layer > 4 {
+					layer = 4
+				}
+			}
+			return link(layer, int(rng.next()&0xffffff)), false
+		case "canary_key":
+			return canary(), false
+		case "central":
+			if len(m.central) > 0 {
+				return m.central[rng.next()%uint32(len(m.central))] + "/" + tok.orig, false
+			}
+			return uri(), false // without a usable central address the field is filled like `canary_uri`
+		case "canary_uri":
+			return uri(), false
+		}
+		return "", false
+	}
+	type cellT struct {
+		name, text string
+		num, link  bool
+	}
+	row := func() []cellT {
+		out := make([]cellT, len(tp.fields))
+		for i, f := range tp.fields {
+			v, num := value(f.kind, f.n)
+			out[i] = cellT{f.name, v, num, f.kind == "link"}
+		}
+		return out
+	}
+	jsonPair := func(b *strings.Builder, p cellT) {
+		b.WriteString(`"` + p.name + `":`)
+		if p.num {
+			b.WriteString(p.text)
+		} else {
+			b.WriteString(`"` + p.text + `"`)
+		}
+	}
+	yamlPair := func(b *strings.Builder, p cellT) {
+		b.WriteString(p.name + ": ")
+		if p.num {
+			b.WriteString(p.text)
+		} else {
+			b.WriteString(`"` + p.text + `"`)
+		}
+	}
+	cell := func(p cellT) string {
+		if p.link {
+			return `<a href="` + p.text + `" rel="nofollow">` + p.text + `</a>`
+		}
+		return p.text
+	}
+	htmlHead := func(title string) string {
+		return "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>" + title + "</title></head><body>\n<h1>" + title + "</h1>\n"
+	}
+	ct := tp.ct
+	notice := m.notice
+	if tp.shape == "list" {
+		notice = ""
+	}
+	limit := int(m.lim.maxBytes)
+	var body strings.Builder
+	if tp.shape == "list" {
+		count := tp.n[0] + int(rng.next()%uint32(tp.n[1]-tp.n[0]+1))
+		items := make([]string, 0, count)
+		size := 0
+		for k := 0; k < count; k++ {
+			r := row()
+			var one strings.Builder
+			switch ct {
+			case "json":
+				one.WriteString("{")
+				for x, p := range r {
+					if x > 0 {
+						one.WriteString(",")
+					}
+					jsonPair(&one, p)
+				}
+				one.WriteString("}")
+			case "yaml":
+				for x, p := range r {
+					if x > 0 {
+						one.WriteString("    ")
+					} else {
+						one.WriteString("  - ")
+					}
+					yamlPair(&one, p)
+					one.WriteString("\n")
+				}
+			case "xml":
+				one.WriteString("  <item>\n")
+				for _, p := range r {
+					one.WriteString(`    <entry name="` + p.name + `">` + p.text + "</entry>\n")
+				}
+				one.WriteString("  </item>\n")
+			default:
+				one.WriteString("<tr>")
+				for _, p := range r {
+					one.WriteString("<td>" + cell(p) + "</td>")
+				}
+				one.WriteString("</tr>\n")
+			}
+			if k > 0 && size+one.Len() > limit-512 {
+				break
+			}
+			size += one.Len() + 1
+			items = append(items, one.String())
+		}
+		more := link(tp.layer, (tok.cur+len(cands))&0xffffff)
+		switch ct {
+		case "json":
+			body.WriteString(`{"` + tp.wrap + `":[` + strings.Join(items, ",") + `],"` + tp.next + `":"` + more + "\"}\n")
+		case "yaml":
+			body.WriteString(tp.wrap + ":\n" + strings.Join(items, "") + tp.next + `: "` + more + "\"\n")
+		case "xml":
+			body.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<list name=\"" + tp.wrap + "\">\n" + strings.Join(items, "") + `  <next name="` + tp.next + `">` + more + "</next>\n</list>\n")
+		default:
+			body.WriteString(htmlHead(tp.wrap) + "<table>\n<tr>")
+			for _, f := range tp.fields {
+				body.WriteString("<th>" + f.name + "</th>")
+			}
+			body.WriteString("</tr>\n" + strings.Join(items, "") + "</table>\n<p><a href=\"" + more + "\" rel=\"nofollow\">" + tp.next + "</a></p>\n</body></html>\n")
+		}
+	} else {
+		r := row()
+		switch ct {
+		case "json":
+			hasTitle, hasNotice := false, false
+			for _, f := range tp.fields {
+				hasTitle = hasTitle || f.name == "title"
+				hasNotice = hasNotice || f.name == "notice"
+			}
+			body.WriteString("{")
+			first := true
+			sep := func() {
+				if !first {
+					body.WriteString(",")
+				}
+				first = false
+			}
+			if tp.title != "" && !hasTitle {
+				sep()
+				body.WriteString(`"title":"` + tp.title + `"`)
+			}
+			if notice != "" && !hasNotice {
+				sep()
+				body.WriteString(`"notice":"` + mazeJSONEsc.Replace(notice) + `"`)
+			}
+			for _, p := range r {
+				sep()
+				jsonPair(&body, p)
+			}
+			body.WriteString("}\n")
+		case "yaml", "dotenv":
+			if tp.title != "" {
+				body.WriteString("# " + tp.title + "\n")
+			}
+			if notice != "" {
+				body.WriteString("# " + notice + "\n")
+			}
+			for _, p := range r {
+				if ct == "yaml" {
+					yamlPair(&body, p)
+				} else {
+					body.WriteString(p.name + "=" + p.text)
+				}
+				body.WriteString("\n")
+			}
+		case "ini":
+			if notice != "" {
+				body.WriteString("; " + notice + "\n")
+			}
+			title := tp.title
+			if title == "" {
+				title = "default"
+			}
+			body.WriteString("[" + title + "]\n")
+			for _, p := range r {
+				body.WriteString(p.name + " = " + p.text + "\n")
+			}
+		case "xml":
+			body.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<document")
+			if tp.title != "" {
+				body.WriteString(` title="` + tp.title + `"`)
+			}
+			body.WriteString(">\n")
+			if notice != "" {
+				body.WriteString("  <notice>" + mazeTextEsc.Replace(notice) + "</notice>\n")
+			}
+			for _, p := range r {
+				body.WriteString(`  <entry name="` + p.name + `">` + p.text + "</entry>\n")
+			}
+			body.WriteString("</document>\n")
+		default:
+			body.WriteString(htmlHead(tp.title))
+			if notice != "" {
+				body.WriteString("<p>" + mazeTextEsc.Replace(notice) + "</p>\n")
+			}
+			body.WriteString("<ul>\n")
+			for _, p := range r {
+				body.WriteString("<li>" + p.name + ": " + cell(p) + "</li>\n")
+			}
+			body.WriteString("</ul>\n</body></html>\n")
+		}
+	}
+	out := body.String()
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return &mazePage{id: tp.id, layer: tp.layer, ct: mazeCTs[ct], body: []byte(out)}
+}
+
+// mazeApply puts a validated `maze` section in force at the lower of the local setting and the mode it names, with
+// every limit the lowest of the local value, the policy's and the fixed maximum.
+func (s *Shield) mazeApply(v *MazeSection) {
+	li, pi := 0, 0
+	for i, m := range mazeModes {
+		if m == s.mazeLocal {
+			li = i
+		}
+		if m == v.Mode {
+			pi = i
+		}
+	}
+	if pi < li {
+		li = pi
+	}
+	if li == 0 {
+		s.maze.Store(nil)
+		return
+	}
+	m := &mazeState{mode: mazeModes[li], salt: v.Salt, notice: v.Notice, words: v.Words, templates: len(v.tpl), limits: map[string]int64{}}
+	for k, rng := range mazeLimits {
+		n := s.mazeLimitsLocal[k]
+		if p, ok := v.Limits[k]; ok && p < n {
+			n = p
+		}
+		if n > rng[1] {
+			n = rng[1]
+		}
+		m.limits[k] = n
+	}
+	m.lim = mazeLim{m.limits["conc"], m.limits["per_ip_min"], m.limits["global_min"], m.limits["max_bytes"], m.limits["drip_ms"], m.limits["drip_bps"], m.limits["session_reqs"]}
+	// A central address is used only when it is on the rule server this engine is connected to.
+	origin := ""
+	if u, err := neturl.Parse(s.Base); err == nil && u.Scheme == "https" && u.Hostname() != "" {
+		host := strings.ToLower(u.Hostname())
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		origin = "https://" + host
+		if p := u.Port(); p != "" && p != "443" {
+			origin += ":" + p
+		}
+	}
+	m.central = []string{}
+	if origin != "" {
+		for _, u := range v.Central {
+			if sub := mazeCentralRx.FindStringSubmatch(u); sub != nil && sub[1] == origin {
+				m.central = append(m.central, u)
+			}
+		}
+	}
+	// Which page descriptions answer a link of each layer: the layer itself, else the nearest lower one, else the
+	// nearest higher one. [0] where a response cannot be written piece by piece (no slow download), [1] where it can.
+	m.slow = m.lim.dripMS >= 1000 && m.lim.dripMS*m.lim.dripBPS/1000 >= 1
+	for si, stream := range []bool{false, m.slow} {
+		for layer := 1; layer <= 4; layer++ {
+			order := []int{layer}
+			for l := layer - 1; l >= 1; l-- {
+				order = append(order, l)
+			}
+			for l := layer + 1; l <= 4; l++ {
+				order = append(order, l)
+			}
+			for _, l := range order {
+				var c []*mazeTpl
+				for i := range v.tpl {
+					t := &v.tpl[i]
+					if t.layer == l && (t.st == "any" || t.st == s.mzStack) && (stream || t.shape != "drip") {
+						c = append(c, t)
+					}
+				}
+				if len(c) > 0 {
+					m.pick[si][layer] = c
+					break
+				}
+			}
+		}
+	}
+	mac := hmac.New(sha256.New, s.ck)
+	mac.Write([]byte("maze-prefix"))
+	b := mac.Sum(nil)
+	m.w1 = mazePathWords[int(b[0])%len(mazePathWords)]
+	m.w2 = mazePathWords[int(b[1])%len(mazePathWords)]
+	m.prefix = "/" + m.w1 + "/" + m.w2 + "/"
+	m.startsS = (m.lim.globalMin + 5) / 6
+	if m.startsS > mazeStartsPerS {
+		m.startsS = mazeStartsPerS
+	}
+	s.maze.Store(m)
+}
+
+// orig is the mark of an address: the first 8 characters of a keyed hash. It says "the same address as before" to
+// this installation and nothing to anyone else.
+func (s *Shield) orig(ip string) string { return s.h("o|" + ip)[:8] }
+
+// canaryFor mints the second canary form, "<prefix>_<mark of the address it is given to><kind><3 characters><mac>":
+// any worker that shares the seed can tell who received it without a table. Kinds: 0 decoy, 1 replaced value,
+// 2 follow-up page.
+func (s *Shield) canaryFor(ip, kind, x3 string) string {
+	nonce := s.orig(ip) + kind + x3
+	// (The canaries of follow-up pages are many, and each names its receiver itself: they are not put into the table.)
+	if kind != "2" {
+		s.mu.Lock()
+		if len(s.issued) >= 4096 {
+			for k := range s.issued {
+				delete(s.issued, k)
+				break
+			}
+		}
+		s.issued[nonce] = ip
+		s.mu.Unlock()
+	}
+	return s.pfx + "_" + nonce + s.h("m2|" + nonce)[:20]
+}
+
+// mazeToken makes a link: "<issued (8 hex, Unix seconds)><mark of the address (8)><session (8)><layer (1)><cursor (6 hex)><mac (16)>".
+func (s *Shield) mazeToken(t int64, orig, sid string, layer, cur int) string {
+	head := fmt.Sprintf("%08x%s%s%d%06x", t, orig, sid, layer, cur)
+	return head + s.h("mt|" + head)[:16]
+}
+
+func (s *Shield) mazeParse(pl string, at int) *mazeToken {
+	if len(pl) < at+mazeTokenLen {
+		return nil
+	}
+	seg := pl[at : at+mazeTokenLen]
+	for i := 0; i < mazeTokenLen; i++ {
+		c := seg[i]
+		if i == 24 {
+			if c < '1' || c > '4' {
+				return nil
+			}
+		} else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return nil
+		}
+	}
+	if tail := pl[at+mazeTokenLen:]; tail != "" {
+		if tail[0] != '/' || len(tail) < 2 || len(tail) > 41 {
+			return nil
+		}
+		for i := 1; i < len(tail); i++ {
+			c := tail[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+				return nil
+			}
+		}
+	}
+	head := seg[:31]
+	if !hmac.Equal([]byte(seg[31:]), []byte(s.h("mt|" + head)[:16])) {
+		return nil
+	}
+	t, _ := strconv.ParseInt(head[:8], 16, 64)
+	cur, _ := strconv.ParseInt(head[25:31], 16, 64)
+	return &mazeToken{t: t, orig: head[8:16], sid: head[16:24], layer: int(head[24] - '0'), cur: int(cur), head: head}
+}
+
+// mazeLink is the line a decoy gets: a link signed for the address the decoy is given to, with the time it was given.
+func (s *Shield) mazeLink(m *mazeState, k, ip, path string) string {
+	t := s.mzWall()
+	sid := s.h(fmt.Sprintf("ms|%s|%s|%d", ip, path, t))[:8]
+	cur, _ := strconv.ParseInt(s.h("mc|" + sid)[:6], 16, 64)
+	href := m.prefix + s.mazeToken(t, s.orig(ip), sid, 1, int(cur))
+	if lead := mazeDecoyLink[k]; lead != "=" {
+		return lead + m.w1 + " " + m.w2 + ": " + href + "\n"
+	}
+	return strings.ToUpper(m.w1) + "_" + strings.ToUpper(m.w2) + "_URL=" + href + "\n"
+}
+
+// heldLocally reports whether the address is in the local quarantine, alone.
+func (s *Shield) heldLocally(a netip.Addr) bool {
+	if !a.IsValid() {
+		return false
+	}
+	s.mu.RLock()
+	exp, ok := s.quarantine[a]
+	s.mu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+// mazeTell: told to OnEvent and reported, at most once per address in ten seconds: which link, how far, how much so
+// far. Nothing of a page is part of it. These reports have a budget of their own (10, one more a second), so that
+// they cannot use up the budget of decoy and canary reports.
+func (s *Shield) mazeTell(kind, ip string, tok *mazeToken, layer int, n, b int64, secs float64, now time.Duration, observe bool) {
+	N := &s.mz
+	key := kind + "|" + ip
+	N.mu.Lock()
+	if last, ok := N.told[key]; ok && now-last < 10*time.Second {
+		N.mu.Unlock()
+		return
+	}
+	if len(N.told) >= 1024 {
+		N.told = map[string]time.Duration{}
+	}
+	N.told[key] = now
+	N.tokens += (now - N.refill).Seconds()
+	if N.tokens > 10 {
+		N.tokens = 10
+	}
+	N.refill = now
+	send := N.tokens >= 1
+	if send {
+		N.tokens--
+	}
+	N.mu.Unlock()
+	shown := ip
+	if s.maskIPs && ip != "" {
+		if !strings.Contains(ip, ":") {
+			shown = ip[:strings.LastIndexByte(ip, '.')+1] + "x"
+		} else {
+			parts := strings.Split(ip, ":")
+			if len(parts) > 3 {
+				parts = parts[:3]
+			}
+			shown = strings.Join(parts, ":") + "::x"
+		}
+	}
+	reason := ""
+	if observe {
+		reason = "observe"
+	}
+	s.notify(Event{Type: kind, IP: shown, Rule: tok.sid, N: int(n), Status: layer, Reason: reason})
+	if !s.cloudEnabled || s.events == nil {
+		return
+	}
+	if !send || !s.cloudReady() {
+		s.cDropped.Add(1)
+		return
+	}
+	if secs < 0 {
+		secs = 0
+	}
+	detail := map[string]any{"orig": tok.orig, "sid": tok.sid, "layer": layer, "n": n, "b": b, "s": int64(math.Round(secs)), "narrow": false}
+	if observe {
+		detail["mode"] = "observe"
+	}
+	select {
+	case s.events <- eventItem{kind: kind, ip: ip, detail: detail}:
+	default:
+		s.cDropped.Add(1)
+	}
+}
+
+// mazeGate decides a request under the path of the follow-up pages. It returns a page, the ordinary refusal when a
+// limit is reached, or a zero decision: the request goes on as if this did not exist (which, for a quarantined
+// address, is the ordinary refusal one step later).
+func (s *Shield) mazeGate(m *mazeState, r *http.Request, pl string, ip, scope netip.Addr, ipStr string, narrow, test, stream bool) decision {
+	tok := s.mazeParse(pl, len(m.prefix))
+	if tok == nil || test {
+		return decision{}
+	}
+	wall := s.mzWall()
+	if tok.t > wall+300 || wall-tok.t > mazeTokenTTL {
+		return decision{}
+	}
+	// The same order as every rule: private addresses, the allow-list, known crawlers and IsProtected callers first.
+	if !ip.IsValid() || isProtected(ip) || !s.mayAct("maze", ip, scope, pl, r, false) {
+		return decision{}
+	}
+	if narrow {
+		return decision{}
+	}
+	N := &s.mz
+	now := s.mzClock()
+	own := tok.orig == s.orig(ipStr)
+	// Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
+	lasts := int64(s.quarantineTTL / time.Second)
+	if s.escalate {
+		lasts = 120
+	}
+	held := s.heldLocally(ip) || (own && wall-tok.t < lasts)
+	if !held {
+		// Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
+		if !own {
+			N.rotated.Add(1)
+			N.mu.Lock()
+			var n, b int64
+			var secs float64
+			if se := N.sess[tok.sid]; se != nil {
+				n, b, secs = se.n, se.b, (now - se.t0).Seconds()
+			}
+			N.mu.Unlock()
+			s.mazeTell("maze_rotate", ipStr, tok, tok.layer, n, b, secs, now, false)
+		}
+		return decision{}
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return decision{}
+	}
+	observe := m.mode != "on" || s.Mode != "enforce" || s.MirageMode != "deceive"
+	lim := &m.lim
+	N.mu.Lock()
+	se := N.sess[tok.sid]
+	if se == nil {
+		if len(N.sess) >= mazeTrack {
+			for k := range N.sess {
+				delete(N.sess, k)
+				break
+			}
+		}
+		se = &mazeSess{t0: now}
+		N.sess[tok.sid] = se
+	}
+	ok := false
+	var per *mazeWin
+	if observe {
+		se.n++
+	} else {
+		// Limits, cheapest first. Over any of them: the ordinary refusal.
+		if now-N.second.t >= time.Second {
+			N.second = mazeWin{t: now}
+		}
+		if now-N.minute.t >= time.Minute {
+			N.minute = mazeWin{t: now}
+		}
+		per = N.perIP[ipStr]
+		if per == nil || now-per.t >= time.Minute {
+			if per == nil && len(N.perIP) >= mazeTrack {
+				for k := range N.perIP {
+					delete(N.perIP, k)
+					break
+				}
+			}
+			per = &mazeWin{t: now}
+			N.perIP[ipStr] = per
+		}
+		ok = N.second.n < m.startsS && N.minute.n < lim.globalMin && per.n < lim.perIPMin && se.n < lim.sessionReqs
+		if ok {
+			// counted before the page is written, so that requests arriving together cannot all pass
+			N.second.n++
+			N.minute.n++
+			per.n++
+			se.n++
+		}
+	}
+	sn, sb, secs := se.n, se.b, (now - se.t0).Seconds()
+	N.mu.Unlock()
+	if !own {
+		N.rotated.Add(1)
+		s.mazeTell("maze_rotate", ipStr, tok, tok.layer, sn, sb, secs, now, false)
+	}
+	if observe {
+		N.observed.Add(1)
+		s.mazeTell("maze_step", ipStr, tok, tok.layer, sn, sb, secs, now, true)
+		return decision{}
+	}
+	var page *mazePage
+	if ok {
+		page = s.mazeRender(m, tok, stream && m.slow, ipStr)
+		if page != nil && page.drip != nil && r.Method == http.MethodGet {
+			if N.active.Add(1) > lim.conc {
+				N.active.Add(-1)
+				page = nil
+			} else {
+				page.drip.held = true
+			}
+		}
+		if page == nil {
+			N.mu.Lock()
+			N.second.n--
+			N.minute.n--
+			per.n--
+			se.n--
+			N.mu.Unlock()
+		}
+	}
+	if page == nil {
+		N.refused.Add(1)
+		N.winRefused.Add(1)
+		return s.forbidden
+	}
+	size := int64(len(page.body))
+	if page.drip != nil {
+		size = int64(page.drip.total)
+	} else {
+		N.bytes.Add(size)
+		N.winBytes.Add(size)
+	}
+	N.mu.Lock()
+	se.b += size
+	sb = se.b
+	N.mu.Unlock()
+	N.served.Add(1)
+	N.winServed.Add(1)
+	s.mazeTell("maze_step", ipStr, tok, page.layer, sn, sb, secs, now, false)
+	if page.drip != nil {
+		hdr := append(append([][2]string{}, mazeHeaders...), [2]string{"Content-Disposition", `attachment; filename="` + page.label + `"`})
+		return decision{code: http.StatusOK, ct: page.ct, hdr: hdr, drip: page.drip}
+	}
+	return decision{code: http.StatusOK, ct: page.ct, body: page.body, hdr: mazeHeaders}
+}
+
+// mazeDripWrite writes a slow download: one piece a second. The handler's goroutine waits on a timer and on the
+// request's context, so it ends the moment the client is gone or the server shuts down; a client that does not read
+// is cut off by a write deadline shortly after the time limit. The count of downloads in progress is released when
+// this returns, however it returns.
+func (s *Shield) mazeDripWrite(w http.ResponseWriter, r *http.Request, dec decision) {
+	d := dec.drip
+	N := &s.mz
+	if d.held {
+		defer N.active.Add(-1)
+	}
+	h := w.Header()
+	for _, kv := range dec.hdr {
+		h.Set(kv[0], kv[1])
+	}
+	h.Set("Content-Type", dec.ct)
+	w.WriteHeader(dec.code)
+	if r.Method == http.MethodHead || d.total <= 0 {
+		return
+	}
+	rc := http.NewResponseController(w)
+	deadline := time.Duration(d.ms)*time.Millisecond + 2*time.Second
+	_ = rc.SetWriteDeadline(time.Now().Add(deadline)) // not every server supports it; the loop below ends by its own count too
+	started := s.mzClock()
+	rng := newMazeRng(d.seed)
+	for sent := 0; sent < d.total; {
+		n := d.bps
+		if d.total-sent < n {
+			n = d.total - sent
+		}
+		if _, err := w.Write(rng.take(n)); err != nil {
+			return
+		}
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return
+		}
+		sent += n
+		N.bytes.Add(int64(n))
+		N.winBytes.Add(int64(n))
+		if sent >= d.total {
+			return
+		}
+		if !s.mzSleep(r.Context(), time.Second) || s.mzClock()-started > deadline {
+			return
+		}
+	}
+}
+
+// sleepCtx waits for d, or less when the context ends first (false).
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// callback is the call-back host in an attack request (see CallbackHost), counted. nil when there is none.
+func (s *Shield) callback(pl, q string) map[string]string {
+	c := s.chain.Load()
+	if c == nil {
+		return nil
+	}
+	h, k := CallbackHost(pl, q, c.oast)
+	if h == "" {
+		return nil
+	}
+	s.cCallbacks.Add(1)
+	return map[string]string{"h": h, "k": k}
+}
+
+// mazeTry is for tests: it puts a `maze` section in force the way a signed policy would, without a rule server.
+// mode is the local setting, stack the runtime mark page descriptions are chosen by. It returns the reason the
+// section is refused, or "".
+func (s *Shield) mazeTry(section map[string]any, mode, stack string, chain map[string]any) string {
+	v, why := validateMaze(section, 0)
+	if why != "" {
+		return why
+	}
+	s.mazeLocal = "off"
+	if strIn(mazeModes, mode) {
+		s.mazeLocal = mode
+	}
+	s.mzStack = stack
+	s.mazeApply(v.(*MazeSection))
+	if chain != nil {
+		c, why := validateChain(chain, 0)
+		if why != "" {
+			return why
+		}
+		s.chain.Store(&chainState{oast: c.(*ChainSection).OAST})
+	}
+	return ""
 }
 
 // ---- Response check (the `dlp` policy section) ----------------------------------------------------------------------
@@ -5810,6 +7455,39 @@ func (s *Shield) policyInit(o Options) {
 	s.dlpN.mu.Lock()
 	s.dlpN.byClass, s.dlpN.seen = map[string]int64{}, map[string]*dlpSeen{}
 	s.dlpN.mu.Unlock()
+	// Follow-up pages: off unless switched on here. Where quarantine is narrowed to address + User-Agent nobody
+	// qualifies, so it stays off.
+	s.mazeLocal = "off"
+	if v := strings.ToLower(strings.TrimSpace(o.Maze)); v == "observe" || v == "on" {
+		s.mazeLocal = v
+	}
+	s.mazeOn = p.on && s.mazeLocal != "off" && !s.uaScope
+	s.mazeLimitsLocal = map[string]int64{}
+	for k, rng := range mazeLimits {
+		n := rng[2]
+		if v, ok := o.MazeLimits[k]; ok && int64(v) >= rng[0] {
+			n = int64(v)
+			if n > rng[1] {
+				n = rng[1]
+			}
+		}
+		s.mazeLimitsLocal[k] = n
+	}
+	s.maze.Store(nil)
+	s.mz.mu.Lock()
+	s.mz.sess, s.mz.perIP, s.mz.told, s.mz.tokens = map[string]*mazeSess{}, map[string]*mazeWin{}, map[string]time.Duration{}, 10
+	s.mz.mu.Unlock()
+	if s.mzClock == nil {
+		t0 := time.Now()
+		s.mzClock = func() time.Duration { return time.Since(t0) }
+		s.mzWall = func() int64 { return time.Now().Unix() }
+		s.mzSleep = sleepCtx
+		s.mzStack = "go"
+	}
+	// Reports that tie addresses together: which address a returned canary had been given to, and the call-back host
+	// in an attack request.
+	s.chainOn = p.on && !isOffWord(o.Chain)
+	s.chain.Store(nil)
 	caps := []string{}
 	if p.on {
 		caps = append(caps, policyCap)
@@ -6302,6 +7980,17 @@ func (s *Shield) autoEventN(kind, ip, path, ua, rule string, narrow int8) {
 }
 
 func (s *Shield) autoEventX(kind, ip, path, ua, rule string, narrow int8, trap string) {
+	s.autoEventFull(kind, ip, path, ua, rule, narrow, trap, nil)
+}
+
+func (s *Shield) autoEventE(kind, ip, path, ua string, narrow int8, trap string, extra map[string]any) {
+	if len(extra) == 0 {
+		extra = nil
+	}
+	s.autoEventFull(kind, ip, path, ua, "", narrow, trap, extra)
+}
+
+func (s *Shield) autoEventFull(kind, ip, path, ua, rule string, narrow int8, trap string, extra map[string]any) {
 	if !s.cloudEnabled || s.events == nil {
 		return
 	}
@@ -6334,7 +8023,7 @@ func (s *Shield) autoEventX(kind, ip, path, ua, rule string, narrow int8, trap s
 		return
 	}
 	select {
-	case s.events <- eventItem{kind: kind, ip: ip, path: path, ua: ua, rule: rule, narrow: narrow, trap: trap}:
+	case s.events <- eventItem{kind: kind, ip: ip, path: path, ua: ua, rule: rule, narrow: narrow, trap: trap, extra: extra}:
 	default:
 		s.cDropped.Add(1)
 	}
@@ -6372,6 +8061,9 @@ func (s *Shield) sendEvent(ev eventItem) {
 	}
 	if ev.detail != nil {
 		detail = ev.detail
+	}
+	for k, v := range ev.extra {
+		detail[k] = v
 	}
 	var ipVal any = ipStr
 	if ev.detail != nil && ipStr == "" {

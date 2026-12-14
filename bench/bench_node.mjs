@@ -125,6 +125,65 @@ if (typeof engine.inspectPolicy === 'function') {
   fleetS.close();
 }
 
+// Follow-up pages (skipped when the engine under test predates them). `normal_maze_on`: an ordinary request while
+// the section is in force (one more string comparison). `maze_page`: one page written for a quarantined address.
+// `maze_refused`: the same request once a limit is reached (the ordinary refusal). `normal_under_maze_flood`: an
+// ordinary request with twenty requests for pages between every two of them.
+if (typeof engine.callbackHost === 'function') {
+  const fs = await import('node:fs');
+  const MV = JSON.parse(fs.readFileSync(new URL('../tests/maze_vectors.json', import.meta.url), 'utf8'));
+  const section = { ...MV.section, limits: { per_ip_min: 120, global_min: 6000, session_reqs: 2000 } };
+  const mk = () => {
+    const s = new Shield({ seed: MV.seed, url: MV.url, mazeLimits: { per_ip_min: 120, global_min: 6000, session_reqs: 2000 } });
+    if (s._mazeTry(section, { stack: 'node' }).mode !== 'on') throw new Error('the benchmark section was not applied');
+    return s;
+  };
+  const onS = mk();
+  out.push(run('normal_maze_on', onS.expressMiddleware(), normal));
+  // Pages: 512 quarantined addresses, links of layers 1 to 3, the clock moved so that no limit is reached.
+  const pageS = mk();
+  let clock = 0;
+  pageS._mzClock = () => (clock += 1000);
+  const ips = Array.from({ length: 512 }, (_, i) => `45.${70 + (i >> 6)}.${i & 63}.7`);
+  const t0 = Math.trunc(Date.now() / 1000) - 7200;
+  const links = ips.map((ip, i) => { pageS._quarantineIp(ip); return `${pageS._maze.prefix}${pageS._mazeToken(t0, pageS._orig(ip), i.toString(16).padStart(8, '0'), 1 + (i % 3), i)}`; });
+  out.push(run('maze_page', pageS.expressMiddleware(), (i) => ({ method: 'GET', url: links[i & 511], headers: baseHeaders(), socket: { remoteAddress: ips[i & 511] } }), Math.min(N, 50000)));
+  if (pageS.stats().maze.refusedCap !== 0 || pageS.stats().maze.served < 1000) throw new Error(`the benchmark pages were not served: ${JSON.stringify(pageS.stats().maze)}`);
+  // Refused: one address, far over its limit of a minute.
+  const capS = mk();
+  capS._quarantineIp(ips[0]);
+  const capLink = `${capS._maze.prefix}${capS._mazeToken(t0, capS._orig(ips[0]), 'ab12cd34', 1, 0)}`;
+  out.push(run('maze_refused', capS.expressMiddleware(), () => ({ method: 'GET', url: capLink, headers: baseHeaders(), socket: { remoteAddress: ips[0] } })));
+  if (capS.stats().maze.refusedCap < 1000) throw new Error('the benchmark refusals did not happen');
+  // Ordinary requests while pages are being asked for all the time.
+  const floodS = mk();
+  for (const ip of ips) floodS._quarantineIp(ip);
+  const floodLinks = ips.map((ip, i) => `${floodS._maze.prefix}${floodS._mazeToken(t0, floodS._orig(ip), i.toString(16).padStart(8, '0'), 1 + (i % 3), i)}`);
+  const floodMw = floodS.expressMiddleware();
+  let k = 0;
+  const flooded = (req, res, next) => {
+    floodMw(req, res, next);
+  };
+  const between = () => { for (let j = 0; j < 20; j++) { k++; floodMw({ method: 'GET', url: floodLinks[k & 511], headers: baseHeaders(), socket: { remoteAddress: ips[k & 511] } }, mkRes(), () => {}); } };
+  {
+    const n = Math.min(N, 20000);
+    const t = new Float64Array(n);
+    for (let i = 0; i < 2000; i++) { between(); flooded(normal(i), mkRes(), () => {}); }
+    for (let i = 0; i < n; i++) {
+      between();
+      const req = normal(i);
+      const res = mkRes();
+      const a = process.hrtime.bigint();
+      flooded(req, res, () => {});
+      t[i] = Number(process.hrtime.bigint() - a) / 1000;
+    }
+    t.sort();
+    let sum = 0; for (const v of t) sum += v;
+    out.push({ impl: 'node', scenario: 'normal_under_maze_flood', n, p50_us: +pct(t, 0.5).toFixed(2), p99_us: +pct(t, 0.99).toFixed(2), mean_us: +(sum / n).toFixed(2), maze_requests: k, maze_served: floodS.stats().maze.served, maze_refused: floodS.stats().maze.refusedCap });
+  }
+  for (const s of [onS, pageS, capS, floodS]) s.close();
+}
+
 // Response check (6.4.0+; skipped when the engine under test predates it). Each row is the cost of one request
 // AND its response through the middleware: the handler sets a content type and writes the body to a response
 // object that does nothing. `dlp_off_*` is an engine with the check off, `dlp_on_*` the same response with the

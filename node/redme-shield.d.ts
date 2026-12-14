@@ -144,6 +144,26 @@ export interface ShieldOptions {
   /** `false`: do not add `Cache-Control: private, no-store` to a response in which a value was replaced. */
   dlpNoStore?: boolean;
   /**
+   * Follow-up pages, off by default (also `REDME_SHIELD_MAZE`). With `'on'`, a decoy carries a signed link, and a
+   * quarantined address that follows it is answered with further made-up pages instead of the plain refusal, so a
+   * client that keeps following them spends more requests and time. `'observe'` only counts the requests that would
+   * have been answered. Needs a paired rule server that sends the page descriptions. The rule server can lower this
+   * setting, never raise it. Only requests that reach this server are answered; nothing is sent anywhere.
+   */
+  maze?: 'off' | 'observe' | 'on';
+  /**
+   * Limits for follow-up pages. Each is cut to a fixed maximum: `conc` 64 (slow downloads at once), `per_ip_min` 120,
+   * `global_min` 6000, `max_bytes` 262144, `drip_ms` 60000, `drip_bps` 2048, `session_reqs` 2000.
+   * Defaults: 8, 30, 600, 65536, 20000, 512, 400. Over a limit the answer is the ordinary refusal.
+   */
+  mazeLimits?: Partial<Record<'conc' | 'per_ip_min' | 'global_min' | 'max_bytes' | 'drip_ms' | 'drip_bps' | 'session_reqs', number>>;
+  /**
+   * `'off'`: do not report which address a returned canary had been given to (as a keyed mark, never the address),
+   * nor the call-back host named in an attack request (also `REDME_SHIELD_CHAIN=off`). Both are reported only when
+   * the paired workspace has the feature.
+   */
+  chain?: 'on' | 'off';
+  /**
    * "words" (default): telemetry keeps path segments that read like a URL-dictionary word and replaces the rest with
    * `~<length>`. "shape": every segment is replaced (also `REDME_SHIELD_TELEMETRY_PATHS=shape`).
    */
@@ -188,7 +208,7 @@ export interface ShieldOptions {
 }
 
 export interface ShieldLocalEvent {
-  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'dlp_hit' | 'lists_expired' | 'protected_hit' | 'log';
+  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'dlp_hit' | 'maze_step' | 'maze_rotate' | 'lists_expired' | 'protected_hit' | 'log';
   [key: string]: unknown;
 }
 
@@ -227,6 +247,13 @@ export interface ShieldStats {
     responses: number; hits: number; swapped: number; swappedUntracked: number; masked: number; partial: number;
     skipped: { budget: number; binary: number; size: number; error: number }; byClass: Record<string, number>;
   };
+  /** Follow-up pages: what is in force and how much was served. */
+  maze: {
+    enabled: boolean; local: 'off' | 'observe' | 'on'; mode: 'off' | 'observe' | 'on'; templates: number; prefix: string | null;
+    limits: Record<string, number>; served: number; bytes: number; refusedCap: number; observed: number; rotations: number; active: number; sessions: number;
+  };
+  /** Reports that tie addresses together: whether the section is in force, and call-back hosts found. */
+  chain: { enabled: boolean; active: boolean; suffixes: number; callbacks: number };
   /** Known crawlers: what is in use, and how many requests matched a rule and were let through. */
   crawlers: {
     enabled: boolean;
@@ -347,6 +374,12 @@ export function ruleIsTooBroad(kind: 'ua' | 'prefix' | 'decoy', value: string): 
 
 /** True when a literal prefix is too common in ordinary text to anchor a response rule on (such a section is refused). */
 export function dlpAnchorIsTooBroad(anchor: string): boolean;
+/**
+ * The call-back host named in the path or query of an attack request, or null. Three fixed forms only: a
+ * `${jndi:<scheme>://host` lookup, a host under one of `suffixes`, and `curl` / `wget` with a host after a shell
+ * separator. An ordinary parameter that carries an address is never read.
+ */
+export function callbackHost(path: string, query?: string, suffixes?: string[]): { h: string; k: 'jndi' | 'oast' | 'cmdi' } | null;
 
 /** The capabilities an engine of this release announces with a rule update (`x-shield-caps`), without the usage report. */
 export const POLICY_CAPS: string;

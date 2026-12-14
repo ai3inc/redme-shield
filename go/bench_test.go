@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -297,4 +298,73 @@ func BenchmarkDLPOffNotTarget(b *testing.B) {
 func BenchmarkDLPOnNotTarget(b *testing.B) {
 	_, _, _, p := benchDLPBodies()
 	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "image/png", p, 0)
+}
+
+// Follow-up pages. `NormalMazeOn`: an ordinary request while the section is in force (one more string comparison).
+// `MazePage`: one page written for a quarantined address. `MazeRefused`: the same request once a limit is reached
+// (the ordinary refusal). `MazeFloodNormal`: an ordinary request with twenty requests for pages between every two
+// of them (only the ordinary request is timed).
+func benchMazeShield(b *testing.B) (*Shield, []string, []string) {
+	v := loadMazeVectors(b)
+	wide := map[string]int{"per_ip_min": 120, "global_min": 6000, "session_reqs": 2000}
+	sh := NewWithOptions(Options{Seed: v.Seed, URL: v.URL, MazeLimits: wide})
+	if why := sh.mazeTry(v.section(map[string]any{"limits": map[string]any{"per_ip_min": 120.0, "global_min": 6000.0, "session_reqs": 2000.0}}), "on", "go", nil); why != "" {
+		b.Fatal(why)
+	}
+	t0 := time.Now().Unix() - 7200
+	ips, links := make([]string, 512), make([]string, 512)
+	for i := range ips {
+		ips[i] = fmt.Sprintf("45.%d.%d.7", 70+(i>>6), i&63)
+		mazeQuarantine(sh, ips[i])
+		links[i] = sh.maze.Load().prefix + sh.mazeToken(t0, sh.orig(ips[i]), fmt.Sprintf("%08x", i), 1+i%3, i)
+	}
+	return sh, ips, links
+}
+
+func BenchmarkNormalMazeOn(b *testing.B) {
+	sh, _, _ := benchMazeShield(b)
+	benchRun(b, sh, func(i int) *http.Request { return benchReq(i, "/api/orders?id=1&page=2", "", benchUA) }, false)
+}
+
+func BenchmarkMazePage(b *testing.B) {
+	sh, ips, links := benchMazeShield(b)
+	var clock atomic.Int64
+	sh.mzClock = func() time.Duration { return time.Duration(clock.Add(1)) * time.Second } // no limit is reached
+	benchRun(b, sh, func(i int) *http.Request { return benchReq(i, links[i&511], ips[i&511], benchUA) }, false)
+	if st := sh.Stats().Maze; st.RefusedCap != 0 || st.Served == 0 {
+		b.Fatalf("the benchmark pages were not served: %+v", st)
+	}
+}
+
+func BenchmarkMazeRefused(b *testing.B) {
+	sh, ips, links := benchMazeShield(b)
+	benchRun(b, sh, func(i int) *http.Request { return benchReq(i, links[0], ips[0], benchUA) }, false)
+	if b.N > 1000 && sh.Stats().Maze.RefusedCap == 0 {
+		b.Fatal("the benchmark refusals did not happen")
+	}
+}
+
+func BenchmarkMazeFloodNormal(b *testing.B) {
+	sh, ips, links := benchMazeShield(b)
+	h := sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	normal := make([]*http.Request, 1024)
+	flood := make([]*http.Request, 512)
+	for i := range normal {
+		normal[i] = benchReq(i, "/api/orders?id=1&page=2", "", benchUA)
+	}
+	for i := range flood {
+		flood[i] = benchReq(i, links[i], ips[i], benchUA)
+	}
+	k := 0
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		for j := 0; j < 20; j++ {
+			k++
+			h.ServeHTTP(&nopWriter{h: http.Header{}}, flood[k&511])
+		}
+		b.StartTimer()
+		h.ServeHTTP(&nopWriter{h: http.Header{}}, normal[i&1023])
+	}
 }
