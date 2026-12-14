@@ -1,7 +1,9 @@
 // End-to-end test double. Run it only inside a disposable container: it listens on 127.0.0.1.
 //   node tests/e2e/fake_cloud.mjs <port> <npm-tarball> <log-file>
 // One process plays two parts:
-//   - the pairing and rule server the CLIs and the engines talk to (start, poll, lists, events, probes, sbom);
+//   - the pairing and rule server the CLIs and the engines talk to (start, poll, lists, events, probes, sbom, usage).
+//     Rule updates are signed with the pairing secret. An engine that announces capabilities also gets a plan and a
+//     policy with one made-up shared address (198.51.100.99); FAKE_CLOUD_POLICY=unsigned sends them without a signature;
 //   - an npm registry that serves the locally packed redme-shield tarball and passes every other package through to
 //     the public registry, so `npx redme-shield init` can be exercised before anything is published.
 // The log holds one JSON line per request. Secrets are never written to it (only whether a signature was valid).
@@ -60,9 +62,23 @@ http.createServer(async (req, res) => {
       const ips = [];
       if (doc && doc.ip) ips.push(doc.ip);
       for (const it of (doc && Array.isArray(doc.items) ? doc.items : [])) if (it.ip) ips.push(it.ip);
-      log({ what: `${req.method} ${u.pathname}`, key_id: req.headers['x-shield-key'] || '', signature_ok: ok, ua: req.headers['user-agent'], ips, kind: doc && doc.kind });
+      const caps = String(req.headers['x-shield-caps'] || '').slice(0, 80);
+      log({ what: `${req.method} ${u.pathname}`, key_id: req.headers['x-shield-key'] || '', signature_ok: ok, ua: req.headers['user-agent'], ips, kind: doc && doc.kind, ...(caps ? { caps } : {}), ...(u.pathname === '/v1/usage' && doc ? { usage_keys: Object.keys(doc).sort(), req: doc.req, hosts: doc.hosts } : {}) });
       if (!ok) return json(res, 401, { error: 'bad_signature' });
-      if (u.pathname === '/v1/lists') return json(res, 200, { version: 'e2e-1', ip: ['198.51.100.200'], cidr: ['198.51.0.0/16', '203.0.114.0/24'] });
+      if (u.pathname === '/v1/lists') {
+        const lists = { version: 'e2e-1', ip: ['198.51.100.200'], cidr: ['198.51.0.0/16', '203.0.114.0/24'] };
+        if (caps.split(';').includes('p2')) {
+          const now = Math.trunc(Date.now() / 1000);
+          Object.assign(lists, { version: 'e2e-1-p2', seq: now, ent: { plan: 'pro', features: ['fleet'], refresh_s: 15 }, policy: { rev: 1, fleet: { ttl_s: 1800, q: [['198.51.100.99', now + 1800]] } } });
+        }
+        const text = JSON.stringify(lists);
+        const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) };
+        if (process.env.FAKE_CLOUD_POLICY !== 'unsigned') {
+          headers['x-shield-resp-sig'] = crypto.createHmac('sha256', keys.get(req.headers['x-shield-key'])).update(`resp\n${req.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(text).digest('hex')}`).digest('hex');
+        }
+        res.writeHead(200, headers);
+        return res.end(text);
+      }
       return json(res, 200, { ok: true });
     }
     if (req.method === 'GET' && tgz && u.pathname === '/redme-shield') {

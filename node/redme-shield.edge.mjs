@@ -9,6 +9,7 @@ export const VERSION = '6-oss';
 export const SDK_VERSION = '6.3.1';
 export const CRAWLER_SNAPSHOT = '';
 export const UNSUPPORTED_RUNTIME = true;
+export const POLICY_CAPS = '';
 
 const MSG = '[redme-shield] NOT ACTIVE: this is an edge/worker runtime without Node.js built-ins, so the engine cannot load and every request passes through unprotected. Run it in a Node.js runtime (Next.js: proxy.js or a Node.js-runtime route handler).';
 let said = false;
@@ -71,6 +72,7 @@ export function canonicalEmail() { return need(); }
 export function emailHash() { return need(); }
 export function ruleIsTooBroad() { return true; }
 export function shapePath() { return '/'; }
+export function inspectPolicy() { return { state: 'none', ent: null, rev: null, sections: {}, rejected: {} }; }
 export function crawlerOperators() { return []; }
 export async function fetchCrawlerRanges() { return { format: 1, updated: '', ops: {}, failed: { '*': 'unsupported_runtime' } }; }
 export async function collectRuntimeSbomAsync() { return collectRuntimeSbom(); }

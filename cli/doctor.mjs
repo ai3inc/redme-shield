@@ -121,7 +121,24 @@ async function overhead(sdkPath, crawlerDomains = []) {
   }
 }
 
-async function probeCloud(url, keyId, secret) {
+// What the rule server says about the plan of the workspace and its optional policy, checked the way the engine
+// checks it. Nothing is printed when the server sends neither.
+function planRow(add, engine, doc, signed) {
+  if (!engine || typeof engine.inspectPolicy !== 'function') return;
+  const r = engine.inspectPolicy(doc, { signed: signed === true });
+  if (r.state === 'none') return;
+  if (r.state === 'unsigned') {
+    add('warn', 'plan', 'The rule server sent plan or policy data, but the response carried no valid signature: the engine ignores it.');
+    return;
+  }
+  const refused = { ...r.rejected };
+  if (r.state !== 'ok' && r.state !== 'absent') refused.policy = r.state;
+  const bad = Object.keys(refused).sort().map((k) => `${k} (${refused[k]})`);
+  const got = Object.keys(r.sections).sort();
+  add(bad.length ? 'warn' : 'info', 'plan', `Plan: ${r.ent && r.ent.plan ? r.ent.plan : 'not named'}. Policy sections received: ${got.join(', ') || 'none'}.${bad.length ? ` Not applied (failed a local check): ${bad.join(', ')}.` : ''}`);
+}
+
+async function probeCloud(url, keyId, secret, caps = '') {
   const ts = `${Math.trunc(Date.now() / 1000)}`;
   const nonce = crypto.randomBytes(16).toString('hex');
   const bh = crypto.createHash('sha256').update('').digest('hex');
@@ -129,7 +146,7 @@ async function probeCloud(url, keyId, secret) {
   const started = performance.now();
   const r = await fetch(`${url}/v1/lists`, {
     method: 'GET',
-    headers: { 'x-shield-key': keyId, 'x-shield-ts': ts, 'x-shield-nonce': nonce, 'x-shield-sig': sig, 'user-agent': 'redme-shield-cli-doctor' },
+    headers: { 'x-shield-key': keyId, 'x-shield-ts': ts, 'x-shield-nonce': nonce, 'x-shield-sig': sig, 'user-agent': 'redme-shield-cli-doctor', ...(caps ? { 'x-shield-caps': caps } : {}) },
     redirect: 'error',
     signal: AbortSignal.timeout(6000),
   });
@@ -256,13 +273,16 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
     if (refused) {
       add('warn', 'cloud', `Rule server address refused: ${refused} Nothing was sent.`);
     } else try {
-      const c = await probeCloud(origin, get('REDME_SHIELD_KEY_ID'), get('REDME_SHIELD_SECRET'));
+      let engine = null;
+      try { engine = await import(pathToFileURL(BUNDLED.node).href); } catch { engine = null; }
+      const c = await probeCloud(origin, get('REDME_SHIELD_KEY_ID'), get('REDME_SHIELD_SECRET'), engine && typeof engine.POLICY_CAPS === 'string' ? engine.POLICY_CAPS : '');
       if (c.skewS !== null) add(Math.abs(c.skewS) > 120 ? 'fail' : 'ok', 'clock', `Clock differs from the server by ${c.skewS}s`, Math.abs(c.skewS) > 120 ? 'Fix NTP on this host: signed requests are rejected when the clock is off.' : '');
       if (c.status === 200) {
         const d = c.doc || {};
         const cnt = (k) => (Array.isArray(d[k]) ? d[k].length : d[k] && typeof d[k] === 'object' ? Object.keys(d[k]).length : 0);
         add('ok', 'cloud', `Rule server reachable in ${c.ms} ms (HTTP 200): ${cnt('ip')} addresses, ${cnt('cidr')} ranges, ${cnt('dynamic_decoys') + cnt('dynamic_prefixes')} decoy rules, ${cnt('dynamic_uas')} agent signatures.`);
         add(c.signed === true ? 'ok' : c.signed === false ? 'fail' : 'info', 'rule-signature', c.signed === true ? 'Rule update carries a valid response signature.' : c.signed === false ? 'Rule update carries an INVALID response signature.' : `The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing.${c.otherSig ? ' The server did send an x-shield-sig header; this release does not verify that format.' : ''} REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates.`);
+        planRow(add, engine, d, c.signed);
       } else if (c.status === 429) {
         add('warn', 'cloud', `Rule server answered 429 (rate limited${c.retryAfter ? `, retry after ${clean(c.retryAfter, 12)}s` : ''}). This is not an outage: local rules stay enforced and the engine waits.`);
       } else if (c.status === 401 || c.status === 403) {

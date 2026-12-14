@@ -1,6 +1,7 @@
 // Redme Shield — reproducible in-process micro-benchmark (Node.js). No sockets are opened.
 // Usage: node bench/bench_node.mjs [--json] [--n 200000] [--sdk ../node/redme-shield.mjs]
 // Measures the middleware's own cost per request (mock req/res), not network or framework time.
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -19,12 +20,25 @@ const BIG_LISTS = {
   dynamic_uas: Array.from({ length: 64 }, (_, i) => `evilscanner-${i}`),
 };
 // Offline stub: the SDK's cloud calls resolve locally (no network, no listener).
-globalThis.fetch = async (url) => {
-  const body = String(url).endsWith('/v1/lists') ? JSON.stringify(BIG_LISTS) : '{}';
-  return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+// A rules document with a signed policy: 2,000 addresses quarantined by other servers of the workspace.
+const FLEET_SECRET = 'shs_bench_fleet';
+const fleetLists = () => ({
+  version: 'bench-fleet-1',
+  ent: { plan: 'pro', features: ['fleet'] },
+  policy: { rev: 1, fleet: { q: Array.from({ length: 2000 }, (_, i) => [`45.${(i >> 14) & 255}.${(i >> 6) & 255}.${(i & 63) + 1}`, Math.trunc(Date.now() / 1000) + 3600]) } },
+});
+globalThis.fetch = async (url, init) => {
+  const headers = { 'content-type': 'application/json' };
+  let body = '{}';
+  if (String(url) === 'https://bench-fleet.invalid/v1/lists') {
+    body = JSON.stringify(fleetLists());
+    headers['x-shield-resp-sig'] = crypto.createHmac('sha256', FLEET_SECRET).update(`resp\n${init.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(body).digest('hex')}`).digest('hex');
+  } else if (String(url).endsWith('/v1/lists')) body = JSON.stringify(BIG_LISTS);
+  return new Response(body, { status: 200, headers });
 };
 
-const { Shield } = await import(pathToFileURL(sdkPath).href);
+const engine = await import(pathToFileURL(sdkPath).href);
+const { Shield } = engine;
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const baseHeaders = () => ({
   host: 'app.example.com', 'user-agent': UA, accept: 'text/html,application/json', 'accept-language': 'en-US,en;q=0.9',
@@ -83,6 +97,17 @@ if (typeof local.crawlerOf === 'function' && local.crawlerOf('31.13.64.1')) {
   dnsS.decideRequest({ path: '/.env', clientIp: '8.8.4.4' });
   await dnsS.verifyCrawler('8.8.4.4');
   out.push(run('blocked_ip_dns_on', dnsS.expressMiddleware(), () => ({ method: 'GET', url: '/api/orders', headers: baseHeaders(), socket: { remoteAddress: '8.8.4.4' } })));
+}
+
+// A paired engine with a signed policy in force (6.4.0+; skipped when the engine under test predates it): ordinary
+// requests while 2,000 shared addresses are loaded and request totals are counted, and a request from one of them.
+if (typeof engine.inspectPolicy === 'function') {
+  const fleetS = new Shield({ url: 'https://bench-fleet.invalid', keyId: 'sk_bench_000000000000', secret: FLEET_SECRET });
+  await fleetS.refreshNow();
+  if (fleetS.stats().fleet.addresses !== 2000) throw new Error('the benchmark policy was not applied');
+  out.push(run('normal_fleet2000', fleetS.expressMiddleware(), normal));
+  out.push(run('fleet_refused', fleetS.expressMiddleware(), (i) => ({ method: 'GET', url: '/api/orders', headers: baseHeaders(), socket: { remoteAddress: `45.0.${(i >> 6) & 31}.${(i & 63) + 1}` } })));
+  fleetS.close();
 }
 
 // Adversarial e-mail input to the public helper (single call wall time, ms)

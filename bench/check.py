@@ -16,15 +16,22 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIMITS = {
     # scenario: (p50 limit in microseconds, p99 limit in microseconds)
     "node": {"normal": (15, 150), "normal_biglists": (40, 300), "normal_proxied": (15, 150), "big_headers_8k_biglists": (60, 400),
-             "decoy_flood_unique_ips": (80, 600), "blocked_ip": (15, 150), "crawler_decoy_pass": (15, 150), "blocked_ip_dns_on": (15, 150)},
+             "decoy_flood_unique_ips": (80, 600), "blocked_ip": (15, 150), "crawler_decoy_pass": (15, 150), "blocked_ip_dns_on": (15, 150),
+             "normal_fleet2000": (15, 150), "fleet_refused": (15, 150)},
     "python": {"normal": (60, 400), "normal_biglists": (90, 600), "normal_proxied": (80, 500), "big_headers_8k_biglists": (120, 800),
-               "decoy_flood_unique_ips": (150, 1000), "blocked_ip": (60, 400), "crawler_decoy_pass": (60, 400), "blocked_ip_dns_on": (60, 400)},
+               "decoy_flood_unique_ips": (150, 1000), "blocked_ip": (60, 400), "crawler_decoy_pass": (60, 400), "blocked_ip_dns_on": (60, 400),
+               "normal_fleet2000": (60, 400), "fleet_refused": (60, 400)},
     # Go reports mean ns/op; limit in microseconds per op.
     "go": {"Normal": 20, "NormalBigLists": 40, "NormalProxied": 20, "BigHeaders8kBigLists": 40, "BigHeaders900kBigLists": 40,
-           "DecoyFloodUniqueIPs": 80, "BlockedIP": 20, "CrawlerDecoyPass": 20, "BlockedIPDNSOn": 20},
+           "DecoyFloodUniqueIPs": 80, "BlockedIP": 20, "CrawlerDecoyPass": 20, "BlockedIPDNSOn": 20,
+           "NormalFleet2000": 20, "FleetRefused": 20},
 }
 ADVERSARIAL_MS = 50  # one call with a 100 KB hostile e-mail string
 SHAPE_FACTOR = 6     # big lists / big headers may cost at most this many times the plain request (+20 us slack)
+# An ordinary request on a paired engine with 2,000 shared addresses loaded and request totals counted may cost at
+# most 1.5 times the plain request plus this slack (microseconds): one map lookup and one counter, not a scan.
+FLEET_FACTOR = 1.5
+FLEET_SLACK = {"node": 3, "python": 10, "go": 2}
 
 
 def main():
@@ -55,6 +62,8 @@ def _once(last=False):
         for sc in ("normal_biglists", "big_headers_8k_biglists"):
             if by[sc]["p50_us"] > base * SHAPE_FACTOR + 20:
                 problems.append(f"{impl}/{sc}: p50 {by[sc]['p50_us']}us is more than {SHAPE_FACTOR}x the plain request ({base}us): cost grows with list or input size")
+        if by["normal_fleet2000"]["p50_us"] > base * FLEET_FACTOR + FLEET_SLACK[impl]:
+            problems.append(f"{impl}/normal_fleet2000: p50 {by['normal_fleet2000']['p50_us']}us is more than {FLEET_FACTOR}x the plain request ({base}us) + {FLEET_SLACK[impl]}us")
         for r in rows:
             if r["scenario"].startswith("email_") and r.get("ms", 0) > ADVERSARIAL_MS:
                 problems.append(f"{impl}/{r['scenario']}: {r['ms']}ms (limit {ADVERSARIAL_MS}ms)")
@@ -66,6 +75,11 @@ def _once(last=False):
             lim = LIMITS["go"].get(name)
             if lim is not None and us > lim:
                 problems.append(f"go/{name}: {us:.2f}us/op (limit {lim})")
+        go = {r["scenario"]: r["mean_us"] for r in out if r["impl"] == "go"}
+        if "NormalFleet2000" not in go:
+            problems.append("go/NormalFleet2000: benchmark missing")
+        elif go["NormalFleet2000"] > go["Normal"] * FLEET_FACTOR + FLEET_SLACK["go"]:
+            problems.append(f"go/NormalFleet2000: {go['NormalFleet2000']}us/op is more than {FLEET_FACTOR}x the plain request ({go['Normal']}us) + {FLEET_SLACK['go']}us")
     if "--json" in sys.argv:
         with open(sys.argv[sys.argv.index("--json") + 1], "w", encoding="utf-8") as fh:
             json.dump(out, fh, indent=1)

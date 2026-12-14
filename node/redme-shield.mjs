@@ -588,6 +588,212 @@ function compileLists(doc = {}) {
   };
 }
 
+// ---- Signed policy -------------------------------------------------------------------------------------------------
+// A paired rule server may add two keys to the rules document: `ent` (the plan of the workspace, for display) and
+// `policy` (settings for optional features, one section per feature). Both are read only from a response whose
+// signature was verified with the pairing secret, whatever `requireSignedLists` says. A policy is data: numbers,
+// short strings and fixed choices. Nothing in it is a pattern, a URL or code. Each section is checked in full before
+// it is used, and a section that fails any check is dropped as a whole, so the feature it configures stays off.
+// There is no option that relaxes these checks.
+const POLICY_CAP = 'p2';
+const USAGE_CAP = 'usage1';
+const POLICY_MAX_BYTES = 256 * 1024;   // the whole policy, as compact JSON
+const POLICY_MAX_DEPTH = 8;
+const POLICY_MAX_NODES = 50_000;       // values in one section
+const POLICY_MAX_STRING = 4096;        // UTF-8 bytes in one string
+const POLICY_MAX_INT = 2 ** 53 - 1;
+const POLICY_KEY_RX = /^[A-Za-z0-9_.-]{1,64}$/;
+const POLICY_NAME_RX = /^[a-z][a-z0-9_]{0,23}$/;
+// Control characters (C0, DEL, C1), the Unicode line and paragraph separators, the replacement character and lone surrogates.
+const POLICY_BAD_CHAR_RX = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufffd]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const POLICY_BAD_TEXT_RX = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\ufffd]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const FLEET_MAX = 2000;                // addresses shared between the servers of one workspace
+const FLEET_PER_SUBNET = 64;           // of them in one IPv4 /24 (the same number as the local quarantine)
+const FLEET_MAX_TTL_S = 86_400;
+const REFRESH_MIN_S = 15;
+const REFRESH_MAX_S = 300;
+const USAGE_EVERY_MS = 300_000;
+const USAGE_MAX_HOSTS = 64;
+const OFF_WORDS = ['off', '0', 'false', 'no'];
+
+const isRecordObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+// A whole number in [lo, hi]; JSON has one number type, so 30 and 30.0 are the same value.
+const policyInt = (x, lo, hi) => typeof x === 'number' && Number.isInteger(x) && x >= lo && x <= hi;
+
+// '' when every value in a section is well formed, else a reason code. `text` allows line breaks and tabs in strings.
+function policyShapeFault(root, text = false) {
+  let nodes = 0;
+  const bad = text ? POLICY_BAD_TEXT_RX : POLICY_BAD_CHAR_RX;
+  const walk = (v, depth) => {
+    if (++nodes > POLICY_MAX_NODES) return 'too_many';
+    if (v === null || typeof v === 'boolean') return '';
+    if (typeof v === 'number') return Number.isFinite(v) ? '' : 'bad_number';
+    if (typeof v === 'string') {
+      if (v.length > POLICY_MAX_STRING || bad.test(v)) return 'bad_string';
+      return Buffer.byteLength(v) > POLICY_MAX_STRING ? 'bad_string' : '';
+    }
+    if (typeof v !== 'object') return 'bad_type';
+    if (depth >= POLICY_MAX_DEPTH) return 'too_deep';
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) { const f = walk(v[i], depth + 1); if (f) return f; }
+      return '';
+    }
+    for (const k of Object.keys(v)) {
+      if (!POLICY_KEY_RX.test(k)) return 'bad_key';
+      const f = walk(v[k], depth + 1);
+      if (f) return f;
+    }
+    return '';
+  };
+  return walk(root, 0);
+}
+
+// The `ent` key: which plan the workspace is on. Used for display and for the refresh interval, never to decide
+// what a request gets. Returns the cleaned record, or a reason code (a string) when it is malformed.
+function checkEnt(ent) {
+  if (!isRecordObject(ent)) return 'bad_type';
+  const shape = policyShapeFault(ent);
+  if (shape) return shape;
+  const names = (list, cap) => {
+    const out = [];
+    for (const x of Array.isArray(list) ? list.slice(0, cap) : []) if (typeof x === 'string' && POLICY_NAME_RX.test(x)) out.push(x);
+    return out;
+  };
+  const limits = {};
+  if (isRecordObject(ent.limits)) {
+    for (const k of Object.keys(ent.limits).slice(0, 16)) if (POLICY_NAME_RX.test(k) && policyInt(ent.limits[k], 0, POLICY_MAX_INT)) limits[k] = ent.limits[k];
+  }
+  return {
+    plan: typeof ent.plan === 'string' && POLICY_NAME_RX.test(ent.plan) ? ent.plan : '',
+    features: names(ent.features, 32),
+    limits,
+    over: names(ent.over, 16),
+    // Suggested seconds between rule updates, kept within 15 s .. 5 min. 0 = no suggestion.
+    refreshS: typeof ent.refresh_s === 'number' && Number.isFinite(ent.refresh_s) && ent.refresh_s > 0 ? Math.max(REFRESH_MIN_S, Math.min(REFRESH_MAX_S, Math.floor(ent.refresh_s))) : 0,
+  };
+}
+
+// The `fleet` section: addresses another server of the same workspace has quarantined, each with the time it ends.
+// Single public addresses only: a range, a private or reserved address, a malformed entry, more than FLEET_MAX
+// entries or more than FLEET_PER_SUBNET in one IPv4 /24 rejects the whole section. Entries that have already ended
+// are skipped, and an end time further away than a day is cut to a day. Value: [[address, endUnixSeconds], ...].
+function validateFleet(sec, now) {
+  if (!isRecordObject(sec)) return { reason: 'bad_type' };
+  if (sec.ttl_s !== undefined && !policyInt(sec.ttl_s, 1, FLEET_MAX_TTL_S)) return { reason: 'bad_ttl' };
+  const q = sec.q === undefined ? [] : sec.q;
+  if (!Array.isArray(q)) return { reason: 'bad_type' };
+  if (q.length > FLEET_MAX) return { reason: 'too_many' };
+  const out = [];
+  const seen = new Set();
+  const subnets = new Map();
+  for (const row of q) {
+    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || !policyInt(row[1], 1, POLICY_MAX_INT)) return { reason: 'bad_entry' };
+    const raw = row[0];
+    // Exactly one address in its canonical spelling: no range, port, zone, brackets or padding.
+    if (raw.length > 45 || cleanIp(raw) !== raw) return { reason: 'bad_entry' };
+    if (isProtectedIp(raw)) return { reason: 'private_address' };
+    if (seen.has(raw)) return { reason: 'bad_entry' };
+    seen.add(raw);
+    if (raw.indexOf(':') < 0) {
+      const sub = raw.slice(0, raw.lastIndexOf('.') + 1);
+      const n = (subnets.get(sub) || 0) + 1;
+      if (n > FLEET_PER_SUBNET) return { reason: 'subnet_cap' };
+      subnets.set(sub, n);
+    }
+    if (row[1] <= now) continue;
+    out.push([raw, Math.min(row[1], now + FLEET_MAX_TTL_S)]);
+  }
+  return { value: out };
+}
+
+// The sections this engine can enforce. A handler is the only code that reads its section:
+//   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
+//   enabled   (shield) => boolean: the local switch. A section that is off is neither announced nor applied;
+//   validate  (section, nowUnixSeconds) => { value } | { reason }: pure, and all or nothing;
+//   apply     (shield, value): put a validated value in force;
+//   clear     (shield): back to the behaviour without the section;
+//   usage     optional (shield) => record | null: counters for the usage report, reset by the call;
+//   text      optional: strings of this section may contain line breaks and tabs.
+// A section name that is not in this table is ignored without being looked at.
+const POLICY_SECTIONS = {
+  fleet: {
+    cap: 'fleet1',
+    enabled: (s) => s._fleetOn,
+    validate: validateFleet,
+    apply: (s, value) => s._fleetApply(value),
+    clear: (s) => s._fleetClear(),
+    usage: (s) => { const n = s._fleetN.window; s._fleetN.window = 0; return n ? { applied: n } : null; },
+  },
+};
+
+/** The capabilities an engine of this release announces with a rule update when nothing is switched off, without the usage report. */
+export const POLICY_CAPS = [POLICY_CAP, ...Object.keys(POLICY_SECTIONS).map((name) => POLICY_SECTIONS[name].cap)].join(';');
+
+/**
+ * What a rules document says about plan and policy, and which parts of it pass the checks. Pure: nothing is applied.
+ * `signed` is whether the response signature was verified, `now` the time in Unix seconds, `rev` the policy revision
+ * already in use (a lower one is refused), `enabled` the section names to look at (default: all known).
+ * Returns { state, ent, rev, sections, rejected } with state one of
+ *   'none' (no plan or policy in the document), 'unsigned' (present but ignored), 'absent' (plan only),
+ *   'ok', or the reason the whole policy was refused: 'bad_type' | 'too_large' | 'bad_rev' | 'rev_rollback'.
+ */
+export function inspectPolicy(doc, { signed = false, now = Math.trunc(Date.now() / 1000), rev = null, enabled = null } = {}) {
+  const out = { state: 'none', ent: null, rev: null, sections: {}, rejected: {} };
+  if (!isRecordObject(doc)) return out;
+  const hasEnt = hasOwn(doc, 'ent');
+  const hasPolicy = hasOwn(doc, 'policy');
+  if (!hasEnt && !hasPolicy) return out;
+  if (!signed) { out.state = 'unsigned'; return out; }
+  if (hasEnt) {
+    const ent = checkEnt(doc.ent);
+    if (typeof ent === 'string') out.rejected.ent = ent; else out.ent = ent;
+  }
+  if (!hasPolicy) { out.state = 'absent'; return out; }
+  const policy = doc.policy;
+  if (!isRecordObject(policy)) { out.state = 'bad_type'; return out; }
+  let size = POLICY_MAX_BYTES + 1;
+  try { size = Buffer.byteLength(JSON.stringify(policy)); } catch { /* not serialisable: too large */ }
+  if (size > POLICY_MAX_BYTES) { out.state = 'too_large'; return out; }
+  if (!policyInt(policy.rev, 0, POLICY_MAX_INT)) { out.state = 'bad_rev'; return out; }
+  if (rev !== null && policy.rev < rev) { out.state = 'rev_rollback'; return out; }
+  out.state = 'ok';
+  out.rev = policy.rev;
+  for (const name of Object.keys(POLICY_SECTIONS)) {
+    if ((enabled && !enabled.has(name)) || !hasOwn(policy, name)) continue;
+    const handler = POLICY_SECTIONS[name];
+    let res;
+    try {
+      const shape = policyShapeFault(policy[name], handler.text === true);
+      res = shape ? { reason: shape } : handler.validate(policy[name], now);
+    } catch { res = { reason: 'error' }; }
+    if (res && typeof res.reason === 'string') out.rejected[name] = res.reason.slice(0, 32);
+    else if (res && hasOwn(res, 'value')) out.sections[name] = res.value;
+    else out.rejected[name] = 'error';
+  }
+  return out;
+}
+
+// The registered domain of a Host header ('' for an address, a single label or anything that is not a host name).
+// An approximation without a suffix list: the last two labels, or three under a country-code second-level suffix.
+function registeredDomain(hostHeader) {
+  let h = String(hostHeader || '');
+  if (!h || h.length > 261 || h.charCodeAt(0) === 91) return '';
+  const colon = h.lastIndexOf(':');
+  if (colon >= 0) h = h.slice(0, colon);
+  h = h.toLowerCase();
+  if (h.endsWith('.')) h = h.slice(0, -1);
+  if (!h || h.length > 253 || !/^[a-z0-9.-]+$/.test(h)) return '';
+  const labels = h.split('.');
+  if (labels.length < 2) return '';
+  for (const l of labels) if (!l || l.length > 63) return '';
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]/.test(tld)) return '';
+  const sld = labels[labels.length - 2];
+  const three = labels.length >= 3 && tld.length === 2 && (PUBLIC_SLD.has(sld) || PUBLIC_SLD_CC.has(`${sld}.${tld}`));
+  return labels.slice(three ? -3 : -2).join('.');
+}
+
 const envFlag = (v) => ['1', 'true', 'on', 'yes'].includes(String(v || '').trim().toLowerCase());
 const envList = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
 const nowMs = () => performance.now();
@@ -669,6 +875,27 @@ export class Shield {
     this._proxySeen = new Map();
     const rawSbom = String(process.env.REDME_SHIELD_SBOM || '1').trim().toLowerCase();
     this._sbomEnabled = !['0', 'false', 'off', 'no'].includes(rawSbom);
+    // Signed policy (see POLICY_SECTIONS). REDME_SHIELD_POLICY=off ignores plan and policy altogether;
+    // REDME_SHIELD_FLEET=off ignores the addresses other servers of the workspace quarantined; REDME_SHIELD_USAGE=0
+    // sends no request totals.
+    const isOff = (v, env) => OFF_WORDS.includes(String(v ?? process.env[env] ?? '').trim().toLowerCase());
+    this._fleet = new Map();
+    this._fleetN = { refused: 0, window: 0 };
+    const policyOn = this.cloudEnabled && !isOff(opts.policy, 'REDME_SHIELD_POLICY');
+    const scopeUa = String(opts.quarantineScope ?? process.env.REDME_SHIELD_QUARANTINE_SCOPE ?? '').trim().toLowerCase() === 'ip+ua';
+    // Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
+    this._fleetOn = policyOn && !scopeUa && !isOff(opts.fleet, 'REDME_SHIELD_FLEET');
+    this._pol = { on: policyOn, enabled: new Set(), rev: null, seq: null, okAt: 0, confirmable: false, ent: null, applied: [], rejected: {}, refreshMs: 0 };
+    const caps = [];
+    if (policyOn) {
+      caps.push(POLICY_CAP);
+      for (const name of Object.keys(POLICY_SECTIONS)) if (POLICY_SECTIONS[name].enabled(this)) { this._pol.enabled.add(name); caps.push(POLICY_SECTIONS[name].cap); }
+    }
+    const usageOn = this.cloudEnabled && !isOff(opts.usage === false ? 'off' : opts.usage === true ? '' : opts.usage, 'REDME_SHIELD_USAGE');
+    if (usageOn) caps.push(USAGE_CAP);
+    this._caps = caps.join(';');
+    // Request totals for the paired console: a count of requests and of distinct site names, never the names.
+    this._use = { on: usageOn, inst: usageOn ? crypto.randomBytes(16).toString('hex') : '', from: Math.trunc(Date.now() / 1000), base: 0, skipped: 0, hosts: new Set(), seen: new Set(), nextAt: nowMs() + (0.2 + Math.random() * 0.8) * USAGE_EVERY_MS, sent: 0 };
 
     if (opts.mode !== undefined && opts.mode !== 'observe' && opts.mode !== 'enforce') {
       this._log('warn', 'bad_mode', `Unknown mode "${String(opts.mode).slice(0, 20)}" (expected "observe" or "enforce"); running in enforce mode.`);
@@ -987,15 +1214,44 @@ export class Shield {
   }
 
   // Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''.
-  _ipRule(cip, scope) {
+  // `fleet` is false where the shared quarantine must not apply: the address may be a shared intermediary (a
+  // forwarded client is known for it), or the request carries the QA token.
+  _ipRule(cip, scope, fleet = false) {
     if (!cip || isProtectedIp(cip)) {
       return scope && !isProtectedIp(scope) && this._lists.block.has(scope) ? 'blocklist' : '';
     }
     if (this._quarantine.size && this._qHit(this._quarantine, cip)) return 'quarantine';
     if (scope && this._quarantineScoped.size && this._qHit(this._quarantineScoped, `${cip}|${scope}`)) return 'quarantine';
+    if (fleet && this._fleet.size && this._fleetHit(cip)) return 'fleet';
     if (this._lists.block.has(cip)) return 'blocklist';
     if (scope && !isProtectedIp(scope) && this._lists.block.has(scope)) return 'blocklist';
     return '';
+  }
+
+  _fleetHit(cip) {
+    const until = this._fleet.get(cip);
+    if (until === undefined) return false;
+    if (until > nowMs()) return true;
+    this._fleet.delete(cip);
+    return false;
+  }
+
+  // Addresses quarantined by another server of the same workspace, in force until their own end time. They are
+  // treated exactly like a local quarantine: the allow-list, known crawlers and `isProtected` come first.
+  _fleetApply(rows) {
+    const wall = Date.now() / 1000;
+    const mono = nowMs();
+    const next = new Map();
+    for (const [ip, until] of rows) {
+      if (this._allowIps.has(ip)) continue;
+      next.set(ip, mono + (until - wall) * 1000);
+    }
+    this._fleet = next;
+    if (!hasOwn(this._byRule, 'fleet')) { this._byRule.fleet = 0; this._wouldByRule.fleet = 0; }
+  }
+
+  _fleetClear() {
+    if (this._fleet.size) this._fleet = new Map();
   }
 
   blocked({ ip = '', email = '', scope = '' } = {}) {
@@ -1003,7 +1259,7 @@ export class Shield {
     const cip = cleanIp(ip);
     let hit = false;
     if (cip && !this._allowIps.has(cip)) {
-      const rule = this._ipRule(cip, scope ? cleanIp(scope) : '');
+      const rule = this._ipRule(cip, scope ? cleanIp(scope) : '', !scope);
       if (rule) {
         const crawler = this._crw.on && this.mode === 'enforce' ? this._crawlerOf(cip) : '';
         if (crawler) this._crawlerPass(crawler, rule, cip, '');
@@ -1557,7 +1813,7 @@ export class Shield {
     if (pl.length > MAX_PATH) pl = pl.slice(0, MAX_PATH);
     pl = pl.toLowerCase();
     for (let i = 0; i < this._allowPaths.length; i++) {
-      if (pl.startsWith(this._allowPaths[i])) { this._c.passed++; return null; }
+      if (pl.startsWith(this._allowPaths[i])) { this._c.passed++; this._use.skipped++; return null; }
     }
     let ua = String(headers['user-agent'] || '');
     if (ua.length > MAX_UA) ua = ua.slice(0, MAX_UA);
@@ -1594,8 +1850,9 @@ export class Shield {
     }
 
     // 2. Local quarantine and the paired blocklist.
-    const ipRule = this._ipRule(ip, qScope);
+    const ipRule = this._ipRule(ip, qScope, !scope && !test);
     if (ipRule && this._mayAct(ipRule, ip, scope, pl, req, test)) {
+      if (ipRule === 'fleet') { this._fleetN.window++; if (enforce) this._fleetN.refused++; }
       this._count(ipRule, pl, headers, test, enforce);
       if (enforce) { if (!test) { this._c.blocked++; this._seen('refused', ip, pl, ipRule); } return this._forbidden; }
     }
@@ -1656,6 +1913,8 @@ export class Shield {
       }
     }
     this._c.passed++;
+    const u = this._use;
+    if (u.on && host && u.hosts.size < USAGE_MAX_HOSTS && !u.seen.has(host)) this._usageHost(host);
     return null;
   }
 
@@ -1747,6 +2006,7 @@ export class Shield {
       testRequests: this._c.tests,
       overhead: { samples: n, p50Us: pick(0.5), p99Us: pick(0.99), maxUs: n ? Number(sorted[n - 1].toFixed(2)) : null },
       quarantine: { ips: this._quarantine.size, scoped: this._quarantineScoped.size, ttlMs: this.quarantineTtlMs },
+      fleet: { enabled: this._fleetOn, addresses: this._fleet.size, refused: this._fleetN.refused },
       crawlers: this._crawlerStats(),
       clientIp: { observed: { singleHop: this._obs.single, chain: this._obs.chain, distinctClients: this._obs.distinct.size, cdnHeaders: this._obs.cdn }, explicit: this._explicitProxy, trustProxy: this.trustProxy, hops: this.trustProxyHops, trustedProxies: this._trustedProxies ? this._trustedProxies.size : 0, header: this.clientIpHeader || null },
       cloud: {
@@ -1761,6 +2021,8 @@ export class Shield {
         clockSkewS: cl.skewS,
         rejectedRules: this._lists.rejected,
         droppedEvents: this._c.droppedEvents,
+        policy: this._policyStats(),
+        usage: { enabled: this._use.on, reports: this._use.sent },
       },
       warnings: [...this._warned].filter((c) => c !== 'rules_rejected'), // that one is a note, counted in cloud.rejectedRules
     };
@@ -1851,7 +2113,9 @@ export class Shield {
     }
   }
 
-  async _signedCall(method, path, bodyStr = '', etag = '', { probe = false } = {}) {
+  // `caps` adds the capability header (rule updates only). `aux` marks a call whose outcome must not change the
+  // connection state: a failed usage report never pauses rule updates or events.
+  async _signedCall(method, path, bodyStr = '', etag = '', { probe = false, caps = false, aux = false } = {}) {
     if (!probe && nowMs() < this._cloud.pausedUntil) throw new Error('CLOUD_PAUSED');
     const ts = `${Math.trunc(Date.now() / 1000)}`;
     const nonce = crypto.randomBytes(16).toString('hex');
@@ -1866,6 +2130,7 @@ export class Shield {
       'user-agent': `redmeshield-node/${VERSION} sdk/${SDK_VERSION}`,
     };
     if (etag) headers['if-none-match'] = etag;
+    if (caps && this._caps) headers['x-shield-caps'] = this._caps;
     let r;
     try {
       r = await fetch(`${this.base}${path}`, {
@@ -1876,9 +2141,10 @@ export class Shield {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (e) {
-      this._cloudFail('network', String(e?.name || e?.message || 'network').slice(0, 40));
+      if (!aux) this._cloudFail('network', String(e?.name || e?.message || 'network').slice(0, 40));
       throw e;
     }
+    if (aux && !r.ok) throw new Error(`HTTP_${r.status}`);
     const srvDate = Date.parse(r.headers.get('date') || '');
     if (Number.isFinite(srvDate)) this._cloud.skewS = Math.round((Date.now() - srvDate) / 1000);
     if (r.status === 429 || (r.status === 503 && r.headers.get('retry-after'))) {
@@ -1919,17 +2185,17 @@ export class Shield {
     if (rsig) {
       const want = crypto.createHmac('sha256', this._sec).update(`resp\n${nonce}\n${r.status}\n${crypto.createHash('sha256').update(txt).digest('hex')}`).digest('hex');
       if (rsig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(rsig), Buffer.from(want))) {
-        this._cloudFail('http', 'bad response signature');
+        if (!aux) this._cloudFail('http', 'bad response signature');
         throw new Error('BAD_RESPONSE_SIGNATURE');
       }
       signed = true;
     }
     let doc;
     try { doc = JSON.parse(txt); } catch (e) {
-      this._cloudFail('http', 'invalid JSON in response');
+      if (!aux) this._cloudFail('http', 'invalid JSON in response');
       throw e;
     }
-    this._cloudOk();
+    if (!aux) this._cloudOk();
     if (doc && typeof doc === 'object') Object.defineProperty(doc, '__signed', { value: signed, enumerable: false });
     return doc;
   }
@@ -1974,8 +2240,128 @@ export class Shield {
       cl.listsExpired = true;
       this._log('warn', 'lists_expired', `No rule update for ${Math.round(this.listsMaxStaleMs / 3600_000)}h: lists received from the cloud were dropped (built-in decoys, canaries and local quarantine remain active).`);
       this._notify({ type: 'lists_expired' });
+      this._policyDrop();
     }
+    // A policy nobody confirmed for that long goes the same way, also while rule updates still arrive.
+    const p = this._pol;
+    if (this.listsMaxStaleMs > 0 && (p.rev !== null || p.ent) && now - p.okAt > this.listsMaxStaleMs) {
+      this._policyDrop();
+      this._etag = '';
+    }
+    if (this._use.on && now >= this._use.nextAt) this._usageFlush().catch(() => {});
     if (now >= cl.nextRefresh && now >= cl.pausedUntil) this.refreshNow().catch(() => {});
+  }
+
+  // Plan and policy are forgotten: every optional feature a policy configured is off, the built-in rules go on.
+  _policyDrop() {
+    const p = this._pol;
+    for (const name of p.enabled) { try { POLICY_SECTIONS[name].clear(this); } catch { /* never break the host app */ } }
+    p.rev = null; p.seq = null; p.ent = null; p.applied = []; p.rejected = {}; p.refreshMs = 0; p.confirmable = false;
+  }
+
+  _policyNote(rejected) {
+    const p = this._pol;
+    for (const name of Object.keys(rejected)) {
+      if (p.rejected[name] === rejected[name]) continue;
+      this._notify({ type: 'policy_rejected', section: name, reason: rejected[name] });
+      this._log('info', 'policy_rejected', `A policy section from the rule server did not pass the local checks and was not applied (${name}: ${rejected[name]}). The feature it configures stays off; everything else works as before.`);
+    }
+    p.rejected = rejected;
+  }
+
+  // Takes plan and policy from a rules document. Only a document whose response signature was verified can add,
+  // change or confirm them; an unsigned one leaves what is in force untouched (and unconfirmed).
+  _policyAccept(doc, signed) {
+    const p = this._pol;
+    if (!p.on) return;
+    const r = inspectPolicy(doc, { signed, rev: p.rev, enabled: p.enabled });
+    if (r.state === 'unsigned' || (r.state === 'none' && !signed)) {
+      p.confirmable = false;
+      if (r.state === 'unsigned') this._log('info', 'policy_unsigned', 'The rule server sent plan or policy data in a response without a valid signature; it was ignored.');
+      return;
+    }
+    const now = nowMs();
+    const rejected = { ...r.rejected };
+    p.ent = r.ent;
+    p.refreshMs = r.ent && r.ent.refreshS ? r.ent.refreshS * 1000 : 0;
+    if (r.ent && r.ent.over.length) this._log('info', 'plan_over', `The workspace is over a limit of its plan (${r.ent.over.join(', ')}). Protection is not affected.`);
+    if (r.state === 'rev_rollback') {
+      // An older policy than the one in force: not applied, and it does not confirm the one in force either.
+      rejected.policy = r.state;
+      p.confirmable = false;
+      this._policyNote(rejected);
+      return;
+    }
+    if (r.state === 'ok') p.rev = r.rev; else if (r.state !== 'none' && r.state !== 'absent') rejected.policy = r.state;
+    const applied = [];
+    for (const name of p.enabled) {
+      const handler = POLICY_SECTIONS[name];
+      try {
+        if (hasOwn(r.sections, name)) { handler.apply(this, r.sections[name]); applied.push(name); } else handler.clear(this);
+      } catch {
+        try { handler.clear(this); } catch { /* never break the host app */ }
+        rejected[name] = 'error';
+      }
+    }
+    p.applied = applied;
+    p.okAt = now;
+    p.confirmable = true;
+    this._policyNote(rejected);
+  }
+
+  _policyStats() {
+    const p = this._pol;
+    const e = p.ent;
+    return {
+      enabled: p.on,
+      caps: this._caps,
+      plan: e ? e.plan : null,
+      features: e ? [...e.features] : [],
+      limits: e ? { ...e.limits } : {},
+      over: e ? [...e.over] : [],
+      refreshS: p.refreshMs ? p.refreshMs / 1000 : null,
+      rev: p.rev,
+      sections: [...p.applied],
+      rejected: { ...p.rejected },
+    };
+  }
+
+  _usageHost(host) {
+    const u = this._use;
+    if (host.length > 261) return;
+    if (u.seen.size < 256) u.seen.add(host);
+    const d = registeredDomain(host);
+    if (d) u.hosts.add(d);
+  }
+
+  // One report per five minutes, only when there is something to say. Sent once: a report that fails is dropped,
+  // never retried or added to the next one, and a failure changes nothing else.
+  async _usageFlush() {
+    const u = this._use;
+    if (!u.on) return false;
+    const now = Math.trunc(Date.now() / 1000);
+    u.nextAt = nowMs() + USAGE_EVERY_MS;
+    const total = this._c.requests - u.skipped;
+    const doc = { inst: u.inst, from: u.from, to: now, req: Math.max(0, total - u.base), hosts: u.hosts.size };
+    u.from = now; u.base = total; u.hosts = new Set(); u.seen = new Set();
+    let extra = false;
+    for (const name of this._pol.enabled) {
+      const handler = POLICY_SECTIONS[name];
+      let part = null;
+      try { part = handler.usage ? handler.usage(this) : null; } catch { part = null; }
+      if (part) { doc[name] = part; extra = true; }
+    }
+    doc.policy_rejected = Object.keys(this._pol.rejected).slice(0, 8).map((s) => ({ s, r: this._pol.rejected[s] }));
+    if (!(doc.req > 0 || extra || doc.policy_rejected.length) || !this._cloudReady()) return false;
+    try {
+      await this._signedCall('POST', '/v1/usage', JSON.stringify(doc), '', { aux: true });
+      u.sent++;
+      return true;
+    } catch (e) {
+      // A rule server that does not know this call: ask again in six hours, not every five minutes.
+      if (/^HTTP_(404|405|501)$/.test(String(e?.message))) u.nextAt = nowMs() + 21_600_000;
+      return false;
+    }
   }
 
   async refreshNow() {
@@ -1983,14 +2369,20 @@ export class Shield {
     const cl = this._cloud;
     let ok = false;
     try {
-      const doc = await this._signedCall('GET', '/v1/lists', '', this._etag, { probe: nowMs() >= cl.pausedUntil });
+      const doc = await this._signedCall('GET', '/v1/lists', '', this._etag, { probe: nowMs() >= cl.pausedUntil, caps: true });
       if (doc) {
         if (this.requireSignedLists && !doc.__signed) throw new Error('UNSIGNED_LISTS_REJECTED');
+        // A document older than the one in use is refused as a whole. `seq` rises with every document the rule
+        // server builds; the mark is taken from signed documents only and is forgotten with the lists.
+        const seq = policyInt(doc.seq, 0, POLICY_MAX_INT) ? doc.seq : null;
+        if (seq !== null && this._pol.seq !== null && seq < this._pol.seq) throw new Error('STALE_LISTS_REJECTED');
+        if (seq !== null && doc.__signed) this._pol.seq = seq;
         this._lists = compileLists(doc);
         this._etag = String(doc.version || '');
         cl.signedLists = Boolean(doc.__signed);
+        this._policyAccept(doc, Boolean(doc.__signed));
         if (this._lists.rejected) this._log('info', 'rules_rejected', `${this._lists.rejected} rule(s) from the cloud were not applied locally: ${this._lists.rejectedRanges} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, ${this._lists.rejected - this._lists.rejectedRanges} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.`);
-      }
+      } else if (this._pol.confirmable) this._pol.okAt = nowMs(); // not modified: the policy in force is still the server's
       cl.listsOk = nowMs();
       if (cl.listsExpired) { cl.listsExpired = false; this._warned.delete('lists_expired'); }
       this.lastError = null;
@@ -1998,9 +2390,11 @@ export class Shield {
     } catch (e) {
       this.lastError = String(e.message || e);
       if (this.lastError === 'UNSIGNED_LISTS_REJECTED') this._log('warn', 'unsigned_lists', 'requireSignedLists is on but the server response carried no valid signature; the update was not applied.');
+      if (this.lastError === 'STALE_LISTS_REJECTED') this._log('info', 'stale_lists', 'The rule server answered with a rules document older than the one in use; it was not applied.');
     }
     // Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
-    const backoff = cl.fails > 0 ? Math.min(300_000, this.refreshMs * 2 ** Math.min(cl.fails, 6)) : this.refreshMs;
+    const every = this._pol.refreshMs || this.refreshMs;
+    const backoff = cl.fails > 0 ? Math.min(300_000, this.refreshMs * 2 ** Math.min(cl.fails, 6)) : every;
     cl.nextRefresh = nowMs() + backoff * (cl.fails > 0 ? 0.75 + Math.random() * 0.5 : 1) - 50;
     return ok;
   }

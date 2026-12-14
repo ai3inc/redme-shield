@@ -1143,9 +1143,50 @@ type cloudProbe struct {
 	status, ms int
 	skew       *int
 	doc        map[string]any
+	raw        []byte
 	signed     *bool
 	otherSig   bool
 	retryAfter string
+}
+
+// planRow says what the rule server reports about the plan of the workspace and its optional policy, checked the way
+// the engine checks it. Nothing is printed when the server sends neither.
+func planRow(add func(level, area, msg, fix string), c cloudProbe) {
+	r := redmeshield.InspectPolicy(c.raw, c.signed != nil && *c.signed, time.Now().Unix(), -1, nil)
+	if r.State == "none" {
+		return
+	}
+	if r.State == "unsigned" {
+		add("warn", "plan", "The rule server sent plan or policy data, but the response carried no valid signature: the engine ignores it.", "")
+		return
+	}
+	refused := map[string]string{}
+	for k, v := range r.Rejected {
+		refused[k] = v
+	}
+	if r.State != "ok" && r.State != "absent" {
+		refused["policy"] = r.State
+	}
+	bad, got := []string{}, []string{}
+	for k, v := range refused {
+		bad = append(bad, k+" ("+v+")")
+	}
+	for k := range r.Sections {
+		got = append(got, k)
+	}
+	sort.Strings(bad)
+	sort.Strings(got)
+	plan, sections, level, tail := "not named", "none", "info", ""
+	if r.Ent != nil && r.Ent.Plan != "" {
+		plan = r.Ent.Plan
+	}
+	if len(got) > 0 {
+		sections = strings.Join(got, ", ")
+	}
+	if len(bad) > 0 {
+		level, tail = "warn", " Not applied (failed a local check): "+strings.Join(bad, ", ")+"."
+	}
+	add(level, "plan", "Plan: "+plan+". Policy sections received: "+sections+"."+tail, "")
 }
 
 func probeCloud(e *env, base, keyID, secret string) (cloudProbe, error) {
@@ -1168,6 +1209,7 @@ func probeCloud(e *env, base, keyID, secret string) (cloudProbe, error) {
 	req.Header.Set("x-shield-nonce", nonce)
 	req.Header.Set("x-shield-sig", hex.EncodeToString(mac.Sum(nil)))
 	req.Header.Set("User-Agent", "redme-shield-cli-doctor")
+	req.Header.Set("x-shield-caps", redmeshield.PolicyCaps())
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	started := time.Now()
@@ -1192,6 +1234,7 @@ func probeCloud(e *env, base, keyID, secret string) (cloudProbe, error) {
 			c.signed = &ok
 		}
 		c.otherSig = resp.Header.Get("X-Shield-Sig") != ""
+		c.raw = raw
 		_ = json.Unmarshal(raw, &c.doc)
 	}
 	return c, nil
@@ -1423,6 +1466,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 				default:
 					add("info", "rule-signature", unsignedNote(c.otherSig), "")
 				}
+				planRow(add, c)
 			case c.status == 429:
 				ra := ""
 				if c.retryAfter != "" {

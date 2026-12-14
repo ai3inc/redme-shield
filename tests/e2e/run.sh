@@ -38,6 +38,8 @@ probes() {
   want "$name: crawler passes" "$(code -H 'X-Forwarded-For: 66.249.66.1' "$url/")" 200
   want "$name: local client gets the decoy" "$(code "$url/.env")" 200
   want "$name: local client is not refused" "$(code "$url/")" 200
+  # The app is paired, and the test double sends a signed policy with one address another server of the workspace quarantined.
+  want "$name: an address quarantined by another server is refused" "$(code -H 'X-Forwarded-For: 198.51.100.99' "$url/")" 403
 }
 env_checks() {
   local name="$1" dir="$2" out="$3"

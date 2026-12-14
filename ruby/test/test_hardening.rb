@@ -47,7 +47,11 @@ class HardeningTest < Minitest::Test
     end
     # A limit added to the Node.js engine must be given a counterpart here (or be listed as not applicable).
     not_here = %w[MAX_AUTH MAX_QUERY INVENTORY_MAX MANIFEST_LIMIT PACKAGE_MANIFEST_LIMIT LOCK_LIMIT_BLOCKING LOCK_LIMIT_YIELDING]
-    assert_equal [], node.keys - map.keys - not_here, 'limits of the Node.js engine without a counterpart'
+    # Limits of what only the Node.js, Python and Go engines do so far (signed policy, shared quarantine, request totals): this engine announces none of it and is sent none of it.
+    not_yet = %w[FLEET_MAX FLEET_MAX_TTL_S FLEET_PER_SUBNET POLICY_MAX_BYTES POLICY_MAX_DEPTH
+                 POLICY_MAX_NODES POLICY_MAX_STRING REFRESH_MAX_S REFRESH_MIN_S USAGE_EVERY_MS USAGE_MAX_HOSTS]
+    assert_equal [], node.keys - map.keys - not_here - not_yet, 'limits of the Node.js engine without a counterpart'
+    assert_equal [], not_yet - node.keys, 'a limit listed as not here yet is no longer a constant of the Node.js engine'
     # Table sizes both engines write inline.
     mine = Dir[File.join(__dir__, '../lib/redme_shield/*.rb')].map { |f| File.read(f, encoding: 'UTF-8') }.join("\n")
     {

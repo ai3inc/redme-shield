@@ -420,13 +420,38 @@ def _overhead(crawler_domains: list) -> dict:
         os.environ.update(saved)
 
 
+def _plan_row(add, doc, signed) -> None:
+    """What the rule server says about the plan of the workspace and its optional policy, checked the way the engine
+    checks it. Nothing is printed when the server sends neither."""
+    inspect = getattr(_eng, "inspect_policy", None)
+    if inspect is None:
+        return
+    r = inspect(doc, signed=signed is True)
+    if r["state"] == "none":
+        return
+    if r["state"] == "unsigned":
+        add("warn", "plan", "The rule server sent plan or policy data, but the response carried no valid signature: the engine ignores it.")
+        return
+    refused = dict(r["rejected"])
+    if r["state"] not in ("ok", "absent"):
+        refused["policy"] = r["state"]
+    bad = [f"{k} ({refused[k]})" for k in sorted(refused)]
+    got = sorted(r["sections"])
+    plan = r["ent"]["plan"] if r["ent"] and r["ent"]["plan"] else "not named"
+    add("warn" if bad else "info", "plan", f"Plan: {plan}. Policy sections received: {', '.join(got) or 'none'}."
+        + (f" Not applied (failed a local check): {', '.join(bad)}." if bad else ""))
+
+
 def _probe_cloud(opener, url: str, key_id: str, secret: str) -> dict:
     ts = str(int(time.time()))
     nonce = secrets.token_hex(16)
     bh = hashlib.sha256(b"").hexdigest()
     sig = hmac.new(secret.encode("utf-8"), f"{ts}\n{nonce}\nGET\n/v1/lists\n{bh}".encode("utf-8"), hashlib.sha256).hexdigest()
-    req = urllib.request.Request(f"{url}/v1/lists", method="GET", headers={
-        "x-shield-key": key_id, "x-shield-ts": ts, "x-shield-nonce": nonce, "x-shield-sig": sig, "user-agent": "redme-shield-cli-doctor"})
+    headers = {"x-shield-key": key_id, "x-shield-ts": ts, "x-shield-nonce": nonce, "x-shield-sig": sig, "user-agent": "redme-shield-cli-doctor"}
+    caps = getattr(_eng, "POLICY_CAPS", "")
+    if caps:
+        headers["x-shield-caps"] = caps
+    req = urllib.request.Request(f"{url}/v1/lists", method="GET", headers=headers)
     started = time.monotonic()
     doc = None
     signed = None
@@ -591,6 +616,7 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
                     else:
                         add("info", "rule-signature", "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing."
                             + (" The server did send an x-shield-sig header; this release does not verify that format." if c["other_sig"] else "") + " REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates.")
+                    _plan_row(add, d, c["signed"])
                 elif c["status"] == 429:
                     ra = printable(c["retry_after"], 12)
                     add("warn", "cloud", f"Rule server answered 429 (rate limited{f', retry after {ra}s' if ra else ''}). This is not an outage: local rules stay enforced and the engine waits.")

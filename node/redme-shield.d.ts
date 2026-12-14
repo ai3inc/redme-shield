@@ -124,6 +124,12 @@ export interface ShieldOptions {
   listsMaxStaleMs?: number;
   /** Refuse list updates that do not carry a valid response signature (default false). */
   requireSignedLists?: boolean;
+  /** `'off'` ignores the plan and policy a paired rule server sends (also `REDME_SHIELD_POLICY=off`). */
+  policy?: 'on' | 'off';
+  /** `'off'` ignores addresses quarantined by other servers of the same workspace (also `REDME_SHIELD_FLEET=off`). */
+  fleet?: 'on' | 'off';
+  /** `false` sends no request totals to the paired console (also `REDME_SHIELD_USAGE=0`). */
+  usage?: boolean;
   /**
    * "words" (default): telemetry keeps path segments that read like a URL-dictionary word and replaces the rest with
    * `~<length>`. "shape": every segment is replaced (also `REDME_SHIELD_TELEMETRY_PATHS=shape`).
@@ -169,7 +175,7 @@ export interface ShieldOptions {
 }
 
 export interface ShieldLocalEvent {
-  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'lists_expired' | 'protected_hit' | 'log';
+  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'lists_expired' | 'protected_hit' | 'log';
   [key: string]: unknown;
 }
 
@@ -200,6 +206,8 @@ export interface ShieldStats {
   /** Self-measured decision time, sampled 1 in 32 requests, in microseconds. */
   overhead: { samples: number; p50Us: number | null; p99Us: number | null; maxUs: number | null };
   quarantine: { ips: number; scoped: number; ttlMs: number };
+  /** Addresses quarantined by other servers of the same workspace, and how many requests they refused here. */
+  fleet: { enabled: boolean; addresses: number; refused: number };
   /** Known crawlers: what is in use, and how many requests matched a rule and were let through. */
   crawlers: {
     enabled: boolean;
@@ -226,6 +234,20 @@ export interface ShieldStats {
     clockSkewS: number | null;
     rejectedRules: number;
     droppedEvents: number;
+    /** Plan and policy received from the rule server: what is in force and what did not pass the local checks. */
+    policy: {
+      enabled: boolean;
+      caps: string;
+      plan: string | null;
+      features: string[];
+      limits: Record<string, number>;
+      over: string[];
+      refreshS: number | null;
+      rev: number | null;
+      sections: string[];
+      rejected: Record<string, string>;
+    };
+    usage: { enabled: boolean; reports: number };
   };
   warnings: string[];
 }
@@ -303,6 +325,21 @@ export function shapePath(path: string, words?: boolean): string;
 
 /** True when a server-pushed rule is generic enough to match ordinary traffic (such rules are ignored). */
 export function ruleIsTooBroad(kind: 'ua' | 'prefix' | 'decoy', value: string): boolean;
+
+/** The capabilities an engine of this release announces with a rule update (`x-shield-caps`), without the usage report. */
+export const POLICY_CAPS: string;
+
+/** What `inspectPolicy()` found in a rules document. Nothing is applied by it. */
+export interface PolicyReport {
+  state: 'none' | 'unsigned' | 'absent' | 'ok' | 'bad_type' | 'too_large' | 'bad_rev' | 'rev_rollback';
+  ent: { plan: string; features: string[]; limits: Record<string, number>; over: string[]; refreshS: number } | null;
+  rev: number | null;
+  sections: Record<string, unknown>;
+  rejected: Record<string, string>;
+}
+
+/** Checks the plan and policy keys of a rules document the way the engine does, without applying anything. */
+export function inspectPolicy(doc: unknown, options?: { signed?: boolean; now?: number; rev?: number | null; enabled?: Set<string> | null }): PolicyReport;
 
 export function redmeShield(opts?: ShieldOptions): ShieldExpressMiddleware;
 export default Shield;

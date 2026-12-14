@@ -1390,6 +1390,7 @@ type listsDoc struct {
 	DynamicPrefixes []string          `json:"dynamic_prefixes"`
 	DynamicUAs      []string          `json:"dynamic_uas"`
 	ServerNotice    string            `json:"server_notice"`
+	Seq             any               `json:"seq"`
 }
 
 // ipSet answers "is this address listed" in O(1) per prefix length: exact addresses in a map, IPv4 CIDRs bucketed by
@@ -1511,7 +1512,7 @@ type compiledLists struct {
 }
 
 // Event is delivered to Options.OnEvent: detections, "crawler_pass", "crawler_verified", "cloud_degraded",
-// "cloud_recovered", "cloud_paused", "lists_expired", "protected_hit" or "log".
+// "cloud_recovered", "cloud_paused", "lists_expired", "policy_rejected", "protected_hit" or "log".
 type Event struct {
 	Type    string
 	Level   string
@@ -1522,6 +1523,7 @@ type Event struct {
 	Path    string
 	Reason  string
 	Crawler string // crawler_pass, crawler_verified: the operator id
+	Section string // policy_rejected: the policy section that did not pass the local checks (Reason says why)
 }
 
 // Options configures a Shield. The zero value of every field keeps the 6.0 default.
@@ -1543,6 +1545,9 @@ type Options struct {
 	QuarantineTTL      time.Duration // default 30 min, max 24 h
 	ListsMaxStale      time.Duration // default 24 h; negative = never expire
 	RequireSignedLists bool
+	Policy             string // "off" ignores the plan and policy a paired rule server sends (also REDME_SHIELD_POLICY=off)
+	Fleet              string // "off" ignores addresses quarantined by other servers of the workspace (also REDME_SHIELD_FLEET=off)
+	Usage              string // "off" sends no request totals to the paired console (also REDME_SHIELD_USAGE=0)
 	TestToken          string
 	TelemetryPaths     string // "words" (default) or "shape": telemetry never carries path words
 	// Seed is the installation secret (also REDME_SHIELD_SEED, 16+ characters). Canary prefix and key derive from it,
@@ -1726,6 +1731,15 @@ type Shield struct {
 	cBursts     atomic.Int64
 	cSuppressed atomic.Int64
 	crw         crawlerState
+
+	fleetOn   bool
+	fleet     map[netip.Addr]time.Time // guarded by mu
+	cFleet    atomic.Int64
+	cFleetWin atomic.Int64
+	cSkipped  atomic.Int64
+	caps      string
+	pol       policyState
+	use       usageState
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -1767,6 +1781,9 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.AllowPaths = envList("REDME_SHIELD_ALLOW_PATHS")
 	o.AllowIPs = envList("REDME_SHIELD_ALLOW_IPS")
 	o.RequireSignedLists = envFlag("REDME_SHIELD_REQUIRE_SIGNED_LISTS")
+	o.Policy = os.Getenv("REDME_SHIELD_POLICY")
+	o.Fleet = os.Getenv("REDME_SHIELD_FLEET")
+	o.Usage = os.Getenv("REDME_SHIELD_USAGE")
 	o.TestToken = os.Getenv("REDME_SHIELD_TEST_TOKEN")
 	o.TelemetryPaths = os.Getenv("REDME_SHIELD_TELEMETRY_PATHS")
 	o.Seed = os.Getenv("REDME_SHIELD_SEED")
@@ -1998,6 +2015,7 @@ func NewWithOptions(o Options) *Shield {
 	if disabled {
 		sh.logOnce("warn", "disabled", "REDME_SHIELD_DISABLED is set: every request passes through untouched.")
 	}
+	sh.policyInit(o)
 	if sh.cloudEnabled {
 		go sh.refreshLoop()
 		go sh.eventLoop()
@@ -2487,7 +2505,9 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 }
 
 // ipRule reports why (if at all) this address would be refused, regardless of mode: "quarantine", "blocklist" or "".
-func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists) string {
+// fleetOK is false where the shared quarantine must not apply: the address may be a shared intermediary (a forwarded
+// client is known for it), or the request carries the QA token.
+func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists, fleetOK bool) string {
 	scopeOK := scope.IsValid() && !isProtected(scope)
 	if isProtected(a) {
 		if scopeOK && L.block.has(scope) {
@@ -2498,13 +2518,16 @@ func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists) string {
 	now := time.Now()
 	s.mu.RLock()
 	nq, ns := len(s.quarantine), len(s.scopedQ)
-	var exp, expS time.Time
-	var qok, sok bool
+	var exp, expS, expF time.Time
+	var qok, sok, fok bool
 	if nq > 0 {
 		exp, qok = s.quarantine[a]
 	}
 	if ns > 0 && scope.IsValid() {
 		expS, sok = s.scopedQ[[2]netip.Addr{a, scope}]
+	}
+	if fleetOK && len(s.fleet) > 0 {
+		expF, fok = s.fleet[a]
 	}
 	s.mu.RUnlock()
 	if qok {
@@ -2521,6 +2544,16 @@ func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists) string {
 		}
 		s.mu.Lock()
 		delete(s.scopedQ, [2]netip.Addr{a, scope})
+		s.mu.Unlock()
+	}
+	if fok {
+		if now.Before(expF) {
+			return "fleet"
+		}
+		s.mu.Lock()
+		if cur, still := s.fleet[a]; still && cur.Equal(expF) {
+			delete(s.fleet, a)
+		}
 		s.mu.Unlock()
 	}
 	if L.block.has(a) || (scopeOK && L.block.has(scope)) {
@@ -2541,7 +2574,7 @@ func (s *Shield) BlockedIP(raw string) bool {
 	s.mu.RLock()
 	L := s.lists
 	s.mu.RUnlock()
-	rule := s.ipRule(a, netip.Addr{}, &L)
+	rule := s.ipRule(a, netip.Addr{}, &L, true)
 	if rule == "" {
 		return false
 	}
@@ -3157,6 +3190,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 	for _, ap := range s.allowPaths {
 		if strings.HasPrefix(pl, ap) {
 			s.cPassed.Add(1)
+			s.cSkipped.Add(1)
 			return decision{}, netip.Addr{}, netip.Addr{}
 		}
 	}
@@ -3219,7 +3253,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 	}
 
 	// 2. Local quarantine and the paired blocklist.
-	rule := s.ipRule(ip, scope, &L)
+	rule := s.ipRule(ip, scope, &L, !test && !(scope.IsValid() && scope != ip))
 	if rule == "" && uaKey != "" && ip.IsValid() {
 		s.mu.RLock()
 		exp, ok := s.uaQ[ipStr+"|"+uaKey]
@@ -3229,6 +3263,12 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 		}
 	}
 	if rule != "" && s.mayAct(rule, ip, scope, pl, r, test) {
+		if rule == "fleet" {
+			s.cFleetWin.Add(1)
+			if enforce {
+				s.cFleet.Add(1)
+			}
+		}
 		s.count(rule, pl, r, test, enforce)
 		if enforce {
 			if !test {
@@ -3334,6 +3374,11 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 		}
 	}
 	s.cPassed.Add(1)
+	if w := s.use.win.Load(); w != nil && r.Host != "" && !w.full.Load() {
+		if _, known := w.seen.Load(r.Host); !known {
+			s.usageHost(w, r.Host)
+		}
+	}
 	return decision{}, ip, scope
 }
 
@@ -3446,19 +3491,30 @@ type Stats struct {
 		Scoped int     `json:"scoped"`
 		TTLS   float64 `json:"ttl_s"`
 	} `json:"quarantine"`
+	// Fleet: addresses quarantined by other servers of the same workspace, and how many requests they refused here.
+	Fleet struct {
+		Enabled   bool  `json:"enabled"`
+		Addresses int   `json:"addresses"`
+		Refused   int64 `json:"refused"`
+	} `json:"fleet"`
 	// Crawlers: what is in use, and how many requests matched a rule and were let through.
 	Crawlers CrawlerStats `json:"crawlers"`
 	Cloud    struct {
-		Enabled             bool    `json:"enabled"`
-		State               string  `json:"state"`
-		ConsecutiveFailures int     `json:"consecutive_failures"`
-		PausedForS          float64 `json:"paused_for_s"`
-		ListsAgeS           float64 `json:"lists_age_s"`
-		ListsExpired        bool    `json:"lists_expired"`
-		SignedLists         bool    `json:"signed_lists"`
-		ClockSkewS          int64   `json:"clock_skew_s"`
-		RejectedRules       int     `json:"rejected_rules"`
-		DroppedEvents       int64   `json:"dropped_events"`
+		Enabled             bool        `json:"enabled"`
+		State               string      `json:"state"`
+		ConsecutiveFailures int         `json:"consecutive_failures"`
+		PausedForS          float64     `json:"paused_for_s"`
+		ListsAgeS           float64     `json:"lists_age_s"`
+		ListsExpired        bool        `json:"lists_expired"`
+		SignedLists         bool        `json:"signed_lists"`
+		ClockSkewS          int64       `json:"clock_skew_s"`
+		RejectedRules       int         `json:"rejected_rules"`
+		DroppedEvents       int64       `json:"dropped_events"`
+		Policy              PolicyStats `json:"policy"`
+		Usage               struct {
+			Enabled bool  `json:"enabled"`
+			Reports int64 `json:"reports"`
+		} `json:"usage"`
 	} `json:"cloud"`
 	Warnings []string `json:"warnings"`
 }
@@ -3534,7 +3590,790 @@ func (s *Shield) Stats() Stats {
 	}
 	st.Cloud.ListsExpired, st.Cloud.SignedLists, st.Cloud.ClockSkewS = c.expired, c.signed, c.skewS
 	c.mu.Unlock()
+	s.mu.RLock()
+	st.Fleet.Addresses = len(s.fleet)
+	s.mu.RUnlock()
+	st.Fleet.Enabled, st.Fleet.Refused = s.fleetOn, s.cFleet.Load()
+	st.Cloud.Policy = s.policyStats()
+	st.Cloud.Usage.Enabled, st.Cloud.Usage.Reports = s.use.on, s.use.sent.Load()
 	return st
+}
+
+// ---- signed policy ---------------------------------------------------------------------------------------------------
+// A paired rule server may add two keys to the rules document: `ent` (the plan of the workspace, for display) and
+// `policy` (settings for optional features, one section per feature). Both are read only from a response whose
+// signature was verified with the pairing secret, whatever RequireSignedLists says. A policy is data: numbers,
+// short strings and fixed choices. Nothing in it is a pattern, a URL or code. Each section is checked in full before
+// it is used, and a section that fails any check is dropped as a whole, so the feature it configures stays off.
+// There is no option that relaxes these checks.
+const (
+	policyCap       = "p2"
+	usageCap        = "usage1"
+	policyMaxBytes  = 256 * 1024 // the whole policy, as compact JSON
+	policyMaxDepth  = 8
+	policyMaxNodes  = 50000 // values in one section
+	policyMaxString = 4096  // UTF-8 bytes in one string
+	policyMaxInt    = 1<<53 - 1
+	fleetMax        = 2000 // addresses shared between the servers of one workspace
+	fleetPerSubnet  = 64   // of them in one IPv4 /24 (the same number as the local quarantine)
+	fleetMaxTTLS    = 86400
+	refreshMinS     = 15
+	refreshMaxS     = 300
+	usageEvery      = 5 * time.Minute
+	usageMaxHosts   = 64
+)
+
+var (
+	policyKeyRx  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	policyNameRx = regexp.MustCompile(`^[a-z][a-z0-9_]{0,23}$`)
+)
+
+func isOffWord(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
+}
+
+// policyInt: v as a whole number in [lo, hi]. JSON has one number type, so 30 and 30.0 are the same value.
+func policyInt(v any, lo, hi int64) (int64, bool) {
+	f, ok := v.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < float64(lo) || f > float64(hi) {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// Control characters (C0, DEL, C1), the Unicode line and paragraph separators, the replacement character (which is
+// also what invalid UTF-8 and lone surrogates decode to), or more than policyMaxString bytes.
+func policyBadString(v string, text bool) bool {
+	if len(v) > policyMaxString || !utf8.ValidString(v) {
+		return true
+	}
+	for _, r := range v {
+		if r < 0x20 {
+			if text && (r == '\n' || r == '\t') {
+				continue
+			}
+			return true
+		}
+		if (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || r == 0xfffd {
+			return true
+		}
+	}
+	return false
+}
+
+// policyShapeFault returns "" when every value in a section is well formed, else a reason code. `text` allows line
+// breaks and tabs in strings.
+func policyShapeFault(root any, text bool) string {
+	nodes := 0
+	var walk func(v any, depth int) string
+	walk = func(v any, depth int) string {
+		nodes++
+		if nodes > policyMaxNodes {
+			return "too_many"
+		}
+		switch x := v.(type) {
+		case nil, bool:
+			return ""
+		case float64:
+			if math.IsNaN(x) || math.IsInf(x, 0) {
+				return "bad_number"
+			}
+			return ""
+		case string:
+			if policyBadString(x, text) {
+				return "bad_string"
+			}
+			return ""
+		case []any:
+			if depth >= policyMaxDepth {
+				return "too_deep"
+			}
+			for _, item := range x {
+				if f := walk(item, depth+1); f != "" {
+					return f
+				}
+			}
+			return ""
+		case map[string]any:
+			if depth >= policyMaxDepth {
+				return "too_deep"
+			}
+			for k, item := range x {
+				if !policyKeyRx.MatchString(k) {
+					return "bad_key"
+				}
+				if f := walk(item, depth+1); f != "" {
+					return f
+				}
+			}
+			return ""
+		}
+		return "bad_type"
+	}
+	return walk(root, 0)
+}
+
+// PolicyEnt is the plan of the paired workspace as the rule server reports it. It is used for display and for the
+// refresh interval, never to decide what a request gets.
+type PolicyEnt struct {
+	Plan     string           `json:"plan"`
+	Features []string         `json:"features"`
+	Limits   map[string]int64 `json:"limits"`
+	Over     []string         `json:"over"`
+	RefreshS int              `json:"refresh_s"` // suggested seconds between rule updates, within 15 s .. 5 min; 0 = none
+}
+
+func checkEnt(v any) (*PolicyEnt, string) {
+	ent, ok := v.(map[string]any)
+	if !ok {
+		return nil, "bad_type"
+	}
+	if f := policyShapeFault(v, false); f != "" {
+		return nil, f
+	}
+	names := func(v any, max int) []string {
+		out := []string{}
+		items, _ := v.([]any)
+		if len(items) > max {
+			items = items[:max]
+		}
+		for _, it := range items {
+			if s, ok := it.(string); ok && policyNameRx.MatchString(s) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	e := &PolicyEnt{Features: names(ent["features"], 32), Limits: map[string]int64{}, Over: names(ent["over"], 16)}
+	if p, ok := ent["plan"].(string); ok && policyNameRx.MatchString(p) {
+		e.Plan = p
+	}
+	if lim, ok := ent["limits"].(map[string]any); ok {
+		keys := make([]string, 0, len(lim))
+		for k := range lim {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if len(keys) > 16 {
+			keys = keys[:16]
+		}
+		for _, k := range keys {
+			if n, ok := policyInt(lim[k], 0, policyMaxInt); ok && policyNameRx.MatchString(k) {
+				e.Limits[k] = n
+			}
+		}
+	}
+	if rs, ok := ent["refresh_s"].(float64); ok && !math.IsNaN(rs) && !math.IsInf(rs, 0) && rs > 0 {
+		n := refreshMaxS
+		if rs < refreshMaxS {
+			n = int(rs)
+		}
+		if n < refreshMinS {
+			n = refreshMinS
+		}
+		e.RefreshS = n
+	}
+	return e, ""
+}
+
+// FleetEntry is one address quarantined by another server of the same workspace, and the Unix time it ends.
+type FleetEntry struct {
+	Addr  netip.Addr
+	Until int64
+}
+
+// validateFleet checks the `fleet` section. Single public addresses only: a range, a private or reserved address, a
+// malformed entry, more than fleetMax entries or more than fleetPerSubnet in one IPv4 /24 rejects the whole section.
+// Entries that have already ended are skipped, and an end time further away than a day is cut to a day.
+func validateFleet(sec any, now int64) (any, string) {
+	m, ok := sec.(map[string]any)
+	if !ok {
+		return nil, "bad_type"
+	}
+	if t, has := m["ttl_s"]; has {
+		if _, ok := policyInt(t, 1, fleetMaxTTLS); !ok {
+			return nil, "bad_ttl"
+		}
+	}
+	var q []any
+	if raw, has := m["q"]; has {
+		if q, ok = raw.([]any); !ok {
+			return nil, "bad_type"
+		}
+	}
+	if len(q) > fleetMax {
+		return nil, "too_many"
+	}
+	out := make([]FleetEntry, 0, len(q))
+	seen := make(map[netip.Addr]struct{}, len(q))
+	subnets := map[string]int{}
+	for _, item := range q {
+		row, ok := item.([]any)
+		if !ok || len(row) != 2 {
+			return nil, "bad_entry"
+		}
+		raw, ok := row[0].(string)
+		until, ok2 := policyInt(row[1], 1, policyMaxInt)
+		if !ok || !ok2 || len(raw) > 45 {
+			return nil, "bad_entry"
+		}
+		// Exactly one address in its canonical spelling: no range, port, zone, brackets or padding.
+		a, err := netip.ParseAddr(raw)
+		if err != nil || a.Zone() != "" || a.Is4In6() || a.String() != raw {
+			return nil, "bad_entry"
+		}
+		if isProtected(a) {
+			return nil, "private_address"
+		}
+		if _, dup := seen[a]; dup {
+			return nil, "bad_entry"
+		}
+		seen[a] = struct{}{}
+		if a.Is4() {
+			sub := raw[:strings.LastIndexByte(raw, '.')+1]
+			subnets[sub]++
+			if subnets[sub] > fleetPerSubnet {
+				return nil, "subnet_cap"
+			}
+		}
+		if until <= now {
+			continue
+		}
+		if until > now+fleetMaxTTLS {
+			until = now + fleetMaxTTLS
+		}
+		out = append(out, FleetEntry{Addr: a, Until: until})
+	}
+	return out, ""
+}
+
+// A policy section this engine can enforce. A handler is the only code that reads its section:
+//
+//	cap       what the engine tells the rule server it understands (sent as X-Shield-Caps);
+//	enabled   the local switch. A section that is off is neither announced nor applied;
+//	validate  (section, now in Unix seconds) -> (value, "") or (nil, reason): pure, and all or nothing;
+//	apply     put a validated value in force;
+//	clear     back to the behaviour without the section;
+//	usage     optional: counters for the usage report, reset by the call (nil = nothing to report);
+//	text      strings of this section may contain line breaks and tabs.
+//
+// A section name that is not in policySections is ignored without being looked at.
+type policySection struct {
+	name     string
+	cap      string
+	text     bool
+	enabled  func(*Shield) bool
+	validate func(sec any, now int64) (any, string)
+	apply    func(*Shield, any)
+	clear    func(*Shield)
+	usage    func(*Shield) any
+}
+
+var policySections []*policySection
+
+func init() {
+	policySections = []*policySection{
+		{
+			name:     "fleet",
+			cap:      "fleet1",
+			enabled:  func(s *Shield) bool { return s.fleetOn },
+			validate: validateFleet,
+			apply:    func(s *Shield, v any) { s.fleetApply(v.([]FleetEntry)) },
+			clear:    func(s *Shield) { s.fleetClear() },
+			usage: func(s *Shield) any {
+				if n := s.cFleetWin.Swap(0); n > 0 {
+					return map[string]int64{"applied": n}
+				}
+				return nil
+			},
+		},
+	}
+}
+
+// PolicyCaps is what an engine of this release announces with a rule update when nothing is switched off, without
+// the usage report.
+func PolicyCaps() string {
+	caps := []string{policyCap}
+	for _, h := range policySections {
+		caps = append(caps, h.cap)
+	}
+	return strings.Join(caps, ";")
+}
+
+// PolicyReport is what a rules document says about plan and policy, and which parts of it pass the checks.
+// State is "none" (no plan or policy in the document), "unsigned" (present but ignored), "absent" (plan only),
+// "ok", or the reason the whole policy was refused: "bad_type", "too_large", "bad_rev" or "rev_rollback".
+type PolicyReport struct {
+	State    string
+	Ent      *PolicyEnt
+	Rev      int64 // -1 when no policy was accepted
+	Sections map[string]any
+	Rejected map[string]string
+}
+
+// InspectPolicy checks the plan and policy keys of a rules document (its JSON text) the way the engine does. Pure:
+// nothing is applied. signed is whether the response signature was verified, now the time in Unix seconds, rev the
+// policy revision already in use (-1 = none; a lower one is refused), enabled the section names to look at (nil =
+// all known).
+func InspectPolicy(doc []byte, signed bool, now, rev int64, enabled []string) PolicyReport {
+	out := PolicyReport{State: "none", Rev: -1, Sections: map[string]any{}, Rejected: map[string]string{}}
+	var keys struct {
+		Ent    json.RawMessage `json:"ent"`
+		Policy json.RawMessage `json:"policy"`
+	}
+	if json.Unmarshal(doc, &keys) != nil || (keys.Ent == nil && keys.Policy == nil) {
+		return out
+	}
+	if !signed {
+		out.State = "unsigned"
+		return out
+	}
+	if keys.Ent != nil {
+		var v any
+		if json.Unmarshal(keys.Ent, &v) != nil {
+			out.Rejected["ent"] = "bad_type"
+		} else if ent, why := checkEnt(v); why != "" {
+			out.Rejected["ent"] = why
+		} else {
+			out.Ent = ent
+		}
+	}
+	if keys.Policy == nil {
+		out.State = "absent"
+		return out
+	}
+	var pv any
+	if json.Unmarshal(keys.Policy, &pv) != nil {
+		out.State = "bad_type"
+		return out
+	}
+	policy, ok := pv.(map[string]any)
+	if !ok {
+		out.State = "bad_type"
+		return out
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(policy) != nil || buf.Len()-1 > policyMaxBytes {
+		out.State = "too_large"
+		return out
+	}
+	got, ok := policyInt(policy["rev"], 0, policyMaxInt)
+	if !ok {
+		out.State = "bad_rev"
+		return out
+	}
+	if rev >= 0 && got < rev {
+		out.State = "rev_rollback"
+		return out
+	}
+	out.State, out.Rev = "ok", got
+	for _, h := range policySections {
+		sec, has := policy[h.name]
+		if !has {
+			continue
+		}
+		if enabled != nil {
+			on := false
+			for _, n := range enabled {
+				on = on || n == h.name
+			}
+			if !on {
+				continue
+			}
+		}
+		value, why := func() (v any, why string) {
+			defer func() {
+				if recover() != nil {
+					v, why = nil, "error"
+				}
+			}()
+			if f := policyShapeFault(sec, h.text); f != "" {
+				return nil, f
+			}
+			return h.validate(sec, now)
+		}()
+		if why != "" {
+			out.Rejected[h.name] = cut(why, 32)
+		} else {
+			out.Sections[h.name] = value
+		}
+	}
+	return out
+}
+
+// registeredDomain is the registered domain of a Host header ("" for an address, a single label or anything that is
+// not a host name). An approximation without a suffix list: the last two labels, or three under a country-code
+// second-level suffix.
+func registeredDomain(host string) string {
+	if host == "" || len(host) > 261 || host[0] == '[' {
+		return ""
+	}
+	if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		host = host[:i]
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" || len(host) > 253 {
+		return ""
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return ""
+		}
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return ""
+	}
+	for _, l := range labels {
+		if l == "" || len(l) > 63 {
+			return ""
+		}
+	}
+	tld, sld := labels[len(labels)-1], labels[len(labels)-2]
+	if tld[0] < 'a' || tld[0] > 'z' {
+		return ""
+	}
+	n := 2
+	if len(labels) >= 3 && len(tld) == 2 && (publicSLD[sld] || publicSLDCC[sld+"."+tld]) {
+		n = 3
+	}
+	return strings.Join(labels[len(labels)-n:], ".")
+}
+
+type policyState struct {
+	mu          sync.Mutex
+	on          bool
+	enabled     []string
+	rev         int64 // -1 = none
+	seq         int64 // -1 = none
+	okAt        time.Time
+	confirmable bool
+	ent         *PolicyEnt
+	applied     []string
+	rejected    map[string]string
+	refresh     time.Duration
+}
+
+// usageWindow holds what one usage report counts: site names by registered domain (the names never leave the process).
+type usageWindow struct {
+	seen  sync.Map // Host header as received -> struct{}{}
+	full  atomic.Bool
+	mu    sync.Mutex
+	seenN int
+	hosts map[string]struct{}
+}
+
+type usageState struct {
+	on     bool
+	inst   string
+	win    atomic.Pointer[usageWindow]
+	mu     sync.Mutex
+	from   int64
+	base   int64
+	nextAt time.Time
+	sent   atomic.Int64
+}
+
+// policyInit reads the local switches. Options.Policy "off" ignores plan and policy altogether, Options.Fleet "off"
+// ignores the addresses other servers of the workspace quarantined, Options.Usage "off" sends no request totals.
+func (s *Shield) policyInit(o Options) {
+	p := &s.pol
+	p.on = s.cloudEnabled && !isOffWord(o.Policy)
+	p.rev, p.seq, p.rejected, p.enabled, p.applied = -1, -1, map[string]string{}, nil, nil
+	// Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
+	s.fleetOn = p.on && !s.uaScope && !isOffWord(o.Fleet)
+	caps := []string{}
+	if p.on {
+		caps = append(caps, policyCap)
+		for _, h := range policySections {
+			if h.enabled(s) {
+				p.enabled = append(p.enabled, h.name)
+				caps = append(caps, h.cap)
+			}
+		}
+	}
+	u := &s.use
+	u.on = s.cloudEnabled && !isOffWord(o.Usage)
+	u.win.Store(nil)
+	if u.on {
+		caps = append(caps, usageCap)
+		var nb [16]byte
+		_, _ = rand.Read(nb[:])
+		u.inst = hex.EncodeToString(nb[:])
+		u.from = time.Now().Unix()
+		u.base = s.cRequests.Load() - s.cSkipped.Load()
+		u.nextAt = time.Now().Add(time.Duration((0.2 + mrand.Float64()*0.8) * float64(usageEvery)))
+		u.win.Store(&usageWindow{hosts: map[string]struct{}{}})
+	}
+	s.caps = strings.Join(caps, ";")
+}
+
+func (s *Shield) policySectionByName(name string) *policySection {
+	for _, h := range policySections {
+		if h.name == name {
+			return h
+		}
+	}
+	return nil
+}
+
+// fleetApply puts in force the addresses quarantined by another server of the same workspace, each until its own
+// end time. They are treated exactly like a local quarantine: the allow-list, known crawlers and IsProtected come first.
+func (s *Shield) fleetApply(rows []FleetEntry) {
+	now := time.Now()
+	wall := now.Unix()
+	next := make(map[netip.Addr]time.Time, len(rows))
+	for _, r := range rows {
+		if s.allowIPs.size() > 0 && s.allowIPs.has(r.Addr) {
+			continue
+		}
+		next[r.Addr] = now.Add(time.Duration(r.Until-wall) * time.Second)
+	}
+	s.mu.Lock()
+	s.fleet = next
+	if _, ok := s.byRule["fleet"]; !ok {
+		s.byRule["fleet"], s.wouldByRule["fleet"] = 0, 0
+	}
+	s.mu.Unlock()
+}
+
+func (s *Shield) fleetClear() {
+	s.mu.Lock()
+	if len(s.fleet) > 0 {
+		s.fleet = nil
+	}
+	s.mu.Unlock()
+}
+
+// policyDrop forgets plan and policy: every optional feature a policy configured is off, the built-in rules go on.
+func (s *Shield) policyDrop() {
+	p := &s.pol
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, name := range p.enabled {
+		s.policySectionByName(name).clear(s)
+	}
+	p.rev, p.seq, p.ent, p.applied, p.rejected, p.refresh, p.confirmable = -1, -1, nil, nil, map[string]string{}, 0, false
+}
+
+// policyNoteLocked records what failed a check and returns the sections that newly did (p.mu held). The caller
+// reports them with policyTell after releasing the lock, so a callback may call Stats.
+func (s *Shield) policyNoteLocked(rejected map[string]string) [][2]string {
+	p := &s.pol
+	var fresh [][2]string
+	for name, reason := range rejected {
+		if p.rejected[name] != reason {
+			fresh = append(fresh, [2]string{name, reason})
+		}
+	}
+	p.rejected = rejected
+	sort.Slice(fresh, func(i, j int) bool { return fresh[i][0] < fresh[j][0] })
+	return fresh
+}
+
+func (s *Shield) policyTell(fresh [][2]string, unsigned bool, over []string) {
+	if unsigned {
+		s.logOnce("info", "policy_unsigned", "The rule server sent plan or policy data in a response without a valid signature; it was ignored.")
+	}
+	if len(over) > 0 {
+		s.logOnce("info", "plan_over", "The workspace is over a limit of its plan ("+strings.Join(over, ", ")+"). Protection is not affected.")
+	}
+	for _, f := range fresh {
+		s.notify(Event{Type: "policy_rejected", Section: f[0], Reason: f[1]})
+		s.logOnce("info", "policy_rejected", fmt.Sprintf("A policy section from the rule server did not pass the local checks and was not applied (%s: %s). The feature it configures stays off; everything else works as before.", f[0], f[1]))
+	}
+}
+
+// policyAccept takes plan and policy from a rules document. Only a document whose response signature was verified
+// can add, change or confirm them; an unsigned one leaves what is in force untouched (and unconfirmed).
+func (s *Shield) policyAccept(doc []byte, signed bool) {
+	p := &s.pol
+	if !p.on {
+		return
+	}
+	p.mu.Lock()
+	r := InspectPolicy(doc, signed, time.Now().Unix(), p.rev, append([]string{}, p.enabled...))
+	if r.State == "unsigned" || (r.State == "none" && !signed) {
+		p.confirmable = false
+		p.mu.Unlock()
+		s.policyTell(nil, r.State == "unsigned", nil)
+		return
+	}
+	rejected := r.Rejected
+	var over []string
+	p.ent, p.refresh = r.Ent, 0
+	if r.Ent != nil {
+		p.refresh = time.Duration(r.Ent.RefreshS) * time.Second
+		over = r.Ent.Over
+	}
+	if r.State == "rev_rollback" {
+		// An older policy than the one in force: not applied, and it does not confirm the one in force either.
+		rejected["policy"] = r.State
+		p.confirmable = false
+		fresh := s.policyNoteLocked(rejected)
+		p.mu.Unlock()
+		s.policyTell(fresh, false, over)
+		return
+	}
+	if r.State == "ok" {
+		p.rev = r.Rev
+	} else if r.State != "none" && r.State != "absent" {
+		rejected["policy"] = r.State
+	}
+	applied := []string{}
+	for _, name := range p.enabled {
+		h := s.policySectionByName(name)
+		func() {
+			defer func() {
+				if recover() != nil {
+					h.clear(s)
+					rejected[name] = "error"
+				}
+			}()
+			if v, ok := r.Sections[name]; ok {
+				h.apply(s, v)
+				applied = append(applied, name)
+			} else {
+				h.clear(s)
+			}
+		}()
+	}
+	p.applied, p.okAt, p.confirmable = applied, time.Now(), true
+	fresh := s.policyNoteLocked(rejected)
+	p.mu.Unlock()
+	s.policyTell(fresh, false, over)
+}
+
+// PolicyStats is the plan and policy received from the rule server: what is in force and what did not pass the
+// local checks.
+type PolicyStats struct {
+	Enabled  bool              `json:"enabled"`
+	Caps     string            `json:"caps"`
+	Plan     string            `json:"plan"`
+	Features []string          `json:"features"`
+	Limits   map[string]int64  `json:"limits"`
+	Over     []string          `json:"over"`
+	RefreshS int               `json:"refresh_s"` // 0 = the built-in interval
+	Rev      int64             `json:"rev"`       // -1 = no policy in force
+	Sections []string          `json:"sections"`
+	Rejected map[string]string `json:"rejected"`
+}
+
+func (s *Shield) policyStats() PolicyStats {
+	p := &s.pol
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := PolicyStats{Enabled: p.on, Caps: s.caps, Rev: p.rev, Features: []string{}, Limits: map[string]int64{}, Over: []string{}, Sections: append([]string{}, p.applied...), Rejected: map[string]string{}, RefreshS: int(p.refresh / time.Second)}
+	if p.rev < 0 {
+		st.Rev = -1
+	}
+	if e := p.ent; e != nil {
+		st.Plan, st.Features, st.Over = e.Plan, append(st.Features, e.Features...), append(st.Over, e.Over...)
+		for k, v := range e.Limits {
+			st.Limits[k] = v
+		}
+	}
+	for k, v := range p.rejected {
+		st.Rejected[k] = v
+	}
+	return st
+}
+
+func (s *Shield) usageHost(w *usageWindow, host string) {
+	if len(host) > 261 {
+		return
+	}
+	d := registeredDomain(host)
+	w.mu.Lock()
+	if w.seenN < 256 {
+		w.seenN++
+		w.seen.Store(host, struct{}{})
+	}
+	if d != "" && len(w.hosts) < usageMaxHosts {
+		w.hosts[d] = struct{}{}
+		if len(w.hosts) >= usageMaxHosts {
+			w.full.Store(true)
+		}
+	}
+	w.mu.Unlock()
+}
+
+// usageFlush sends one report per five minutes, only when there is something to say. Sent once: a report that fails
+// is dropped, never retried or added to the next one, and a failure changes nothing else.
+func (s *Shield) usageFlush() bool {
+	u := &s.use
+	if !u.on {
+		return false
+	}
+	now := time.Now()
+	total := s.cRequests.Load() - s.cSkipped.Load()
+	old := u.win.Swap(&usageWindow{hosts: map[string]struct{}{}})
+	hosts := 0
+	if old != nil {
+		old.mu.Lock()
+		hosts = len(old.hosts)
+		old.mu.Unlock()
+	}
+	u.mu.Lock()
+	u.nextAt = now.Add(usageEvery)
+	req := total - u.base
+	if req < 0 {
+		req = 0
+	}
+	doc := map[string]any{"inst": u.inst, "from": u.from, "to": now.Unix(), "req": req, "hosts": hosts}
+	u.from, u.base = now.Unix(), total
+	u.mu.Unlock()
+	extra := false
+	p := &s.pol
+	p.mu.Lock()
+	enabled := append([]string{}, p.enabled...)
+	rejected := make([]map[string]string, 0, len(p.rejected))
+	names := make([]string, 0, len(p.rejected))
+	for k := range p.rejected {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for i, k := range names {
+		if i < 8 {
+			rejected = append(rejected, map[string]string{"s": k, "r": p.rejected[k]})
+		}
+	}
+	p.mu.Unlock()
+	for _, name := range enabled {
+		if h := s.policySectionByName(name); h.usage != nil {
+			if part := h.usage(s); part != nil {
+				doc[name] = part
+				extra = true
+			}
+		}
+	}
+	doc["policy_rejected"] = rejected
+	if !(req > 0 || extra || len(rejected) > 0) || !s.cloudReady() {
+		return false
+	}
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return false
+	}
+	_, code, _, err := s.signedCallX(http.MethodPost, "/v1/usage", body, "", false, false, false, true)
+	if err != nil {
+		// A rule server that does not know this call: ask again in six hours, not every five minutes.
+		if code == http.StatusNotFound || code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented {
+			u.mu.Lock()
+			u.nextAt = time.Now().Add(6 * time.Hour)
+			u.mu.Unlock()
+		}
+		return false
+	}
+	u.sent.Add(1)
+	return true
 }
 
 // ---- cloud link ------------------------------------------------------------------------------------------------------
@@ -3609,6 +4448,12 @@ func (s *Shield) signedCall(method, path string, body []byte, etag string, probe
 }
 
 func (s *Shield) signedCallOpt(method, path string, body []byte, etag string, probe, markOK bool) ([]byte, int, bool, error) {
+	return s.signedCallX(method, path, body, etag, probe, markOK, false, false)
+}
+
+// caps adds the capability header (rule updates only). aux marks a call whose outcome must not change the connection
+// state: a failed usage report never pauses rule updates or events.
+func (s *Shield) signedCallX(method, path string, body []byte, etag string, probe, markOK, caps, aux bool) ([]byte, int, bool, error) {
 	if !probe {
 		s.cloud.mu.Lock()
 		paused := time.Now().Before(s.cloud.pausedUntil)
@@ -3644,12 +4489,24 @@ func (s *Shield) signedCallOpt(method, path string, body []byte, etag string, pr
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
+	if caps && s.caps != "" {
+		req.Header.Set("X-Shield-Caps", s.caps)
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		s.cloudFail("network", "network error", 0)
+		if !aux {
+			s.cloudFail("network", "network error", 0)
+		}
 		return nil, 0, false, err
 	}
 	defer resp.Body.Close()
+	if aux {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, resp.StatusCode, false, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+		return nil, resp.StatusCode, false, nil
+	}
 	if d, perr := http.ParseTime(resp.Header.Get("Date")); perr == nil {
 		s.cloud.mu.Lock()
 		s.cloud.skewS, s.cloud.skewKnown = int64(time.Since(d).Seconds()), true
@@ -3794,16 +4651,47 @@ func (s *Shield) expireListsIfStale() {
 		c.expired = true
 	}
 	c.mu.Unlock()
-	if !stale {
-		return
+	if stale {
+		// Never keep blocking on rules nobody could confirm or retract for this long: fall back to built-in rules.
+		s.mu.Lock()
+		s.lists = compile(listsDoc{})
+		s.etag = ""
+		s.mu.Unlock()
+		s.logOnce("warn", "lists_expired", fmt.Sprintf("No rule update for %.0fh: lists received from the cloud were dropped (built-in decoys, canaries and local quarantine remain active).", s.listsMaxStale.Hours()))
+		s.notify(Event{Type: "lists_expired"})
+		s.policyDrop()
 	}
-	// Never keep blocking on rules nobody could confirm or retract for this long: fall back to built-in rules.
-	s.mu.Lock()
-	s.lists = compile(listsDoc{})
-	s.etag = ""
-	s.mu.Unlock()
-	s.logOnce("warn", "lists_expired", fmt.Sprintf("No rule update for %.0fh: lists received from the cloud were dropped (built-in decoys, canaries and local quarantine remain active).", s.listsMaxStale.Hours()))
-	s.notify(Event{Type: "lists_expired"})
+	// A policy nobody confirmed for that long goes the same way, also while rule updates still arrive.
+	p := &s.pol
+	p.mu.Lock()
+	old := (p.rev >= 0 || p.ent != nil) && time.Since(p.okAt) > s.listsMaxStale
+	p.mu.Unlock()
+	if old {
+		s.policyDrop()
+		s.mu.Lock()
+		s.etag = ""
+		s.mu.Unlock()
+	}
+}
+
+// staleSeq reports whether a rules document is older than the one in use; such a document is refused as a whole.
+// `seq` rises with every document the rule server builds. The mark is taken from signed documents only and is
+// forgotten with the lists.
+func (s *Shield) staleSeq(v any, signed bool) bool {
+	seq, ok := policyInt(v, 0, policyMaxInt)
+	if !ok {
+		return false
+	}
+	p := &s.pol
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seq >= 0 && seq < p.seq {
+		return true
+	}
+	if signed {
+		p.seq = seq
+	}
+	return false
 }
 
 // RefreshNow fetches the paired lists once. It reports whether the cloud answered (200 or 304).
@@ -3819,15 +4707,23 @@ func (s *Shield) RefreshNow() bool {
 	probe := !time.Now().Before(c.pausedUntil)
 	c.mu.Unlock()
 	ok := false
-	raw, code, signed, err := s.signedCallOpt(http.MethodGet, "/v1/lists", nil, etag, probe, false)
+	raw, code, signed, err := s.signedCallX(http.MethodGet, "/v1/lists", nil, etag, probe, false, true, false)
 	if err == nil && code == http.StatusNotModified {
 		ok = true
+		s.pol.mu.Lock()
+		if s.pol.confirmable {
+			s.pol.okAt = time.Now() // not modified: the policy in force is still the server's
+		}
+		s.pol.mu.Unlock()
 	} else if err == nil && code == http.StatusOK && len(raw) > 0 {
 		var d listsDoc
 		if s.requireSigned && !signed {
 			s.logOnce("warn", "unsigned_lists", "RequireSignedLists is on but the server response carried no valid signature; the update was not applied.")
 		} else if json.Unmarshal(raw, &d) != nil {
 			s.cloudFail("http", "invalid JSON in response", 0)
+		} else if s.staleSeq(d.Seq, signed) {
+			s.cloudOK()
+			s.logOnce("info", "stale_lists", "The rule server answered with a rules document older than the one in use; it was not applied.")
 		} else {
 			s.cloudOK()
 			cl := compile(d)
@@ -3835,6 +4731,7 @@ func (s *Shield) RefreshNow() bool {
 			s.lists = cl
 			s.etag = d.Version
 			s.mu.Unlock()
+			s.policyAccept(raw, signed)
 			if cl.rejected > 0 {
 				s.logOnce("info", "rules_rejected", fmt.Sprintf("%d rule(s) from the cloud were not applied locally: %d address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, %d path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.", cl.rejected, cl.rejectedRanges, cl.rejected-cl.rejectedRanges))
 			}
@@ -3851,6 +4748,11 @@ func (s *Shield) RefreshNow() bool {
 	}
 	// Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
 	backoff := 30 * time.Second
+	s.pol.mu.Lock()
+	if s.pol.refresh > 0 {
+		backoff = s.pol.refresh
+	}
+	s.pol.mu.Unlock()
 	if c.fails > 0 {
 		exp := c.fails
 		if exp > 6 {
@@ -3878,6 +4780,14 @@ func (s *Shield) refreshLoop() {
 		now := time.Now()
 		due := !now.Before(c.nextRefresh) && !now.Before(c.pausedUntil)
 		c.mu.Unlock()
+		if s.use.on {
+			s.use.mu.Lock()
+			report := !now.Before(s.use.nextAt)
+			s.use.mu.Unlock()
+			if report {
+				s.usageFlush()
+			}
+		}
 		if due {
 			s.RefreshNow()
 			c.mu.Lock()

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const benchUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -145,4 +146,29 @@ func BenchmarkBlockedIPDNSOn(b *testing.B) {
 	sh.VerifyCrawler("8.8.4.4")
 	sh.quarantineIP("8.8.4.4", 3600_000_000_000)
 	benchRun(b, sh, func(i int) *http.Request { return benchReq(i, "/api/orders", "8.8.4.4", benchUA) }, false)
+}
+
+// A paired engine with a signed policy in force: 2,000 addresses shared by other servers of the workspace are
+// loaded and request totals are counted.
+func benchFleetShield(b *testing.B) *Shield {
+	h := newRuleServer(Options{})
+	q := make([]any, 0, 2000)
+	for i := 0; i < 2000; i++ {
+		q = append(q, []any{fmt.Sprintf("45.%d.%d.%d", (i>>14)&255, (i>>6)&255, (i&63)+1), time.Now().Unix() + 3600})
+	}
+	h.doc = map[string]any{"version": "bench-fleet-1", "ent": map[string]any{"plan": "pro"}, "policy": map[string]any{"rev": 1, "fleet": map[string]any{"q": q}}}
+	if !h.sh.RefreshNow() || h.sh.Stats().Fleet.Addresses != 2000 {
+		b.Fatal("the benchmark policy was not applied")
+	}
+	return h.sh
+}
+
+func BenchmarkNormalFleet2000(b *testing.B) {
+	benchRun(b, benchFleetShield(b), func(i int) *http.Request { return benchReq(i, "/api/orders?id=1&page=2", "", benchUA) }, false)
+}
+
+func BenchmarkFleetRefused(b *testing.B) {
+	benchRun(b, benchFleetShield(b), func(i int) *http.Request {
+		return benchReq(i, "/api/orders", fmt.Sprintf("45.0.%d.%d", (i>>6)&31, (i&63)+1), benchUA)
+	}, false)
 }

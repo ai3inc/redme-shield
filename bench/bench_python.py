@@ -115,6 +115,29 @@ def main():
         dns_s.decide_request("GET", "/.env", client_ip="8.8.4.4")
         dns_s.verify_crawler("8.8.4.4")
         out.append(run("blocked_ip_dns_on", ShieldWSGIMiddleware(_app, shield=dns_s), lambda i: base_env(i, peer="8.8.4.4")))
+    # A paired engine with a signed policy in force (6.4.0+; skipped when the engine under test predates it): ordinary
+    # requests while 2,000 shared addresses are loaded and request totals are counted, and a request from one of them.
+    if getattr(local, "_fleet_apply", None):
+        import redmeshield as _rs
+
+        class _NoThread:
+            def __init__(self, *a, **k):
+                pass
+
+            def start(self):
+                pass
+
+        real_thread, _rs.threading.Thread = _rs.threading.Thread, _NoThread  # paired, without the background loops
+        try:
+            fleet_s = Shield(url="https://bench-fleet.invalid", key_id="sk_bench_000000000000", secret="shs_bench_fleet")
+        finally:
+            _rs.threading.Thread = real_thread
+        doc = {"policy": {"rev": 1, "fleet": {"q": [[f"45.{(i >> 14) & 255}.{(i >> 6) & 255}.{(i & 63) + 1}", int(time.time()) + 3600] for i in range(2000)]}}}
+        fleet_s._policy_accept(doc, True)
+        if fleet_s.stats()["fleet"]["addresses"] != 2000:
+            raise RuntimeError("the benchmark policy was not applied")
+        out.append(run("normal_fleet2000", ShieldWSGIMiddleware(_app, shield=fleet_s), base_env))
+        out.append(run("fleet_refused", ShieldWSGIMiddleware(_app, shield=fleet_s), lambda i: base_env(i, peer=f"45.0.{(i >> 6) & 31}.{(i & 63) + 1}")))
     # Ordinary address, warm: mean cost per call.
     for i in range(5000):
         local.blocked(email=f"Dev.Ops+ci{i}@googlemail.com")

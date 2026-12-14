@@ -733,6 +733,298 @@ def _compile_lists(doc: dict) -> dict:
     }
 
 
+# ---- Signed policy ---------------------------------------------------------------------------------------------------
+# A paired rule server may add two keys to the rules document: `ent` (the plan of the workspace, for display) and
+# `policy` (settings for optional features, one section per feature). Both are read only from a response whose
+# signature was verified with the pairing secret, whatever `require_signed_lists` says. A policy is data: numbers,
+# short strings and fixed choices. Nothing in it is a pattern, a URL or code. Each section is checked in full before
+# it is used, and a section that fails any check is dropped as a whole, so the feature it configures stays off.
+# There is no option that relaxes these checks.
+_POLICY_CAP = "p2"
+_USAGE_CAP = "usage1"
+_POLICY_MAX_BYTES = 256 * 1024   # the whole policy, as compact JSON
+_POLICY_MAX_DEPTH = 8
+_POLICY_MAX_NODES = 50_000       # values in one section
+_POLICY_MAX_STRING = 4096        # UTF-8 bytes in one string
+_POLICY_MAX_INT = 2 ** 53 - 1
+_POLICY_KEY_RX = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_POLICY_NAME_RX = re.compile(r"[a-z][a-z0-9_]{0,23}")
+# Control characters (C0, DEL, C1), the Unicode line and paragraph separators, the replacement character and lone surrogates.
+_POLICY_BAD_CHAR_RX = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufffd\ud800-\udfff]")
+_POLICY_BAD_TEXT_RX = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufffd\ud800-\udfff]")
+_FLEET_MAX = 2000                # addresses shared between the servers of one workspace
+_FLEET_PER_SUBNET = 64           # of them in one IPv4 /24 (the same number as the local quarantine)
+_FLEET_MAX_TTL_S = 86_400
+_REFRESH_MIN_S = 15
+_REFRESH_MAX_S = 300
+_USAGE_EVERY_S = 300.0
+_USAGE_MAX_HOSTS = 64
+_OFF_WORDS = ("off", "0", "false", "no")
+_HOST_RX = re.compile(r"[a-z0-9.-]+")
+
+
+def _policy_int(x, lo: int, hi: int):
+    """`x` as an int when it is a whole number in [lo, hi], else None. JSON has one number type: 30 and 30.0 are the same value."""
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, float):
+        if x != x or x in (float("inf"), float("-inf")) or not x.is_integer():
+            return None
+        x = int(x)
+    if not isinstance(x, int) or x < lo or x > hi:
+        return None
+    return x
+
+
+def _policy_shape_fault(root, text: bool = False) -> str:
+    """'' when every value in a section is well formed, else a reason code. `text` allows line breaks and tabs in strings."""
+    bad = _POLICY_BAD_TEXT_RX if text else _POLICY_BAD_CHAR_RX
+    nodes = [0]
+
+    def walk(v, depth: int) -> str:
+        nodes[0] += 1
+        if nodes[0] > _POLICY_MAX_NODES:
+            return "too_many"
+        if v is None or isinstance(v, bool):
+            return ""
+        if isinstance(v, int):
+            return "" if -1.7976931348623157e308 <= v <= 1.7976931348623157e308 else "bad_number"
+        if isinstance(v, float):
+            return "" if v == v and v not in (float("inf"), float("-inf")) else "bad_number"
+        if isinstance(v, str):
+            if len(v) > _POLICY_MAX_STRING or bad.search(v):
+                return "bad_string"
+            return "bad_string" if not v.isascii() and len(v.encode("utf-8")) > _POLICY_MAX_STRING else ""
+        if not isinstance(v, (list, dict)):
+            return "bad_type"
+        if depth >= _POLICY_MAX_DEPTH:
+            return "too_deep"
+        if isinstance(v, list):
+            for item in v:
+                f = walk(item, depth + 1)
+                if f:
+                    return f
+            return ""
+        for k, item in v.items():
+            if not isinstance(k, str) or not _POLICY_KEY_RX.fullmatch(k):
+                return "bad_key"
+            f = walk(item, depth + 1)
+            if f:
+                return f
+        return ""
+
+    return walk(root, 0)
+
+
+def _check_ent(ent):
+    """The `ent` key: which plan the workspace is on. Used for display and for the refresh interval, never to decide
+    what a request gets. Returns the cleaned record, or a reason code (a str) when it is malformed."""
+    if not isinstance(ent, dict):
+        return "bad_type"
+    shape = _policy_shape_fault(ent)
+    if shape:
+        return shape
+
+    def names(items, cap: int) -> list:
+        return [x for x in (items[:cap] if isinstance(items, list) else []) if isinstance(x, str) and _POLICY_NAME_RX.fullmatch(x)]
+
+    limits = {}
+    raw_limits = ent.get("limits")
+    if isinstance(raw_limits, dict):
+        for k in list(raw_limits)[:16]:
+            n = _policy_int(raw_limits[k], 0, _POLICY_MAX_INT)
+            if _POLICY_NAME_RX.fullmatch(k) and n is not None:
+                limits[k] = n
+    plan = ent.get("plan")
+    rs = ent.get("refresh_s")
+    refresh = 0
+    # Suggested seconds between rule updates, kept within 15 s .. 5 min. 0 = no suggestion.
+    if isinstance(rs, (int, float)) and not isinstance(rs, bool) and rs == rs and rs not in (float("inf"), float("-inf")) and rs > 0:
+        refresh = max(_REFRESH_MIN_S, min(_REFRESH_MAX_S, int(rs)))
+    return {
+        "plan": plan if isinstance(plan, str) and _POLICY_NAME_RX.fullmatch(plan) else "",
+        "features": names(ent.get("features"), 32),
+        "limits": limits,
+        "over": names(ent.get("over"), 16),
+        "refresh_s": refresh,
+    }
+
+
+def _validate_fleet(sec, now: int) -> dict:
+    """The `fleet` section: addresses another server of the same workspace has quarantined, each with the time it ends.
+    Single public addresses only: a range, a private or reserved address, a malformed entry, more than _FLEET_MAX
+    entries or more than _FLEET_PER_SUBNET in one IPv4 /24 rejects the whole section. Entries that have already ended
+    are skipped, and an end time further away than a day is cut to a day. Value: [[address, end_unix_seconds], ...]."""
+    if not isinstance(sec, dict):
+        return {"reason": "bad_type"}
+    if "ttl_s" in sec and _policy_int(sec["ttl_s"], 1, _FLEET_MAX_TTL_S) is None:
+        return {"reason": "bad_ttl"}
+    q = sec.get("q", [])
+    if not isinstance(q, list):
+        return {"reason": "bad_type"}
+    if len(q) > _FLEET_MAX:
+        return {"reason": "too_many"}
+    out = []
+    seen = set()
+    subnets: dict = {}
+    for row in q:
+        if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str):
+            return {"reason": "bad_entry"}
+        until = _policy_int(row[1], 1, _POLICY_MAX_INT)
+        if until is None:
+            return {"reason": "bad_entry"}
+        raw = row[0]
+        # Exactly one address in its canonical spelling: no range, port, zone, brackets or padding.
+        if len(raw) > 45 or "%" in raw:
+            return {"reason": "bad_entry"}
+        try:
+            a = ipaddress.ip_address(raw)
+        except ValueError:
+            return {"reason": "bad_entry"}
+        if (a.version == 6 and a.ipv4_mapped) or str(a) != raw:
+            return {"reason": "bad_entry"}
+        if _is_protected_ip(a):
+            return {"reason": "private_address"}
+        if raw in seen:
+            return {"reason": "bad_entry"}
+        seen.add(raw)
+        if a.version == 4:
+            sub = raw[:raw.rfind(".") + 1]
+            n = subnets.get(sub, 0) + 1
+            if n > _FLEET_PER_SUBNET:
+                return {"reason": "subnet_cap"}
+            subnets[sub] = n
+        if until <= now:
+            continue
+        out.append([raw, min(until, now + _FLEET_MAX_TTL_S)])
+    return {"value": out}
+
+
+def _fleet_usage(s):
+    n = s._fleet_n["window"]
+    s._fleet_n["window"] = 0
+    return {"applied": n} if n else None
+
+
+# The sections this engine can enforce. A handler is the only code that reads its section:
+#   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
+#   enabled   (shield) -> bool: the local switch. A section that is off is neither announced nor applied;
+#   validate  (section, now_unix_seconds) -> {"value": ...} | {"reason": code}: pure, and all or nothing;
+#   apply     (shield, value): put a validated value in force;
+#   clear     (shield): back to the behaviour without the section;
+#   usage     optional (shield) -> dict | None: counters for the usage report, reset by the call;
+#   text      optional: strings of this section may contain line breaks and tabs.
+# A section name that is not in this table is ignored without being looked at.
+_POLICY_SECTIONS = {
+    "fleet": {
+        "cap": "fleet1",
+        "enabled": lambda s: s._fleet_on,
+        "validate": _validate_fleet,
+        "apply": lambda s, value: s._fleet_apply(value),
+        "clear": lambda s: s._fleet_clear(),
+        "usage": _fleet_usage,
+    },
+}
+
+
+# The capabilities an engine of this release announces with a rule update when nothing is switched off, without the usage report.
+POLICY_CAPS = ";".join([_POLICY_CAP] + [_h["cap"] for _h in _POLICY_SECTIONS.values()])
+
+
+def inspect_policy(doc, signed: bool = False, now: int | None = None, rev: int | None = None, enabled=None) -> dict:
+    """What a rules document says about plan and policy, and which parts of it pass the checks. Pure: nothing is applied.
+
+    `signed` is whether the response signature was verified, `now` the time in Unix seconds, `rev` the policy revision
+    already in use (a lower one is refused), `enabled` the section names to look at (default: all known).
+    Returns {"state", "ent", "rev", "sections", "rejected"} with state one of
+    "none" (no plan or policy in the document), "unsigned" (present but ignored), "absent" (plan only), "ok", or the
+    reason the whole policy was refused: "bad_type" | "too_large" | "bad_rev" | "rev_rollback"."""
+    out = {"state": "none", "ent": None, "rev": None, "sections": {}, "rejected": {}}
+    if not isinstance(doc, dict):
+        return out
+    has_ent = "ent" in doc
+    has_policy = "policy" in doc
+    if not has_ent and not has_policy:
+        return out
+    if not signed:
+        out["state"] = "unsigned"
+        return out
+    if now is None:
+        now = int(time.time())
+    if has_ent:
+        ent = _check_ent(doc["ent"])
+        if isinstance(ent, str):
+            out["rejected"]["ent"] = ent
+        else:
+            out["ent"] = ent
+    if not has_policy:
+        out["state"] = "absent"
+        return out
+    policy = doc["policy"]
+    if not isinstance(policy, dict):
+        out["state"] = "bad_type"
+        return out
+    try:
+        size = len(json.dumps(policy, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass"))
+    except Exception:
+        size = _POLICY_MAX_BYTES + 1
+    if size > _POLICY_MAX_BYTES:
+        out["state"] = "too_large"
+        return out
+    got = _policy_int(policy.get("rev"), 0, _POLICY_MAX_INT)
+    if got is None:
+        out["state"] = "bad_rev"
+        return out
+    if rev is not None and got < rev:
+        out["state"] = "rev_rollback"
+        return out
+    out["state"] = "ok"
+    out["rev"] = got
+    for name, handler in _POLICY_SECTIONS.items():
+        if (enabled is not None and name not in enabled) or name not in policy:
+            continue
+        try:
+            shape = _policy_shape_fault(policy[name], handler.get("text") is True)
+            res = {"reason": shape} if shape else handler["validate"](policy[name], now)
+        except Exception:
+            res = {"reason": "error"}
+        if isinstance(res, dict) and isinstance(res.get("reason"), str):
+            out["rejected"][name] = res["reason"][:32]
+        elif isinstance(res, dict) and "value" in res:
+            out["sections"][name] = res["value"]
+        else:
+            out["rejected"][name] = "error"
+    return out
+
+
+def _registered_domain(host_header) -> str:
+    """The registered domain of a Host header ('' for an address, a single label or anything that is not a host name).
+    An approximation without a suffix list: the last two labels, or three under a country-code second-level suffix."""
+    h = host_header if isinstance(host_header, str) else ""
+    if not h or len(h) > 261 or h[0] == "[":
+        return ""
+    colon = h.rfind(":")
+    if colon >= 0:
+        h = h[:colon]
+    h = h.lower()
+    if h.endswith("."):
+        h = h[:-1]
+    if not h or len(h) > 253 or not _HOST_RX.fullmatch(h):
+        return ""
+    labels = h.split(".")
+    if len(labels) < 2:
+        return ""
+    for label in labels:
+        if not label or len(label) > 63:
+            return ""
+    tld = labels[-1]
+    if not ("a" <= tld[0] <= "z"):
+        return ""
+    sld = labels[-2]
+    three = len(labels) >= 3 and len(tld) == 2 and (sld in _PUBLIC_SLD or f"{sld}.{tld}" in _PUBLIC_SLD_CC)
+    return ".".join(labels[-3:] if three else labels[-2:])
+
+
 def _scrub_query_keys(query: str) -> list[str]:
     if not query:
         return []
@@ -785,6 +1077,9 @@ class Shield:
         quarantine_ttl: float = 1800.0,
         lists_max_stale: float | None = None,
         require_signed_lists: bool = False,
+        policy: str | None = None,
+        fleet: str | None = None,
+        usage: bool | None = None,
         test_token: str | None = None,
         telemetry_paths: str | None = None,
         seed: str | None = None,
@@ -921,6 +1216,35 @@ class Shield:
         self._proxy_seen: dict[str, set] = {}
         raw_sbom = (os.environ.get("REDME_SHIELD_SBOM") or "1").strip().lower()
         self._sbom_enabled: bool = raw_sbom not in ("0", "false", "off", "no")
+        # Signed policy (see _POLICY_SECTIONS). REDME_SHIELD_POLICY=off ignores plan and policy altogether;
+        # REDME_SHIELD_FLEET=off ignores the addresses other servers of the workspace quarantined; REDME_SHIELD_USAGE=0
+        # sends no request totals.
+
+        def _is_off(v, env: str) -> bool:
+            return str(v if v is not None else (os.environ.get(env) or "")).strip().lower() in _OFF_WORDS
+
+        self._fleet: dict[str, float] = {}
+        self._fleet_n = {"refused": 0, "window": 0}
+        policy_on = self.cloud_enabled and not _is_off(policy, "REDME_SHIELD_POLICY")
+        scope_ua = (quarantine_scope if quarantine_scope is not None else (os.environ.get("REDME_SHIELD_QUARANTINE_SCOPE") or "")).strip().lower() == "ip+ua"
+        # Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
+        self._fleet_on = policy_on and not scope_ua and not _is_off(fleet, "REDME_SHIELD_FLEET")
+        self._pol: dict = {"on": policy_on, "enabled": [], "rev": None, "seq": None, "ok_at": 0.0, "confirmable": False, "ent": None,
+                           "applied": [], "rejected": {}, "refresh": 0.0}
+        caps = []
+        if policy_on:
+            caps.append(_POLICY_CAP)
+            for _name, _handler in _POLICY_SECTIONS.items():
+                if _handler["enabled"](self):
+                    self._pol["enabled"].append(_name)
+                    caps.append(_handler["cap"])
+        usage_on = self.cloud_enabled and not _is_off("off" if usage is False else ("" if usage is True else usage), "REDME_SHIELD_USAGE")
+        if usage_on:
+            caps.append(_USAGE_CAP)
+        self._caps = ";".join(caps)
+        # Request totals for the paired console: a count of requests and of distinct site names, never the names.
+        self._use: dict = {"on": usage_on, "inst": secrets.token_hex(16) if usage_on else "", "from": int(time.time()), "base": 0, "skipped": 0,
+                           "hosts": set(), "seen": set(), "next_at": time.monotonic() + (0.2 + random.random() * 0.8) * _USAGE_EVERY_S, "sent": 0}
         # Known crawlers: on unless switched off (known_crawlers="off" / REDME_SHIELD_CRAWLERS=off).
         kc = known_crawlers if known_crawlers is not None else (os.environ.get("REDME_SHIELD_CRAWLERS") or "")
         kc_off = kc is False or str(kc).strip().lower() in ("off", "0", "false", "no")
@@ -1247,8 +1571,11 @@ class Shield:
             self._q_delete(store, key)
         return False
 
-    def _ip_rule(self, a, sa: str, sc, ssc: str) -> str:
-        """Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''."""
+    def _ip_rule(self, a, sa: str, sc, ssc: str, fleet: bool = False) -> str:
+        """Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'fleet' | 'blocklist' | ''.
+
+        `fleet` is False where the shared quarantine must not apply: the address may be a shared intermediary (a
+        forwarded client is known for it), or the request carries the QA token."""
         block = self._lists["block"]
         scope_ok = sc is not None and not _is_protected_ip(sc)
         if a is None or _is_protected_ip(a):
@@ -1257,11 +1584,42 @@ class Shield:
             return "quarantine"
         if sc is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{sa}|{ssc}"):
             return "quarantine"
+        if fleet and self._fleet and self._fleet_hit(sa):
+            return "fleet"
         if block.has(a, sa):
             return "blocklist"
         if scope_ok and block.has(sc, ssc):
             return "blocklist"
         return ""
+
+    def _fleet_hit(self, sa: str) -> bool:
+        until = self._fleet.get(sa)
+        if until is None:
+            return False
+        if until > time.monotonic():
+            return True
+        self._fleet.pop(sa, None)
+        return False
+
+    def _fleet_apply(self, rows: list) -> None:
+        """Addresses quarantined by another server of the same workspace, in force until their own end time. They are
+        treated exactly like a local quarantine: the allow-list, known crawlers and `is_protected` come first."""
+        wall = time.time()
+        mono = time.monotonic()
+        nxt: dict[str, float] = {}
+        al = self._allow_ips
+        for ip, until in rows:
+            if len(al) and al.has(ipaddress.ip_address(ip), ip):
+                continue
+            nxt[ip] = mono + (until - wall)
+        self._fleet = nxt
+        if "fleet" not in self._by_rule:
+            self._by_rule["fleet"] = 0
+            self._would_by_rule["fleet"] = 0
+
+    def _fleet_clear(self) -> None:
+        if self._fleet:
+            self._fleet = {}
 
     def _local_hit(self, ip: str | None = None, email: str | None = None, scope: str | None = None) -> bool:
         hit = False
@@ -1270,7 +1628,7 @@ class Shield:
             sa = str(a)
             if not (len(self._allow_ips) and self._allow_ips.has(a, sa)):
                 sc = _parse_ip(scope) if scope else None
-                rule = self._ip_rule(a, sa, sc, str(sc) if sc is not None else "")
+                rule = self._ip_rule(a, sa, sc, str(sc) if sc is not None else "", not scope)
                 if rule:
                     crawler = self._crawler_of(a, sa) if self._crw["on"] else ""
                     if crawler:
@@ -1963,6 +2321,7 @@ class Shield:
         for ap in self._allow_paths:
             if pl.startswith(ap):
                 c["passed"] += 1
+                self._use["skipped"] += 1
                 return None
         ua = hdr.get("user-agent", "")
         if len(ua) > _MAX_UA:
@@ -2005,10 +2364,14 @@ class Shield:
                 return self._forbidden
 
         # 2. Local quarantine and the paired blocklist.
-        ip_rule = self._ip_rule(a, sa, sc, ssc)
+        ip_rule = self._ip_rule(a, sa, sc, ssc, not ssc and not test)
         if not ip_rule and q_scope and not ssc and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{sa}|{q_scope}"):
             ip_rule = "quarantine"
         if ip_rule and self._may_act(ip_rule, a, sa, sc, ssc, pl, req, test):
+            if ip_rule == "fleet":
+                self._fleet_n["window"] += 1
+                if enforce:
+                    self._fleet_n["refused"] += 1
             self._count(ip_rule, pl, hdr, test, enforce)
             if enforce:
                 if not test:
@@ -2072,6 +2435,9 @@ class Shield:
                         c["deceived"] += 1
                     return self._render_decoy(kind, sa, pl)
         c["passed"] += 1
+        u = self._use
+        if u["on"] and host and len(u["hosts"]) < _USAGE_MAX_HOSTS and host not in u["seen"]:
+            self._usage_host(host)
         return None
 
     def stats(self) -> dict:
@@ -2115,6 +2481,7 @@ class Shield:
             "test_requests": c["tests"],
             "overhead": {"samples": n, "p50_us": pick(0.5), "p99_us": pick(0.99), "max_us": round(srt[-1], 2) if n else None},
             "quarantine": {"ips": len(self._local_quarantine), "scoped": len(self._scoped_quarantine), "ttl_s": self.quarantine_ttl},
+            "fleet": {"enabled": self._fleet_on, "addresses": len(self._fleet), "refused": self._fleet_n["refused"]},
             "crawlers": self._crawler_stats(),
             "client_ip": {"observed": {"single_hop": self._obs["single"], "chain": self._obs["chain"], "distinct_clients": len(self._obs["distinct"]), "cdn_headers": self._obs["cdn"]}, "explicit": self._explicit_proxy, "trust_proxy": self.trust_proxy, "hops": self.trust_proxy_hops,
                           "trusted_proxies": len(self._trusted_proxies) if self._trusted_proxies is not None else 0,
@@ -2131,6 +2498,8 @@ class Shield:
                 "clock_skew_s": cl["skew_s"],
                 "rejected_rules": self._lists["rejected"],
                 "dropped_events": c["dropped_events"],
+                "policy": self._policy_stats(),
+                "usage": {"enabled": self._use["on"], "reports": self._use["sent"]},
             },
             "warnings": sorted(self._warned - {"rules_rejected"}),  # that one is a note, counted in cloud.rejected_rules
         }
@@ -2265,7 +2634,10 @@ class Shield:
     def _call(self, method: str, path: str, body: bytes = b"", timeout: float = 4.0, etag: str | None = None, probe: bool = False) -> bytes | None:
         return self._call2(method, path, body, timeout, etag, probe)[0]
 
-    def _call2(self, method: str, path: str, body: bytes = b"", timeout: float = 4.0, etag: str | None = None, probe: bool = False, mark_ok: bool = True):
+    def _call2(self, method: str, path: str, body: bytes = b"", timeout: float = 4.0, etag: str | None = None, probe: bool = False, mark_ok: bool = True,
+               caps: bool = False, aux: bool = False):
+        # `caps` adds the capability header (rule updates only). `aux` marks a call whose outcome must not change the
+        # connection state: a failed usage report never pauses rule updates or events.
         if not probe and time.monotonic() < self._cloud["paused_until"]:
             raise RuntimeError("cloud_paused")
         # Request signature: HMAC-SHA256 over time, nonce, method, path and the body's SHA-256, one per line.
@@ -2283,6 +2655,8 @@ class Shield:
         }
         if etag:
             headers["if-none-match"] = etag
+        if caps and self._caps:
+            headers["x-shield-caps"] = self._caps
         req = urllib.request.Request(self.base + path, data=body if method == "POST" else None, method=method, headers=headers)
         try:
             with _OPENER.open(req, timeout=timeout) as resp:
@@ -2296,13 +2670,20 @@ class Shield:
                 if rsig:
                     want = hmac.new(self._sec.encode(), f"resp\n{nonce}\n{resp.status}\n{hashlib.sha256(data).hexdigest()}".encode(), hashlib.sha256).hexdigest()
                     if not hmac.compare_digest(rsig, want):
-                        self._cloud_fail("http", "bad response signature")
+                        if not aux:
+                            self._cloud_fail("http", "bad response signature")
                         raise RuntimeError("bad_response_signature")
                     signed = True
-                if mark_ok:
+                if mark_ok and not aux:
                     self._cloud_ok()
                 return data, signed
         except urllib.error.HTTPError as e:
+            if aux:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                raise
             self._note_skew(e.headers)
             if e.code == 304:
                 self._cloud_ok()
@@ -2330,7 +2711,8 @@ class Shield:
         except RuntimeError:
             raise
         except Exception as e:
-            self._cloud_fail("network", type(e).__name__)
+            if not aux:
+                self._cloud_fail("network", type(e).__name__)
             raise
 
     def _note_skew(self, hdrs) -> None:
@@ -2351,6 +2733,140 @@ class Shield:
             cl["lists_expired"] = True
             self._log("warn", "lists_expired", f"No rule update for {round(self.lists_max_stale / 3600)}h: lists received from the cloud were dropped (built-in decoys, canaries and local quarantine remain active).")
             self._notify({"type": "lists_expired"})
+            self._policy_drop()
+        # A policy nobody confirmed for that long goes the same way, also while rule updates still arrive.
+        p = self._pol
+        if self.lists_max_stale > 0 and (p["rev"] is not None or p["ent"]) and time.monotonic() - p["ok_at"] > self.lists_max_stale:
+            self._policy_drop()
+            with self._lock:
+                self._etag = None
+
+    def _policy_drop(self) -> None:
+        """Plan and policy are forgotten: every optional feature a policy configured is off, the built-in rules go on."""
+        p = self._pol
+        for name in p["enabled"]:
+            try:
+                _POLICY_SECTIONS[name]["clear"](self)
+            except Exception:
+                pass
+        p.update(rev=None, seq=None, ent=None, applied=[], rejected={}, refresh=0.0, confirmable=False)
+
+    def _policy_note(self, rejected: dict) -> None:
+        p = self._pol
+        for name, reason in rejected.items():
+            if p["rejected"].get(name) == reason:
+                continue
+            self._notify({"type": "policy_rejected", "section": name, "reason": reason})
+            self._log("info", "policy_rejected", f"A policy section from the rule server did not pass the local checks and was not applied ({name}: {reason}). The feature it configures stays off; everything else works as before.")
+        p["rejected"] = rejected
+
+    def _policy_accept(self, doc: dict, signed: bool) -> None:
+        """Takes plan and policy from a rules document. Only a document whose response signature was verified can add,
+        change or confirm them; an unsigned one leaves what is in force untouched (and unconfirmed)."""
+        p = self._pol
+        if not p["on"]:
+            return
+        r = inspect_policy(doc, signed=signed, rev=p["rev"], enabled=p["enabled"])
+        if r["state"] == "unsigned" or (r["state"] == "none" and not signed):
+            p["confirmable"] = False
+            if r["state"] == "unsigned":
+                self._log("info", "policy_unsigned", "The rule server sent plan or policy data in a response without a valid signature; it was ignored.")
+            return
+        rejected = dict(r["rejected"])
+        ent = r["ent"]
+        p["ent"] = ent
+        p["refresh"] = float(ent["refresh_s"]) if ent and ent["refresh_s"] else 0.0
+        if ent and ent["over"]:
+            self._log("info", "plan_over", f"The workspace is over a limit of its plan ({', '.join(ent['over'])}). Protection is not affected.")
+        if r["state"] == "rev_rollback":
+            # An older policy than the one in force: not applied, and it does not confirm the one in force either.
+            rejected["policy"] = r["state"]
+            p["confirmable"] = False
+            self._policy_note(rejected)
+            return
+        if r["state"] == "ok":
+            p["rev"] = r["rev"]
+        elif r["state"] not in ("none", "absent"):
+            rejected["policy"] = r["state"]
+        applied = []
+        for name in p["enabled"]:
+            handler = _POLICY_SECTIONS[name]
+            try:
+                if name in r["sections"]:
+                    handler["apply"](self, r["sections"][name])
+                    applied.append(name)
+                else:
+                    handler["clear"](self)
+            except Exception:
+                try:
+                    handler["clear"](self)
+                except Exception:
+                    pass
+                rejected[name] = "error"
+        p["applied"] = applied
+        p["ok_at"] = time.monotonic()
+        p["confirmable"] = True
+        self._policy_note(rejected)
+
+    def _policy_stats(self) -> dict:
+        p = self._pol
+        e = p["ent"]
+        return {
+            "enabled": p["on"],
+            "caps": self._caps,
+            "plan": e["plan"] if e else None,
+            "features": list(e["features"]) if e else [],
+            "limits": dict(e["limits"]) if e else {},
+            "over": list(e["over"]) if e else [],
+            "refresh_s": p["refresh"] or None,
+            "rev": p["rev"],
+            "sections": list(p["applied"]),
+            "rejected": dict(p["rejected"]),
+        }
+
+    def _usage_host(self, host: str) -> None:
+        u = self._use
+        if len(host) > 261:
+            return
+        if len(u["seen"]) < 256:
+            u["seen"].add(host)
+        d = _registered_domain(host)
+        if d:
+            u["hosts"].add(d)
+
+    def _usage_flush(self) -> bool:
+        """One report per five minutes, only when there is something to say. Sent once: a report that fails is dropped,
+        never retried or added to the next one, and a failure changes nothing else."""
+        u = self._use
+        if not u["on"]:
+            return False
+        now = int(time.time())
+        u["next_at"] = time.monotonic() + _USAGE_EVERY_S
+        total = self._c["requests"] - u["skipped"]
+        doc: dict = {"inst": u["inst"], "from": u["from"], "to": now, "req": max(0, total - u["base"]), "hosts": len(u["hosts"])}
+        u["from"], u["base"], u["hosts"], u["seen"] = now, total, set(), set()
+        extra = False
+        for name in self._pol["enabled"]:
+            fn = _POLICY_SECTIONS[name].get("usage")
+            try:
+                part = fn(self) if fn else None
+            except Exception:
+                part = None
+            if part:
+                doc[name] = part
+                extra = True
+        doc["policy_rejected"] = [{"s": k, "r": v} for k, v in list(self._pol["rejected"].items())[:8]]
+        if not (doc["req"] > 0 or extra or doc["policy_rejected"]) or not self._cloud_ready():
+            return False
+        try:
+            self._call2("POST", "/v1/usage", json.dumps(doc, separators=(",", ":")).encode(), timeout=4.0, aux=True)
+            u["sent"] += 1
+            return True
+        except Exception as e:
+            # A rule server that does not know this call: ask again in six hours, not every five minutes.
+            if getattr(e, "code", 0) in (404, 405, 501):
+                u["next_at"] = time.monotonic() + 21600.0
+            return False
 
     def refresh_now(self) -> bool:
         if not self.cloud_enabled:
@@ -2358,7 +2874,7 @@ class Shield:
         cl = self._cloud
         ok = False
         try:
-            raw, signed = self._call2("GET", "/v1/lists", timeout=5.0, etag=self._etag, probe=time.monotonic() >= cl["paused_until"], mark_ok=False)
+            raw, signed = self._call2("GET", "/v1/lists", timeout=5.0, etag=self._etag, probe=time.monotonic() >= cl["paused_until"], mark_ok=False, caps=True)
             if raw is not None:
                 if self.require_signed_lists and not signed:
                     raise RuntimeError("unsigned_lists_rejected")
@@ -2370,19 +2886,30 @@ class Shield:
                     self._cloud_fail("http", "invalid JSON in response")
                     raise
                 self._cloud_ok()
+                # A document older than the one in use is refused as a whole. `seq` rises with every document the rule
+                # server builds; the mark is taken from signed documents only and is forgotten with the lists.
+                seq = _policy_int(doc.get("seq"), 0, _POLICY_MAX_INT)
+                if seq is not None and self._pol["seq"] is not None and seq < self._pol["seq"]:
+                    raise RuntimeError("stale_lists_rejected")
+                if seq is not None and signed:
+                    self._pol["seq"] = seq
                 compiled = _compile_lists(doc)
                 with self._lock:
                     self._lists = compiled
                     self._etag = doc.get("version")
                 cl["signed_lists"] = signed
+                self._policy_accept(doc, signed)
                 if compiled["rejected"]:
                     self._log("info", "rules_rejected", f"{compiled['rejected']} rule(s) from the cloud were not applied locally: {compiled['rejected_ranges']} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, {compiled['rejected'] - compiled['rejected_ranges']} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.")
                 if self.cache_path:
                     part = f"{self.cache_path}.part"
                     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        json.dump(doc, fh)
+                        # Plan and policy are never kept on disk: they count only with the signature they arrived with.
+                        json.dump({k: v for k, v in doc.items() if k not in ("ent", "policy")} if ("ent" in doc or "policy" in doc) else doc, fh)
                     os.replace(part, self.cache_path)
+            elif self._pol["confirmable"]:
+                self._pol["ok_at"] = time.monotonic()  # not modified: the policy in force is still the server's
             cl["lists_ok"] = time.monotonic()
             if cl["lists_expired"]:
                 cl["lists_expired"] = False
@@ -2393,9 +2920,11 @@ class Shield:
             self._failed("lists", e)
             if "unsigned_lists_rejected" in str(e):
                 self._log("warn", "unsigned_lists", "require_signed_lists is on but the server response carried no valid signature; the update was not applied.")
+            if "stale_lists_rejected" in str(e):
+                self._log("info", "stale_lists", "The rule server answered with a rules document older than the one in use; it was not applied.")
         # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
         fails = cl["fails"]
-        backoff = min(300.0, self.refresh * (2 ** min(fails, 6))) if fails > 0 else self.refresh
+        backoff = min(300.0, self.refresh * (2 ** min(fails, 6))) if fails > 0 else (self._pol["refresh"] or self.refresh)
         cl["next_refresh"] = time.monotonic() + backoff * ((0.75 + random.random() * 0.5) if fails > 0 else 1.0)
         return ok
 
@@ -2422,6 +2951,8 @@ class Shield:
                 self._expire_lists_if_stale()
                 cl = self._cloud
                 now = time.monotonic()
+                if self._use["on"] and now >= self._use["next_at"]:
+                    self._usage_flush()
                 if now >= cl["next_refresh"] and now >= cl["paused_until"]:
                     self.refresh_now()
                     if self._sbom_enabled and cl["state"] == "ok" and (self._sbom_sent_at == 0.0 or time.time() - self._sbom_sent_at >= 43200):
