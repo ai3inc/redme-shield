@@ -1524,6 +1524,9 @@ type Event struct {
 	Reason  string
 	Crawler string // crawler_pass, crawler_verified: the operator id
 	Section string // policy_rejected: the policy section that did not pass the local checks (Reason says why)
+	Class   string // dlp_hit: the kind of value found (Rule is the rule, Reason what was done: detect, swap, untracked or mask)
+	N       int    // dlp_hit: how many, since the last report for this rule and path
+	Status  int    // dlp_hit: the status code of the response
 }
 
 // Options configures a Shield. The zero value of every field keeps the 6.0 default.
@@ -1548,8 +1551,18 @@ type Options struct {
 	Policy             string // "off" ignores the plan and policy a paired rule server sends (also REDME_SHIELD_POLICY=off)
 	Fleet              string // "off" ignores addresses quarantined by other servers of the workspace (also REDME_SHIELD_FLEET=off)
 	Usage              string // "off" sends no request totals to the paired console (also REDME_SHIELD_USAGE=0)
-	TestToken          string
-	TelemetryPaths     string // "words" (default) or "shape": telemetry never carries path words
+	// DLP switches the response check on: "detect" counts values in text responses that match the rules of the
+	// paired workspace (an API key, a private key, a database password), "swap" also replaces them with a made-up
+	// value of the same length. Default "off" (also REDME_SHIELD_DLP). The rule server can lower this, never raise it.
+	DLP string
+	// DLPAllowPaths are path prefixes whose responses are never looked at (also REDME_SHIELD_DLP_ALLOW_PATHS).
+	DLPAllowPaths []string
+	// DLPEnv also looks for the secrets found in this process's environment (also REDME_SHIELD_DLP_ENV=1).
+	DLPEnv bool
+	// DLPKeepCaching: do not add "Cache-Control: private, no-store" to a response in which a value was replaced.
+	DLPKeepCaching bool
+	TestToken      string
+	TelemetryPaths string // "words" (default) or "shape": telemetry never carries path words
 	// Seed is the installation secret (also REDME_SHIELD_SEED, 16+ characters). Canary prefix and key derive from it,
 	// so every worker and instance recognises the same canaries and they survive restarts. Never logged or reported.
 	Seed               string
@@ -1616,11 +1629,14 @@ type Detection struct {
 }
 
 type eventItem struct {
-	kind string
-	ip   string
-	path string
-	ua   string
-	rule string
+	kind   string
+	ip     string
+	path   string
+	ua     string
+	rule   string
+	narrow int8           // decoy and canary hits: 1 = the quarantine names the address alone, 2 = it was narrowed
+	trap   string         // canary hits: "dlp" when the canary is one that replaced a value in a response
+	detail map[string]any // when set, sent as it is
 }
 
 type cloudState struct {
@@ -1732,6 +1748,16 @@ type Shield struct {
 	cSuppressed atomic.Int64
 	crw         crawlerState
 
+	dlpOn          bool
+	dlpLocal       string // the local setting: "off", "detect" or "swap"
+	dlpAllow       []string
+	dlpKeepCaching bool
+	dlpVault       *dlpVault
+	dlpKeyOnce     sync.Once
+	dlpKey         []byte
+	dlp            atomic.Pointer[dlpEngine] // the policy in force (nil = the check is off)
+	dlpN           dlpCounters
+
 	fleetOn   bool
 	fleet     map[netip.Addr]time.Time // guarded by mu
 	cFleet    atomic.Int64
@@ -1784,6 +1810,9 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.Policy = os.Getenv("REDME_SHIELD_POLICY")
 	o.Fleet = os.Getenv("REDME_SHIELD_FLEET")
 	o.Usage = os.Getenv("REDME_SHIELD_USAGE")
+	o.DLP = os.Getenv("REDME_SHIELD_DLP")
+	o.DLPAllowPaths = envList("REDME_SHIELD_DLP_ALLOW_PATHS")
+	o.DLPEnv = envFlag("REDME_SHIELD_DLP_ENV")
 	o.TestToken = os.Getenv("REDME_SHIELD_TEST_TOKEN")
 	o.TelemetryPaths = os.Getenv("REDME_SHIELD_TELEMETRY_PATHS")
 	o.Seed = os.Getenv("REDME_SHIELD_SEED")
@@ -2200,7 +2229,13 @@ func (s *Shield) token(ip, path string) string {
 		s.issued[nonce] = ip
 		s.mu.Unlock()
 	}
-	return s.pfx + "_" + nonce + s.h("m|" + nonce)[:20]
+	// A canary put into a response in place of a real value is signed under a label of its own, so that every
+	// worker can tell, when it comes back, that it is one of those (reported as kind "dlp").
+	label := "m|"
+	if path == "dlp" {
+		label = "md|"
+	}
+	return s.pfx + "_" + nonce + s.h(label + nonce)[:20]
 }
 
 // MintCanary returns the canary this installation hands to the given requester for the given kind or path.
@@ -2229,7 +2264,8 @@ func isHex32(b string) bool {
 }
 
 // canaryIn searches by position: every "<prefix>_" occurrence (up to canaryMaxWindows within the first
-// canaryScanBytes) is checked. It returns the nonce of a valid token, or "".
+// canaryScanBytes) is checked. It returns the nonce of a valid token (12 characters; followed by "d" when the token
+// is one that replaced a value in a response), or "".
 func (s *Shield) canaryIn(t string, budget *int) string {
 	if len(t) > canaryScanBytes {
 		t = t[:canaryScanBytes]
@@ -2244,8 +2280,13 @@ func (s *Shield) canaryIn(t string, budget *int) string {
 		i += off
 		if i+37 <= len(t) {
 			body := t[i+5 : i+37]
-			if isHex32(body) && hmac.Equal([]byte(body[12:]), []byte(s.h("m|" + body[:12])[:20])) {
-				return body[:12]
+			if isHex32(body) {
+				if hmac.Equal([]byte(body[12:]), []byte(s.h("m|" + body[:12])[:20])) {
+					return body[:12]
+				}
+				if hmac.Equal([]byte(body[12:]), []byte(s.h("md|" + body[:12])[:20])) {
+					return body[:12] + "d"
+				}
 			}
 		}
 		off = i + 5
@@ -3214,6 +3255,12 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 	if s.uaScope && ua != "" && !(scope.IsValid() && scope != ip) {
 		uaKey = "ua~" + s.h("ua|" + ua)[:10]
 	}
+	// Reported with a hit: whether a quarantine for this request names the address alone (1), or the address together
+	// with a forwarded client or a User-Agent (2). The rule server does not share a narrowed one with other servers.
+	narrow := int8(1)
+	if uaKey != "" || (scope.IsValid() && scope != ip) {
+		narrow = 2
+	}
 	if nonce, where := s.findCanary(r, pl); where == "cookie" {
 		if !test && s.mayAct("canary", ip, scope, pl, r, test) {
 			s.cCanarySeen.Add(1)
@@ -3226,7 +3273,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 					s.seen("quarantine", ipStr, pl, "canary")
 				}
 				s.mu.RLock()
-				issued := s.issued[nonce]
+				issued := s.issued[cut(nonce, 12)]
 				s.mu.RUnlock()
 				rule := "canary"
 				if issued != "" {
@@ -3236,7 +3283,11 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 					rule = "issued to " + issued
 				}
 				s.seen("canary_trip", ipStr, pl, rule)
-				s.autoEvent("canary_trip", ipStr, ShapePath(pl, s.pathWords), cut(ua, 160), "")
+				trap := ""
+				if len(nonce) == 13 { // the canary is one that replaced a value in a response of this application
+					trap = "dlp"
+				}
+				s.autoEventK("canary_trip", ipStr, ShapePath(pl, s.pathWords), cut(ua, 160), narrow, trap)
 			} else {
 				// Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
 				s.cCanarySeen.Add(1)
@@ -3362,7 +3413,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				if s.quarantineKey(ip, scope, uaKey, s.quarantineTTL) {
 					s.seen("quarantine", ipStr, pl, "decoy")
 				}
-				s.autoEvent("decoy_hit", ipStr, cut(pl, 120), cut(ua, 160), "")
+				s.autoEventN("decoy_hit", ipStr, cut(pl, 120), cut(ua, 160), "", narrow)
 			}
 			s.count("decoy", pl, r, test, deceive)
 			if deceive {
@@ -3431,16 +3482,31 @@ func (s *Shield) Middleware(next http.Handler) http.Handler {
 			}
 			return
 		}
-		if s.burstMode == "off" || !ip.IsValid() {
+		burst := s.burstMode != "off" && ip.IsValid()
+		status := 0
+		if eng := s.dlp.Load(); eng != nil && s.dlpWanted(eng, r) {
+			ipStr := ""
+			if ip.IsValid() {
+				ipStr = ip.String()
+			}
+			dw := &dlpWriter{ResponseWriter: w, s: s, eng: eng, path: r.URL.Path, ip: ipStr}
+			func() {
+				defer dw.finish() // also when the application panics: what was held back is written first
+				next.ServeHTTP(dw, r)
+			}()
+			status = dw.status
+		} else if !burst {
 			next.ServeHTTP(w, r)
 			return
+		} else {
+			sw := &statusWriter{ResponseWriter: w}
+			next.ServeHTTP(sw, r)
+			status = sw.status
 		}
-		sw := &statusWriter{ResponseWriter: w}
-		next.ServeHTTP(sw, r)
-		if sw.status == http.StatusNotFound || sw.status == http.StatusUnauthorized {
+		if burst && (status == http.StatusNotFound || status == http.StatusUnauthorized) {
 			func() {
 				defer func() { _ = recover() }()
-				s.noteStatus(sw.status, ip, scope, r.URL.Path)
+				s.noteStatus(status, ip, scope, r.URL.Path)
 			}()
 		}
 	})
@@ -3497,6 +3563,22 @@ type Stats struct {
 		Addresses int   `json:"addresses"`
 		Refused   int64 `json:"refused"`
 	} `json:"fleet"`
+	// DLP: the response check. What is in force and what it found; values are never part of this.
+	DLP struct {
+		Enabled          bool             `json:"enabled"`
+		Local            string           `json:"local"`
+		Mode             string           `json:"mode"`
+		Rules            int              `json:"rules"`
+		EnvValues        int              `json:"env_values"`
+		Responses        int64            `json:"responses"`
+		Hits             int64            `json:"hits"`
+		Swapped          int64            `json:"swapped"`
+		SwappedUntracked int64            `json:"swapped_untracked"`
+		Masked           int64            `json:"masked"`
+		Partial          int64            `json:"partial"`
+		Skipped          map[string]int64 `json:"skipped"`
+		ByClass          map[string]int64 `json:"by_class"`
+	} `json:"dlp"`
 	// Crawlers: what is in use, and how many requests matched a rule and were let through.
 	Crawlers CrawlerStats `json:"crawlers"`
 	Cloud    struct {
@@ -3594,6 +3676,24 @@ func (s *Shield) Stats() Stats {
 	st.Fleet.Addresses = len(s.fleet)
 	s.mu.RUnlock()
 	st.Fleet.Enabled, st.Fleet.Refused = s.fleetOn, s.cFleet.Load()
+	{
+		d, c := &st.DLP, &s.dlpN
+		d.Enabled, d.Local, d.Mode = s.dlpOn, s.dlpLocal, "off"
+		if eng := s.dlp.Load(); eng != nil {
+			d.Mode, d.Rules = eng.mode, eng.rules
+		}
+		if s.dlpVault != nil {
+			d.EnvValues = len(s.dlpVault.values)
+		}
+		d.Responses, d.Hits, d.Swapped, d.SwappedUntracked, d.Masked, d.Partial = c.scanned.Load(), c.hits.Load(), c.swapped.Load(), c.untracked.Load(), c.masked.Load(), c.partial.Load()
+		d.Skipped = map[string]int64{"budget": c.skipBudget.Load(), "binary": c.skipBinary.Load(), "size": c.skipSize.Load(), "error": c.skipError.Load()}
+		d.ByClass = map[string]int64{}
+		c.mu.Lock()
+		for k, v := range c.byClass {
+			d.ByClass[k] = v
+		}
+		c.mu.Unlock()
+	}
 	st.Cloud.Policy = s.policyStats()
 	st.Cloud.Usage.Enabled, st.Cloud.Usage.Reports = s.use.on, s.use.sent.Load()
 	return st
@@ -3891,7 +3991,1607 @@ func init() {
 				return nil
 			},
 		},
+		{
+			name:     "dlp",
+			cap:      dlpCap,
+			enabled:  func(s *Shield) bool { return s.dlpOn },
+			validate: validateDLP,
+			apply:    func(s *Shield, v any) { s.dlpApply(v.(*DLPSection)) },
+			clear:    func(s *Shield) { s.dlp.Store(nil) },
+			usage: func(s *Shield) any {
+				c := &s.dlpN
+				w := map[string]int64{"scanned": c.winScanned.Swap(0), "hits": c.winHits.Swap(0), "swapped": c.winSwapped.Swap(0), "skipped_budget": c.winBudget.Swap(0)}
+				if w["scanned"] == 0 && w["hits"] == 0 {
+					return nil
+				}
+				return w
+			},
+		},
 	}
+}
+
+// ---- Response check (the `dlp` policy section) ----------------------------------------------------------------------
+//
+// Looks at the text responses of the application for values that should not leave the server (an API key, a private
+// key, a database password) and either counts them ("detect") or replaces them with a made-up value of exactly the
+// same length ("swap"). It is off unless the operator switches it on locally (Options.DLP / REDME_SHIELD_DLP), and a
+// policy can only lower what the operator chose. What to look for is described by the policy as plain data: a
+// literal prefix, a character set from a fixed list, lengths. There are no patterns in a policy; the matchers below
+// are fixed, and each reads a response once, left to right, with a hard length limit. A response is never
+// collected: a piece is passed on as soon as it is seen, and only an unfinished candidate at the very end of a
+// piece (at most a few hundred bytes) waits for the next one, for at most dlpHold. Any error, an exhausted time
+// budget or binary content passes the response through unchanged.
+const (
+	dlpCap         = "dlp1"
+	dlpMaxRules    = 64
+	dlpPEMMax      = 8192 // a private key block longer than this is not looked at
+	dlpURISpan     = 256  // bytes read after "scheme://" when looking for a password
+	dlpHold        = 100 * time.Millisecond
+	dlpVaultMax    = 64
+	dlpVaultMinLen = 20
+	dlpTokenMax    = 512
+	dlpB62         = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+)
+
+var (
+	dlpModes     = []string{"off", "detect", "swap"}
+	dlpCTDefault = []string{"text/", "application/json", "application/xml", "application/x-ndjson"}
+	dlpStaticRx  = regexp.MustCompile(`\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|gz|br|wasm)$`)
+	dlpShapeRx   = regexp.MustCompile(`^(?:/(?:~[0-9]{1,3})?){1,12}$`) // what a reported path looks like: /~7/~5
+	dlpCTRx      = regexp.MustCompile(`^(?:text|application)/[a-z0-9.+*-]{0,60}$`)
+	dlpIDRx      = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,24}$`)
+	dlpSchemeRx  = regexp.MustCompile(`^[a-z][a-z0-9+.-]{1,15}$`)
+	dlpSaltRx    = regexp.MustCompile(`^[A-Za-z0-9_.-]{0,64}$`)
+	dlpUTF16Rx   = regexp.MustCompile(`charset=["']?(?:utf-?16|utf-?32|ucs)`)
+	dlpSecretRx  = regexp.MustCompile(`(?i)KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL`)
+	dlpAlphabets = map[string]string{
+		"b64url": dlpB62 + "-_", "alnum_dash_us": dlpB62 + "-_", "b64": dlpB62 + "+/", "b62": dlpB62,
+		"hex": "0123456789abcdef", "b32upper": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+	}
+	// Extra characters a value of the set may contain although a made-up value never uses them.
+	dlpAlso = map[string]string{"b64": "=", "hex": "ABCDEF"}
+	// Prefixes that ordinary text starts with. A rule anchored on one of them (or on a word of them with punctuation
+	// around it) is refused together with its whole section.
+	dlpBroad        = dlpWordSet("http https ftp ws wss file data mailto tel javascript about blob urn bearer basic token tokens secret secrets password passwd " + "apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class " + "const import export select insert update delete from where error errors message content application text json html xml doctype script style " + "width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid " + "href src link meta body head div span form input button label table image img video audio font the and for with this that")
+	dlpBroadSchemes = dlpWordSet("http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh")
+	dlpSets         = map[string]*[256]uint8{}
+	dlpAlnum        = dlpTable(dlpB62)
+	dlpB64          = dlpTable(dlpB62 + "+/")
+	dlpClass        [256]uint8 // 1 lower, 2 upper, 4 digit, 8 anything else
+	dlpURIEnd       [256]uint8 // bytes after "scheme://" that end the part a password can be in
+	dlpBinary       [256]uint8 // control characters, and bytes that never occur in UTF-8
+	// Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
+	dlpNotBeforeCard = dlpTable(dlpB62 + ".-_/=+#%&")
+	dlpPEMBegin      = []byte("-----BEGIN ")
+	dlpPEMEnd        = []byte("-----END ")
+	dlpPEMLabel      = []byte("PRIVATE KEY")
+)
+
+func dlpWordSet(words string) map[string]struct{} {
+	m := map[string]struct{}{}
+	for _, w := range strings.Split(words, " ") {
+		m[w] = struct{}{}
+	}
+	return m
+}
+
+func dlpTable(chars string) *[256]uint8 {
+	var t [256]uint8
+	for i := 0; i < len(chars); i++ {
+		t[chars[i]] = 1
+	}
+	return &t
+}
+
+func init() {
+	for k, v := range dlpAlphabets {
+		dlpSets[k] = dlpTable(v + dlpAlso[k])
+	}
+	for c := 0; c < 256; c++ {
+		switch {
+		case c >= 'a' && c <= 'z':
+			dlpClass[c] = 1
+		case c >= 'A' && c <= 'Z':
+			dlpClass[c] = 2
+		case c >= '0' && c <= '9':
+			dlpClass[c] = 4
+		default:
+			dlpClass[c] = 8
+		}
+		if c <= 32 || c >= 127 || strings.IndexByte("\"'<>\\`/?#", byte(c)) >= 0 {
+			dlpURIEnd[c] = 1
+		}
+		if (c < 32 && c != 9 && c != 10 && c != 12 && c != 13 && c != 27) || c == 0xc0 || c == 0xc1 || c >= 0xf5 {
+			dlpBinary[c] = 1
+		}
+		if c >= 128 {
+			dlpNotBeforeCard[c] = 1
+		}
+	}
+}
+
+func dlpPrintable(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// DLPAnchorIsTooBroad reports whether a literal prefix is too common in ordinary text to anchor a response rule on.
+func DLPAnchorIsTooBroad(anchor string) bool {
+	a := anchor
+	if len(a) < 4 || len(a) > 32 || !dlpPrintable(a) {
+		return true
+	}
+	lowerDigits, alnum, same, digits := true, 0, true, true
+	for i := 0; i < len(a); i++ {
+		c := a[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			lowerDigits = false
+		}
+		if dlpAlnum[c] == 1 {
+			alnum++
+		}
+		if c != a[0] {
+			same = false
+		}
+		if c < '0' || c > '9' {
+			digits = false
+		}
+	}
+	if (lowerDigits && len(a) < 6) || alnum < 3 || same || digits {
+		return true
+	}
+	if strings.HasPrefix(a, "eyJ") { // the start of every signed web token: never matched by shape
+		return true
+	}
+	low := strings.ToLower(a)
+	core := strings.TrimFunc(low, func(r rune) bool { return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) })
+	_, b1 := dlpBroad[low]
+	_, b2 := dlpBroad[core]
+	return b1 || b2
+}
+
+type dlpRule struct {
+	ID, Kind, Class, Act string
+	Anchor, Charset      string
+	Min, Max             int
+	Schemes              []string
+}
+
+// DLPSection is a `dlp` policy section that passed the checks.
+type DLPSection struct {
+	Mode     string
+	CT       []string
+	MaxScan  int
+	BudgetUS int
+	Skip     []string
+	Salt     string
+	Rules    []dlpRule
+	Dropped  int
+}
+
+// RuleNames lists the rules that are in use as "id:kind:action".
+func (d *DLPSection) RuleNames() []string {
+	out := make([]string, 0, len(d.Rules))
+	for _, r := range d.Rules {
+		out = append(out, r.ID+":"+r.Kind+":"+r.Act)
+	}
+	return out
+}
+
+// validateDLP checks the `dlp` section. A rule of a kind, action, character set or scheme this release does not know
+// is left out (so later releases can add some); anything malformed, too many rules, a prefix that ordinary text
+// starts with or a length outside the limits rejects the whole section.
+func validateDLP(sec any, _ int64) (any, string) {
+	m, ok := sec.(map[string]any)
+	if !ok {
+		return nil, "bad_type"
+	}
+	mode, _ := m["mode"].(string)
+	if mode != "off" && mode != "detect" && mode != "swap" {
+		return nil, "bad_mode"
+	}
+	out := &DLPSection{Mode: mode, CT: append([]string{}, dlpCTDefault...), MaxScan: 1048576, BudgetUS: 2000, Skip: []string{}, Rules: []dlpRule{}}
+	if v, has := m["ct"]; has {
+		list, ok := v.([]any)
+		if !ok || len(list) > 16 {
+			return nil, "bad_ct"
+		}
+		out.CT = []string{}
+		for _, x := range list {
+			s, ok := x.(string)
+			if !ok || !dlpCTRx.MatchString(s) {
+				return nil, "bad_ct"
+			}
+			out.CT = append(out.CT, s)
+		}
+	}
+	if v, has := m["max_scan"]; has {
+		n, ok := policyInt(v, 1024, 16777216)
+		if !ok {
+			return nil, "bad_limit"
+		}
+		out.MaxScan = int(n)
+	}
+	if v, has := m["budget_us"]; has {
+		n, ok := policyInt(v, 100, 50000)
+		if !ok {
+			return nil, "bad_limit"
+		}
+		out.BudgetUS = int(n)
+	}
+	if v, has := m["skip_prefixes"]; has {
+		list, ok := v.([]any)
+		if !ok || len(list) > 32 {
+			return nil, "bad_prefix"
+		}
+		for _, x := range list {
+			s, ok := x.(string)
+			if !ok || len(s) > 128 || s == "" || s[0] != '/' || (len(s) > 1 && !dlpPrintable(s[1:])) {
+				return nil, "bad_prefix"
+			}
+			out.Skip = append(out.Skip, strings.ToLower(s))
+		}
+	}
+	if v, has := m["salt"]; has {
+		s, ok := v.(string)
+		if !ok || !dlpSaltRx.MatchString(s) {
+			return nil, "bad_salt"
+		}
+		out.Salt = s
+	}
+	var rules []any
+	if v, has := m["rules"]; has {
+		if rules, ok = v.([]any); !ok {
+			return nil, "bad_type"
+		}
+	}
+	if len(rules) > dlpMaxRules {
+		return nil, "too_many"
+	}
+	ids, anchors, single := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, raw := range rules {
+		r, ok := raw.(map[string]any)
+		if !ok {
+			return nil, "bad_rule"
+		}
+		id, ok1 := r["id"].(string)
+		kind, ok2 := r["kind"].(string)
+		act, ok3 := r["act"].(string)
+		if !ok1 || !ok2 || !ok3 || !dlpIDRx.MatchString(id) {
+			return nil, "bad_rule"
+		}
+		class := "secret"
+		if v, has := r["class"]; has {
+			c, ok := v.(string)
+			if !ok || !policyNameRx.MatchString(c) {
+				return nil, "bad_rule"
+			}
+			if c != "" {
+				class = c
+			}
+		}
+		if ids[id] {
+			return nil, "dup_id"
+		}
+		ids[id] = true
+		rule := dlpRule{ID: id, Kind: kind, Class: class, Act: act}
+		known := act == "detect" || act == "swap" || act == "mask"
+		switch kind {
+		case "prefix_token", "fixed_token":
+			anchor, ok1 := r["anchor"].(string)
+			charset, ok2 := r["charset"].(string)
+			if !ok1 || !ok2 {
+				return nil, "bad_rule"
+			}
+			if len(anchor) < 4 || len(anchor) > 32 || !dlpPrintable(anchor) {
+				return nil, "bad_anchor"
+			}
+			if DLPAnchorIsTooBroad(anchor) {
+				return nil, "broad_anchor"
+			}
+			// Lengths count the whole value, prefix included, and leave at least 8 characters after the prefix.
+			loKey, hiKey := "min", "max"
+			if kind == "fixed_token" {
+				loKey, hiKey = "len", "len"
+			}
+			lo, okLo := policyInt(r[loKey], 16, dlpTokenMax)
+			if !okLo {
+				return nil, "bad_length"
+			}
+			hi, okHi := policyInt(r[hiKey], lo, dlpTokenMax)
+			if !okHi || int(lo) < len(anchor)+8 {
+				return nil, "bad_length"
+			}
+			if anchors[anchor] {
+				return nil, "dup_anchor"
+			}
+			anchors[anchor] = true
+			if _, has := dlpAlphabets[charset]; !known || !has {
+				out.Dropped++
+				continue
+			}
+			rule.Anchor, rule.Charset, rule.Min, rule.Max = anchor, charset, int(lo), int(hi)
+		case "uri_password":
+			list, ok := r["schemes"].([]any)
+			if !ok || len(list) < 1 || len(list) > 16 {
+				return nil, "bad_rule"
+			}
+			for _, x := range list {
+				sc, ok := x.(string)
+				if !ok || !dlpSchemeRx.MatchString(sc) {
+					return nil, "bad_rule"
+				}
+				if _, broad := dlpBroadSchemes[sc]; broad {
+					return nil, "broad_anchor"
+				}
+				if anchors[sc+"://"] {
+					return nil, "dup_anchor"
+				}
+				anchors[sc+"://"] = true
+				rule.Schemes = append(rule.Schemes, sc)
+			}
+			if !known {
+				out.Dropped++
+				continue
+			}
+		case "pem_block", "luhn_card", "vault":
+			if single[kind] {
+				return nil, "dup_rule"
+			}
+			single[kind] = true
+			if !known {
+				out.Dropped++
+				continue
+			}
+			if kind == "luhn_card" && act == "swap" { // a card number is only ever counted or masked
+				rule.Act = "mask"
+			}
+		default:
+			// "checksum_id" (no scheme implemented in this release) and kinds added later.
+			out.Dropped++
+			continue
+		}
+		out.Rules = append(out.Rules, rule)
+	}
+	return out, ""
+}
+
+// dlpVault holds values taken from the process environment for the `vault` rule. It is only ever reached through a
+// pointer, so nothing that prints or serialises an engine shows them.
+type dlpVault struct{ values [][]byte }
+
+func (*dlpVault) String() string               { return "[vault]" }
+func (*dlpVault) GoString() string             { return "[vault]" }
+func (*dlpVault) MarshalJSON() ([]byte, error) { return []byte(`"[vault]"`), nil }
+
+// newDLPVault picks the secrets out of `NAME=value` lines (os.Environ), `extra` values first.
+func newDLPVault(environ []string, extra ...string) *dlpVault {
+	v := &dlpVault{}
+	seen := map[string]bool{}
+	take := func(s string) {
+		if len(s) < dlpVaultMinLen || len(s) > dlpTokenMax || seen[s] || len(v.values) >= dlpVaultMax || !dlpPrintable(s) {
+			return
+		}
+		if s[0] == '/' || s[0] == '.' || s[0] == '~' || strings.Contains(s, "://") {
+			return
+		}
+		var distinct [256]bool
+		n := 0
+		for i := 0; i < len(s); i++ {
+			if !distinct[s[i]] {
+				distinct[s[i]] = true
+				n++
+			}
+		}
+		if n < 10 {
+			return
+		}
+		seen[s] = true
+		v.values = append(v.values, []byte(s))
+	}
+	for _, s := range extra {
+		take(s)
+	}
+	type kv struct{ k, v string }
+	var vars []kv
+	for _, line := range environ {
+		if i := strings.IndexByte(line, '='); i > 0 {
+			vars = append(vars, kv{line[:i], line[i+1:]})
+		}
+	}
+	sort.SliceStable(vars, func(i, j int) bool { return vars[i].k < vars[j].k })
+	for _, e := range vars {
+		if dlpSecretRx.MatchString(e.k) {
+			take(e.v)
+		}
+	}
+	return v
+}
+
+const (
+	dlpNo = iota
+	dlpNeed
+	dlpHit
+)
+
+const (
+	dlpTPrefix = iota
+	dlpTFixed
+	dlpTURI
+	dlpTPEM
+	dlpTVault
+	dlpTCard
+)
+
+type dlpEnt struct {
+	a      []byte
+	typ    int
+	rule   *dlpRule
+	set    *[256]uint8
+	mixed  bool
+	canary bool
+	alpha  string
+}
+
+// dlpEngine is a policy section made ready for use. It is only ever reached through a pointer.
+type dlpEngine struct {
+	mode    string
+	swap    bool
+	ct      []string
+	skip    []string
+	maxScan int
+	budget  time.Duration
+	rules   int
+	salt    string
+	key     []byte
+	pfxU    []byte
+	sh      *Shield
+	first   [256]uint8 // 1: a rule starts with this byte, 2: a digit (card numbers), 4: not text
+	pair    [65536]uint8
+	byFirst [256][]*dlpEnt
+	luhn    *dlpRule
+	fillMu  sync.Mutex
+	fill    map[string][]byte
+	clock   func() time.Duration // tests only: the clock of the responses that follow
+}
+
+func (*dlpEngine) String() string   { return "[dlp]" }
+func (*dlpEngine) GoString() string { return "[dlp]" }
+
+type dlpFound struct {
+	rule, class, act string
+	n                int
+}
+
+// dlpState is one response. `tail` is the last four bytes passed on (context for the checks at the start of a piece).
+type dlpState struct {
+	ip      string
+	clock   func() time.Duration
+	carry   []byte
+	tail    [4]byte
+	scanned int
+	spent   time.Duration
+	done    bool
+	changed bool
+	found   []dlpFound
+	partial int
+	why     string
+	counted bool
+	ms, me  int // the span of the last hit, and where to go on
+	mnext   int
+	digits  [20]uint8
+	sizes   [8]uint8
+}
+
+func (s *Shield) dlpBuild(v *DLPSection, mode string, vault *dlpVault) *dlpEngine {
+	s.dlpKeyOnce.Do(func() {
+		mac := hmac.New(sha256.New, s.ck)
+		mac.Write([]byte("redme-shield/v1/dlp-fill"))
+		s.dlpKey = mac.Sum(nil)
+	})
+	e := &dlpEngine{mode: mode, swap: mode == "swap", ct: v.CT, maxScan: v.MaxScan, budget: time.Duration(v.BudgetUS) * time.Microsecond,
+		rules: len(v.Rules), salt: v.Salt, key: s.dlpKey, pfxU: []byte(s.pfxU), sh: s, fill: map[string][]byte{}}
+	seenSkip := map[string]bool{}
+	for _, p := range append(append([]string{}, v.Skip...), s.dlpAllow...) {
+		if !seenSkip[p] {
+			seenSkip[p] = true
+			e.skip = append(e.skip, p)
+		}
+	}
+	add := func(ent *dlpEnt) {
+		b := ent.a[0]
+		e.byFirst[b] = append(e.byFirst[b], ent)
+		e.first[b] |= 1
+		e.pair[int(b)<<8|int(ent.a[1])] = 1
+	}
+	var anchored []*dlpEnt
+	for i := range v.Rules {
+		r := &v.Rules[i]
+		switch r.Kind {
+		case "vault":
+			if vault != nil {
+				for _, val := range vault.values {
+					add(&dlpEnt{a: val, typ: dlpTVault, rule: r})
+				}
+			}
+		case "prefix_token", "fixed_token":
+			typ := dlpTPrefix
+			if r.Kind == "fixed_token" {
+				typ = dlpTFixed
+			}
+			anchored = append(anchored, &dlpEnt{a: []byte(r.Anchor), typ: typ, rule: r, set: dlpSets[r.Charset], mixed: r.Charset != "hex" && r.Charset != "b32upper",
+				canary: r.Charset == "b64url" || r.Charset == "alnum_dash_us", alpha: dlpAlphabets[r.Charset]})
+		case "uri_password":
+			for _, sc := range r.Schemes {
+				anchored = append(anchored, &dlpEnt{a: []byte(sc + "://"), typ: dlpTURI, rule: r})
+			}
+		case "pem_block":
+			anchored = append(anchored, &dlpEnt{a: dlpPEMBegin, typ: dlpTPEM, rule: r})
+		case "luhn_card":
+			e.luhn = r
+		}
+	}
+	// Exact values first, then the longest prefix first; the order rules were given in breaks ties.
+	sort.SliceStable(anchored, func(i, j int) bool { return len(anchored[i].a) > len(anchored[j].a) })
+	for _, ent := range anchored {
+		add(ent)
+	}
+	if e.luhn != nil {
+		for c := '0'; c <= '9'; c++ {
+			e.first[c] |= 2
+		}
+	}
+	for c := 0; c < 256; c++ {
+		if dlpBinary[c] == 1 {
+			e.first[c] = 4
+		}
+	}
+	return e
+}
+
+func (e *dlpEngine) begin(ip string, clock func() time.Duration) *dlpState {
+	if clock == nil {
+		clock = e.clock
+	}
+	if clock == nil {
+		t0 := time.Now()
+		clock = func() time.Duration { return time.Since(t0) }
+	}
+	return &dlpState{ip: ip, clock: clock}
+}
+
+// filler: deterministic for (salt, rule, length); the value being replaced is never an input.
+func (e *dlpEngine) filler(rule *dlpRule, n int, alpha string) []byte {
+	k := rule.ID + "|" + strconv.Itoa(n) + "|" + strconv.Itoa(len(alpha))
+	e.fillMu.Lock()
+	defer e.fillMu.Unlock()
+	if out, ok := e.fill[k]; ok {
+		return out
+	}
+	out := make([]byte, n)
+	for pos, ctr := 0, 0; pos < n; ctr++ {
+		mac := hmac.New(sha256.New, e.key)
+		mac.Write([]byte(e.salt + "|" + rule.ID + "|" + strconv.Itoa(n) + "|" + strconv.Itoa(ctr)))
+		blk := mac.Sum(nil)
+		for j := 0; j < 32 && pos < n; j++ {
+			out[pos] = alpha[int(blk[j])%len(alpha)]
+			pos++
+		}
+	}
+	if len(e.fill) >= 256 {
+		e.fill = map[string][]byte{}
+	}
+	e.fill[k] = out
+	return out
+}
+
+// back: byte k places before position i (k >= 1), 0 when there is none.
+func (st *dlpState) back(buf []byte, i, k int) byte {
+	p := i - k
+	if p >= 0 {
+		return buf[p]
+	}
+	if p >= -4 {
+		return st.tail[4+p]
+	}
+	return 0
+}
+
+func dlpMatchAnchor(buf []byte, i, n int, final bool, a []byte) int {
+	have := n - i
+	m := len(a)
+	if have < m {
+		m = have
+	}
+	for k := 1; k < m; k++ {
+		if buf[i+k] != a[k] {
+			return dlpNo
+		}
+	}
+	if have < len(a) {
+		if final {
+			return dlpNo
+		}
+		return dlpNeed
+	}
+	return dlpHit
+}
+
+func (e *dlpEngine) token(st *dlpState, buf []byte, i, n int, final bool, ent *dlpEnt) int {
+	if r := dlpMatchAnchor(buf, i, n, final, ent.a); r != dlpHit {
+		return r
+	}
+	set := ent.set
+	p := st.back(buf, i, 1)
+	if dlpAlnum[p] == 1 || set[p] == 1 {
+		return dlpNo
+	}
+	limit := i + ent.rule.Max
+	j := i + len(ent.a)
+	classes := uint8(0)
+	for j < n && j <= limit && set[buf[j]] == 1 {
+		classes |= dlpClass[buf[j]]
+		j++
+	}
+	if j > limit {
+		return dlpNo // longer than any value of this rule
+	}
+	if j == n && !final {
+		return dlpNeed
+	}
+	if j-i < ent.rule.Min {
+		return dlpNo
+	}
+	// A real key mixes letters and digits; a word or an identifier made of letters only is not one.
+	if ent.mixed && !(classes&4 != 0 && classes&3 != 0) {
+		return dlpNo
+	}
+	st.ms, st.me, st.mnext = i, j, j
+	return dlpHit
+}
+
+func (e *dlpEngine) uri(st *dlpState, buf []byte, i, n int, final bool, ent *dlpEnt) int {
+	if r := dlpMatchAnchor(buf, i, n, final, ent.a); r != dlpHit {
+		return r
+	}
+	p := st.back(buf, i, 1)
+	if dlpAlnum[p] == 1 || p == '+' || p == '-' || p == '.' {
+		return dlpNo
+	}
+	s := i + len(ent.a)
+	stop := s + dlpURISpan
+	if stop > n {
+		stop = n
+	}
+	j, colon, at := s, -1, -1
+	for ; j < stop; j++ {
+		b := buf[j]
+		if dlpURIEnd[b] == 1 {
+			break
+		}
+		if b == ':' {
+			if colon < 0 {
+				colon = j
+			}
+		} else if b == '@' {
+			at = j
+		}
+	}
+	if j == n && j-s < dlpURISpan && !final {
+		return dlpNeed
+	}
+	if at < 0 || colon < 0 || colon > at || at+1 >= j {
+		return dlpNo
+	}
+	ln := at - colon - 1
+	if ln < 8 || ln > 128 {
+		return dlpNo
+	}
+	switch buf[colon+1] {
+	case '$', '{', '%', '[', '*', '(': // a placeholder: $VAR {x} %s [x] *** (x)
+		return dlpNo
+	}
+	classes := uint8(0)
+	for k := colon + 1; k < at; k++ {
+		classes |= dlpClass[buf[k]]
+	}
+	if ln < 16 && (classes == 1 || classes == 2 || classes == 4 || classes == 8) { // a plain word
+		return dlpNo
+	}
+	st.ms, st.me, st.mnext = colon+1, at, at
+	return dlpHit
+}
+
+func (e *dlpEngine) pem(st *dlpState, buf []byte, i, n int, final bool, ent *dlpEnt) int {
+	if r := dlpMatchAnchor(buf, i, n, final, ent.a); r != dlpHit {
+		return r
+	}
+	need := func() int {
+		if final {
+			return dlpNo
+		}
+		return dlpNeed
+	}
+	j := i + 11
+	labelEnd := j + 49
+	if labelEnd > n {
+		labelEnd = n
+	}
+	for j < labelEnd && (buf[j] == ' ' || (buf[j] >= 'A' && buf[j] <= 'Z')) {
+		j++
+	}
+	if j == n {
+		return need()
+	}
+	if buf[j] != '-' || j-(i+11) < 11 || j-(i+11) > 48 || !bytes.Equal(buf[j-11:j], dlpPEMLabel) {
+		return dlpNo
+	}
+	for k := 0; k < 5; k++ {
+		if j+k >= n {
+			return need()
+		}
+		if buf[j+k] != '-' {
+			return dlpNo
+		}
+	}
+	body := j + 5
+	limit := i + dlpPEMMax
+	end := bytes.Index(buf[body:n], dlpPEMEnd)
+	if end >= 0 {
+		end += body
+	}
+	if end < 0 || end+9 > limit {
+		if end < 0 && n < limit && !final {
+			// Not complete yet. Give up early when what has arrived cannot be the body of a key.
+			for k := body; k < n; k++ {
+				b := buf[k]
+				if !(dlpB64[b] == 1 || b == '=' || b == '\n' || b == '\r' || b == '\\' || b == ' ' || b == '-') {
+					return dlpNo
+				}
+			}
+			return dlpNeed
+		}
+		return dlpNo
+	}
+	chars := 0
+	for k := body; k < end; k++ {
+		b := buf[k]
+		if b == '\\' { // an escaped line break inside a JSON string
+			k++
+			continue
+		}
+		if dlpB64[b] == 1 {
+			chars++
+		} else if !(b == '=' || b == '\n' || b == '\r' || b == ' ') {
+			return dlpNo
+		}
+	}
+	if chars < 100 {
+		return dlpNo
+	}
+	st.ms, st.me, st.mnext = body, end, end
+	return dlpHit
+}
+
+// card: a payment card number is 13 to 19 digits, alone or in groups divided by single spaces or hyphens, that
+// passes the check-digit test. A bare number in JSON (an id, a timestamp) is not looked at.
+func (e *dlpEngine) card(st *dlpState, buf []byte, i, n int, final bool) int {
+	first := buf[i]
+	if first < '2' || first > '6' || dlpNotBeforeCard[st.back(buf, i, 1)] == 1 {
+		return dlpNo
+	}
+	j, digits, seps, nGroups, group := i, 0, 0, 0, uint8(0)
+	sepCh := byte(0)
+	groupsOK, same := true, true
+	stop := i + 40
+	if stop > n {
+		stop = n
+	}
+scan:
+	for ; j < stop; j++ {
+		b := buf[j]
+		switch {
+		case b >= '0' && b <= '9':
+			if digits >= 20 {
+				return dlpNo
+			}
+			st.digits[digits] = b - '0'
+			digits++
+			if b != first {
+				same = false
+			}
+			group++
+		case b == ' ' || b == '-':
+			if j+1 >= n {
+				if !final {
+					return dlpNeed
+				}
+				break scan
+			}
+			if nb := buf[j+1]; nb < '0' || nb > '9' {
+				break scan
+			}
+			if sepCh != 0 && sepCh != b {
+				groupsOK = false
+			}
+			sepCh = b
+			if nGroups < 8 {
+				st.sizes[nGroups] = group
+			}
+			nGroups++
+			group = 0
+			seps++
+		default:
+			break scan
+		}
+	}
+	if j == n && !final {
+		return dlpNeed
+	}
+	if j == i+40 && j < n {
+		return dlpNo
+	}
+	if j < n {
+		if b := buf[j]; dlpAlnum[b] == 1 || b == '_' || b >= 128 {
+			return dlpNo
+		}
+	}
+	if digits < 13 || digits > 19 || same {
+		return dlpNo
+	}
+	if seps > 0 {
+		if nGroups < 8 {
+			st.sizes[nGroups] = group
+		}
+		nGroups++
+		if !groupsOK || nGroups > 5 {
+			return dlpNo
+		}
+		fours := true
+		for k := 0; k < nGroups-1; k++ {
+			if st.sizes[k] != 4 {
+				fours = false
+			}
+		}
+		last := st.sizes[nGroups-1]
+		amex := nGroups == 3 && st.sizes[0] == 4 && st.sizes[1] == 6 && (st.sizes[2] == 5 || st.sizes[2] == 4)
+		if !((fours && last >= 1 && last <= 4) || amex) {
+			return dlpNo
+		}
+	} else {
+		// No separators: a number right after `:`, `,` or `[` is a JSON number, not text.
+		q := byte(0)
+		for k := 1; k <= 4; k++ {
+			q = st.back(buf, i, k)
+			if q != ' ' && q != '\t' && q != '\n' && q != '\r' {
+				break
+			}
+		}
+		if q == ':' || q == ',' || q == '[' {
+			return dlpNo
+		}
+	}
+	sum, dbl := 0, false
+	for k := digits - 1; k >= 0; k-- {
+		d := int(st.digits[k])
+		if dbl {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		dbl = !dbl
+	}
+	if sum%10 != 0 {
+		return dlpNo
+	}
+	st.ms, st.me, st.mnext = i, j, j
+	return dlpHit
+}
+
+// replacement returns the made-up bytes for a hit (nil when the value is only counted) and what was done.
+func (e *dlpEngine) replacement(st *dlpState, buf []byte, ent *dlpEnt, rule *dlpRule, s, end int) ([]byte, string) {
+	act := "detect"
+	if e.swap {
+		act = rule.Act
+	}
+	if act == "detect" {
+		return nil, "detect"
+	}
+	n := end - s
+	rep := make([]byte, n)
+	copy(rep, buf[s:end])
+	typ := dlpTCard
+	if ent != nil {
+		typ = ent.typ
+	}
+	if typ == dlpTCard {
+		total, seen := 0, 0
+		for _, b := range rep {
+			if b >= '0' && b <= '9' {
+				total++
+			}
+		}
+		for k, b := range rep {
+			if b >= '0' && b <= '9' {
+				if seen >= 6 && seen < total-4 {
+					rep[k] = '*'
+				}
+				seen++
+			}
+		}
+		return rep, "mask"
+	}
+	if typ == dlpTPEM {
+		var fill []byte
+		if act != "mask" {
+			fill = e.filler(rule, n, dlpAlphabets["b64"])
+		}
+		for k := 0; k < n; k++ {
+			if rep[k] == '\\' {
+				k++
+				continue
+			}
+			if dlpB64[rep[k]] == 1 {
+				if fill != nil {
+					rep[k] = fill[k]
+				} else {
+					rep[k] = '*'
+				}
+			}
+		}
+		if act == "mask" {
+			return rep, "mask"
+		}
+		return rep, "untracked"
+	}
+	head := 0
+	if typ == dlpTPrefix || typ == dlpTFixed {
+		head = len(ent.a)
+	}
+	body := n - head
+	if act == "mask" {
+		keep := 0
+		if head > 0 {
+			keep = 4
+		}
+		for k := head; k < n-keep; k++ {
+			rep[k] = '*'
+		}
+		return rep, "mask"
+	}
+	alpha := dlpB62
+	if head > 0 {
+		alpha = ent.alpha
+	}
+	if body >= 37 && (head == 0 || ent.canary) {
+		canary := e.sh.MintCanary(st.ip, "dlp")
+		if len(canary) != 37 {
+			return nil, "detect"
+		}
+		copy(rep[head:], canary)
+		copy(rep[head+37:], e.filler(rule, body-37, alpha))
+		return rep, "swap"
+	}
+	copy(rep[head:], e.filler(rule, body, alpha))
+	return rep, "untracked"
+}
+
+// dlpSkip is the inner loop of the response check: the next position at or after i that needs a closer look, or n.
+// One table lookup for nearly every byte of ordinary text.
+func dlpSkip(buf []byte, i, n int, first *[256]uint8, pair *[65536]uint8, before byte) int {
+	fast := n - 12
+	for ; i < fast; i++ {
+		b := buf[i]
+		f := first[b]
+		if f == 0 {
+			continue
+		}
+		if f == 1 {
+			if pair[int(b)<<8|int(buf[i+1])] != 0 {
+				return i
+			}
+			continue
+		}
+		if f == 2 {
+			// A card number starts with 2 to 6, is not part of a word, a decimal or a path, begins with four digits
+			// and has a digit or a separator twelve places on.
+			prev := before
+			if i > 0 {
+				prev = buf[i-1]
+			}
+			if b < '2' || b > '6' || dlpNotBeforeCard[prev] != 0 {
+				continue
+			}
+			if first[buf[i+1]]&first[buf[i+2]]&first[buf[i+3]]&2 == 0 {
+				continue
+			}
+			if c := buf[i+12]; first[c]&2 == 0 && c != ' ' && c != '-' {
+				continue
+			}
+			return i
+		}
+		return i
+	}
+	for ; i < n; i++ {
+		if first[buf[i]] != 0 {
+			return i
+		}
+	}
+	return n
+}
+
+// feed takes one piece of a response and returns the bytes to pass on now: the given slice itself when nothing was
+// held or replaced, never a modified one (a copy is made before anything is replaced). `final` ends the response.
+func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
+	if st.done {
+		return chunk
+	}
+	raw := chunk
+	defer func() {
+		if recover() != nil {
+			st.done, st.why, st.carry = true, "error", nil
+			out = raw
+		}
+	}()
+	t0 := st.clock()
+	buf := chunk
+	own := false
+	if len(st.carry) > 0 {
+		if len(chunk) > 0 {
+			buf = make([]byte, 0, len(st.carry)+len(chunk))
+			buf = append(append(buf, st.carry...), chunk...)
+		} else {
+			buf = st.carry
+		}
+		raw, own, st.carry = buf, true, nil
+	}
+	if len(buf) == 0 {
+		return buf
+	}
+	n := len(buf)
+	asEnd := final
+	// Past the size limit the rest of the response is not looked at.
+	if st.scanned+n > e.maxScan {
+		n = e.maxScan - st.scanned
+		if n < 0 {
+			n = 0
+		}
+		asEnd, st.done, st.why = true, true, "size"
+	}
+	hold := -1
+	check := 16384
+	for i := dlpSkip(buf, 0, n, &e.first, &e.pair, st.tail[3]); i < n; i = dlpSkip(buf, i+1, n, &e.first, &e.pair, st.tail[3]) {
+		b := buf[i]
+		f := e.first[b]
+		if f == 4 {
+			st.done, st.why = true, "binary"
+			break
+		}
+		// The second byte of a rule; for a number, what stands before it and that four digits follow.
+		if f&1 != 0 && i < n-1 && e.pair[int(b)<<8|int(buf[i+1])] == 0 {
+			f &= 2
+		}
+		if f&2 != 0 {
+			prev := st.tail[3]
+			if i > 0 {
+				prev = buf[i-1]
+			}
+			if dlpNotBeforeCard[prev] != 0 {
+				f &= 1
+			} else if i+3 < n && e.first[buf[i+1]]&e.first[buf[i+2]]&e.first[buf[i+3]]&2 == 0 {
+				f &= 1
+			}
+		}
+		if f == 0 {
+			continue
+		}
+		if i >= check {
+			check = i + 16384
+			if st.spent+(st.clock()-t0) > e.budget {
+				st.done, st.why = true, "budget"
+				break
+			}
+		}
+		res := dlpNo
+		var ent *dlpEnt
+		if f&1 != 0 {
+			for _, cand := range e.byFirst[b] {
+				ent = cand
+				switch cand.typ {
+				case dlpTVault:
+					if res = dlpMatchAnchor(buf, i, n, asEnd, cand.a); res == dlpHit {
+						st.ms, st.me, st.mnext = i, i+len(cand.a), i+len(cand.a)
+					}
+				case dlpTURI:
+					res = e.uri(st, buf, i, n, asEnd, cand)
+				case dlpTPEM:
+					res = e.pem(st, buf, i, n, asEnd, cand)
+				default:
+					res = e.token(st, buf, i, n, asEnd, cand)
+				}
+				if res != dlpNo {
+					break
+				}
+			}
+		}
+		if res == dlpNo && f&2 != 0 {
+			ent = nil
+			res = e.card(st, buf, i, n, asEnd)
+		}
+		if res == dlpNo {
+			continue
+		}
+		if res == dlpNeed {
+			hold = i
+			break
+		}
+		rule := e.luhn
+		if ent != nil {
+			rule = ent.rule
+		}
+		s, end, next := st.ms, st.me, st.mnext
+		// A value this engine issued itself (a canary from a decoy or from an earlier swap) is left alone.
+		mine := false
+		if ent != nil && ent.typ != dlpTPEM && bytes.Contains(buf[s:end], e.pfxU) {
+			windows := canaryMaxWindows
+			mine = e.sh.canaryIn(string(buf[s:end]), &windows) != ""
+		}
+		if !mine {
+			rep, act := e.replacement(st, buf, ent, rule, s, end)
+			if rep != nil && len(rep) == end-s {
+				if !own {
+					buf = append([]byte(nil), buf...)
+					own = true
+				}
+				copy(buf[s:end], rep)
+				st.changed = true
+			} else {
+				act = "detect"
+			}
+			seen := false
+			for k := range st.found {
+				if st.found[k].rule == rule.ID && st.found[k].act == act {
+					st.found[k].n++
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				st.found = append(st.found, dlpFound{rule: rule.ID, class: rule.Class, act: act, n: 1})
+			}
+		}
+		i = next - 1
+		if i < s-1 {
+			i = s - 1
+		}
+	}
+	st.scanned += n
+	st.spent += st.clock() - t0
+	if !st.done && st.spent > e.budget {
+		st.done, st.why = true, "budget"
+	}
+	if st.done || hold < 0 {
+		hold = len(buf)
+	}
+	if hold < len(buf) {
+		st.carry = append([]byte(nil), buf[hold:]...)
+	}
+	for k := hold - 4; k < hold; k++ {
+		if k >= 0 {
+			st.tail[0], st.tail[1], st.tail[2], st.tail[3] = st.tail[1], st.tail[2], st.tail[3], buf[k]
+		}
+	}
+	return buf[:hold]
+}
+
+// release: what is still waiting goes out as it is (the next piece did not come in time).
+func (e *dlpEngine) release(st *dlpState) []byte {
+	c := st.carry
+	st.carry = nil
+	if len(c) > 0 {
+		st.partial++
+		for k := len(c) - 4; k < len(c); k++ {
+			if k >= 0 {
+				st.tail[0], st.tail[1], st.tail[2], st.tail[3] = st.tail[1], st.tail[2], st.tail[3], c[k]
+			}
+		}
+	}
+	return c
+}
+
+// dlpTarget: whether a response is looked at, decided once from its status and headers.
+func dlpTarget(e *dlpEngine, status int, h http.Header) bool {
+	if status < 200 || status == http.StatusNoContent || status == http.StatusPartialContent || status == http.StatusNotModified {
+		return false
+	}
+	ct := strings.ToLower(h.Get("Content-Type"))
+	if ct == "" || dlpUTF16Rx.MatchString(ct) {
+		return false
+	}
+	match := false
+	for _, p := range e.ct {
+		if strings.HasPrefix(ct, p) {
+			match = true
+			break
+		}
+	}
+	if !match {
+		return false
+	}
+	ce := strings.ToLower(h.Get("Content-Encoding"))
+	if (ce != "" && ce != "identity") || h.Get("Content-Range") != "" || strings.HasPrefix(strings.ToLower(h.Get("Content-Disposition")), "attachment") {
+		return false
+	}
+	return true
+}
+
+type dlpCounters struct {
+	scanned, hits, swapped, untracked, masked, partial atomic.Int64
+	skipBudget, skipBinary, skipSize, skipError        atomic.Int64
+	winScanned, winHits, winSwapped, winBudget         atomic.Int64
+	mu                                                 sync.Mutex
+	byClass                                            map[string]int64
+	seen                                               map[string]*dlpSeen
+}
+
+type dlpSeen struct {
+	at time.Time
+	n  int
+}
+
+func (s *Shield) dlpApply(v *DLPSection) {
+	mode := v.Mode
+	if s.dlpLocal == "detect" && mode == "swap" {
+		mode = "detect"
+	}
+	if mode == "off" || s.dlpLocal == "off" {
+		s.dlp.Store(nil)
+		return
+	}
+	s.dlp.Store(s.dlpBuild(v, mode, s.dlpVault))
+}
+
+// dlpWanted: false when the response to this request is not looked at whatever it turns out to be: a HEAD request,
+// an excluded path, a static file, a connection upgrade or a request with the test token.
+func (s *Shield) dlpWanted(e *dlpEngine, r *http.Request) bool {
+	if r.Method == http.MethodHead || r.Header.Get("Upgrade") != "" {
+		return false
+	}
+	pl := strings.ToLower(cut(r.URL.Path, maxPath))
+	for _, p := range e.skip {
+		if strings.HasPrefix(pl, p) {
+			return false
+		}
+	}
+	if dlpStaticRx.MatchString(pl) || (s.testDigest != nil && s.isTest(r)) {
+		return false
+	}
+	return true
+}
+
+// dlpAfter does the bookkeeping after a piece was looked at. Never panics.
+func (s *Shield) dlpAfter(st *dlpState, path string, status int) {
+	defer func() { _ = recover() }()
+	c := &s.dlpN
+	if len(st.found) > 0 {
+		s.dlpNote(st, strings.ToLower(cut(path, maxPath)), status)
+	}
+	if st.done && !st.counted {
+		st.counted = true
+		switch st.why {
+		case "budget":
+			c.skipBudget.Add(1)
+			c.winBudget.Add(1)
+		case "binary":
+			c.skipBinary.Add(1)
+		case "size":
+			c.skipSize.Add(1)
+		case "error":
+			c.skipError.Add(1)
+		}
+	}
+}
+
+// dlpNote: what a response check found is counted, told to OnEvent and reported, at most once per rule and path
+// shape in ten minutes. Neither the value nor the address the response went to is part of any of it.
+func (s *Shield) dlpNote(st *dlpState, pl string, status int) {
+	c := &s.dlpN
+	shape := ShapePath(pl, false)
+	if !dlpShapeRx.MatchString(shape) {
+		shape = "/"
+	}
+	now := time.Now()
+	found := st.found
+	st.found = nil
+	for _, h := range found {
+		n64 := int64(h.n)
+		c.hits.Add(n64)
+		c.winHits.Add(n64)
+		switch h.act {
+		case "swap":
+			c.swapped.Add(n64)
+			c.winSwapped.Add(n64)
+		case "untracked":
+			c.untracked.Add(n64)
+			c.winSwapped.Add(n64)
+		case "mask":
+			c.masked.Add(n64)
+		}
+		key := h.rule + "|" + h.act + "|" + shape
+		c.mu.Lock()
+		c.byClass[h.class] += n64
+		e := c.seen[key]
+		if e == nil {
+			if len(c.seen) >= 256 {
+				c.seen = map[string]*dlpSeen{}
+			}
+			e = &dlpSeen{}
+			c.seen[key] = e
+		}
+		e.n += h.n
+		if !e.at.IsZero() && now.Sub(e.at) < 10*time.Minute {
+			c.mu.Unlock()
+			continue
+		}
+		e.at = now
+		count := e.n
+		if count > 1000000 {
+			count = 1000000
+		}
+		e.n = 0
+		c.mu.Unlock()
+		s.notify(Event{Type: "dlp_hit", Class: h.class, Rule: h.rule, Reason: h.act, N: count, Path: cut(pl, 120), Status: status})
+		if !s.cloudEnabled || s.events == nil {
+			continue
+		}
+		s.mu.Lock()
+		s.evTokens += now.Sub(s.evRefill).Seconds()
+		if s.evTokens > 20 {
+			s.evTokens = 20
+		}
+		s.evRefill = now
+		ok := s.evTokens >= 1
+		if ok {
+			s.evTokens--
+		}
+		s.mu.Unlock()
+		if !ok || !s.cloudReady() {
+			s.cDropped.Add(1)
+			continue
+		}
+		select {
+		case s.events <- eventItem{kind: "dlp_hit", detail: map[string]any{"class": h.class, "rule": h.rule, "act": h.act, "n": count, "status": status, "path": shape}}:
+		default:
+			s.cDropped.Add(1)
+		}
+	}
+}
+
+// dlpWriter puts the response check between the application and the server for one response. Whether the response
+// is looked at is decided once, when its status and headers are final. Everything here fails open: whatever goes
+// wrong, the application's bytes are written as they are.
+//
+// The status line of a response that has a Content-Length waits for the first body bytes (the server would not have
+// sent it earlier either), so that `Cache-Control: private, no-store` can be set when a value is replaced.
+type dlpWriter struct {
+	http.ResponseWriter
+	s       *Shield
+	eng     *dlpEngine
+	path    string
+	ip      string
+	mu      sync.Mutex
+	status  int
+	st      *dlpState
+	decided bool
+	wrote   bool // the status line went to the server
+	pending int  // a status code that waits for the first body bytes (0 = none)
+	timer   *time.Timer
+	flushed bool // the application asked for a flush while a candidate was waiting
+	closed  bool
+}
+
+func (w *dlpWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *dlpWriter) decide(code int) {
+	w.decided = true
+	defer func() {
+		if recover() != nil {
+			w.st = nil
+		}
+	}()
+	if dlpTarget(w.eng, code, w.Header()) {
+		w.st = w.eng.begin(w.ip, nil)
+		w.s.dlpN.scanned.Add(1)
+		w.s.dlpN.winScanned.Add(1)
+	}
+}
+
+// sendHeader writes a waiting status line (mu held).
+func (w *dlpWriter) sendHeader() {
+	if w.pending != 0 {
+		code := w.pending
+		w.pending = 0
+		w.wrote = true
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *dlpWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code) // informational: not the response yet
+		return
+	}
+	if w.status == 0 {
+		w.status = code
+	}
+	if !w.decided {
+		w.decide(code)
+		if w.st != nil && w.eng.swap && !w.s.dlpKeepCaching && w.Header().Get("Content-Length") != "" && !w.wrote && w.pending == 0 {
+			w.pending = code
+			return
+		}
+	}
+	if w.pending != 0 {
+		return // a second call: the server would ignore it as well
+	}
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *dlpWriter) stopTimer() {
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+}
+
+func (w *dlpWriter) onTime() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	defer func() { _ = recover() }()
+	if w.closed || w.st == nil || w.st.done || w.timer == nil {
+		return
+	}
+	w.timer = nil
+	if c := w.eng.release(w.st); len(c) > 0 {
+		w.s.dlpN.partial.Add(1)
+		_, _ = w.ResponseWriter.Write(c)
+		if w.flushed {
+			w.flushed = false
+			if f, ok := w.ResponseWriter.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	}
+}
+
+func (w *dlpWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.decided {
+		if w.status == 0 {
+			w.status = http.StatusOK
+		}
+		w.decide(http.StatusOK)
+	}
+	st := w.st
+	if st == nil || st.done {
+		w.sendHeader()
+		w.wrote = true
+		return w.ResponseWriter.Write(p)
+	}
+	w.stopTimer()
+	out := w.eng.feed(st, p, false)
+	w.s.dlpAfter(st, w.path, w.status)
+	if st.changed && !w.wrote && !w.s.dlpKeepCaching {
+		// A response with a made-up value in it is for this client only. Possible while the headers are not out yet.
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
+	w.sendHeader()
+	w.wrote = true
+	if len(out) > 0 || len(p) == 0 {
+		if _, err := w.ResponseWriter.Write(out); err != nil {
+			return 0, err
+		}
+	}
+	if len(st.carry) > 0 {
+		w.timer = time.AfterFunc(dlpHold, w.onTime)
+	}
+	return len(p), nil
+}
+
+func (w *dlpWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sendHeader()
+	if w.st != nil && len(w.st.carry) > 0 {
+		w.flushed = true
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		w.wrote = true
+		f.Flush()
+	}
+}
+
+func (w *dlpWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// The connection is the application's from here on: nothing is looked at, nothing is written by the check.
+	w.stopTimer()
+	w.st, w.decided, w.closed, w.pending = nil, true, true, 0
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (w *dlpWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+// ReadFrom keeps the server's fast path for a file when the response is not looked at; a response that is looked at
+// is copied through Write.
+func (w *dlpWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.mu.Lock()
+	if !w.decided {
+		if w.status == 0 {
+			w.status = http.StatusOK
+		}
+		w.decide(http.StatusOK)
+	}
+	direct := w.st == nil || w.st.done
+	if direct {
+		w.sendHeader()
+		w.wrote = true
+	}
+	w.mu.Unlock()
+	if direct {
+		if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+			return rf.ReadFrom(r)
+		}
+		return io.Copy(struct{ io.Writer }{w.ResponseWriter}, r)
+	}
+	return io.Copy(struct{ io.Writer }{w}, r)
+}
+
+// finish is called when the application has returned: what is still waiting is decided and written.
+func (w *dlpWriter) finish() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	defer func() { _ = recover() }()
+	w.stopTimer()
+	if w.closed {
+		return
+	}
+	w.closed = true
+	st := w.st
+	if st != nil && !st.done {
+		out := w.eng.feed(st, nil, true)
+		w.s.dlpAfter(st, w.path, w.status)
+		if st.changed && !w.wrote && !w.s.dlpKeepCaching {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
+		w.sendHeader()
+		if len(out) > 0 {
+			w.wrote = true
+			_, _ = w.ResponseWriter.Write(out)
+		}
+	}
+	w.sendHeader()
 }
 
 // PolicyCaps is what an engine of this release announces with a rule update when nothing is switched off, without
@@ -4089,6 +5789,27 @@ func (s *Shield) policyInit(o Options) {
 	p.rev, p.seq, p.rejected, p.enabled, p.applied = -1, -1, map[string]string{}, nil, nil
 	// Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
 	s.fleetOn = p.on && !s.uaScope && !isOffWord(o.Fleet)
+	// Response check: off unless switched on here. A policy can lower the setting, never raise it.
+	s.dlpLocal = "off"
+	if v := strings.ToLower(strings.TrimSpace(o.DLP)); v == "detect" || v == "swap" {
+		s.dlpLocal = v
+	}
+	s.dlpOn = p.on && s.dlpLocal != "off"
+	s.dlpAllow = nil
+	for _, ap := range o.DLPAllowPaths {
+		if strings.HasPrefix(ap, "/") && len(s.dlpAllow) < 64 {
+			s.dlpAllow = append(s.dlpAllow, strings.ToLower(ap))
+		}
+	}
+	s.dlpKeepCaching = o.DLPKeepCaching
+	s.dlpVault = nil
+	if s.dlpOn && o.DLPEnv {
+		s.dlpVault = newDLPVault(os.Environ(), s.secret, strings.TrimSpace(o.Seed))
+	}
+	s.dlp.Store(nil)
+	s.dlpN.mu.Lock()
+	s.dlpN.byClass, s.dlpN.seen = map[string]int64{}, map[string]*dlpSeen{}
+	s.dlpN.mu.Unlock()
 	caps := []string{}
 	if p.on {
 		caps = append(caps, policyCap)
@@ -4569,6 +6290,18 @@ func (s *Shield) signedCallX(method, path string, body []byte, etag string, prob
 // autoEvent: automatic telemetry (decoy / canary hits) is coalesced per address and budgeted, so a probe flood can
 // never turn this process into a request cannon or exhaust the workspace's cloud rate limit.
 func (s *Shield) autoEvent(kind, ip, path, ua, rule string) {
+	s.autoEventN(kind, ip, path, ua, rule, 0)
+}
+
+func (s *Shield) autoEventK(kind, ip, path, ua string, narrow int8, trap string) {
+	s.autoEventX(kind, ip, path, ua, "", narrow, trap)
+}
+
+func (s *Shield) autoEventN(kind, ip, path, ua, rule string, narrow int8) {
+	s.autoEventX(kind, ip, path, ua, rule, narrow, "")
+}
+
+func (s *Shield) autoEventX(kind, ip, path, ua, rule string, narrow int8, trap string) {
 	if !s.cloudEnabled || s.events == nil {
 		return
 	}
@@ -4601,7 +6334,7 @@ func (s *Shield) autoEvent(kind, ip, path, ua, rule string) {
 		return
 	}
 	select {
-	case s.events <- eventItem{kind: kind, ip: ip, path: path, ua: ua, rule: rule}:
+	case s.events <- eventItem{kind: kind, ip: ip, path: path, ua: ua, rule: rule, narrow: narrow, trap: trap}:
 	default:
 		s.cDropped.Add(1)
 	}
@@ -4627,13 +6360,26 @@ func (s *Shield) sendEvent(ev eventItem) {
 	if a.IsValid() {
 		ipStr = a.String()
 	}
-	detail := map[string]string{"path": ev.path, "ua": ev.ua}
+	detail := map[string]any{"path": ev.path, "ua": ev.ua}
 	if ev.rule != "" {
 		detail["rule"] = ev.rule
 	}
+	if ev.narrow != 0 {
+		detail["narrow"] = ev.narrow == 2
+	}
+	if ev.trap != "" {
+		detail["kind"] = ev.trap
+	}
+	if ev.detail != nil {
+		detail = ev.detail
+	}
+	var ipVal any = ipStr
+	if ev.detail != nil && ipStr == "" {
+		ipVal = nil
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"kind":   ev.kind,
-		"ip":     ipStr,
+		"ip":     ipVal,
 		"detail": detail,
 		"sdk":    "go/" + Version,
 	})

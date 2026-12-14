@@ -27,9 +27,24 @@ const fleetLists = () => ({
   ent: { plan: 'pro', features: ['fleet'] },
   policy: { rev: 1, fleet: { q: Array.from({ length: 2000 }, (_, i) => [`45.${(i >> 14) & 255}.${(i >> 6) & 255}.${(i & 63) + 1}`, Math.trunc(Date.now() / 1000) + 3600]) } },
 });
+// A rules document with a response-check policy. Every prefix in it is made up.
+const DLP_POLICY = {
+  mode: 'swap', salt: 'bench', rules: [
+    ...Array.from({ length: 8 }, (_, i) => ({ id: `k${i}`, kind: 'prefix_token', class: 'api_key', anchor: `zz${'bcdfghjk'[i]}-test-`, charset: 'b64url', min: 40, max: 200, act: 'swap' })),
+    { id: 'f1', kind: 'fixed_token', class: 'cloud_key', anchor: 'ZZKY', charset: 'b32upper', len: 20, act: 'swap' },
+    { id: 'p1', kind: 'pem_block', class: 'private_key', act: 'swap' },
+    { id: 'u1', kind: 'uri_password', class: 'db_uri', schemes: ['zzdb', 'zzcache', 'zzqueue'], act: 'swap' },
+    { id: 'c1', kind: 'luhn_card', class: 'card', act: 'mask' },
+    { id: 'v1', kind: 'vault', class: 'env_secret', act: 'swap' },
+  ],
+};
 globalThis.fetch = async (url, init) => {
   const headers = { 'content-type': 'application/json' };
   let body = '{}';
+  if (String(url) === 'https://bench-dlp.invalid/v1/lists') {
+    body = JSON.stringify({ version: 'bench-dlp-1', ent: { plan: 'pro', features: ['dlp'] }, policy: { rev: 1, dlp: DLP_POLICY } });
+    headers['x-shield-resp-sig'] = crypto.createHmac('sha256', FLEET_SECRET).update(`resp\n${init.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(body).digest('hex')}`).digest('hex');
+  } else
   if (String(url) === 'https://bench-fleet.invalid/v1/lists') {
     body = JSON.stringify(fleetLists());
     headers['x-shield-resp-sig'] = crypto.createHmac('sha256', FLEET_SECRET).update(`resp\n${init.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(body).digest('hex')}`).digest('hex');
@@ -108,6 +123,61 @@ if (typeof engine.inspectPolicy === 'function') {
   out.push(run('normal_fleet2000', fleetS.expressMiddleware(), normal));
   out.push(run('fleet_refused', fleetS.expressMiddleware(), (i) => ({ method: 'GET', url: '/api/orders', headers: baseHeaders(), socket: { remoteAddress: `45.0.${(i >> 6) & 31}.${(i & 63) + 1}` } })));
   fleetS.close();
+}
+
+// Response check (6.4.0+; skipped when the engine under test predates it). Each row is the cost of one request
+// AND its response through the middleware: the handler sets a content type and writes the body to a response
+// object that does nothing. `dlp_off_*` is an engine with the check off, `dlp_on_*` the same response with the
+// check in swap mode and nothing to find; bench/check.py limits the difference. `dlp_on_sse_piece` is the cost per
+// written piece of a 1,000-piece stream.
+if (typeof engine.dlpAnchorIsTooBroad === 'function') {
+  let seed = 42;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const words = ['account', 'report', 'summary', 'invoice', 'project', 'member', 'settings', 'release', 'pipeline', 'dashboard'];
+  const hex = (n) => Array.from({ length: n }, () => '0123456789abcdef'[rnd(16)]).join('');
+  const json10k = (() => { const rows = []; while (JSON.stringify(rows).length < 10000) rows.push({ id: 100000 + rnd(899999), uuid: `${hex(8)}-${hex(4)}-${hex(4)}-${hex(4)}-${hex(12)}`, name: `${words[rnd(10)]} ${words[rnd(10)]}`, at: 1765700000000 + rnd(99999), price: rnd(99999) / 100, sha: hex(40) }); return Buffer.from(JSON.stringify(rows)); })();
+  const html1m = (() => { let t = '<!doctype html><html><body>'; while (t.length < 1048576) t += `<div class="row"><a href="/${words[rnd(10)]}/${rnd(99999)}">${words[rnd(10)]} ${words[rnd(10)]}</a><span>${hex(16)}</span><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit ${rnd(999)}.</p></div>\n`; return Buffer.from(t); })();
+  const piece = Buffer.from('data: {"id":"msg_01","index":0,"delta":{"type":"text","text":" hello"}}\n\n');
+  const png = Buffer.alloc(10000, 0x89);
+  const mkOut = () => ({ statusCode: 200, headersSent: false, h: {}, setHeader(k, v) { this.h[k.toLowerCase()] = v; }, getHeader(k) { return this.h[k.toLowerCase()]; }, writeHead() { this.headersSent = true; return this; }, write() { this.headersSent = true; return true; }, end() { this.headersSent = true; }, on() {}, once() {} });
+  const respond = (name, shield, type, body, n, pieces = 0) => {
+    const mw = shield.expressMiddleware();
+    const next = () => {};
+    const reqs = Array.from({ length: 1024 }, (_, i) => normal(i));
+    const one = (i) => {
+      const res = mkOut();
+      mw(reqs[i & 1023], res, next);
+      res.setHeader('Content-Type', type);
+      if (pieces) { for (let k = 0; k < pieces; k++) res.write(body); res.end(); } else res.end(body);
+    };
+    for (let i = 0; i < Math.min(2000, n); i++) one(i);
+    const t = new Float64Array(n);
+    for (let i = 0; i < n; i++) { const t0 = process.hrtime.bigint(); one(i); t[i] = Number(process.hrtime.bigint() - t0) / 1000 / (pieces || 1); }
+    t.sort();
+    let sum = 0; for (const v of t) sum += v;
+    return { impl: 'node', scenario: name, n, p50_us: +pct(t, 0.5).toFixed(3), p99_us: +pct(t, 0.99).toFixed(3), mean_us: +(sum / n).toFixed(3) };
+  };
+  const mk = (opts) => new Shield({ url: 'https://bench-dlp.invalid', keyId: 'sk_bench_000000000000', secret: FLEET_SECRET, ...opts });
+  const off = mk({});
+  const on = mk({ dlp: 'swap' });
+  for (let i = 0; i < 64; i++) process.env[`ZZ_BENCH_SECRET_${i}`] = `${'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[i % 62]}zZ-Bench_0123456789-${hex(20)}`;
+  const vault = mk({ dlp: 'swap', dlpEnv: true });
+  for (let i = 0; i < 64; i++) delete process.env[`ZZ_BENCH_SECRET_${i}`];
+  await Promise.all([off.refreshNow(), on.refreshNow(), vault.refreshNow()]);
+  if (off.stats().dlp.mode !== 'off' || on.stats().dlp.mode !== 'swap' || vault.stats().dlp.envValues < 64) throw new Error(`the benchmark policy was not applied: ${JSON.stringify([off.stats().dlp, on.stats().dlp, vault.stats().dlp, on.stats().cloud.policy])}`);
+  const M = Math.min(N, 20000);
+  out.push(respond('dlp_off_10k_json', off, 'application/json', json10k, M));
+  out.push(respond('dlp_on_10k_json', on, 'application/json', json10k, M));
+  out.push(respond('dlp_on_vault64_10k_json', vault, 'application/json', json10k, M));
+  out.push(respond('dlp_off_1m_html', off, 'text/html; charset=utf-8', html1m, 300));
+  out.push(respond('dlp_on_1m_html', on, 'text/html; charset=utf-8', html1m, 300));
+  out.push(respond('dlp_off_sse_piece', off, 'text/event-stream', piece, 300, 1000));
+  out.push(respond('dlp_on_sse_piece', on, 'text/event-stream', piece, 300, 1000));
+  out.push(respond('dlp_off_not_target', off, 'image/png', png, M));
+  out.push(respond('dlp_on_not_target', on, 'image/png', png, M));
+  if (on.stats().dlp.hits !== 0 || vault.stats().dlp.hits !== 0) throw new Error('the benchmark bodies must hold nothing to find');
+  if (on.stats().dlp.skipped.budget !== 0) out.push({ impl: 'node', scenario: 'dlp_budget_skips', value: on.stats().dlp.skipped.budget });
+  for (const s of [off, on, vault]) s.close();
 }
 
 // Adversarial e-mail input to the public helper (single call wall time, ms)

@@ -1,0 +1,1100 @@
+{
+ "note": "Shared vectors for the response check, read by the Node.js, Python and Go tests. Every prefix, scheme, key and number here is made up for the tests. \"split\": \"all\" means the body is also fed in two pieces at every position and must give the same bytes.",
+ "seed": "zz-test-seed-0123456789abcdef",
+ "ip": "45.9.9.9",
+ "env": {
+  "ZZ_APP_SECRET": "Qw3rTy-zz-vault-value-0123456789",
+  "ZZ_SIGNING_TOKEN": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ6ei10ZXN0In0.c2lnbmF0dXJlLXp6LXRlc3QtMDEyMzQ1Njc4OQ",
+  "ZZ_HOME": "/srv/zz",
+  "ZZ_SHORT_KEY": "abc",
+  "ZZ_PATH_KEY": "/etc/zz/keys/private-key-file.pem",
+  "ZZ_URL_TOKEN": "https://zz.invalid/abcdefghijklmnop",
+  "ZZ_LONG_NAME": "Qw3rTy-not-a-secret-name-0123456789"
+ },
+ "policy": {
+  "mode": "swap",
+  "salt": "zzsalt",
+  "rules": [
+   {
+    "id": "t1",
+    "kind": "prefix_token",
+    "class": "api_key",
+    "anchor": "zz-test-",
+    "charset": "b64url",
+    "min": 40,
+    "max": 200,
+    "act": "swap"
+   },
+   {
+    "id": "t2",
+    "kind": "fixed_token",
+    "class": "cloud_key",
+    "anchor": "ZZKY",
+    "charset": "b32upper",
+    "len": 20,
+    "act": "swap"
+   },
+   {
+    "id": "t3",
+    "kind": "pem_block",
+    "class": "private_key",
+    "act": "swap"
+   },
+   {
+    "id": "t4",
+    "kind": "uri_password",
+    "class": "db_uri",
+    "schemes": [
+     "zzdb",
+     "zzcache"
+    ],
+    "act": "swap"
+   },
+   {
+    "id": "t5",
+    "kind": "luhn_card",
+    "class": "card",
+    "act": "mask"
+   },
+   {
+    "id": "t6",
+    "kind": "vault",
+    "class": "env_secret",
+    "act": "swap"
+   },
+   {
+    "id": "t7",
+    "kind": "prefix_token",
+    "class": "api_key",
+    "anchor": "zzm_",
+    "charset": "b62",
+    "min": 24,
+    "max": 64,
+    "act": "mask"
+   },
+   {
+    "id": "t8",
+    "kind": "prefix_token",
+    "class": "api_key",
+    "anchor": "zzd-",
+    "charset": "hex",
+    "min": 36,
+    "max": 36,
+    "act": "detect"
+   },
+   {
+    "id": "t9",
+    "kind": "prefix_token",
+    "class": "api_key",
+    "anchor": "zz-test-long-",
+    "charset": "alnum_dash_us",
+    "min": 60,
+    "max": 120,
+    "act": "swap"
+   }
+  ]
+ },
+ "broad": [
+  [
+   "the ",
+   true
+  ],
+  [
+   "http",
+   true
+  ],
+  [
+   "https://",
+   true
+  ],
+  [
+   "data:",
+   true
+  ],
+  [
+   "Bearer",
+   true
+  ],
+  [
+   "bearer",
+   true
+  ],
+  [
+   "token",
+   true
+  ],
+  [
+   "test_",
+   true
+  ],
+  [
+   "\"name\"",
+   true
+  ],
+  [
+   "abcde",
+   true
+  ],
+  [
+   "abcdef",
+   false
+  ],
+  [
+   "ab12",
+   true
+  ],
+  [
+   "zz-test-",
+   false
+  ],
+  [
+   "ZZKY",
+   false
+  ],
+  [
+   "zzp_",
+   false
+  ],
+  [
+   "eyJhbGci",
+   true
+  ],
+  [
+   "eyJ0",
+   true
+  ],
+  [
+   "----",
+   true
+  ],
+  [
+   "aaaaaa",
+   true
+  ],
+  [
+   "1234567",
+   true
+  ],
+  [
+   "zz-",
+   true
+  ],
+  [
+   "zz test",
+   true
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   true
+  ],
+  [
+   "Zz9-",
+   false
+  ],
+  [
+   "api_key=",
+   true
+  ],
+  [
+   "/api/",
+   false
+  ],
+  [
+   "a.b.c",
+   false
+  ]
+ ],
+ "scan": [
+  {
+   "name": "a long key after a made-up prefix is replaced, canary inside",
+   "body": "{\"key\":\"zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "{\"key\":\"zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w\"}"
+   }
+  },
+  {
+   "name": "a fixed-length key is replaced by one of the same form",
+   "body": "id=ZZKYABCDEFGH234567AB&x=1",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t2",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "id=ZZKYDRRS3TV46EU7SMLQ&x=1"
+   }
+  },
+  {
+   "name": "a fixed-length key at the very end of the response",
+   "body": "id: ZZKYABCDEFGH234567AB",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t2",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "id: ZZKYDRRS3TV46EU7SMLQ"
+   }
+  },
+  {
+   "name": "a private key block in plain text",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIE\nvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIEvAIB\nADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzz\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t3",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nER2zN06/G317r55PBvXu4lsOWOwny4lLFcT9/4DhcNNChnE1HIUyaK4RBVxdshKO\nZY5ic+C2cUt7QkHnO9Khv0ym7Uv5hdJwa0gmm9Q0Iwpf9sAnJCrGrOcJTflFuAGt\nXsjh4oIfnRP3KfS4qEhjqKjU259YmvS2MsuvEZK1jh6VHTHmpbI/\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a private key block inside a JSON string",
+   "body": "{\"pem\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIE\\nvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIEvAIB\\nADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzz\\n-----END RSA PRIVATE KEY-----\\n\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t3",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "{\"pem\":\"-----BEGIN RSA PRIVATE KEY-----\\nNHEeBtKXBNAfMYmHgX0sHqj5Vbsvrh2gFRGRG/ctI80kX2BYhyGHKqB14nzZSTeM\\n4+gCXUWm6YDgGq2EKCEoFSmqTqikg1OfwT4bJFPi91sYpK7jrtHapik5tVEmmo+/\\ng8UXbJBDcQ4ZErkkkucVsKrWDzgwpsLoPc3bMii3XaP8Lh6huP7u\\n-----END RSA PRIVATE KEY-----\\n\"}"
+   }
+  },
+  {
+   "name": "a password in a connection string",
+   "body": "DB=zzdb://app:S3cretPassw0rd!x@db.internal:5432/app?ssl=1",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t4",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "DB=zzdb://app:QKk1gRf7tHtrDt1G@db.internal:5432/app?ssl=1"
+   }
+  },
+  {
+   "name": "a long password in a connection string carries a canary",
+   "body": "\"zzcache://svc:Zx9Kq2Lm8Pw4Rt6Yv1Bn3Hc5Jd7Fg0Ws2Xe4Cr6Tu8@cache.internal\"",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t4",
+      "swap",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "\"zzcache://svc:cf08_09685c952781dce40ae99dfc85f71cf3woW6P@cache.internal\""
+   }
+  },
+  {
+   "name": "a card number in groups of four is masked",
+   "body": "<td>4111 1111 1111 1111</td>",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t5",
+      "mask",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "<td>4111 11** **** 1111</td>"
+   }
+  },
+  {
+   "name": "a card number with hyphens is masked",
+   "body": "card 5500-0000-0000-0004.",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t5",
+      "mask",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "card 5500-00**-****-0004."
+   }
+  },
+  {
+   "name": "a quoted card number without separators is masked",
+   "body": "{\"pan\":\"4111111111111111\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t5",
+      "mask",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "{\"pan\":\"411111******1111\"}"
+   }
+  },
+  {
+   "name": "a fifteen-digit card number in three groups",
+   "body": "no. 3782 822463 10005 ok",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t5",
+      "mask",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "no. 3782 82**** *0005 ok"
+   }
+  },
+  {
+   "name": "a value from the environment is replaced wherever it occurs",
+   "env": true,
+   "body": "token=Qw3rTy-zz-vault-value-0123456789;",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t6",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "token=ApDmLBDEnzPXgcxEMRcp2zJGAmYFa15B;"
+   }
+  },
+  {
+   "name": "a signed web token is replaced only because the environment holds it",
+   "env": true,
+   "body": "{\"access\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ6ei10ZXN0In0.c2lnbmF0dXJlLXp6LXRlc3QtMDEyMzQ1Njc4OQ\",\"other\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvdGhlciJ9.b3RoZXItc2lnbmF0dXJlLTAxMjM0NTY3ODk\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t6",
+      "swap",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "{\"access\":\"cf08_09685c952781dce40ae99dfc85f71cf3AuqAjPcC1K4BdxcLjChTgLWPwXaFxEZwOwWiKUUe6gHQlk\",\"other\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvdGhlciJ9.b3RoZXItc2lnbmF0dXJlLTAxMjM0NTY3ODk\"}"
+   }
+  },
+  {
+   "name": "masking keeps the prefix and the last four characters",
+   "body": "m=zzm_AbCdEfGh0123456789AbCdEf ",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t7",
+      "mask",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "m=zzm_********************CdEf "
+   }
+  },
+  {
+   "name": "a rule that only counts leaves the value alone",
+   "body": "d=zzd-0123456789abcdef0123456789abcdef ",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t8",
+      "detect",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "the longest prefix wins",
+   "body": "k=zz-test-long-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-0123 ",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t9",
+      "swap",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "k=zz-test-long-cf08_09685c952781dce40ae99dfc85f71cf33UsX4_YcSWQPSobrHLyW5Id4VWFUbxX "
+   }
+  },
+  {
+   "name": "the same value twice gives the same made-up value twice",
+   "body": "a=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd b=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd ",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      2
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "a=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w b=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w "
+   }
+  },
+  {
+   "name": "every kind in one response",
+   "env": true,
+   "body": "{\"key\":\"zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd\",\"id\":\"ZZKYABCDEFGH234567AB\",\"db\":\"zzdb://app:S3cretPassw0rd!x@db.internal/x\",\"card\":\"4111 1111 1111 1111\",\"n\":4111111111111111,\"s\":\"Qw3rTy-zz-vault-value-0123456789\",\"m\":\"zzm_AbCdEfGh0123456789AbCdEf\",\"d\":\"zzd-0123456789abcdef0123456789abcdef\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      1
+     ],
+     [
+      "t2",
+      "untracked",
+      1
+     ],
+     [
+      "t4",
+      "untracked",
+      1
+     ],
+     [
+      "t5",
+      "mask",
+      1
+     ],
+     [
+      "t6",
+      "untracked",
+      1
+     ],
+     [
+      "t7",
+      "mask",
+      1
+     ],
+     [
+      "t8",
+      "detect",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "{\"key\":\"zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w\",\"id\":\"ZZKYDRRS3TV46EU7SMLQ\",\"db\":\"zzdb://app:QKk1gRf7tHtrDt1G@db.internal/x\",\"card\":\"4111 11** **** 1111\",\"n\":4111111111111111,\"s\":\"ApDmLBDEnzPXgcxEMRcp2zJGAmYFa15B\",\"m\":\"zzm_********************CdEf\",\"d\":\"zzd-0123456789abcdef0123456789abcdef\"}"
+   }
+  },
+  {
+   "name": "a value shorter than the rule allows",
+   "body": "k=zz-test-Ab3dEf6hIj9kLmNoPq ",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a value longer than the rule allows",
+   "body": "k=zz-test-Ab3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3d ",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "an identifier made of letters only",
+   "body": "zz-test-this_is_only_an_identifier_made_of_letters_and_dashes ",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a prefix in the middle of a word",
+   "body": "xzz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd 9ZZKYABCDEFGH234567AB ",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a fixed-length value that goes on",
+   "body": "ZZKYABCDEFGH234567ABAB ZZKYABCDEFGH234567A zzkyabcdefgh234567ab",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a prefix alone at the end of the response",
+   "body": "see zz-test-",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "half a prefix at the end of the response",
+   "body": "see zz-te",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a connection string without a password",
+   "body": "zzdb://db.internal:5432/app zzdb://user@db.internal/app",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a connection string with a placeholder",
+   "body": "zzdb://user:${DB_PASSWORD}@host/db zzdb://user:{password}@host zzdb://user:%s_password@host zzdb://user:********@host",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a connection string with a plain word",
+   "body": "zzdb://user:password@localhost:5432/db zzdb://user:changeme@host zzdb://u:12345678@host",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a connection string with a short password or no host",
+   "body": "zzdb://u:Ab1!@host zzdb://user:S3cretPassw0rd!x@ zzdb://user:S3cretPassw0rd!x",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a scheme inside a longer scheme name",
+   "body": "xzzdb://app:S3cretPassw0rd!x@db my+zzdb://app:S3cretPassw0rd!x@db",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a public key and a certificate are not private keys",
+   "body": "-----BEGIN PUBLIC KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIE\nvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIEvAIB\nADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzz\n-----END PUBLIC KEY-----\n-----BEGIN CERTIFICATE-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIE\nvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzMIIEvAIB\nADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzz\n-----END CERTIFICATE-----\n",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a key block in documentation, with a placeholder body",
+   "body": "-----BEGIN PRIVATE KEY-----\n(paste your key here)\n-----END PRIVATE KEY-----\n",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a key block that never ends",
+   "body": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYw\n",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a key block with other text in it",
+   "body": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYw; note\n-----END PRIVATE KEY-----",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a number that fails the check digit",
+   "body": "\"4111111111111112\" 4111 1111 1111 1112",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "bare numbers in JSON are not card numbers",
+   "body": "{\"id\":4111111111111111,\"ids\":[4111111111111111, 5500000000000004],\"ts\": 4111111111111111}",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "numbers in a path, a query, a decimal and an identifier",
+   "body": "/u/4111111111111111 ?id=4111111111111111 0.4111111111111111 v-4111111111111111 x4111111111111111 4111111111111111px",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "dates, phone numbers and a book number",
+   "body": "2026-12-14 10:30:00 +82 10-1234-5678 978-3-16-148410-0 1765700000123 0000 0000 0000 0000",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a first digit no card starts with",
+   "body": "\"1234567812345670\" \"9111111111111119\" ",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "groups that are not card groups",
+   "body": "41 11 11 11 11 11 11 11 4111-1111 1111-1111 41111 11111 111111",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "more than nineteen digits",
+   "body": "\"41111111111111111111111\" ",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "half an environment value is not the value",
+   "env": true,
+   "body": "t=Qw3rTy-zz-vault-valu u=y-zz-vault-value-0123456789",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "what the environment holds besides secrets is not looked for",
+   "env": true,
+   "body": "/srv/zz abc /etc/zz/keys/private-key-file.pem https://zz.invalid/abcdefghijklmnop Qw3rTy-not-a-secret-name-0123456789",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "without the local switch the environment is not read",
+   "body": "token=Qw3rTy-zz-vault-value-0123456789;",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a canary this engine issued is left alone",
+   "body": "k=zz-test-{CANARY}Ab3dEf6h ",
+   "canary": true,
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "detect: counted, nothing replaced",
+   "mode": "detect",
+   "env": true,
+   "body": "{\"key\":\"zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd\",\"card\":\"4111 1111 1111 1111\",\"s\":\"Qw3rTy-zz-vault-value-0123456789\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "detect",
+      1
+     ],
+     [
+      "t5",
+      "detect",
+      1
+     ],
+     [
+      "t6",
+      "detect",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "off: not looked at",
+   "mode": "off",
+   "body": "{\"key\":\"zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd\"}",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "off",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "the policy says detect: the local swap setting is lowered",
+   "policy": {
+    "mode": "detect"
+   },
+   "body": "{\"key\":\"zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "detect",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "the policy says off",
+   "policy": {
+    "mode": "off"
+   },
+   "body": "{\"key\":\"zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd\"}",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "off",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "past the size limit nothing is looked at",
+   "policy": {
+    "max_scan": 1024
+   },
+   "parts": [
+    [
+     "x",
+     1100
+    ],
+    [
+     " zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd ",
+     1
+    ]
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "size",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a value across the size limit is not replaced",
+   "policy": {
+    "max_scan": 1024
+   },
+   "parts": [
+    [
+     "x",
+     1000
+    ],
+    [
+     " zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd ",
+     1
+    ]
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "size",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "a value before the size limit is replaced",
+   "policy": {
+    "max_scan": 1024
+   },
+   "parts": [
+    [
+     " zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd ",
+     1
+    ],
+    [
+     "x",
+     2000
+    ],
+    [
+     " zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd ",
+     1
+    ]
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      1
+     ]
+    ],
+    "why": "size",
+    "partial": 0,
+    "out_hex": "207a7a2d746573742d636630385f30393638356339353237383164636534306165393964666338356637316366334f4239393477207878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878207a7a2d746573742d4162336445663668496a396b4c6d4e6f507152735475567758795a303132333435363738395f2d6162636420"
+   }
+  },
+  {
+   "name": "binary content ends the check",
+   "hex": "613d7a7a2d746573742d4162336445663668496a396b4c6d4e6f507152735475567758795a303132333435363738395f2d61626364200001ff20623d7a7a2d746573742d4162336445663668496a396b4c6d4e6f507152735475567758795a303132333435363738395f2d6162636420",
+   "split": "none",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      1
+     ]
+    ],
+    "why": "binary",
+    "partial": 0,
+    "out_hex": "613d7a7a2d746573742d636630385f30393638356339353237383164636534306165393964666338356637316366334f4239393477200001ff20623d7a7a2d746573742d4162336445663668496a396b4c6d4e6f507152735475567758795a303132333435363738395f2d6162636420"
+   }
+  },
+  {
+   "name": "a byte that is never in UTF-8 ends the check",
+   "hex": "c020623d7a7a2d746573742d4162336445663668496a396b4c6d4e6f507152735475567758795a303132333435363738395f2d6162636420",
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "binary",
+    "partial": 0,
+    "same": true
+   }
+  },
+  {
+   "name": "text in another alphabet is still text",
+   "body": "안녕하세요 éè 你好 key=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd 😀",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "안녕하세요 éè 你好 key=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w 😀"
+   }
+  },
+  {
+   "name": "the time budget ends the check between pieces",
+   "policy": {
+    "budget_us": 100
+   },
+   "pieces": [
+    "a=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd ",
+    "b=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd ",
+    "c=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd "
+   ],
+   "clock_step_us": 60,
+   "split": "none",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      1
+     ],
+     [
+      "t1",
+      "swap",
+      1
+     ]
+    ],
+    "why": "budget",
+    "partial": 0,
+    "out": "a=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w b=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w c=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd "
+   }
+  },
+  {
+   "name": "a held tail let go before the rest arrives is not replaced",
+   "pieces": [
+    "a=zz-test-Ab3dEf6hIj9k",
+    "LmNoPqRsTuVwXyZ0123456789_-abcd b=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd "
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "swap",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 1,
+    "out": "a=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd b=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w "
+   }
+  }
+ ]
+}

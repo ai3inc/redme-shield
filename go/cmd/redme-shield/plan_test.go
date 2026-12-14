@@ -81,7 +81,7 @@ func TestDoctorShowsThePlanAndThePolicySectionsOfASignedAnswer(t *testing.T) {
 		{`{"ip":[],"cidr":[]}`, true, [][2]string{}},
 	} {
 		caps, rows := ask(c.doc, c.sign)
-		if caps != "p2;fleet1" {
+		if caps != "p2;fleet1;dlp1" {
 			t.Errorf("capabilities %q", caps)
 		}
 		if len(rows) != len(c.want) || (len(rows) == 1 && rows[0] != c.want[0]) {

@@ -602,7 +602,7 @@ class TestDoctor(unittest.TestCase):
     def test_plan_rows(self):
         until = int(time.time()) + 600
         caps, rows = self.ask({"ip": [], "ent": {"plan": "pro"}, "policy": {"rev": 3, "fleet": {"q": [["45.1.2.3", until]]}}}, True)
-        self.assertEqual(caps, "p2;fleet1")
+        self.assertEqual(caps, "p2;fleet1;dlp1")
         self.assertEqual([(r["level"], r["msg"]) for r in rows], [("info", "Plan: pro. Policy sections received: fleet.")])
         _, rows = self.ask({"ip": [], "ent": {"plan": "ultra"}, "policy": {"rev": 3, "fleet": {"q": [["10.0.0.1", until]]}}}, True)
         self.assertEqual([(r["level"], r["msg"]) for r in rows], [("warn", "Plan: ultra. Policy sections received: none. Not applied (failed a local check): fleet (private_address).")])

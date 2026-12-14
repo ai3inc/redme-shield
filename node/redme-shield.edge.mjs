@@ -71,6 +71,7 @@ export function redmeShield(opts) {
 export function canonicalEmail() { return need(); }
 export function emailHash() { return need(); }
 export function ruleIsTooBroad() { return true; }
+export function dlpAnchorIsTooBroad() { return true; }
 export function shapePath() { return '/'; }
 export function inspectPolicy() { return { state: 'none', ent: null, rev: null, sections: {}, rejected: {} }; }
 export function crawlerOperators() { return []; }

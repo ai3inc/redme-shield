@@ -707,6 +707,591 @@ function validateFleet(sec, now) {
   return { value: out };
 }
 
+// ---- Response check (the `dlp` policy section) ---------------------------------------------------------------------
+// Looks at the text responses of the application for values that should not leave the server (an API key, a
+// private key, a database password) and either counts them (`detect`) or replaces them with a made-up value of
+// exactly the same length (`swap`). It is off unless the operator switches it on locally (`dlp` /
+// REDME_SHIELD_DLP), and a policy can only lower what the operator chose. What to look for is described by the
+// policy as plain data: a literal prefix, a character set from a fixed list, lengths. There are no patterns in a
+// policy; the matchers below are fixed, and each reads a response once, left to right, with a hard length limit.
+// A response is never collected: a piece is passed on as soon as it is seen, and only an unfinished candidate at
+// the very end of a piece (at most a few hundred bytes) waits for the next one, for at most DLP_HOLD_MS.
+// Any error, an exhausted time budget or binary content passes the response through unchanged.
+const DLP_CAP = 'dlp1';
+const DLP_MODES = ['off', 'detect', 'swap'];
+const DLP_MAX_RULES = 64;
+const DLP_PEM_MAX = 8192;          // a private key block longer than this is not looked at
+const DLP_URI_SPAN = 256;          // bytes read after `scheme://` when looking for a password
+const DLP_HOLD_MS = 100;           // an unfinished candidate waits this long for the next piece
+const DLP_VAULT_MAX = 64;
+const DLP_VAULT_MIN_LEN = 20;
+const DLP_TOKEN_MAX = 512;
+const DLP_CT_DEFAULT = ['text/', 'application/json', 'application/xml', 'application/x-ndjson'];
+const DLP_STATIC_RX = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|gz|br|wasm)$/;
+const DLP_SHAPE_RX = /^(?:\/(?:~[0-9]{1,3})?){1,12}$/;   // what a reported path looks like: `/~7/~5`
+const DLP_ID_RX = /^[A-Za-z0-9_.-]{1,24}$/;
+const DLP_SCHEME_RX = /^[a-z][a-z0-9+.-]{1,15}$/;
+const DLP_ALPHABETS = {
+  b64url: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_',
+  alnum_dash_us: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_',
+  b64: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',
+  b62: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
+  hex: '0123456789abcdef',
+  b32upper: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567',
+};
+// Extra characters a value of the set may contain although a made-up value never uses them.
+const DLP_ALSO = { b64: '=', hex: 'ABCDEF' };
+// Prefixes that ordinary text starts with. A rule anchored on one of them (or on a word of them with punctuation
+// around it) is refused together with its whole section.
+const DLP_BROAD = new Set(('http https ftp ws wss file data mailto tel javascript about blob urn bearer basic token tokens secret secrets password passwd '
+  + 'apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class '
+  + 'const import export select insert update delete from where error errors message content application text json html xml doctype script style '
+  + 'width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid '
+  + 'href src link meta body head div span form input button label table image img video audio font the and for with this that').split(' '));
+const DLP_BROAD_SCHEMES = new Set('http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh'.split(' '));
+
+const dlpTable = (chars) => { const t = new Uint8Array(256); for (let i = 0; i < chars.length; i++) t[chars.charCodeAt(i)] = 1; return t; };
+const DLP_SETS = Object.fromEntries(Object.keys(DLP_ALPHABETS).map((k) => [k, dlpTable(DLP_ALPHABETS[k] + (DLP_ALSO[k] || ''))]));
+const DLP_ALNUM = dlpTable(DLP_ALPHABETS.b62);
+const DLP_B64 = dlpTable(DLP_ALPHABETS.b64);
+// 1 lower, 2 upper, 4 digit, 8 anything else
+const DLP_CLASS = (() => { const t = new Uint8Array(256).fill(8); for (let c = 97; c <= 122; c++) t[c] = 1; for (let c = 65; c <= 90; c++) t[c] = 2; for (let c = 48; c <= 57; c++) t[c] = 4; return t; })();
+// Bytes after `scheme://` that end the part a password can be in.
+const DLP_URI_END = (() => { const t = new Uint8Array(256); for (let c = 0; c <= 32; c++) t[c] = 1; for (let c = 127; c < 256; c++) t[c] = 1; for (const ch of '"\'<>\\`/?#') t[ch.charCodeAt(0)] = 1; return t; })();
+// Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
+const DLP_NOT_BEFORE_CARD = (() => { const t = dlpTable(DLP_ALPHABETS.b62 + '.-_/=+#%&'); for (let c = 128; c < 256; c++) t[c] = 1; return t; })();
+// Bytes that mean the content is not text: control characters, and bytes that never occur in UTF-8.
+const DLP_BINARY = (() => { const t = new Uint8Array(256); for (let c = 0; c < 32; c++) if (c !== 9 && c !== 10 && c !== 12 && c !== 13 && c !== 27) t[c] = 1; t[0xc0] = 1; t[0xc1] = 1; for (let c = 0xf5; c < 256; c++) t[c] = 1; return t; })();
+
+/** True when a literal prefix is too common in ordinary text to anchor a response rule on. */
+export function dlpAnchorIsTooBroad(anchor) {
+  const a = String(anchor);
+  if (a.length < 4 || a.length > 32 || !/^[\x21-\x7e]+$/.test(a)) return true;
+  if (/^[a-z0-9]+$/.test(a) && a.length < 6) return true;
+  if ((a.match(/[A-Za-z0-9]/g) || []).length < 3) return true;
+  if (/^(.)\1*$/.test(a) || /^[0-9]+$/.test(a)) return true;
+  if (a.startsWith('eyJ')) return true; // the start of every signed web token: never matched by shape
+  const low = a.toLowerCase();
+  const core = low.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
+  return DLP_BROAD.has(low) || DLP_BROAD.has(core);
+}
+
+// The `dlp` section. Returns { value } with the cleaned section, or { reason }. A rule of a kind, action,
+// character set or scheme this release does not know is left out (so later releases can add some); anything
+// malformed, too many rules, a prefix that ordinary text starts with or a length outside the limits rejects the
+// whole section.
+function validateDlp(sec) {
+  if (!isRecordObject(sec)) return { reason: 'bad_type' };
+  if (!DLP_MODES.includes(sec.mode)) return { reason: 'bad_mode' };
+  const out = { mode: sec.mode, ct: DLP_CT_DEFAULT.slice(), maxScan: 1048576, budgetUs: 2000, skip: [], salt: '', rules: [], dropped: 0 };
+  if (sec.ct !== undefined) {
+    if (!Array.isArray(sec.ct) || sec.ct.length > 16) return { reason: 'bad_ct' };
+    for (const x of sec.ct) if (typeof x !== 'string' || !/^(?:text|application)\/[a-z0-9.+*-]{0,60}$/.test(x)) return { reason: 'bad_ct' };
+    out.ct = sec.ct.slice();
+  }
+  if (sec.max_scan !== undefined) { if (!policyInt(sec.max_scan, 1024, 16777216)) return { reason: 'bad_limit' }; out.maxScan = sec.max_scan; }
+  if (sec.budget_us !== undefined) { if (!policyInt(sec.budget_us, 100, 50000)) return { reason: 'bad_limit' }; out.budgetUs = sec.budget_us; }
+  if (sec.skip_prefixes !== undefined) {
+    if (!Array.isArray(sec.skip_prefixes) || sec.skip_prefixes.length > 32) return { reason: 'bad_prefix' };
+    for (const x of sec.skip_prefixes) if (typeof x !== 'string' || x.length > 128 || !/^\/[\x21-\x7e]*$/.test(x)) return { reason: 'bad_prefix' };
+    out.skip = sec.skip_prefixes.map((x) => x.toLowerCase());
+  }
+  if (sec.salt !== undefined) { if (typeof sec.salt !== 'string' || !/^[A-Za-z0-9_.-]{0,64}$/.test(sec.salt)) return { reason: 'bad_salt' }; out.salt = sec.salt; }
+  const rules = sec.rules === undefined ? [] : sec.rules;
+  if (!Array.isArray(rules)) return { reason: 'bad_type' };
+  if (rules.length > DLP_MAX_RULES) return { reason: 'too_many' };
+  const ids = new Set();
+  const anchors = new Set();
+  const single = new Set();
+  for (const r of rules) {
+    if (!isRecordObject(r) || typeof r.id !== 'string' || !DLP_ID_RX.test(r.id) || typeof r.kind !== 'string' || typeof r.act !== 'string') return { reason: 'bad_rule' };
+    if (r.class !== undefined && (typeof r.class !== 'string' || !POLICY_NAME_RX.test(r.class))) return { reason: 'bad_rule' };
+    if (ids.has(r.id)) return { reason: 'dup_id' };
+    ids.add(r.id);
+    const rule = { id: r.id, kind: r.kind, cls: r.class || 'secret', act: r.act };
+    const known = ['detect', 'swap', 'mask'].includes(r.act);
+    if (r.kind === 'prefix_token' || r.kind === 'fixed_token') {
+      if (typeof r.anchor !== 'string' || typeof r.charset !== 'string') return { reason: 'bad_rule' };
+      if (r.anchor.length < 4 || r.anchor.length > 32 || !/^[\x21-\x7e]+$/.test(r.anchor)) return { reason: 'bad_anchor' };
+      if (dlpAnchorIsTooBroad(r.anchor)) return { reason: 'broad_anchor' };
+      // Lengths count the whole value, prefix included, and leave at least 8 characters after the prefix.
+      const lo = r.kind === 'fixed_token' ? r.len : r.min;
+      const hi = r.kind === 'fixed_token' ? r.len : r.max;
+      if (!policyInt(lo, 16, DLP_TOKEN_MAX) || !policyInt(hi, lo, DLP_TOKEN_MAX) || lo < r.anchor.length + 8) return { reason: 'bad_length' };
+      if (anchors.has(r.anchor)) return { reason: 'dup_anchor' };
+      anchors.add(r.anchor);
+      if (!known || !hasOwn(DLP_ALPHABETS, r.charset)) { out.dropped++; continue; }
+      rule.anchor = r.anchor; rule.charset = r.charset; rule.min = lo; rule.max = hi;
+    } else if (r.kind === 'uri_password') {
+      if (!Array.isArray(r.schemes) || r.schemes.length < 1 || r.schemes.length > 16) return { reason: 'bad_rule' };
+      for (const sc of r.schemes) {
+        if (typeof sc !== 'string' || !DLP_SCHEME_RX.test(sc)) return { reason: 'bad_rule' };
+        if (DLP_BROAD_SCHEMES.has(sc)) return { reason: 'broad_anchor' };
+        if (anchors.has(`${sc}://`)) return { reason: 'dup_anchor' };
+        anchors.add(`${sc}://`);
+      }
+      if (!known) { out.dropped++; continue; }
+      rule.schemes = r.schemes.slice();
+    } else if (r.kind === 'pem_block' || r.kind === 'luhn_card' || r.kind === 'vault') {
+      if (single.has(r.kind)) return { reason: 'dup_rule' };
+      single.add(r.kind);
+      if (!known) { out.dropped++; continue; }
+      // A card number is only ever counted or masked.
+      if (r.kind === 'luhn_card' && r.act === 'swap') rule.act = 'mask';
+    } else {
+      // `checksum_id` (no scheme implemented in this release) and kinds added later.
+      out.dropped++;
+      continue;
+    }
+    out.rules.push(rule);
+  }
+  return { value: out };
+}
+
+// Values taken from the process environment for the `vault` rule. They are kept in this module only: nothing
+// that prints, serialises or reports an engine can reach them.
+const DLP_VAULTS = new WeakMap();
+class DlpVault {
+  constructor(env, extra) {
+    const found = [];
+    const seen = new Set();
+    const take = (v) => {
+      const s = String(v || '');
+      if (s.length < DLP_VAULT_MIN_LEN || s.length > DLP_TOKEN_MAX || seen.has(s) || found.length >= DLP_VAULT_MAX) return;
+      if (!/^[\x21-\x7e]+$/.test(s) || /^[/.~]/.test(s) || s.includes('://') || new Set(s).size < 10) return;
+      seen.add(s);
+      found.push(Buffer.from(s, 'latin1'));
+    };
+    for (const v of extra) take(v);
+    for (const name of Object.keys(env).sort()) {
+      if (/KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL/i.test(name)) take(env[name]);
+    }
+    DLP_VAULTS.set(this, found);
+    this.size = found.length;
+  }
+  toJSON() { return '[vault]'; }
+  toString() { return '[vault]'; }
+  [Symbol.for('nodejs.util.inspect.custom')]() { return '[vault]'; }
+}
+
+// The inner loop of the response check: the next position at or after i that needs a closer look, or n. Kept apart
+// and small so that it runs as fast as a byte loop can: one table lookup for nearly every byte of ordinary text.
+function dlpSkip(buf, i, n, first, pair, before) {
+  const fast = n - 3;
+  for (; i < fast; i++) {
+    const b = buf[i];
+    const f = first[b];
+    if (f === 0) continue;
+    if (f === 1) { if (pair[(b << 8) | buf[i + 1]] !== 0) return i; continue; }
+    if (f === 2) {
+      // A card number starts with 2 to 6, is not part of a word, a decimal or a path, begins with four digits
+      // and has a digit or a separator twelve places on.
+      if (b < 50 || b > 54 || DLP_NOT_BEFORE_CARD[i > 0 ? buf[i - 1] : before] !== 0) continue;
+      if ((first[buf[i + 1]] & first[buf[i + 2]] & first[buf[i + 3]] & 2) === 0) continue;
+      if (i + 12 < n) { const c = buf[i + 12]; if ((first[c] & 2) === 0 && c !== 32 && c !== 45) continue; }
+      return i;
+    }
+    return i;
+  }
+  for (; i < n; i++) if (first[buf[i]] !== 0) return i;
+  return n;
+}
+
+const DLP_NO = 0;
+const DLP_NEED = 1;
+const DLP_HIT = 2;
+const DLP_PEM_BEGIN = Buffer.from('-----BEGIN ');
+const DLP_PEM_END = Buffer.from('-----END ');
+const DLP_PEM_LABEL = Buffer.from('PRIVATE KEY');
+
+// A policy section made ready for use. Everything that could hold a secret is in private fields.
+class DlpEngine {
+  #first = new Uint8Array(256);  // 1: a rule starts with this byte, 2: a digit (card numbers), 4: not text
+  #byFirst = new Array(256).fill(null);
+  #pair = new Uint8Array(65536);  // 1 where two bytes in a row start a rule
+  #fill = new Map();
+  #key;
+  #pfxU;
+  #canaryIn;
+  #mint;
+  #salt;
+  #luhn = null;
+  #m = { s: 0, e: 0, next: 0 };
+  constructor(value, mode, { key, pfxU, canaryIn, mint, vault = null, allow = [] }) {
+    this.mode = mode;
+    this.swap = mode === 'swap';
+    this.ct = value.ct;
+    this.maxScan = value.maxScan;
+    this.budgetMs = value.budgetUs / 1000;
+    this.skip = [...new Set([...value.skip, ...allow])];
+    this.rules = value.rules.length;
+    this.#salt = value.salt;
+    this.#key = key;
+    this.#pfxU = Buffer.from(pfxU);
+    this.#canaryIn = canaryIn;
+    this.#mint = mint;
+    const add = (bytes, type, rule, extra) => {
+      const b = bytes[0];
+      if (!this.#byFirst[b]) this.#byFirst[b] = [];
+      this.#byFirst[b].push({ a: bytes, type, rule, ...extra });
+      this.#first[b] |= 1;
+      this.#pair[(b << 8) | bytes[1]] = 1;
+    };
+    const anchored = [];
+    for (const r of value.rules) {
+      if (r.kind === 'vault') { if (vault) for (const v of DLP_VAULTS.get(vault) || []) add(v, 'vault', r); }
+      else if (r.kind === 'prefix_token' || r.kind === 'fixed_token') anchored.push([Buffer.from(r.anchor), r.kind === 'fixed_token' ? 'fixed' : 'prefix', r, { set: DLP_SETS[r.charset], mixed: !['hex', 'b32upper'].includes(r.charset), canary: r.charset === 'b64url' || r.charset === 'alnum_dash_us', alpha: DLP_ALPHABETS[r.charset] }]);
+      else if (r.kind === 'uri_password') for (const sc of r.schemes) anchored.push([Buffer.from(`${sc}://`), 'uri', r, {}]);
+      else if (r.kind === 'pem_block') anchored.push([DLP_PEM_BEGIN, 'pem', r, {}]);
+      else if (r.kind === 'luhn_card') this.#luhn = r;
+    }
+    // Exact values first, then the longest prefix first; the order rules were given in breaks ties.
+    anchored.sort((x, y) => y[0].length - x[0].length);
+    for (const [bytes, type, rule, extra] of anchored) add(bytes, type, rule, extra);
+    if (this.#luhn) for (let c = 48; c <= 57; c++) this.#first[c] |= 2;
+    for (let c = 0; c < 256; c++) if (DLP_BINARY[c]) this.#first[c] = 4;
+  }
+  toJSON() { return { mode: this.mode, rules: this.rules }; }
+  [Symbol.for('nodejs.util.inspect.custom')]() { return `[dlp ${this.mode}, ${this.rules} rule(s)]`; }
+
+  // A new response. `tail` is the last four bytes passed on (context for the checks at the start of a piece).
+  begin(ip, clock = nowMs) {
+    return { ip, clock, carry: null, tail: [0, 0, 0, 0], scanned: 0, spent: 0, done: false, changed: false, found: null, partial: 0, why: '' };
+  }
+
+  // Bytes are deterministic for (salt, rule, length); the value being replaced is never an input.
+  #filler(rule, len, alpha) {
+    const k = `${rule.id}|${len}|${alpha.length}`;
+    let out = this.#fill.get(k);
+    if (out) return out;
+    out = Buffer.allocUnsafe(len);
+    for (let pos = 0, ctr = 0; pos < len; ctr++) {
+      const blk = crypto.createHmac('sha256', this.#key).update(`${this.#salt}|${rule.id}|${len}|${ctr}`).digest();
+      for (let j = 0; j < 32 && pos < len; j++) out[pos++] = alpha.charCodeAt(blk[j] % alpha.length);
+    }
+    if (this.#fill.size >= 256) this.#fill.clear();
+    this.#fill.set(k, out);
+    return out;
+  }
+
+  // Byte `k` places before position i (k >= 1), 0 when there is none.
+  static #back(st, buf, i, k) {
+    const p = i - k;
+    if (p >= 0) return buf[p];
+    return p >= -4 ? st.tail[4 + p] : 0;
+  }
+
+  #matchAnchor(buf, i, n, final, a) {
+    const have = n - i;
+    const len = a.length;
+    const m = have < len ? have : len;
+    for (let k = 1; k < m; k++) if (buf[i + k] !== a[k]) return DLP_NO;
+    if (have < len) return final ? DLP_NO : DLP_NEED;
+    return DLP_HIT;
+  }
+
+  #token(st, buf, i, n, final, ent) {
+    const r = this.#matchAnchor(buf, i, n, final, ent.a);
+    if (r !== DLP_HIT) return r;
+    const set = ent.set;
+    const p = DlpEngine.#back(st, buf, i, 1);
+    if (DLP_ALNUM[p] || set[p]) return DLP_NO;
+    const rule = ent.rule;
+    const limit = i + rule.max;
+    let j = i + ent.a.length;
+    let classes = 0;
+    while (j < n && j <= limit && set[buf[j]]) { classes |= DLP_CLASS[buf[j]]; j++; }
+    if (j > limit) return DLP_NO;           // longer than any value of this rule
+    if (j === n && !final) return DLP_NEED;
+    if (j - i < rule.min) return DLP_NO;
+    // A real key mixes letters and digits; a word or an identifier made of letters only is not one.
+    if (ent.mixed && !((classes & 4) && (classes & 3))) return DLP_NO;
+    const m = this.#m; m.s = i; m.e = j; m.next = j;
+    return DLP_HIT;
+  }
+
+  #uri(st, buf, i, n, final, ent) {
+    const r = this.#matchAnchor(buf, i, n, final, ent.a);
+    if (r !== DLP_HIT) return r;
+    const p = DlpEngine.#back(st, buf, i, 1);
+    if (DLP_ALNUM[p] || p === 43 || p === 45 || p === 46) return DLP_NO;
+    const s = i + ent.a.length;
+    const stop = Math.min(n, s + DLP_URI_SPAN);
+    let j = s;
+    let colon = -1;
+    let at = -1;
+    for (; j < stop; j++) {
+      const b = buf[j];
+      if (DLP_URI_END[b]) break;
+      if (b === 58) { if (colon < 0) colon = j; } else if (b === 64) at = j;
+    }
+    if (j === n && j - s < DLP_URI_SPAN && !final) return DLP_NEED;
+    if (at < 0 || colon < 0 || colon > at || at + 1 >= j) return DLP_NO;
+    const len = at - colon - 1;
+    if (len < 8 || len > 128) return DLP_NO;
+    const f = buf[colon + 1];
+    if (f === 36 || f === 123 || f === 37 || f === 91 || f === 42 || f === 40) return DLP_NO; // a placeholder: $VAR {x} %s [x] *** (x)
+    let classes = 0;
+    for (let k = colon + 1; k < at; k++) classes |= DLP_CLASS[buf[k]];
+    if (len < 16 && (classes === 1 || classes === 2 || classes === 4 || classes === 8)) return DLP_NO; // a plain word
+    const m = this.#m; m.s = colon + 1; m.e = at; m.next = at;
+    return DLP_HIT;
+  }
+
+  #pem(st, buf, i, n, final, ent) {
+    const r = this.#matchAnchor(buf, i, n, final, ent.a);
+    if (r !== DLP_HIT) return r;
+    let j = i + 11;
+    const labelEnd = Math.min(n, j + 49);
+    while (j < labelEnd && (buf[j] === 32 || (buf[j] >= 65 && buf[j] <= 90))) j++;
+    if (j === n) return final ? DLP_NO : DLP_NEED;
+    if (buf[j] !== 45 || j - (i + 11) < 11 || j - (i + 11) > 48) return DLP_NO;
+    if (buf.compare(DLP_PEM_LABEL, 0, 11, j - 11, j) !== 0) return DLP_NO;
+    for (let k = 0; k < 5; k++) {
+      if (j + k >= n) return final ? DLP_NO : DLP_NEED;
+      if (buf[j + k] !== 45) return DLP_NO;
+    }
+    const body = j + 5;
+    const cap = i + DLP_PEM_MAX;
+    let e = buf.indexOf(DLP_PEM_END, body);
+    if (e >= 0 && e + 9 > n) e = -1;
+    if (e < 0 || e + 9 > cap) {
+      if (e < 0 && n < cap && !final) {
+        // Not complete yet. Give up early when what has arrived cannot be the body of a key.
+        for (let k = body; k < n; k++) { const b = buf[k]; if (!(DLP_B64[b] || b === 61 || b === 10 || b === 13 || b === 92 || b === 32 || b === 45)) return DLP_NO; }
+        return DLP_NEED;
+      }
+      return DLP_NO;
+    }
+    let chars = 0;
+    for (let k = body; k < e; k++) {
+      const b = buf[k];
+      if (b === 92) { k++; continue; }      // an escaped line break inside a JSON string
+      if (DLP_B64[b]) chars++;
+      else if (!(b === 61 || b === 10 || b === 13 || b === 32)) return DLP_NO;
+    }
+    if (chars < 100) return DLP_NO;
+    const m = this.#m; m.s = body; m.e = e; m.next = e;
+    return DLP_HIT;
+  }
+
+  #vault(st, buf, i, n, final, ent) {
+    const r = this.#matchAnchor(buf, i, n, final, ent.a);
+    if (r !== DLP_HIT) return r;
+    const m = this.#m; m.s = i; m.e = i + ent.a.length; m.next = m.e;
+    return DLP_HIT;
+  }
+
+  // A payment card number: 13 to 19 digits, alone or in groups divided by single spaces or hyphens, that passes
+  // the check-digit test. A bare number in JSON (an id, a timestamp) is not looked at.
+  #card(st, buf, i, n, final) {
+    const first = buf[i];
+    if (first < 50 || first > 54 || DLP_NOT_BEFORE_CARD[DlpEngine.#back(st, buf, i, 1)]) return DLP_NO;
+    let j = i;
+    let digits = 0;
+    let seps = 0;
+    let sepCh = 0;
+    let group = 0;
+    let groupsOk = true;
+    let nGroups = 0;
+    let sum = 0;
+    let same = true;
+    const ds = st.digits || (st.digits = new Uint8Array(20));
+    const sizes = st.sizes || (st.sizes = new Uint8Array(8));
+    const stop = Math.min(n, i + 40);
+    for (; j < stop; j++) {
+      const b = buf[j];
+      if (b >= 48 && b <= 57) {
+        if (digits >= 20) return DLP_NO;
+        ds[digits++] = b - 48;
+        if (b !== first) same = false;
+        group++;
+      } else if (b === 32 || b === 45) {
+        if (j + 1 >= n) { if (!final) return DLP_NEED; break; }
+        const nb = buf[j + 1];
+        if (!(nb >= 48 && nb <= 57)) break;
+        if (sepCh && sepCh !== b) groupsOk = false;
+        sepCh = b;
+        if (nGroups < 8) sizes[nGroups] = group;
+        nGroups++;
+        group = 0;
+        seps++;
+      } else break;
+    }
+    if (j === n && !final) return DLP_NEED;
+    if (j === i + 40 && j < n) return DLP_NO;
+    if (j < n) { const b = buf[j]; if (DLP_ALNUM[b] || b === 95 || b >= 128) return DLP_NO; }
+    if (digits < 13 || digits > 19 || same) return DLP_NO;
+    if (seps) {
+      if (nGroups < 8) sizes[nGroups] = group;
+      nGroups++;
+      if (!groupsOk || nGroups > 5) return DLP_NO;
+      let fours = true;
+      for (let k = 0; k < nGroups - 1; k++) if (sizes[k] !== 4) fours = false;
+      const amex = nGroups === 3 && sizes[0] === 4 && sizes[1] === 6 && (sizes[2] === 5 || sizes[2] === 4);
+      if (!((fours && sizes[nGroups - 1] >= 1 && sizes[nGroups - 1] <= 4) || amex)) return DLP_NO;
+    } else {
+      // No separators: a number right after `:`, `,` or `[` is a JSON number, not text.
+      let q = 0;
+      for (let k = 1; k <= 4; k++) { q = DlpEngine.#back(st, buf, i, k); if (q !== 32 && q !== 9 && q !== 10 && q !== 13) break; }
+      if (q === 58 || q === 44 || q === 91) return DLP_NO;
+    }
+    for (let k = digits - 1, dbl = false; k >= 0; k--, dbl = !dbl) { let d = ds[k]; if (dbl) { d *= 2; if (d > 9) d -= 9; } sum += d; }
+    if (sum % 10 !== 0) return DLP_NO;
+    const m = this.#m; m.s = i; m.e = j; m.next = j;
+    return DLP_HIT;
+  }
+
+  // The made-up bytes for a hit, or null when the value is only counted. `out.act` says what was done.
+  #replacement(st, buf, ent, rule, s, e, out) {
+    const act = this.swap ? rule.act : 'detect';
+    out.act = 'detect';
+    if (act === 'detect') return null;
+    const len = e - s;
+    const type = ent ? ent.type : 'card';
+    const rep = Buffer.allocUnsafe(len);
+    buf.copy(rep, 0, s, e);
+    if (type === 'card') {
+      let seen = 0;
+      let total = 0;
+      for (let k = 0; k < len; k++) if (rep[k] >= 48 && rep[k] <= 57) total++;
+      for (let k = 0; k < len; k++) if (rep[k] >= 48 && rep[k] <= 57) { if (seen >= 6 && seen < total - 4) rep[k] = 42; seen++; }
+      out.act = 'mask';
+      return rep;
+    }
+    if (type === 'pem') {
+      const fill = act === 'mask' ? null : this.#filler(rule, len, DLP_ALPHABETS.b64);
+      for (let k = 0; k < len; k++) {
+        if (rep[k] === 92) { k++; continue; }
+        if (DLP_B64[rep[k]]) rep[k] = fill ? fill[k] : 42;
+      }
+      out.act = act === 'mask' ? 'mask' : 'untracked';
+      return rep;
+    }
+    const head = type === 'prefix' || type === 'fixed' ? ent.a.length : 0;
+    const body = len - head;
+    if (act === 'mask') {
+      const keep = type === 'prefix' || type === 'fixed' ? 4 : 0;
+      for (let k = head; k < len - keep; k++) rep[k] = 42;
+      out.act = 'mask';
+      return rep;
+    }
+    const alpha = head ? ent.alpha : DLP_ALPHABETS.b62;
+    const tracked = body >= 37 && (head ? ent.canary : true);
+    if (tracked) {
+      const canary = Buffer.from(this.#mint(st.ip), 'latin1');
+      if (canary.length !== 37) return null;
+      canary.copy(rep, head);
+      this.#filler(rule, body - 37, alpha).copy(rep, head + 37);
+      out.act = 'swap';
+    } else {
+      this.#filler(rule, body, alpha).copy(rep, head);
+      out.act = 'untracked';
+    }
+    return rep;
+  }
+
+  /**
+   * One piece of a response. Returns the bytes to pass on now (possibly the very buffer that was given, never a
+   * modified one: a copy is made before anything is replaced). `final` ends the response.
+   */
+  feed(st, chunk, final) {
+    if (st.done) return chunk;
+    let raw = chunk;
+    try {
+      const t0 = st.clock();
+      let buf = chunk;
+      let own = false;
+      if (st.carry) { raw = buf = chunk && chunk.length ? Buffer.concat([st.carry, chunk]) : st.carry; own = true; st.carry = null; }
+      if (!buf || !buf.length) return buf;
+      let n = buf.length;
+      let asEnd = final;
+      // Past the size limit the rest of the response is not looked at.
+      if (st.scanned + n > this.maxScan) { n = Math.max(0, this.maxScan - st.scanned); asEnd = true; st.done = true; st.why = 'size'; }
+      const first = this.#first;
+      const byFirst = this.#byFirst;
+      const pair = this.#pair;
+      const last = n - 1;
+      const m = this.#m;
+      const act = { act: 'detect' };
+      let hold = -1;
+      let check = 16384;
+      for (let i = dlpSkip(buf, 0, n, first, pair, st.tail[3]); i < n; i = dlpSkip(buf, i + 1, n, first, pair, st.tail[3])) {
+        const b = buf[i];
+        let f = first[b];
+        if (f === 4) { st.done = true; st.why = 'binary'; break; }
+        // The second byte of a rule; for a number, what stands before it and that four digits follow.
+        if ((f & 1) && i < last && pair[(b << 8) | buf[i + 1]] === 0) f &= 2;
+        if (f & 2) {
+          if (i > 0 ? DLP_NOT_BEFORE_CARD[buf[i - 1]] : DLP_NOT_BEFORE_CARD[st.tail[3]]) f &= 1;
+          else if (i + 3 < n && !(first[buf[i + 1]] & first[buf[i + 2]] & first[buf[i + 3]] & 2)) f &= 1;
+        }
+        if (f === 0) continue;
+        if (i >= check) {
+          check = i + 16384;
+          if (st.spent + (st.clock() - t0) > this.budgetMs) { st.done = true; st.why = 'budget'; break; }
+        }
+        let res = DLP_NO;
+        let ent = null;
+        if (f & 1) {
+          const list = byFirst[b];
+          for (let k = 0; k < list.length && res === DLP_NO; k++) {
+            ent = list[k];
+            res = ent.type === 'vault' ? this.#vault(st, buf, i, n, asEnd, ent)
+              : ent.type === 'uri' ? this.#uri(st, buf, i, n, asEnd, ent)
+                : ent.type === 'pem' ? this.#pem(st, buf, i, n, asEnd, ent)
+                  : this.#token(st, buf, i, n, asEnd, ent);
+          }
+        }
+        if (res === DLP_NO && (f & 2)) { ent = null; res = this.#card(st, buf, i, n, asEnd); }
+        if (res === DLP_NO) continue;
+        if (res === DLP_NEED) { hold = i; break; }
+        const rule = ent ? ent.rule : this.#luhn;
+        const s = m.s;
+        const e = m.e;
+        const next = m.next;
+        // A value this engine issued itself (a canary from a decoy or from an earlier swap) is left alone.
+        const mine = ent && ent.type !== 'pem' && buf.subarray(s, e).indexOf(this.#pfxU) >= 0 && this.#canaryIn(buf.toString('latin1', s, e)) !== '';
+        if (!mine) {
+          const rep = this.#replacement(st, buf, ent, rule, s, e, act);
+          if (rep && rep.length === e - s) {
+            if (!own) { buf = Buffer.from(buf); own = true; }
+            rep.copy(buf, s);
+            st.changed = true;
+          } else act.act = 'detect';
+          if (!st.found) st.found = new Map();
+          const key = `${rule.id}|${act.act}`;
+          const cur = st.found.get(key);
+          if (cur) cur.n++; else st.found.set(key, { rule: rule.id, cls: rule.cls, act: act.act, n: 1 });
+        }
+        i = next - 1;
+      }
+      st.scanned += n;
+      st.spent += st.clock() - t0;
+      if (!st.done && st.spent > this.budgetMs) { st.done = true; st.why = 'budget'; }
+      if (st.done || hold < 0) hold = buf.length;
+      if (hold < buf.length) st.carry = own ? buf.subarray(hold) : Buffer.from(buf.subarray(hold));
+      const out = hold === buf.length ? buf : buf.subarray(0, hold);
+      for (let k = Math.max(0, hold - 4); k < hold; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = buf[k]; }
+      return out;
+    } catch {
+      st.done = true; st.why = 'error'; st.carry = null;
+      return raw;
+    }
+  }
+
+  // What is still waiting goes out as it is (the next piece did not come in time).
+  release(st) {
+    const c = st.carry;
+    st.carry = null;
+    if (c && c.length) {
+      st.partial++;
+      for (let k = Math.max(0, c.length - 4); k < c.length; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = c[k]; }
+    }
+    return c;
+  }
+}
+
 // The sections this engine can enforce. A handler is the only code that reads its section:
 //   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
 //   enabled   (shield) => boolean: the local switch. A section that is off is neither announced nor applied;
@@ -724,6 +1309,14 @@ const POLICY_SECTIONS = {
     apply: (s, value) => s._fleetApply(value),
     clear: (s) => s._fleetClear(),
     usage: (s) => { const n = s._fleetN.window; s._fleetN.window = 0; return n ? { applied: n } : null; },
+  },
+  dlp: {
+    cap: DLP_CAP,
+    enabled: (s) => s._dlpOn,
+    validate: validateDlp,
+    apply: (s, value) => s._dlpApply(value),
+    clear: (s) => { s._dlp = null; },
+    usage: (s) => { const w = s._dlpN.win; s._dlpN.win = { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 }; return w.scanned || w.hits ? w : null; },
   },
 };
 
@@ -885,6 +1478,23 @@ export class Shield {
     const scopeUa = String(opts.quarantineScope ?? process.env.REDME_SHIELD_QUARANTINE_SCOPE ?? '').trim().toLowerCase() === 'ip+ua';
     // Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
     this._fleetOn = policyOn && !scopeUa && !isOff(opts.fleet, 'REDME_SHIELD_FLEET');
+    // Response check (see DlpEngine): off unless switched on here. `dlp: 'detect'` counts, `dlp: 'swap'` also
+    // replaces; a policy can lower this, never raise it. `dlpAllowPaths` are paths whose responses are never looked
+    // at (a page that shows a user their own new key, for instance). `dlpEnv` adds the secrets found in this
+    // process's environment to what is looked for. `dlpNoStore: false` leaves the caching headers of a response
+    // alone when a value in it was replaced.
+    {
+      const want = String(opts.dlp ?? process.env.REDME_SHIELD_DLP ?? '').trim().toLowerCase();
+      this._dlpCap = DLP_MODES.includes(want) ? want : 'off';
+      this._dlpOn = policyOn && this._dlpCap !== 'off';
+      this._dlpAllow = (opts.dlpAllowPaths ?? envList(process.env.REDME_SHIELD_DLP_ALLOW_PATHS)).filter((p) => typeof p === 'string' && p.startsWith('/')).map((p) => p.toLowerCase()).slice(0, 64);
+      this._dlpNoStore = opts.dlpNoStore !== false;
+      const useEnv = opts.dlpEnv === undefined ? envFlag(process.env.REDME_SHIELD_DLP_ENV) : opts.dlpEnv === true;
+      this._dlpVault = this._dlpOn && useEnv ? new DlpVault(process.env, [this._sec, seed]) : null;
+      this._dlp = null;
+      this._dlpN = { scanned: 0, hits: 0, swapped: 0, untracked: 0, masked: 0, partial: 0, skipped: { budget: 0, binary: 0, size: 0, error: 0 }, byClass: Object.create(null), win: { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 } };
+      this._dlpSeen = new Map();
+    }
     this._pol = { on: policyOn, enabled: new Set(), rev: null, seq: null, okAt: 0, confirmable: false, ent: null, applied: [], rejected: {}, refreshMs: 0 };
     const caps = [];
     if (policyOn) {
@@ -1058,7 +1668,9 @@ export class Shield {
       if (this._issued.size >= 4096) this._issued.delete(this._issued.keys().next().value);
       this._issued.set(nonce, ip);
     }
-    return `${this._pfxU}${nonce}${this._h(`m|${nonce}`).slice(0, 20)}`;
+    // A canary put into a response in place of a real value is signed under a label of its own, so that every
+    // worker can tell, when it comes back, that it is one of those (reported as `kind: "dlp"`).
+    return `${this._pfxU}${nonce}${this._h(`${path === 'dlp' ? 'md' : 'm'}|${nonce}`).slice(0, 20)}`;
   }
 
   mintCanary(ip, kind = 'env') {
@@ -1066,7 +1678,8 @@ export class Shield {
   }
 
   // Searched for by position: every `<prefix>_` occurrence (up to CANARY_MAX_WINDOWS within the first
-  // CANARY_SCAN_BYTES) is checked. Returns the nonce of a valid token, or ''.
+  // CANARY_SCAN_BYTES) is checked. Returns the nonce of a valid token (12 characters; followed by `d` when the
+  // token is one that replaced a value in a response), or ''.
   _canaryIn(text, budget = { n: CANARY_MAX_WINDOWS }) {
     const t = text.length > CANARY_SCAN_BYTES ? text.slice(0, CANARY_SCAN_BYTES) : text;
     const pu = this._pfxU;
@@ -1075,8 +1688,9 @@ export class Shield {
       const body = t.slice(i + pu.length, i + pu.length + 32);
       if (body.length === 32 && /^[0-9a-f]{32}$/.test(body)) {
         const nonce = body.slice(0, 12);
-        const want = this._h(`m|${nonce}`).slice(0, 20);
-        if (crypto.timingSafeEqual(Buffer.from(body.slice(12)), Buffer.from(want))) return nonce;
+        const got = Buffer.from(body.slice(12));
+        if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m|${nonce}`).slice(0, 20)))) return nonce;
+        if (crypto.timingSafeEqual(got, Buffer.from(this._h(`md|${nonce}`).slice(0, 20)))) return `${nonce}d`;
       }
       i = t.indexOf(pu, i + pu.length);
     }
@@ -1826,6 +2440,9 @@ export class Shield {
     // 1. A replayed canary token: the caller is using credentials that only ever existed inside a decoy.
     const q = String(query || '');
     const qScope = scope || (this._uaScope && ua ? `ua~${this._h(`ua|${ua}`).slice(0, 10)}` : '');
+    // Reported with a hit: whether a quarantine for this request names the address alone, or the address together
+    // with a forwarded client or a User-Agent. The rule server does not share a narrowed one with other servers.
+    const narrow = Boolean(qScope) && qScope !== ip;
     const canary = this._findCanary(headers, q, pl);
     if (canary && canary.where === 'cookie') {
       if (!test && this._mayAct('canary', ip, scope, pl, req, test)) {
@@ -1836,9 +2453,10 @@ export class Shield {
       if (!test) {
         if (canary.where === 'credential') {
           if (this._quarantineIp(ip, Math.min(this.quarantineTtlMs * 2, 86_400_000), qScope)) this._seen('quarantine', ip, pl, 'canary');
-          const issued = this._issued.get(canary.nonce);
+          const issued = this._issued.get(canary.nonce.slice(0, 12));
           this._seen('canary_trip', ip, pl, issued ? `issued to ${this._maskIps ? 'a requester' : issued}` : 'canary');
-          this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160) });
+          // `kind: "dlp"`: the canary is one that replaced a value in a response of this application.
+          this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160), narrow, ...(canary.nonce.length === 13 ? { kind: 'dlp' } : {}) });
         } else {
           // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
           this._cv.canarySeen++;
@@ -1905,7 +2523,7 @@ export class Shield {
         if (!test) {
           this._seen('decoy_hit', ip, pl, kind);
           if (this._quarantineIp(ip, this.quarantineTtlMs, qScope)) this._seen('quarantine', ip, pl, 'decoy');
-          this._autoEvent('decoy_hit', ip, { path: pl.slice(0, 120), kind, ua: ua.slice(0, 160) });
+          this._autoEvent('decoy_hit', ip, { path: pl.slice(0, 120), kind, ua: ua.slice(0, 160), narrow });
           this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua);
         }
         this._count('decoy', pl, headers, test, deceive);
@@ -1955,6 +2573,7 @@ export class Shield {
           res.setHeader('Content-Type', dec.contentType);
           return res.end(req.method === 'HEAD' ? undefined : dec.body);
         }
+        if (this._dlp !== null && req.method !== 'HEAD') this._dlpWrap(res, pathname, who.ip, headers);
         if (this.cloudEnabled || this._burst !== 'off') {
           res.on('finish', () => {
             const sc = res.statusCode;
@@ -1967,6 +2586,189 @@ export class Shield {
         }
       } catch { /* Strict fail-open */ }
       return next();
+    };
+  }
+
+  _dlpBuild(value, mode, vault) {
+    if (!this._dlpKey) Object.defineProperty(this, '_dlpKey', { value: crypto.createHmac('sha256', this._ck).update('redme-shield/v1/dlp-fill').digest(), enumerable: false });
+    return new DlpEngine(value, mode, { key: this._dlpKey, pfxU: this._pfxU, canaryIn: (t) => this._canaryIn(t), mint: (ip) => this.mintCanary(ip, 'dlp'), vault, allow: this._dlpAllow });
+  }
+
+  // Runs the response check over `pieces` (strings or Buffers) the way the middleware does, without a server: for
+  // tests. `section` is a `dlp` policy section as the rule server sends it, `mode` the local setting. Returns
+  // { reason } when the section is refused, else { out: Buffer[], hits, why, partial }.
+  _dlpTry(section, pieces, { mode = 'swap', ip = '', env = null, clock, releaseAfter = [] } = {}) {
+    const v = validateDlp(section);
+    if (v.reason) return { reason: v.reason };
+    const eff = DLP_MODES[Math.min(DLP_MODES.indexOf(mode), DLP_MODES.indexOf(v.value.mode))];
+    if (eff === 'off') return { out: pieces.map((p) => Buffer.from(p)), hits: [], why: 'off', partial: 0 };
+    const eng = this._dlpBuild(v.value, eff, env ? new DlpVault(env, []) : null);
+    const st = eng.begin(ip, clock);
+    const out = [];
+    const hits = [];
+    const note = () => { if (st.found) { for (const h of st.found.values()) hits.push(h); st.found = null; } };
+    pieces.forEach((p, idx) => {
+      out.push(eng.feed(st, Buffer.isBuffer(p) ? p : Buffer.from(p), false));
+      note();
+      if (releaseAfter.includes(idx)) { const c = eng.release(st); if (c) out.push(c); }
+    });
+    const last = eng.feed(st, null, true);
+    if (last && last.length) out.push(last);
+    note();
+    return { out, hits, why: st.why, partial: st.partial };
+  }
+
+  // A validated `dlp` section comes into force at the lower of the local setting and the mode it names.
+  _dlpApply(value) {
+    const mode = DLP_MODES[Math.min(DLP_MODES.indexOf(this._dlpCap), DLP_MODES.indexOf(value.mode))];
+    this._dlp = mode === 'off' ? null : this._dlpBuild(value, mode, this._dlpVault);
+  }
+
+  // What a response check found: counted, told to `onEvent` and reported, at most once per rule and path shape
+  // in ten minutes. Neither the value nor the address the response went to is part of any of it.
+  _dlpNote(st, pl, status) {
+    const N = this._dlpN;
+    let shape = shapePath(pl, false);
+    if (!DLP_SHAPE_RX.test(shape)) shape = '/';
+    const now = nowMs();
+    for (const h of st.found.values()) {
+      N.hits += h.n; N.win.hits += h.n;
+      if (h.act === 'swap') { N.swapped += h.n; N.win.swapped += h.n; } else if (h.act === 'untracked') { N.untracked += h.n; N.win.swapped += h.n; } else if (h.act === 'mask') N.masked += h.n;
+      N.byClass[h.cls] = (N.byClass[h.cls] || 0) + h.n;
+      const key = `${h.rule}|${h.act}|${shape}`;
+      let e = this._dlpSeen.get(key);
+      if (!e) {
+        if (this._dlpSeen.size >= 256) this._dlpSeen.clear();
+        e = { at: -Infinity, n: 0 };
+        this._dlpSeen.set(key, e);
+      }
+      e.n += h.n;
+      if (now - e.at < 600_000) continue;
+      e.at = now;
+      const n = Math.min(e.n, 1_000_000);
+      e.n = 0;
+      this._notify({ type: 'dlp_hit', class: h.cls, rule: h.rule, act: h.act, n, path: pl.slice(0, 120), status });
+      if (!this.cloudEnabled) continue;
+      this._evTokens = Math.min(20, this._evTokens + ((now - this._evRefill) / 1000));
+      this._evRefill = now;
+      if (this._evTokens < 1 || !this._cloudReady()) { this._c.droppedEvents++; continue; }
+      this._evTokens -= 1;
+      this.event('dlp_hit', { detail: { class: h.cls, rule: h.rule, act: h.act, n, status, path: shape } });
+    }
+    st.found = null;
+  }
+
+  // Puts the response check between the application and the socket for one response. Whether the response is
+  // looked at is decided once, when its first body bytes arrive and the headers are final. Everything here fails
+  // open: whatever goes wrong, the application's bytes are written as they are.
+  _dlpWrap(res, pathname, ip, headers) {
+    const eng = this._dlp;
+    const pl = (pathname.length > MAX_PATH ? pathname.slice(0, MAX_PATH) : pathname).toLowerCase();
+    for (let i = 0; i < eng.skip.length; i++) if (pl.startsWith(eng.skip[i])) return;
+    if (DLP_STATIC_RX.test(pl) || headers.upgrade || (this._testDigest !== null && this._isTest(headers))) return;
+    const ow = res.write;
+    const oe = res.end;
+    const oh = res.writeHead;
+    if (typeof ow !== 'function' || typeof oe !== 'function') return;
+    const N = this._dlpN;
+    let st = null;     // null: not decided yet, false: this response is not looked at
+    let given = null;  // headers handed straight to writeHead
+    let timer = null;
+    const header = (name) => {
+      let v = given ? given[name] : undefined;
+      if (v === undefined && typeof res.getHeader === 'function') v = res.getHeader(name);
+      return v === undefined || v === null ? '' : String(v).toLowerCase();
+    };
+    const decide = () => {
+      st = false;
+      const sc = res.statusCode;
+      if (!(sc >= 200) || sc === 204 || sc === 206 || sc === 304) return;
+      const ct = header('content-type');
+      if (!ct || !eng.ct.some((p) => ct.startsWith(p)) || /charset=["']?(?:utf-?16|utf-?32|ucs)/.test(ct)) return;
+      const ce = header('content-encoding');
+      if ((ce && ce !== 'identity') || header('content-range') || header('content-disposition').startsWith('attachment')) return;
+      st = eng.begin(ip);
+      N.scanned++; N.win.scanned++;
+    };
+    const toBuf = (chunk, enc) => {
+      if (typeof chunk === 'string') return Buffer.from(chunk, typeof enc === 'string' && Buffer.isEncoding(enc) ? enc : 'utf8');
+      if (Buffer.isBuffer(chunk)) return chunk;
+      return chunk instanceof Uint8Array ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : null;
+    };
+    const after = () => {
+      try {
+        if (st.found) this._dlpNote(st, pl, res.statusCode);
+        if (st.changed && !st.noted) {
+          st.noted = true;
+          // A response with a made-up value in it is for this client only. Possible while the headers are not out yet.
+          if (this._dlpNoStore && !res.headersSent) res.setHeader('Cache-Control', 'private, no-store');
+        }
+        if (st.done && !st.counted) { st.counted = true; if (st.why === 'budget') N.win.skipped_budget++; if (hasOwn(N.skipped, st.why)) N.skipped[st.why]++; }
+      } catch { /* never break the host app */ }
+    };
+    const letGo = (self) => {
+      try { const c = eng.release(st); st.done = true; if (c && c.length) ow.call(self, c); } catch { /* never break the host app */ }
+    };
+    const onTime = () => {
+      timer = null;
+      try {
+        if (!st || res.writableEnded || res.destroyed) return;
+        const c = eng.release(st);
+        if (c && c.length) { N.partial++; ow.call(res, c); }
+      } catch { /* never break the host app */ }
+    };
+    if (typeof oh === 'function') {
+      res.writeHead = function writeHead(...a) {
+        try {
+          const h = typeof a[1] === 'string' ? a[2] : a[1];
+          if (h && typeof h === 'object') {
+            given = Object.create(null);
+            if (!Array.isArray(h)) for (const k of Object.keys(h)) given[k.toLowerCase()] = h[k];
+            else if (Array.isArray(h[0])) for (const kv of h) given[String(kv[0]).toLowerCase()] = kv[1];
+            else for (let i = 0; i + 1 < h.length; i += 2) given[String(h[i]).toLowerCase()] = h[i + 1];
+          }
+        } catch { given = null; }
+        return oh.apply(this, a);
+      };
+    }
+    res.write = function write(chunk, enc, cb) {
+      let out = null;
+      try {
+        if (st === null) decide();
+        if (st && !st.done) {
+          if (timer) { clearTimeout(timer); timer = null; }
+          const buf = toBuf(chunk, enc);
+          if (buf) {
+            out = eng.feed(st, buf, false);
+            after();
+            if (st.carry) { timer = setTimeout(onTime, DLP_HOLD_MS); if (timer.unref) timer.unref(); }
+          } else letGo(this);
+        }
+      } catch { /* the bytes below are the application's own */ }
+      if (out === null) return ow.apply(this, arguments);
+      return ow.call(this, out, typeof enc === 'function' ? enc : cb);
+    };
+    res.end = function end(chunk, enc, cb) {
+      let out = null;
+      let used = false;
+      try {
+        if (st === null) decide();
+        if (st && !st.done) {
+          if (timer) { clearTimeout(timer); timer = null; }
+          let data = chunk;
+          let done = cb;
+          if (typeof data === 'function') { done = data; data = null; } else if (typeof enc === 'function') done = enc;
+          const buf = data === null || data === undefined ? null : toBuf(data, enc);
+          if (buf || data === null || data === undefined) {
+            out = eng.feed(st, buf, true);
+            used = true;
+            cb = done;
+            after();
+          } else letGo(this);
+        }
+      } catch { /* the bytes below are the application's own */ }
+      if (!used) return oe.apply(this, arguments);
+      return out && out.length ? oe.call(this, out, cb) : oe.call(this, cb);
     };
   }
 
@@ -2007,6 +2809,11 @@ export class Shield {
       overhead: { samples: n, p50Us: pick(0.5), p99Us: pick(0.99), maxUs: n ? Number(sorted[n - 1].toFixed(2)) : null },
       quarantine: { ips: this._quarantine.size, scoped: this._quarantineScoped.size, ttlMs: this.quarantineTtlMs },
       fleet: { enabled: this._fleetOn, addresses: this._fleet.size, refused: this._fleetN.refused },
+      dlp: {
+        enabled: this._dlpOn, local: this._dlpCap, mode: this._dlp ? this._dlp.mode : 'off', rules: this._dlp ? this._dlp.rules : 0,
+        envValues: this._dlpVault ? this._dlpVault.size : 0, responses: this._dlpN.scanned, hits: this._dlpN.hits, swapped: this._dlpN.swapped,
+        swappedUntracked: this._dlpN.untracked, masked: this._dlpN.masked, partial: this._dlpN.partial, skipped: { ...this._dlpN.skipped }, byClass: { ...this._dlpN.byClass },
+      },
       crawlers: this._crawlerStats(),
       clientIp: { observed: { singleHop: this._obs.single, chain: this._obs.chain, distinctClients: this._obs.distinct.size, cdnHeaders: this._obs.cdn }, explicit: this._explicitProxy, trustProxy: this.trustProxy, hops: this.trustProxyHops, trustedProxies: this._trustedProxies ? this._trustedProxies.size : 0, header: this.clientIpHeader || null },
       cloud: {

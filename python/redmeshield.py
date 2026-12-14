@@ -906,6 +906,803 @@ def _fleet_usage(s):
     return {"applied": n} if n else None
 
 
+# ---- Response check (the `dlp` policy section) ----------------------------------------------------------------------
+# Looks at the text responses of the application for values that should not leave the server (an API key, a private
+# key, a database password) and either counts them ("detect") or replaces them with a made-up value of exactly the
+# same length ("swap"). It is off unless the operator switches it on locally (`dlp=` / REDME_SHIELD_DLP), and a
+# policy can only lower what the operator chose. What to look for is described by the policy as plain data: a
+# literal prefix, a character set from a fixed list, lengths. There are no patterns in a policy; the matchers below
+# are fixed, and each reads a response once, left to right, with a hard length limit. (The expressions compiled
+# here are built by the engine from literal text, escaped, and from fixed character classes: none of them can
+# backtrack for longer than the length limits.) A response is never collected: a piece is passed on as soon as it
+# is seen, and only an unfinished candidate at the very end of a piece (at most a few hundred bytes) waits for the
+# next one. Any error, an exhausted time budget or binary content passes the response through unchanged.
+_DLP_CAP = "dlp1"
+_DLP_MODES = ("off", "detect", "swap")
+_DLP_MAX_RULES = 64
+_DLP_PEM_MAX = 8192          # a private key block longer than this is not looked at
+_DLP_URI_SPAN = 256          # bytes read after `scheme://` when looking for a password
+_DLP_HOLD_S = 0.1            # an unfinished candidate waits this long for the next piece (ASGI)
+_DLP_VAULT_MAX = 64
+_DLP_VAULT_MIN_LEN = 20
+_DLP_TOKEN_MAX = 512
+_DLP_CT_DEFAULT = ("text/", "application/json", "application/xml", "application/x-ndjson")
+_DLP_STATIC_RX = re.compile(r"\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|gz|br|wasm)\Z")
+_DLP_SHAPE_RX = re.compile(r"(?:/(?:~[0-9]{1,3})?){1,12}")   # what a reported path looks like: `/~7/~5`
+_DLP_ID_RX = re.compile(r"[A-Za-z0-9_.-]{1,24}")
+_DLP_SCHEME_RX = re.compile(r"[a-z][a-z0-9+.-]{1,15}")
+_DLP_CT_RX = re.compile(r"(?:text|application)/[a-z0-9.+*-]{0,60}")
+_DLP_PRINT_RX = re.compile(r"[\x21-\x7e]+")
+_DLP_PATH_RX = re.compile(r"/[\x21-\x7e]*")
+_DLP_SALT_RX = re.compile(r"[A-Za-z0-9_.-]{0,64}")
+_DLP_UTF16_RX = re.compile(r"charset=[\"']?(?:utf-?16|utf-?32|ucs)")
+_B62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+_DLP_ALPHABETS = {
+    "b64url": (_B62 + "-_").encode(),
+    "alnum_dash_us": (_B62 + "-_").encode(),
+    "b64": (_B62 + "+/").encode(),
+    "b62": _B62.encode(),
+    "hex": b"0123456789abcdef",
+    "b32upper": b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+}
+# Extra characters a value of the set may contain although a made-up value never uses them.
+_DLP_ALSO = {"b64": b"=", "hex": b"ABCDEF"}
+# Prefixes that ordinary text starts with. A rule anchored on one of them (or on a word of them with punctuation
+# around it) is refused together with its whole section.
+_DLP_BROAD = frozenset((
+    "http https ftp ws wss file data mailto tel javascript about blob urn bearer basic token tokens secret secrets password passwd "
+    "apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class "
+    "const import export select insert update delete from where error errors message content application text json html xml doctype script style "
+    "width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid "
+    "href src link meta body head div span form input button label table image img video audio font the and for with this that").split(" "))
+_DLP_BROAD_SCHEMES = frozenset("http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh".split(" "))
+
+
+def _dlp_table(chars: bytes) -> bytes:
+    t = bytearray(256)
+    for c in chars:
+        t[c] = 1
+    return bytes(t)
+
+
+_DLP_SETS = {k: _dlp_table(v + _DLP_ALSO.get(k, b"")) for k, v in _DLP_ALPHABETS.items()}
+_DLP_RUNS = {k: re.compile(b"[" + re.escape(v + _DLP_ALSO.get(k, b"")) + b"]*") for k, v in _DLP_ALPHABETS.items()}
+_DLP_ALNUM = _dlp_table(_B62.encode())
+_DLP_B64 = _dlp_table(_DLP_ALPHABETS["b64"])
+# Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
+_DLP_NOT_BEFORE_CARD = bytes(1 if (c >= 128 or chr(c) in _B62 + ".-_/=+#%&") else 0 for c in range(256))
+_DLP_DIGIT_RX = re.compile(rb"[0-9]")
+_DLP_LETTER_RX = re.compile(rb"[A-Za-z]")
+_DLP_LOWER_RX = re.compile(rb"[a-z]")
+_DLP_UPPER_RX = re.compile(rb"[A-Z]")
+_DLP_OTHER_RX = re.compile(rb"[^A-Za-z0-9]")
+_DLP_URI_RUN_RX = re.compile(rb"[^\x00-\x20\x7f-\xff\"'<>\\`/?#]*")
+_DLP_LABEL_RX = re.compile(rb"[A-Z ]*")
+_DLP_PEM_PART_RX = re.compile(rb"[A-Za-z0-9+/=\n\r\\ \-]*")
+_DLP_ESC_RX = re.compile(rb"\\.?", re.S)
+_DLP_BINARY_CLASS = rb"\x00-\x08\x0b\x0e-\x1a\x1c-\x1f\xc0\xc1\xf5-\xff"
+# Every byte as its kind: d a digit, s a space or hyphen, b a byte that text never holds, x anything else. A piece is
+# translated once; a card number can only start where thirteen digits, or four digits, a separator and four digits,
+# stand in a row.
+_DLP_KIND = bytes(98 if (c < 32 and c not in (9, 10, 12, 13, 27)) or c in (0xC0, 0xC1) or c >= 0xF5 else 100 if 48 <= c <= 57 else 115 if c in (32, 45) else 120 for c in range(256))
+_DLP_CARD_SHAPES = (b"d" * 13, b"ddddsdddd")
+_DLP_STAR = 42
+
+
+def dlp_anchor_is_too_broad(anchor: str) -> bool:
+    """True when a literal prefix is too common in ordinary text to anchor a response rule on."""
+    a = str(anchor)
+    if len(a) < 4 or len(a) > 32 or not _DLP_PRINT_RX.fullmatch(a):
+        return True
+    if re.fullmatch(r"[a-z0-9]+", a) and len(a) < 6:
+        return True
+    if len(re.findall(r"[A-Za-z0-9]", a)) < 3:
+        return True
+    if len(set(a)) == 1 or a.isdigit():
+        return True
+    if a.startswith("eyJ"):  # the start of every signed web token: never matched by shape
+        return True
+    low = a.lower()
+    core = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", low)
+    return low in _DLP_BROAD or core in _DLP_BROAD
+
+
+def _validate_dlp(sec, now: int = 0) -> dict:
+    """The `dlp` section. Returns {"value": cleaned section} or {"reason": code}. A rule of a kind, action, character
+    set or scheme this release does not know is left out (so later releases can add some); anything malformed, too
+    many rules, a prefix that ordinary text starts with or a length outside the limits rejects the whole section."""
+    if not isinstance(sec, dict):
+        return {"reason": "bad_type"}
+    mode = sec.get("mode")
+    if not isinstance(mode, str) or mode not in _DLP_MODES:
+        return {"reason": "bad_mode"}
+    out: dict = {"mode": mode, "ct": list(_DLP_CT_DEFAULT), "max_scan": 1048576, "budget_us": 2000, "skip": [], "salt": "", "rules": [], "dropped": 0}
+    if "ct" in sec:
+        ct = sec["ct"]
+        if not isinstance(ct, list) or len(ct) > 16 or any(not isinstance(x, str) or not _DLP_CT_RX.fullmatch(x) for x in ct):
+            return {"reason": "bad_ct"}
+        out["ct"] = list(ct)
+    if "max_scan" in sec:
+        v = _policy_int(sec["max_scan"], 1024, 16777216)
+        if v is None:
+            return {"reason": "bad_limit"}
+        out["max_scan"] = v
+    if "budget_us" in sec:
+        v = _policy_int(sec["budget_us"], 100, 50000)
+        if v is None:
+            return {"reason": "bad_limit"}
+        out["budget_us"] = v
+    if "skip_prefixes" in sec:
+        sp = sec["skip_prefixes"]
+        if not isinstance(sp, list) or len(sp) > 32 or any(not isinstance(x, str) or len(x) > 128 or not _DLP_PATH_RX.fullmatch(x) for x in sp):
+            return {"reason": "bad_prefix"}
+        out["skip"] = [x.lower() for x in sp]
+    if "salt" in sec:
+        if not isinstance(sec["salt"], str) or not _DLP_SALT_RX.fullmatch(sec["salt"]):
+            return {"reason": "bad_salt"}
+        out["salt"] = sec["salt"]
+    rules = sec.get("rules", [])
+    if not isinstance(rules, list):
+        return {"reason": "bad_type"}
+    if len(rules) > _DLP_MAX_RULES:
+        return {"reason": "too_many"}
+    ids: set = set()
+    anchors: set = set()
+    single: set = set()
+    for r in rules:
+        if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not _DLP_ID_RX.fullmatch(r["id"]) or not isinstance(r.get("kind"), str) or not isinstance(r.get("act"), str):
+            return {"reason": "bad_rule"}
+        if "class" in r and (not isinstance(r["class"], str) or not _POLICY_NAME_RX.fullmatch(r["class"])):
+            return {"reason": "bad_rule"}
+        if r["id"] in ids:
+            return {"reason": "dup_id"}
+        ids.add(r["id"])
+        kind, act = r["kind"], r["act"]
+        rule: dict = {"id": r["id"], "kind": kind, "cls": r.get("class") or "secret", "act": act}
+        known = act in ("detect", "swap", "mask")
+        if kind in ("prefix_token", "fixed_token"):
+            anchor, charset = r.get("anchor"), r.get("charset")
+            if not isinstance(anchor, str) or not isinstance(charset, str):
+                return {"reason": "bad_rule"}
+            if len(anchor) < 4 or len(anchor) > 32 or not _DLP_PRINT_RX.fullmatch(anchor):
+                return {"reason": "bad_anchor"}
+            if dlp_anchor_is_too_broad(anchor):
+                return {"reason": "broad_anchor"}
+            # Lengths count the whole value, prefix included, and leave at least 8 characters after the prefix.
+            lo = _policy_int(r.get("len" if kind == "fixed_token" else "min"), 16, _DLP_TOKEN_MAX)
+            hi = None if lo is None else _policy_int(r.get("len" if kind == "fixed_token" else "max"), lo, _DLP_TOKEN_MAX)
+            if lo is None or hi is None or lo < len(anchor) + 8:
+                return {"reason": "bad_length"}
+            if anchor in anchors:
+                return {"reason": "dup_anchor"}
+            anchors.add(anchor)
+            if not known or charset not in _DLP_ALPHABETS:
+                out["dropped"] += 1
+                continue
+            rule.update(anchor=anchor, charset=charset, min=lo, max=hi)
+        elif kind == "uri_password":
+            schemes = r.get("schemes")
+            if not isinstance(schemes, list) or len(schemes) < 1 or len(schemes) > 16:
+                return {"reason": "bad_rule"}
+            for sc in schemes:
+                if not isinstance(sc, str) or not _DLP_SCHEME_RX.fullmatch(sc):
+                    return {"reason": "bad_rule"}
+                if sc in _DLP_BROAD_SCHEMES:
+                    return {"reason": "broad_anchor"}
+                if sc + "://" in anchors:
+                    return {"reason": "dup_anchor"}
+                anchors.add(sc + "://")
+            if not known:
+                out["dropped"] += 1
+                continue
+            rule["schemes"] = list(schemes)
+        elif kind in ("pem_block", "luhn_card", "vault"):
+            if kind in single:
+                return {"reason": "dup_rule"}
+            single.add(kind)
+            if not known:
+                out["dropped"] += 1
+                continue
+            if kind == "luhn_card" and act == "swap":  # a card number is only ever counted or masked
+                rule["act"] = "mask"
+        else:
+            # `checksum_id` (no scheme implemented in this release) and kinds added later.
+            out["dropped"] += 1
+            continue
+        out["rules"].append(rule)
+    return {"value": out}
+
+
+class _DlpVault:
+    """Values taken from the process environment for the `vault` rule. Nothing that prints, serialises or reports an
+    engine shows them."""
+
+    __slots__ = ("_v", "size")
+
+    def __init__(self, env, extra=()):
+        found: list = []
+        seen: set = set()
+
+        def take(v) -> None:
+            s = str(v or "")
+            if len(s) < _DLP_VAULT_MIN_LEN or len(s) > _DLP_TOKEN_MAX or s in seen or len(found) >= _DLP_VAULT_MAX:
+                return
+            if not _DLP_PRINT_RX.fullmatch(s) or s[0] in "/.~" or "://" in s or len(set(s)) < 10:
+                return
+            seen.add(s)
+            found.append(s.encode("latin1"))
+
+        for v in extra:
+            take(v)
+        for name in sorted(env.keys()):
+            if re.search(r"KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL", str(name), re.I):
+                take(env[name])
+        self._v = tuple(found)
+        self.size = len(found)
+
+    def __repr__(self) -> str:
+        return "[vault]"
+
+    __str__ = __repr__
+
+    def __reduce__(self):
+        raise TypeError("not serialisable")
+
+
+class _DlpEnt:
+    __slots__ = ("a", "type", "rule", "set", "run", "mixed", "canary", "alpha")
+
+    def __init__(self, a: bytes, typ: str, rule: dict, charset: str = ""):
+        self.a = a
+        self.type = typ
+        self.rule = rule
+        self.set = _DLP_SETS.get(charset)
+        self.run = _DLP_RUNS.get(charset)
+        self.mixed = charset not in ("hex", "b32upper")
+        self.canary = charset in ("b64url", "alnum_dash_us")
+        self.alpha = _DLP_ALPHABETS.get(charset, b"")
+
+    def __repr__(self) -> str:
+        return f"[{self.type} rule]"
+
+    def __reduce__(self):
+        raise TypeError("not serialisable")
+
+
+class _DlpState:
+    __slots__ = ("ip", "clock", "carry", "tail", "scanned", "spent", "done", "changed", "found", "partial", "why", "counted", "m")
+
+    def __init__(self, ip: str, clock):
+        self.ip = ip
+        self.clock = clock
+        self.carry = b""
+        self.tail = b"\x00\x00\x00\x00"   # the last four bytes passed on (context for the checks at the start of a piece)
+        self.scanned = 0
+        self.spent = 0.0
+        self.done = False
+        self.changed = False
+        self.found: dict | None = None
+        self.partial = 0
+        self.why = ""
+        self.counted = False
+        self.m = (0, 0, 0)            # the span of the last hit, and where to go on
+
+
+_DLP_NO, _DLP_NEED, _DLP_HIT = 0, 1, 2
+
+
+class _DlpEngine:
+    """A policy section made ready for use."""
+
+    __slots__ = ("mode", "swap", "ct", "max_scan", "budget_s", "skip", "rules", "_salt", "_key", "_pfx_u", "_canary_in", "_mint", "_by_first",
+                 "_pairs", "_luhn", "_literals", "_first_rx", "_maxlen", "_fill")
+
+    def __init__(self, value: dict, mode: str, key: bytes, pfx_u: str, canary_in, mint, vault=None, allow=()):
+        self.mode = mode
+        self.swap = mode == "swap"
+        self.ct = tuple(value["ct"])
+        self.max_scan = value["max_scan"]
+        self.budget_s = value["budget_us"] / 1e6
+        self.skip = tuple(dict.fromkeys(list(value["skip"]) + list(allow)))
+        self.rules = len(value["rules"])
+        self._salt = value["salt"]
+        self._key = key
+        self._pfx_u = pfx_u.encode()
+        self._canary_in = canary_in
+        self._mint = mint
+        self._luhn = None
+        self._fill: dict = {}
+        exact: list = []
+        anchored: list = []
+        for r in value["rules"]:
+            k = r["kind"]
+            if k == "vault":
+                if vault is not None:
+                    exact.extend(_DlpEnt(v, "vault", r) for v in vault._v)
+            elif k in ("prefix_token", "fixed_token"):
+                anchored.append(_DlpEnt(r["anchor"].encode(), "fixed" if k == "fixed_token" else "prefix", r, r["charset"]))
+            elif k == "uri_password":
+                anchored.extend(_DlpEnt((sc + "://").encode(), "uri", r) for sc in r["schemes"])
+            elif k == "pem_block":
+                anchored.append(_DlpEnt(b"-----BEGIN ", "pem", r))
+            elif k == "luhn_card":
+                self._luhn = r
+        # Exact values first, then the longest prefix first; the order rules were given in breaks ties.
+        anchored.sort(key=lambda e: -len(e.a))
+        ents = exact + anchored
+        by_first: list = [None] * 256
+        for e in ents:
+            if by_first[e.a[0]] is None:
+                by_first[e.a[0]] = []
+            by_first[e.a[0]].append(e)
+        self._by_first = by_first
+        self._pairs = frozenset(e.a[:2] for e in ents)
+        # How far from the end of a piece a candidate can start and still be unfinished there.
+        self._maxlen = max([len(e.a) for e in ents] + [4] + ([40] if self._luhn is not None else []))
+        self._literals = tuple(sorted({e.a for e in ents}))
+        firsts = bytes(sorted({e.a[0] for e in ents}))
+        self._first_rx = re.compile(b"[" + re.escape(firsts) + (b"2-6" if self._luhn is not None else b"") + _DLP_BINARY_CLASS + b"]")
+
+    def __repr__(self) -> str:
+        return f"[dlp {self.mode}, {self.rules} rule(s)]"
+
+    __str__ = __repr__
+
+    def __reduce__(self):
+        raise TypeError("not serialisable")
+
+    def begin(self, ip: str, clock=time.perf_counter) -> _DlpState:
+        return _DlpState(ip, clock)
+
+    def _filler(self, rule: dict, n: int, alpha: bytes) -> bytes:
+        """Deterministic for (salt, rule, length); the value being replaced is never an input."""
+        k = (rule["id"], n, len(alpha))
+        out = self._fill.get(k)
+        if out is not None:
+            return out
+        buf = bytearray()
+        ctr = 0
+        m = len(alpha)
+        while len(buf) < n:
+            blk = hmac.new(self._key, f"{self._salt}|{rule['id']}|{n}|{ctr}".encode(), hashlib.sha256).digest()
+            buf.extend(alpha[b % m] for b in blk)
+            ctr += 1
+        out = bytes(buf[:n])
+        if len(self._fill) >= 256:
+            self._fill.clear()
+        self._fill[k] = out
+        return out
+
+    @staticmethod
+    def _back(st: _DlpState, buf, i: int, k: int) -> int:
+        """Byte `k` places before position i (k >= 1), 0 when there is none."""
+        p = i - k
+        if p >= 0:
+            return buf[p]
+        return st.tail[4 + p] if p >= -4 else 0
+
+    @staticmethod
+    def _anchor(buf, i: int, n: int, final: bool, a: bytes) -> int:
+        have = n - i
+        if have < len(a):
+            if buf[i:n] != a[:have]:
+                return _DLP_NO
+            return _DLP_NO if final else _DLP_NEED
+        return _DLP_HIT if buf.startswith(a, i) else _DLP_NO
+
+    def _token(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
+        r = self._anchor(buf, i, n, final, ent.a)
+        if r != _DLP_HIT:
+            return r
+        p = self._back(st, buf, i, 1)
+        if _DLP_ALNUM[p] or ent.set[p]:
+            return _DLP_NO
+        rule = ent.rule
+        limit = i + rule["max"]
+        j0 = i + len(ent.a)
+        j = ent.run.match(buf, j0, min(n, limit + 1)).end()
+        if j > limit:
+            return _DLP_NO           # longer than any value of this rule
+        if j == n and not final:
+            return _DLP_NEED
+        if j - i < rule["min"]:
+            return _DLP_NO
+        # A real key mixes letters and digits; a word or an identifier made of letters only is not one.
+        if ent.mixed and not (_DLP_DIGIT_RX.search(buf, j0, j) and _DLP_LETTER_RX.search(buf, j0, j)):
+            return _DLP_NO
+        st.m = (i, j, j)
+        return _DLP_HIT
+
+    def _uri(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
+        r = self._anchor(buf, i, n, final, ent.a)
+        if r != _DLP_HIT:
+            return r
+        p = self._back(st, buf, i, 1)
+        if _DLP_ALNUM[p] or p in (43, 45, 46):
+            return _DLP_NO
+        s = i + len(ent.a)
+        j = _DLP_URI_RUN_RX.match(buf, s, min(n, s + _DLP_URI_SPAN)).end()
+        if j == n and j - s < _DLP_URI_SPAN and not final:
+            return _DLP_NEED
+        colon = buf.find(b":", s, j)
+        at = buf.rfind(b"@", s, j)
+        if at < 0 or colon < 0 or colon > at or at + 1 >= j:
+            return _DLP_NO
+        ln = at - colon - 1
+        if ln < 8 or ln > 128:
+            return _DLP_NO
+        if buf[colon + 1] in (36, 123, 37, 91, 42, 40):   # a placeholder: $VAR {x} %s [x] *** (x)
+            return _DLP_NO
+        if ln < 16:
+            classes = ((1 if _DLP_LOWER_RX.search(buf, colon + 1, at) else 0) | (2 if _DLP_UPPER_RX.search(buf, colon + 1, at) else 0)
+                       | (4 if _DLP_DIGIT_RX.search(buf, colon + 1, at) else 0) | (8 if _DLP_OTHER_RX.search(buf, colon + 1, at) else 0))
+            if classes in (1, 2, 4, 8):                   # a plain word
+                return _DLP_NO
+        st.m = (colon + 1, at, at)
+        return _DLP_HIT
+
+    def _pem(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
+        r = self._anchor(buf, i, n, final, ent.a)
+        if r != _DLP_HIT:
+            return r
+        j0 = i + 11
+        j = _DLP_LABEL_RX.match(buf, j0, min(n, j0 + 49)).end()
+        if j == n:
+            return _DLP_NO if final else _DLP_NEED
+        if buf[j] != 45 or j - j0 < 11 or j - j0 > 48:
+            return _DLP_NO
+        if buf[j - 11:j] != b"PRIVATE KEY":
+            return _DLP_NO
+        for k in range(5):
+            if j + k >= n:
+                return _DLP_NO if final else _DLP_NEED
+            if buf[j + k] != 45:
+                return _DLP_NO
+        body = j + 5
+        cap = i + _DLP_PEM_MAX
+        e = buf.find(b"-----END ", body, n)
+        if e < 0 or e + 9 > cap:
+            if e < 0 and n < cap and not final:
+                # Not complete yet. Give up early when what has arrived cannot be the body of a key.
+                return _DLP_NEED if _DLP_PEM_PART_RX.match(buf, body, n).end() == n else _DLP_NO
+            return _DLP_NO
+        plain = _DLP_ESC_RX.sub(b"", bytes(buf[body:e]))   # without escaped line breaks (a key inside a JSON string)
+        rest = plain.translate(None, b"=\n\r ")
+        if rest.translate(None, _DLP_ALPHABETS["b64"]) or len(rest) < 100:
+            return _DLP_NO
+        st.m = (body, e, e)
+        return _DLP_HIT
+
+    def _vault(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
+        r = self._anchor(buf, i, n, final, ent.a)
+        if r == _DLP_HIT:
+            st.m = (i, i + len(ent.a), i + len(ent.a))
+        return r
+
+    def _card(self, st, buf, i: int, n: int, final: bool) -> int:
+        """A payment card number: 13 to 19 digits, alone or in groups divided by single spaces or hyphens, that passes
+        the check-digit test. A bare number in JSON (an id, a timestamp) is not looked at."""
+        first = buf[i]
+        if first < 50 or first > 54 or _DLP_NOT_BEFORE_CARD[self._back(st, buf, i, 1)]:
+            return _DLP_NO
+        j = i
+        ds: list = []
+        sizes: list = []
+        sep_ch = 0
+        group = 0
+        groups_ok = True
+        same = True
+        stop = min(n, i + 40)
+        while j < stop:
+            b = buf[j]
+            if 48 <= b <= 57:
+                if len(ds) >= 20:
+                    return _DLP_NO
+                ds.append(b - 48)
+                if b != first:
+                    same = False
+                group += 1
+            elif b == 32 or b == 45:
+                if j + 1 >= n:
+                    if not final:
+                        return _DLP_NEED
+                    break
+                nb = buf[j + 1]
+                if not 48 <= nb <= 57:
+                    break
+                if sep_ch and sep_ch != b:
+                    groups_ok = False
+                sep_ch = b
+                sizes.append(group)
+                group = 0
+            else:
+                break
+            j += 1
+        if j == n and not final:
+            return _DLP_NEED
+        if j == i + 40 and j < n:
+            return _DLP_NO
+        if j < n:
+            b = buf[j]
+            if _DLP_ALNUM[b] or b == 95 or b >= 128:
+                return _DLP_NO
+        digits = len(ds)
+        if digits < 13 or digits > 19 or same:
+            return _DLP_NO
+        if sizes:
+            sizes.append(group)
+            if not groups_ok or len(sizes) > 5:
+                return _DLP_NO
+            fours = all(x == 4 for x in sizes[:-1]) and 1 <= sizes[-1] <= 4
+            amex = len(sizes) == 3 and sizes[0] == 4 and sizes[1] == 6 and sizes[2] in (4, 5)
+            if not (fours or amex):
+                return _DLP_NO
+        else:
+            # No separators: a number right after `:`, `,` or `[` is a JSON number, not text.
+            q = 0
+            for k in range(1, 5):
+                q = self._back(st, buf, i, k)
+                if q not in (32, 9, 10, 13):
+                    break
+            if q in (58, 44, 91):
+                return _DLP_NO
+        total = 0
+        dbl = False
+        for d in reversed(ds):
+            if dbl:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+            dbl = not dbl
+        if total % 10:
+            return _DLP_NO
+        st.m = (i, j, j)
+        return _DLP_HIT
+
+    def _replacement(self, st, buf, ent, rule: dict, s: int, e: int):
+        """(made-up bytes or None when the value is only counted, what was done)."""
+        act = rule["act"] if self.swap else "detect"
+        if act == "detect":
+            return None, "detect"
+        n = e - s
+        typ = ent.type if ent is not None else "card"
+        rep = bytearray(buf[s:e])
+        if typ == "card":
+            total = sum(1 for b in rep if 48 <= b <= 57)
+            seen = 0
+            for k in range(n):
+                if 48 <= rep[k] <= 57:
+                    if 6 <= seen < total - 4:
+                        rep[k] = _DLP_STAR
+                    seen += 1
+            return rep, "mask"
+        if typ == "pem":
+            fill = None if act == "mask" else self._filler(rule, n, _DLP_ALPHABETS["b64"])
+            k = 0
+            while k < n:
+                if rep[k] == 92:
+                    k += 2
+                    continue
+                if _DLP_B64[rep[k]]:
+                    rep[k] = fill[k] if fill is not None else _DLP_STAR
+                k += 1
+            return rep, ("mask" if act == "mask" else "untracked")
+        head = len(ent.a) if typ in ("prefix", "fixed") else 0
+        body = n - head
+        if act == "mask":
+            keep = 4 if head else 0
+            for k in range(head, n - keep):
+                rep[k] = _DLP_STAR
+            return rep, "mask"
+        alpha = ent.alpha if head else _DLP_ALPHABETS["b62"]
+        if body >= 37 and (ent.canary if head else True):
+            canary = self._mint(st.ip).encode("latin1")
+            if len(canary) != 37:
+                return None, "detect"
+            rep[head:head + 37] = canary
+            rep[head + 37:] = self._filler(rule, body - 37, alpha)
+            return rep, "swap"
+        rep[head:] = self._filler(rule, body, alpha)
+        return rep, "untracked"
+
+    def _candidates(self, buf, lo: int, hi: int, lim: int) -> list:
+        """Positions in [lo, hi) where something may start, in order: a whole prefix, the shape of a card number, or a
+        byte that text never holds (nothing after the first of those)."""
+        found: set = set()
+        kinds = bytes(buf[lo:lim]).translate(_DLP_KIND)
+        b = kinds.find(b"b")
+        if 0 <= b < hi - lo:
+            hi = lo + b + 1
+            found.add(lo + b)
+        find = buf.find
+        for a in self._literals:
+            j = find(a, lo, lim)
+            while 0 <= j < hi:
+                found.add(j)
+                j = find(a, j + 1, lim)
+        if self._luhn is not None:
+            for shape in _DLP_CARD_SHAPES:
+                j = kinds.find(shape)
+                while 0 <= j < hi - lo:
+                    found.add(lo + j)
+                    j = kinds.find(shape, j + 1)
+        return sorted(found)
+
+    def _match_at(self, st, buf, i: int, n: int, final: bool):
+        """What starts at position i: (_DLP_NO | _DLP_NEED | _DLP_HIT, entry). The checks run in a fixed order and
+        the first that does not say no decides."""
+        b = buf[i]
+        ents = self._by_first[b]
+        if ents is not None and (i + 1 >= n or bytes(buf[i:i + 2]) in self._pairs):
+            for ent in ents:
+                t = ent.type
+                res = (self._vault if t == "vault" else self._uri if t == "uri" else self._pem if t == "pem" else self._token)(st, buf, i, n, final, ent)
+                if res != _DLP_NO:
+                    return res, ent
+        if self._luhn is not None and 48 <= b <= 57:
+            return self._card(st, buf, i, n, final), None
+        return _DLP_NO, None
+
+    def feed(self, st: _DlpState, chunk, final: bool):
+        """One piece of a response. Returns the bytes to pass on now (the very object that was given when nothing was
+        held or replaced). `final` ends the response."""
+        if st.done:
+            return chunk
+        raw = chunk
+        try:
+            t0 = st.clock()
+            buf = chunk
+            if st.carry:
+                raw = buf = (st.carry + chunk) if chunk else st.carry
+                st.carry = b""
+            if not buf:
+                return buf
+            total = len(buf)
+            n = total
+            as_end = final
+            # Past the size limit the rest of the response is not looked at.
+            if st.scanned + n > self.max_scan:
+                n = max(0, self.max_scan - st.scanned)
+                as_end = True
+                st.done = True
+                st.why = "size"
+            hold = -1
+            pos = 0
+            check = 16384
+            maxlen = self._maxlen
+            tail_start = max(0, n - (maxlen - 1))
+            tail_it = None
+            cands: list = []
+            ci = 0
+            w_end = 0
+            while pos < n:
+                # Where the next candidate is. Up to `tail_start` a candidate is a whole prefix (or the shape of a card
+                # number), found by plain searches over a window of the piece; in the last bytes of the piece half a
+                # prefix counts too, so every position is asked.
+                if pos < tail_start:
+                    if ci >= len(cands):
+                        if pos >= check:
+                            check = pos + 16384
+                            if st.spent + (st.clock() - t0) > self.budget_s:
+                                st.done = True
+                                st.why = "budget"
+                                break
+                        if pos < w_end:
+                            pos = w_end
+                            continue
+                        w_end = min(tail_start, pos + 65536)
+                        cands = self._candidates(buf, pos, w_end, min(n, w_end + maxlen))
+                        ci = 0
+                        continue
+                    i = cands[ci]
+                    ci += 1
+                    if i < pos:
+                        continue
+                else:
+                    if tail_it is None:
+                        tail_it = self._first_rx.finditer(buf, pos, n)
+                    m = next(tail_it, None)
+                    if m is None:
+                        break
+                    i = m.start()
+                    if i < pos:
+                        continue
+                b = buf[i]
+                if b < 32 and b not in (9, 10, 12, 13, 27) or b in (0xC0, 0xC1) or b >= 0xF5:
+                    st.done = True
+                    st.why = "binary"
+                    break
+                if i >= check:
+                    check = i + 16384
+                    if st.spent + (st.clock() - t0) > self.budget_s:
+                        st.done = True
+                        st.why = "budget"
+                        break
+                res, ent = self._match_at(st, buf, i, n, as_end)
+                if res == _DLP_NO:
+                    pos = i + 1
+                    continue
+                if res == _DLP_NEED:
+                    hold = i
+                    break
+                rule = ent.rule if ent is not None else self._luhn
+                s, e, nxt = st.m
+                # A value this engine issued itself (a canary from a decoy or from an earlier swap) is left alone.
+                mine = ent is not None and ent.type != "pem" and buf.find(self._pfx_u, s, e) >= 0 and self._canary_in(bytes(buf[s:e]).decode("latin1")) != ""
+                if not mine:
+                    rep, act = self._replacement(st, buf, ent, rule, s, e)
+                    if rep is not None and len(rep) == e - s:
+                        if not isinstance(buf, bytearray):
+                            buf = bytearray(buf)
+                        buf[s:e] = rep
+                        st.changed = True
+                    else:
+                        act = "detect"
+                    if st.found is None:
+                        st.found = {}
+                    key = (rule["id"], act)
+                    cur = st.found.get(key)
+                    if cur is not None:
+                        cur["n"] += 1
+                    else:
+                        st.found[key] = {"rule": rule["id"], "cls": rule["cls"], "act": act, "n": 1}
+                pos = nxt if nxt > i else i + 1
+            st.scanned += n
+            st.spent += st.clock() - t0
+            if not st.done and st.spent > self.budget_s:
+                st.done = True
+                st.why = "budget"
+            if st.done or hold < 0:
+                hold = total
+            if hold < total:
+                st.carry = bytes(buf[hold:])
+            if hold == total and buf is chunk:
+                out = chunk
+            else:
+                out = bytes(buf[:hold]) if hold < total or isinstance(buf, bytearray) else buf
+            if hold:
+                st.tail = (st.tail + bytes(buf[max(0, hold - 4):hold]))[-4:]
+            return out
+        except Exception:
+            st.done = True
+            st.why = "error"
+            st.carry = b""
+            return raw
+
+    def release(self, st: _DlpState):
+        """What is still waiting goes out as it is (the next piece did not come in time)."""
+        c = st.carry
+        st.carry = b""
+        if c:
+            st.partial += 1
+            st.tail = (st.tail + c[-4:])[-4:]
+        return c
+
+
+def _dlp_target(eng: _DlpEngine, status: int, header) -> bool:
+    """Whether a response is looked at, decided once from its status line and headers (`header(name)` -> lower-case value or '')."""
+    if status < 200 or status in (204, 206, 304):
+        return False
+    ct = header("content-type")
+    if not ct or not ct.startswith(eng.ct) or _DLP_UTF16_RX.search(ct):
+        return False
+    ce = header("content-encoding")
+    if (ce and ce != "identity") or header("content-range") or header("content-disposition").startswith("attachment"):
+        return False
+    return True
+
+
+def _dlp_usage(s):
+    w = s._dlp_n["win"]
+    s._dlp_n["win"] = {"scanned": 0, "hits": 0, "swapped": 0, "skipped_budget": 0}
+    return w if (w["scanned"] or w["hits"]) else None
+
+
+def _dlp_clear(s) -> None:
+    s._dlp = None
+
+
 # The sections this engine can enforce. A handler is the only code that reads its section:
 #   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
 #   enabled   (shield) -> bool: the local switch. A section that is off is neither announced nor applied;
@@ -923,6 +1720,14 @@ _POLICY_SECTIONS = {
         "apply": lambda s, value: s._fleet_apply(value),
         "clear": lambda s: s._fleet_clear(),
         "usage": _fleet_usage,
+    },
+    "dlp": {
+        "cap": _DLP_CAP,
+        "enabled": lambda s: s._dlp_on,
+        "validate": _validate_dlp,
+        "apply": lambda s, value: s._dlp_apply(value),
+        "clear": _dlp_clear,
+        "usage": _dlp_usage,
     },
 }
 
@@ -1080,6 +1885,10 @@ class Shield:
         policy: str | None = None,
         fleet: str | None = None,
         usage: bool | None = None,
+        dlp: str | None = None,
+        dlp_allow_paths: list[str] | None = None,
+        dlp_env: bool | None = None,
+        dlp_no_store: bool = True,
         test_token: str | None = None,
         telemetry_paths: str | None = None,
         seed: str | None = None,
@@ -1229,6 +2038,23 @@ class Shield:
         scope_ua = (quarantine_scope if quarantine_scope is not None else (os.environ.get("REDME_SHIELD_QUARANTINE_SCOPE") or "")).strip().lower() == "ip+ua"
         # Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
         self._fleet_on = policy_on and not scope_ua and not _is_off(fleet, "REDME_SHIELD_FLEET")
+        # Response check (see _DlpEngine): off unless switched on here. dlp="detect" counts, dlp="swap" also replaces;
+        # a policy can lower this, never raise it. `dlp_allow_paths` are paths whose responses are never looked at
+        # (a page that shows a user their own new key, for instance). `dlp_env` adds the secrets found in this
+        # process's environment to what is looked for. `dlp_no_store=False` leaves the caching headers of a response
+        # alone when a value in it was replaced.
+        want = (dlp if dlp is not None else (os.environ.get("REDME_SHIELD_DLP") or "")).strip().lower()
+        self._dlp_cap = want if want in _DLP_MODES else "off"
+        self._dlp_on = policy_on and self._dlp_cap != "off"
+        self._dlp_allow = [p.lower() for p in (dlp_allow_paths if dlp_allow_paths is not None else _env_list("REDME_SHIELD_DLP_ALLOW_PATHS")) if isinstance(p, str) and p.startswith("/")][:64]
+        self._dlp_no_store = dlp_no_store is not False
+        use_env = _env_flag("REDME_SHIELD_DLP_ENV") if dlp_env is None else dlp_env is True
+        self._dlp_vault = _DlpVault(os.environ, (self._sec, seed_v)) if (self._dlp_on and use_env) else None
+        self._dlp: _DlpEngine | None = None
+        self._dlp_key: bytes | None = None
+        self._dlp_n: dict = {"scanned": 0, "hits": 0, "swapped": 0, "untracked": 0, "masked": 0, "partial": 0,
+                             "skipped": {"budget": 0, "binary": 0, "size": 0, "error": 0}, "by_class": {}, "win": {"scanned": 0, "hits": 0, "swapped": 0, "skipped_budget": 0}}
+        self._dlp_seen: dict = {}
         self._pol: dict = {"on": policy_on, "enabled": [], "rev": None, "seq": None, "ok_at": 0.0, "confirmable": False, "ent": None,
                            "applied": [], "rejected": {}, "refresh": 0.0}
         caps = []
@@ -1401,7 +2227,9 @@ class Shield:
             if len(self._issued) >= 4096:
                 self._issued.pop(next(iter(self._issued)), None)
             self._issued[nonce] = ip
-        return self._pfx_u + nonce + self._h(f"m|{nonce}")[:20]
+        # A canary put into a response in place of a real value is signed under a label of its own, so that every
+        # worker can tell, when it comes back, that it is one of those (reported as `kind: "dlp"`).
+        return self._pfx_u + nonce + self._h(f"{'md' if path == 'dlp' else 'm'}|{nonce}")[:20]
 
     def mint_canary(self, ip: str | None, kind: str = "env") -> str:
         a = _parse_ip(ip)
@@ -1409,7 +2237,8 @@ class Shield:
 
     def _canary_in(self, text: str, budget: list | None = None) -> str:
         """Searched for by position: every `<prefix>_` occurrence (up to 32 within the first 64 KB) is checked.
-        Returns the nonce of a valid token, or ''."""
+        Returns the nonce of a valid token (12 characters; followed by `d` when the token is one that replaced a
+        value in a response), or ''."""
         t = text[:_CANARY_SCAN_BYTES] if len(text) > _CANARY_SCAN_BYTES else text
         pu = self._pfx_u
         i = t.find(pu)
@@ -1421,6 +2250,8 @@ class Shield:
                 nonce = body[:12]
                 if hmac.compare_digest(body[12:], self._h(f"m|{nonce}")[:20]):
                     return nonce
+                if hmac.compare_digest(body[12:], self._h(f"md|{nonce}")[:20]):
+                    return nonce + "d"
             i = t.find(pu, i + 5)
             budget[0] -= 1
         return ""
@@ -2340,6 +3171,9 @@ class Shield:
         # 1. A replayed canary token: the caller is using credentials that only ever existed inside a decoy.
         q = query or ""
         q_scope = ssc or (f"ua~{self._h('ua|' + ua)[:10]}" if self._ua_scope and ua else "")
+        # Reported with a hit: whether a quarantine for this request names the address alone, or the address together
+        # with a forwarded client or a User-Agent. The rule server does not share a narrowed one with other servers.
+        narrow = bool(q_scope) and q_scope != sa
         canary = self._find_canary(hdr, q, pl)
         if canary and canary[1] == "cookie":
             if not test and self._may_act("canary", a, sa, sc, ssc, pl, req, test):
@@ -2350,9 +3184,12 @@ class Shield:
                 if canary[1] == "credential":
                     if self._quarantine_ip(sa, min(self.quarantine_ttl * 2, 86400.0), q_scope):
                         self._seen("quarantine", sa, pl, "canary")
-                    issued = self._issued.get(canary[0])
+                    issued = self._issued.get(canary[0][:12])
                     self._seen("canary_trip", sa, pl, (f"issued to {'a requester' if self._mask_ips else issued}") if issued else "canary")
-                    self._auto_event("canary_trip", sa, {"path": shape_path(pl, self._path_words), "ua": ua[:160]})
+                    detail = {"path": shape_path(pl, self._path_words), "ua": ua[:160], "narrow": narrow}
+                    if len(canary[0]) == 13:  # the canary is one that replaced a value in a response of this application
+                        detail["kind"] = "dlp"
+                    self._auto_event("canary_trip", sa, detail)
                 else:
                     # Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
                     self._cv["canary_seen"] += 1
@@ -2427,7 +3264,7 @@ class Shield:
                     self._seen("decoy_hit", sa, pl, kind)
                     if self._quarantine_ip(sa, self.quarantine_ttl, q_scope):
                         self._seen("quarantine", sa, pl, "decoy")
-                    self._auto_event("decoy_hit", sa, {"path": pl[:120], "kind": kind, "ua": ua[:160]})
+                    self._auto_event("decoy_hit", sa, {"path": pl[:120], "kind": kind, "ua": ua[:160], "narrow": narrow})
                     self._record_probe("decoy_hit", method, host, pl, q, 200, sa, ua)
                 self._count("decoy", pl, hdr, test, deceive)
                 if deceive:
@@ -2482,6 +3319,11 @@ class Shield:
             "overhead": {"samples": n, "p50_us": pick(0.5), "p99_us": pick(0.99), "max_us": round(srt[-1], 2) if n else None},
             "quarantine": {"ips": len(self._local_quarantine), "scoped": len(self._scoped_quarantine), "ttl_s": self.quarantine_ttl},
             "fleet": {"enabled": self._fleet_on, "addresses": len(self._fleet), "refused": self._fleet_n["refused"]},
+            "dlp": {"enabled": self._dlp_on, "local": self._dlp_cap, "mode": self._dlp.mode if self._dlp is not None else "off",
+                    "rules": self._dlp.rules if self._dlp is not None else 0, "env_values": self._dlp_vault.size if self._dlp_vault is not None else 0,
+                    "responses": self._dlp_n["scanned"], "hits": self._dlp_n["hits"], "swapped": self._dlp_n["swapped"],
+                    "swapped_untracked": self._dlp_n["untracked"], "masked": self._dlp_n["masked"], "partial": self._dlp_n["partial"],
+                    "skipped": dict(self._dlp_n["skipped"]), "by_class": dict(self._dlp_n["by_class"])},
             "crawlers": self._crawler_stats(),
             "client_ip": {"observed": {"single_hop": self._obs["single"], "chain": self._obs["chain"], "distinct_clients": len(self._obs["distinct"]), "cdn_headers": self._obs["cdn"]}, "explicit": self._explicit_proxy, "trust_proxy": self.trust_proxy, "hops": self.trust_proxy_hops,
                           "trusted_proxies": len(self._trusted_proxies) if self._trusted_proxies is not None else 0,
@@ -2568,6 +3410,128 @@ class Shield:
             self._warned.discard("cloud_recovered")
             self._log("warn", "cloud_degraded", f"Cloud unreachable ({detail}). Local decoys, canaries, quarantine and the last received lists stay enforced; telemetry is paused and the connection is re-tested with backoff.")
             self._notify({"type": "cloud_degraded", "reason": str(detail)})
+
+    def _dlp_build(self, value: dict, mode: str, vault) -> _DlpEngine:
+        if self._dlp_key is None:
+            self._dlp_key = hmac.new(self._ck, b"redme-shield/v1/dlp-fill", hashlib.sha256).digest()
+        return _DlpEngine(value, mode, self._dlp_key, self._pfx_u, self._canary_in, lambda ip: self.mint_canary(ip, "dlp"), vault, self._dlp_allow)
+
+    def _dlp_apply(self, value: dict) -> None:
+        """A validated `dlp` section comes into force at the lower of the local setting and the mode it names."""
+        mode = _DLP_MODES[min(_DLP_MODES.index(self._dlp_cap), _DLP_MODES.index(value["mode"]))]
+        self._dlp = None if mode == "off" else self._dlp_build(value, mode, self._dlp_vault)
+
+    def _dlp_try(self, section, pieces, mode: str = "swap", ip: str = "", env=None, clock=None, release_after=()) -> dict:
+        """Runs the response check over `pieces` (bytes) the way the middleware does, without a server: for tests.
+        `section` is a `dlp` policy section as the rule server sends it, `mode` the local setting."""
+        v = _validate_dlp(section)
+        if "reason" in v:
+            return {"reason": v["reason"]}
+        eff = _DLP_MODES[min(_DLP_MODES.index(mode), _DLP_MODES.index(v["value"]["mode"]))]
+        if eff == "off":
+            return {"out": list(pieces), "hits": [], "why": "off", "partial": 0}
+        eng = self._dlp_build(v["value"], eff, _DlpVault(env) if env else None)
+        st = eng.begin(ip, clock) if clock else eng.begin(ip)
+        out: list = []
+        hits: list = []
+
+        def note() -> None:
+            if st.found:
+                hits.extend(st.found.values())
+                st.found = None
+
+        for idx, p in enumerate(pieces):
+            out.append(eng.feed(st, p, False))
+            note()
+            if idx in release_after:
+                c = eng.release(st)
+                if c:
+                    out.append(c)
+        last = eng.feed(st, b"", True)
+        if last:
+            out.append(last)
+        note()
+        return {"out": out, "hits": hits, "why": st.why, "partial": st.partial}
+
+    def _dlp_begin(self, method: str, path: str, hdr: dict):
+        """The engine to use for the response to this request, or None when the response is not looked at whatever
+        it turns out to be: the check is off, a HEAD request, an excluded path, a static file, a connection upgrade
+        or a request with the test token."""
+        eng = self._dlp
+        if eng is None or method == "HEAD":
+            return None
+        pl = (path or "/")[:_MAX_PATH].lower()
+        if pl.startswith(eng.skip) or _DLP_STATIC_RX.search(pl) or hdr.get("upgrade"):
+            return None
+        if self._test_digest is not None:
+            got = hdr.get("x-redme-shield-test")
+            if got and len(got) <= 256 and hmac.compare_digest(hashlib.sha256(got.encode("utf-8", "replace")).digest(), self._test_digest):
+                return None
+        return eng
+
+    def _dlp_start(self, eng: _DlpEngine, ip: str) -> _DlpState:
+        n = self._dlp_n
+        n["scanned"] += 1
+        n["win"]["scanned"] += 1
+        return eng.begin(ip)
+
+    def _dlp_after(self, st: _DlpState, path: str, status: int) -> None:
+        """Bookkeeping after a piece was looked at. Never raises."""
+        try:
+            if st.found:
+                self._dlp_note(st, (path or "/")[:_MAX_PATH].lower(), status)
+            if st.done and not st.counted:
+                st.counted = True
+                n = self._dlp_n
+                if st.why == "budget":
+                    n["win"]["skipped_budget"] += 1
+                if st.why in n["skipped"]:
+                    n["skipped"][st.why] += 1
+        except Exception:
+            pass
+
+    def _dlp_note(self, st: _DlpState, pl: str, status: int) -> None:
+        """What a response check found: counted, told to `on_event` and reported, at most once per rule and path
+        shape in ten minutes. Neither the value nor the address the response went to is part of any of it."""
+        n = self._dlp_n
+        shape = shape_path(pl, False)
+        if not _DLP_SHAPE_RX.fullmatch(shape):
+            shape = "/"
+        now = time.monotonic()
+        for h in st.found.values():
+            n["hits"] += h["n"]
+            n["win"]["hits"] += h["n"]
+            if h["act"] == "swap":
+                n["swapped"] += h["n"]
+                n["win"]["swapped"] += h["n"]
+            elif h["act"] == "untracked":
+                n["untracked"] += h["n"]
+                n["win"]["swapped"] += h["n"]
+            elif h["act"] == "mask":
+                n["masked"] += h["n"]
+            n["by_class"][h["cls"]] = n["by_class"].get(h["cls"], 0) + h["n"]
+            key = (h["rule"], h["act"], shape)
+            e = self._dlp_seen.get(key)
+            if e is None:
+                if len(self._dlp_seen) >= 256:
+                    self._dlp_seen.clear()
+                e = self._dlp_seen[key] = [float("-inf"), 0]
+            e[1] += h["n"]
+            if now - e[0] < 600.0:
+                continue
+            e[0] = now
+            count, e[1] = min(e[1], 1_000_000), 0
+            self._notify({"type": "dlp_hit", "class": h["cls"], "rule": h["rule"], "act": h["act"], "n": count, "path": pl[:120], "status": status})
+            if not self.cloud_enabled:
+                continue
+            self._ev_tokens = min(20.0, self._ev_tokens + (now - self._ev_refill))
+            self._ev_refill = now
+            if self._ev_tokens < 1.0 or not self._cloud_ready():
+                self._c["dropped_events"] += 1
+                continue
+            self._ev_tokens -= 1.0
+            self.event("dlp_hit", detail={"class": h["cls"], "rule": h["rule"], "act": h["act"], "n": count, "status": status, "path": shape})
+        st.found = None
 
     def _auto_event(self, kind: str, ip: str, detail: dict) -> None:
         """Automatic telemetry (decoy / canary hits) is coalesced per address and budgeted, so a probe flood can never
@@ -3041,16 +4005,23 @@ class ShieldMiddleware:
                 return
         except Exception:
             pass
-        if not sh.cloud_enabled and sh._burst == "off":
+        eng = None
+        try:
+            eng = sh._dlp_begin(method, path, headers) if sh._dlp is not None else None
+        except Exception:
+            eng = None
+        if eng is None and not sh.cloud_enabled and sh._burst == "off":
             return await self.app(scope, receive, send)
         status_holder = [200]
+        if eng is None:
+            async def _send_wrap(msg):
+                if msg.get("type") == "http.response.start":
+                    status_holder[0] = int(msg.get("status", 200))
+                await send(msg)
 
-        async def _send_wrap(msg):
-            if msg.get("type") == "http.response.start":
-                status_holder[0] = int(msg.get("status", 200))
-            await send(msg)
-
-        await self.app(scope, receive, _send_wrap)
+            await self.app(scope, receive, _send_wrap)
+        else:
+            await self._dlp_run(eng, scope, receive, send, status_holder, client_ip, path)
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
                 sh._note_status(status_holder[0], pre[0], pre[1], path)
@@ -3061,6 +4032,128 @@ class ShieldMiddleware:
                 sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""))
             except Exception:
                 pass
+
+
+    async def _dlp_run(self, eng, scope, receive, send, status_holder, client_ip, path):
+        """Runs the application with the response check between it and the server. Whether the response is looked at
+        is decided when its status and headers arrive. Everything here fails open: whatever goes wrong, the
+        application's messages are passed on as they are.
+
+        The start message of a response that has a Content-Length waits for the first body message (which follows at
+        once), so that `Cache-Control: private, no-store` can be set when a value in it is replaced. A streamed
+        response is never made to wait. An unfinished candidate at the end of a piece is passed on as it is when no
+        next piece comes within 100 ms (asyncio only; on another event loop it waits for the next piece)."""
+        sh = self.shield
+        state = {"st": None, "start": None, "timer": None, "lock": None, "closed": False}
+
+        def cancel_timer():
+            t = state["timer"]
+            if t is not None:
+                state["timer"] = None
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
+
+        async def flush_start(no_store=False):
+            msg = state["start"]
+            if msg is None:
+                return
+            state["start"] = None
+            if no_store:
+                try:
+                    msg = dict(msg)
+                    msg["headers"] = [h for h in (msg.get("headers") or []) if bytes(h[0]).lower() != b"cache-control"] + [(b"cache-control", b"private, no-store")]
+                except Exception:
+                    pass
+            await send(msg)
+
+        async def late():
+            # The next piece did not come in time: what waits goes out as it is.
+            try:
+                async with state["lock"]:
+                    st = state["st"]
+                    if state["closed"] or not st or st.done:
+                        return
+                    c = eng.release(st)
+                    if c:
+                        sh._dlp_n["partial"] += 1
+                        await send({"type": "http.response.body", "body": c, "more_body": True})
+            except Exception:
+                pass
+
+        def arm_timer():
+            try:
+                import asyncio
+                loop = asyncio.get_running_loop()
+                if state["lock"] is None:
+                    state["lock"] = asyncio.Lock()
+                state["timer"] = loop.call_later(_DLP_HOLD_S, lambda: loop.create_task(late()))
+            except Exception:
+                state["timer"] = None
+
+        async def _send_wrap(msg):
+            typ = msg.get("type")
+            if typ == "http.response.start":
+                status_holder[0] = int(msg.get("status", 200))
+                try:
+                    hs = {}
+                    for hk, hv in (msg.get("headers") or []):
+                        hs[bytes(hk).decode("latin1").lower()] = bytes(hv).decode("latin1").lower()
+                    if state["st"] is None and _dlp_target(eng, status_holder[0], lambda name: hs.get(name, "")):
+                        state["st"] = sh._dlp_start(eng, client_ip)
+                        if eng.swap and sh._dlp_no_store and "content-length" in hs:
+                            state["start"] = msg
+                            return
+                    elif state["st"] is None:
+                        state["st"] = False
+                except Exception:
+                    state["st"] = False
+                await send(msg)
+                return
+            st = state["st"]
+            if typ != "http.response.body" or not st:
+                if state["start"] is not None:
+                    await flush_start()
+                await send(msg)
+                return
+            cancel_timer()
+            lock = state["lock"]
+            if lock is not None:
+                await lock.acquire()
+            try:
+                more = bool(msg.get("more_body", False))
+                out = None
+                if not st.done:
+                    try:
+                        body = msg.get("body", b"")
+                        if not isinstance(body, bytes):
+                            body = bytes(body)
+                        out = eng.feed(st, body, not more)
+                        sh._dlp_after(st, path, status_holder[0])
+                    except Exception:
+                        out = None
+                if state["start"] is not None:
+                    await flush_start(st.changed)
+                if out is not None and out is not msg.get("body"):
+                    msg = dict(msg)
+                    msg["body"] = out
+                if not more:
+                    state["closed"] = True
+                await send(msg)
+                if more and st.carry:
+                    arm_timer()
+            finally:
+                if lock is not None:
+                    lock.release()
+
+        try:
+            await self.app(scope, receive, _send_wrap)
+        finally:
+            state["closed"] = True
+            cancel_timer()
+        if state["start"] is not None:
+            await flush_start()
 
 
 class ShieldWSGIMiddleware:
@@ -3103,18 +4196,72 @@ class ShieldWSGIMiddleware:
                 return [b"" if method == "HEAD" else body]
         except Exception:
             pass
-        if not sh.cloud_enabled and sh._burst == "off":
+        eng = None
+        try:
+            eng = sh._dlp_begin(method, path, headers) if sh._dlp is not None else None
+        except Exception:
+            eng = None
+        if eng is None and not sh.cloud_enabled and sh._burst == "off":
             return self.app(environ, start_response)
         status_holder = [200]
+        # Response check: `st` is None until the application has given status and headers, then a state or False.
+        # The call to the server's start_response waits for the first piece of a response that has a Content-Length,
+        # so that `Cache-Control: private, no-store` can be set when a value in it is replaced.
+        d = {"st": None, "pending": None, "write": None} if eng is not None else None
+
+        def _dlp_flush(no_store=False):
+            pend = d["pending"]
+            if pend is None:
+                return
+            d["pending"] = None
+            status, hs, exc_info = pend
+            if no_store:
+                hs = [h for h in hs if str(h[0]).lower() != "cache-control"] + [("Cache-Control", "private, no-store")]
+            d["write"] = start_response(status, hs, exc_info) if exc_info else start_response(status, hs)
+
+        def _dlp_write(data):
+            # The legacy write() callable: what goes through it is not looked at, and neither is the rest.
+            _dlp_flush()
+            if d["st"]:
+                d["st"].done = True
+            return d["write"](data)
 
         def _sr_wrap(status, response_headers, exc_info=None):
             try:
                 status_holder[0] = int(str(status).split(" ", 1)[0])
             except Exception:
                 pass
+            if d is not None:
+                try:
+                    hs = {str(k).lower(): str(v).lower() for k, v in response_headers}
+                    d["pending"] = None
+                    if _dlp_target(eng, status_holder[0], lambda name: hs.get(name, "")):
+                        if not d["st"]:
+                            d["st"] = sh._dlp_start(eng, str(pre[0]) if pre[0] is not None else "")
+                        if eng.swap and sh._dlp_no_store and "content-length" in hs:
+                            d["pending"] = (status, list(response_headers), exc_info)
+                            return _dlp_write
+                    else:
+                        d["st"] = False
+                except Exception:
+                    d["st"] = False
+                    d["pending"] = None
             return start_response(status, response_headers, exc_info)
 
         resp = self.app(environ, _sr_wrap)
+        if d is not None:
+            try:
+                wrapper = environ.get("wsgi.file_wrapper")
+                if wrapper is not None and isinstance(wrapper, type) and isinstance(resp, wrapper):
+                    _dlp_flush()            # a file handed to the server to send: not looked at
+                elif isinstance(resp, (list, tuple)) and d["st"]:
+                    resp = _dlp_whole(sh, eng, d, _dlp_flush, resp, path, status_holder)
+                elif not isinstance(resp, (list, tuple)):
+                    resp = _DlpIter(sh, eng, d, _dlp_flush, resp, path, status_holder)
+                else:
+                    _dlp_flush()
+            except Exception:
+                _dlp_flush()
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
                 sh._note_status(status_holder[0], pre[0], pre[1], path)
@@ -3127,6 +4274,75 @@ class ShieldWSGIMiddleware:
             except Exception:
                 pass
         return resp
+
+
+def _dlp_whole(sh, eng, d, flush, resp, path, status_holder):
+    """A response the application returned as a list: looked at here and now, and returned as a list of the same length."""
+    st = d["st"]
+    out = []
+    last = len(resp) - 1
+    for i, piece in enumerate(resp):
+        out.append(eng.feed(st, piece, i == last) if isinstance(piece, bytes) and not st.done else piece)
+    if st.carry:  # a piece the check could not read came last
+        out.append(eng.release(st))
+    sh._dlp_after(st, path, status_holder[0])
+    flush(st.changed)
+    return out
+
+
+class _DlpIter:
+    """The response of a WSGI application, piece by piece, with the response check in between. `close()` is passed on.
+    An unfinished candidate at the end of a piece waits for the next piece or the end (a WSGI server asks for
+    pieces; nothing can be sent in between)."""
+
+    def __init__(self, sh, eng, d, flush, resp, path, status_holder):
+        self._sh, self._eng, self._d, self._flush, self._resp, self._path, self._status = sh, eng, d, flush, resp, path, status_holder
+        self._it = None
+        self._ended = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._ended:
+            raise StopIteration
+        if self._it is None:
+            self._it = iter(self._resp)
+        d = self._d
+        try:
+            piece = next(self._it)
+        except StopIteration:
+            self._ended = True
+            st = d["st"]
+            tail = b""
+            if st and not st.done:
+                try:
+                    tail = self._eng.feed(st, b"", True)
+                    self._sh._dlp_after(st, self._path, self._status[0])
+                except Exception:
+                    tail = b""
+            self._flush(bool(st) and st.changed)
+            if tail:
+                return tail
+            raise
+        st = d["st"]
+        if st and not st.done and isinstance(piece, bytes):
+            try:
+                piece = self._eng.feed(st, piece, False)
+                self._sh._dlp_after(st, self._path, self._status[0])
+            except Exception:
+                pass
+        if d["pending"] is not None:
+            self._flush(bool(st) and st.changed)
+        return piece
+
+    def close(self):
+        try:
+            self._flush()
+        finally:
+            close = getattr(self._resp, "close", None)
+            if close is not None:
+                close()
 
 
 # ---- command line support: .env, the pairing server address, text that came from the network ------------------------

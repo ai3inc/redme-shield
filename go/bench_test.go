@@ -4,6 +4,7 @@ package redmeshield
 // They measure the middleware's own cost per request with httptest recorders, not network or framework time.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -171,4 +172,129 @@ func BenchmarkFleetRefused(b *testing.B) {
 	benchRun(b, benchFleetShield(b), func(i int) *http.Request {
 		return benchReq(i, "/api/orders", fmt.Sprintf("45.0.%d.%d", (i>>6)&31, (i&63)+1), benchUA)
 	}, false)
+}
+
+// Response check. Each benchmark is the cost of one request AND its response through the middleware: the handler
+// sets a content type and writes the body to a writer that does nothing. `Off` is an engine with the check off, `On`
+// the same response with the check in swap mode and nothing to find; bench/check.py limits the difference.
+// `SSEPiece` reports the cost per written piece of a 1,000-piece stream. Every prefix in the policy is made up.
+func benchDLPShield(b *testing.B, o Options) *Shield {
+	rules := []any{}
+	for i, c := range "bcdfghjk" {
+		rules = append(rules, map[string]any{"id": fmt.Sprintf("k%d", i), "kind": "prefix_token", "class": "api_key", "anchor": "zz" + string(c) + "-test-", "charset": "b64url", "min": 40, "max": 200, "act": "swap"})
+	}
+	rules = append(rules,
+		map[string]any{"id": "f1", "kind": "fixed_token", "class": "cloud_key", "anchor": "ZZKY", "charset": "b32upper", "len": 20, "act": "swap"},
+		map[string]any{"id": "p1", "kind": "pem_block", "class": "private_key", "act": "swap"},
+		map[string]any{"id": "u1", "kind": "uri_password", "class": "db_uri", "schemes": []any{"zzdb", "zzcache", "zzqueue"}, "act": "swap"},
+		map[string]any{"id": "c1", "kind": "luhn_card", "class": "card", "act": "mask"},
+		map[string]any{"id": "v1", "kind": "vault", "class": "env_secret", "act": "swap"})
+	if o.DLPEnv {
+		for i := 0; i < 64; i++ {
+			b.Setenv(fmt.Sprintf("ZZ_BENCH_SECRET_%d", i), string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[i%62])+"zZ-Bench_0123456789-"+fmt.Sprintf("%020x", uint64(i)*0x9e3779b97f4a7c15))
+		}
+	}
+	h := newRuleServer(o)
+	h.doc = map[string]any{"version": "bench-dlp-1", "ent": map[string]any{"plan": "pro"}, "policy": map[string]any{"rev": 1, "dlp": map[string]any{"mode": "swap", "salt": "bench", "rules": rules}}}
+	want := "off"
+	if o.DLP != "" {
+		want = o.DLP
+	}
+	if !h.sh.RefreshNow() || h.sh.Stats().DLP.Mode != want || (o.DLPEnv && h.sh.Stats().DLP.EnvValues < 64) {
+		b.Fatalf("the benchmark policy was not applied: %+v", h.sh.Stats().DLP)
+	}
+	return h.sh
+}
+
+func benchDLPBodies() (json10k, html1m, piece, png []byte) {
+	seed := 42
+	rnd := func(n int) int { seed = (seed*1103515245 + 12345) & 0x7fffffff; return seed % n }
+	words := []string{"account", "report", "summary", "invoice", "project", "member", "settings", "release", "pipeline", "dashboard"}
+	hx := func(n int) string {
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			sb.WriteByte("0123456789abcdef"[rnd(16)])
+		}
+		return sb.String()
+	}
+	var js strings.Builder
+	js.WriteString("[")
+	for js.Len() < 10000 {
+		fmt.Fprintf(&js, `{"id":%d,"uuid":"%s-%s-%s-%s-%s","name":"%s %s","at":%d,"price":%d.%02d,"sha":"%s"},`, 100000+rnd(899999), hx(8), hx(4), hx(4), hx(4), hx(12), words[rnd(10)], words[rnd(10)], 1765700000000+rnd(99999), rnd(999), rnd(99), hx(40))
+	}
+	js.WriteString("{}]")
+	var ht strings.Builder
+	ht.WriteString("<!doctype html><html><body>")
+	for ht.Len() < 1048576 {
+		fmt.Fprintf(&ht, "<div class=\"row\"><a href=\"/%s/%d\">%s %s</a><span>%s</span><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit %d.</p></div>\n", words[rnd(10)], rnd(99999), words[rnd(10)], words[rnd(10)], hx(16), rnd(999))
+	}
+	return []byte(js.String()), []byte(ht.String()), []byte("data: {\"id\":\"msg_01\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\" hello\"}}\n\n"), bytes.Repeat([]byte{0x89}, 10000)
+}
+
+func benchDLP(b *testing.B, sh *Shield, ctype string, body []byte, pieces int) {
+	h := sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ctype)
+		if pieces == 0 {
+			_, _ = w.Write(body)
+			return
+		}
+		for i := 0; i < pieces; i++ {
+			_, _ = w.Write(body)
+		}
+	}))
+	reqs := make([]*http.Request, 1024)
+	for i := range reqs {
+		reqs[i] = benchReq(i, "/api/orders?id=1&page=2", "", benchUA)
+	}
+	w := &nopWriter{h: http.Header{}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	n := b.N
+	if pieces > 0 {
+		n = b.N/pieces + 1 // ns/op is then the cost of one piece
+	}
+	for i := 0; i < n; i++ {
+		h.ServeHTTP(w, reqs[i&1023])
+	}
+	b.StopTimer()
+	if st := sh.Stats().DLP; st.Hits != 0 {
+		b.Fatal("the benchmark bodies must hold nothing to find")
+	}
+}
+
+func BenchmarkDLPOff10kJSON(b *testing.B) {
+	j, _, _, _ := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{}), "application/json", j, 0)
+}
+func BenchmarkDLPOn10kJSON(b *testing.B) {
+	j, _, _, _ := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "application/json", j, 0)
+}
+func BenchmarkDLPOnVault6410kJSON(b *testing.B) {
+	j, _, _, _ := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap", DLPEnv: true}), "application/json", j, 0)
+}
+func BenchmarkDLPOff1mHTML(b *testing.B) {
+	_, h, _, _ := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{}), "text/html; charset=utf-8", h, 0)
+}
+func BenchmarkDLPOn1mHTML(b *testing.B) {
+	_, h, _, _ := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "text/html; charset=utf-8", h, 0)
+}
+func BenchmarkDLPOffSSEPiece(b *testing.B) {
+	_, _, p, _ := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{}), "text/event-stream", p, 1000)
+}
+func BenchmarkDLPOnSSEPiece(b *testing.B) {
+	_, _, p, _ := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "text/event-stream", p, 1000)
+}
+func BenchmarkDLPOffNotTarget(b *testing.B) {
+	_, _, _, p := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{}), "image/png", p, 0)
+}
+func BenchmarkDLPOnNotTarget(b *testing.B) {
+	_, _, _, p := benchDLPBodies()
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "image/png", p, 0)
 }

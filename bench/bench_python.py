@@ -138,6 +138,109 @@ def main():
             raise RuntimeError("the benchmark policy was not applied")
         out.append(run("normal_fleet2000", ShieldWSGIMiddleware(_app, shield=fleet_s), base_env))
         out.append(run("fleet_refused", ShieldWSGIMiddleware(_app, shield=fleet_s), lambda i: base_env(i, peer=f"45.0.{(i >> 6) & 31}.{(i & 63) + 1}")))
+    # Response check (6.4.0+; skipped when the engine under test predates it). Each row is the cost of one request AND
+    # its response through the WSGI middleware. `dlp_off_*` is an engine with the check off, `dlp_on_*` the same
+    # response with the check in swap mode and nothing to find; bench/check.py limits the difference.
+    # `dlp_on_sse_piece` is the cost per piece of a 1,000-piece stream. Every prefix in the policy is made up.
+    if getattr(local, "_dlp_apply", None):
+        import redmeshield as _rs
+
+        class _NoThread2:
+            def __init__(self, *a, **k):
+                pass
+
+            def start(self):
+                pass
+
+        policy = {"mode": "swap", "salt": "bench", "rules": [
+            *[{"id": f"k{i}", "kind": "prefix_token", "class": "api_key", "anchor": f"zz{'bcdfghjk'[i]}-test-", "charset": "b64url", "min": 40, "max": 200, "act": "swap"} for i in range(8)],
+            {"id": "f1", "kind": "fixed_token", "class": "cloud_key", "anchor": "ZZKY", "charset": "b32upper", "len": 20, "act": "swap"},
+            {"id": "p1", "kind": "pem_block", "class": "private_key", "act": "swap"},
+            {"id": "u1", "kind": "uri_password", "class": "db_uri", "schemes": ["zzdb", "zzcache", "zzqueue"], "act": "swap"},
+            {"id": "c1", "kind": "luhn_card", "class": "card", "act": "mask"},
+            {"id": "v1", "kind": "vault", "class": "env_secret", "act": "swap"}]}
+        seed = [42]
+
+        def rnd(n):
+            seed[0] = (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+            return seed[0] % n
+
+        words = ["account", "report", "summary", "invoice", "project", "member", "settings", "release", "pipeline", "dashboard"]
+
+        def hx(n):
+            return "".join("0123456789abcdef"[rnd(16)] for _ in range(n))
+
+        rows = []
+        while len(json.dumps(rows)) < 10000:
+            rows.append({"id": 100000 + rnd(899999), "uuid": f"{hx(8)}-{hx(4)}-{hx(4)}-{hx(4)}-{hx(12)}", "name": f"{words[rnd(10)]} {words[rnd(10)]}", "at": 1765700000000 + rnd(99999), "price": rnd(99999) / 100, "sha": hx(40)})
+        json10k = json.dumps(rows, separators=(",", ":")).encode()
+        parts = ["<!doctype html><html><body>"]
+        size = 0
+        while size < 1048576:
+            parts.append(f'<div class="row"><a href="/{words[rnd(10)]}/{rnd(99999)}">{words[rnd(10)]} {words[rnd(10)]}</a><span>{hx(16)}</span><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit {rnd(999)}.</p></div>\n')
+            size += len(parts[-1])
+        html1m = "".join(parts).encode()
+        piece = b'data: {"id":"msg_01","index":0,"delta":{"type":"text","text":" hello"}}\n\n'
+        png = b"\x89" * 10000
+
+        def mk(**kw):
+            real_thread, _rs.threading.Thread = _rs.threading.Thread, _NoThread2
+            try:
+                s = Shield(url="https://bench-dlp.invalid", key_id="sk_bench_000000000000", secret="shs_bench_fleet", **kw)
+            finally:
+                _rs.threading.Thread = real_thread
+            s._policy_accept({"policy": {"rev": 1, "dlp": policy}}, True)
+            return s
+
+        off, on = mk(), mk(dlp="swap")
+        for i in range(64):
+            os.environ[f"ZZ_BENCH_SECRET_{i}"] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[i % 62] + "zZ-Bench_0123456789-" + hx(20)
+        vault = mk(dlp="swap", dlp_env=True)
+        for i in range(64):
+            del os.environ[f"ZZ_BENCH_SECRET_{i}"]
+        if off.stats()["dlp"]["mode"] != "off" or on.stats()["dlp"]["mode"] != "swap" or vault.stats()["dlp"]["env_values"] < 64:
+            raise RuntimeError("the benchmark policy was not applied")
+
+        def respond(name, shield, ctype, body, n, pieces=0):
+            headers = [("Content-Type", ctype)] + ([] if pieces else [("Content-Length", str(len(body)))])
+
+            def app(environ, start_response):
+                start_response("200 OK", headers)
+                return iter([body] * pieces) if pieces else [body]
+
+            mw = ShieldWSGIMiddleware(app, shield=shield)
+            envs = [base_env(i) for i in range(1024)]
+            pc = time.perf_counter_ns
+
+            def one(i):
+                resp = mw(envs[i & 1023], _sr)
+                for _ in resp:
+                    pass
+
+            for i in range(min(500, n)):
+                one(i)
+            ts = [0.0] * n
+            for i in range(n):
+                t0 = pc()
+                one(i)
+                ts[i] = (pc() - t0) / 1000.0 / (pieces or 1)
+            ts.sort()
+            return {"impl": "python", "scenario": name, "n": n, "p50_us": round(ts[int(n * 0.5)], 3), "p99_us": round(ts[min(n - 1, int(n * 0.99))], 3), "mean_us": round(sum(ts) / n, 3)}
+
+        m = min(N, 5000)
+        out.append(respond("dlp_off_10k_json", off, "application/json", json10k, m))
+        out.append(respond("dlp_on_10k_json", on, "application/json", json10k, m))
+        out.append(respond("dlp_on_vault64_10k_json", vault, "application/json", json10k, m))
+        out.append(respond("dlp_off_1m_html", off, "text/html; charset=utf-8", html1m, 60))
+        out.append(respond("dlp_on_1m_html", on, "text/html; charset=utf-8", html1m, 60))
+        out.append(respond("dlp_off_sse_piece", off, "text/event-stream", piece, 60, 1000))
+        out.append(respond("dlp_on_sse_piece", on, "text/event-stream", piece, 60, 1000))
+        out.append(respond("dlp_off_not_target", off, "image/png", png, m))
+        out.append(respond("dlp_on_not_target", on, "image/png", png, m))
+        if on.stats()["dlp"]["hits"] or vault.stats()["dlp"]["hits"]:
+            raise RuntimeError("the benchmark bodies must hold nothing to find")
+        if on.stats()["dlp"]["skipped"]["budget"]:
+            out.append({"impl": "python", "scenario": "dlp_budget_skips", "value": on.stats()["dlp"]["skipped"]["budget"]})
     # Ordinary address, warm: mean cost per call.
     for i in range(5000):
         local.blocked(email=f"Dev.Ops+ci{i}@googlemail.com")

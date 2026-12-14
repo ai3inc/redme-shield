@@ -131,6 +131,19 @@ export interface ShieldOptions {
   /** `false` sends no request totals to the paired console (also `REDME_SHIELD_USAGE=0`). */
   usage?: boolean;
   /**
+   * Response check, off by default (also `REDME_SHIELD_DLP`). `'detect'` counts values in text responses that match
+   * the rules of the paired workspace (an API key, a private key, a database password); `'swap'` also replaces them
+   * with a made-up value of the same length. Needs a paired rule server that sends the rules; without them nothing
+   * is looked at. The rule server can lower this setting, never raise it.
+   */
+  dlp?: 'off' | 'detect' | 'swap';
+  /** Path prefixes whose responses are never looked at (also `REDME_SHIELD_DLP_ALLOW_PATHS`, comma-separated). */
+  dlpAllowPaths?: string[];
+  /** Also look for the secrets found in this process's environment (default false; also `REDME_SHIELD_DLP_ENV=1`). */
+  dlpEnv?: boolean;
+  /** `false`: do not add `Cache-Control: private, no-store` to a response in which a value was replaced. */
+  dlpNoStore?: boolean;
+  /**
    * "words" (default): telemetry keeps path segments that read like a URL-dictionary word and replaces the rest with
    * `~<length>`. "shape": every segment is replaced (also `REDME_SHIELD_TELEMETRY_PATHS=shape`).
    */
@@ -175,7 +188,7 @@ export interface ShieldOptions {
 }
 
 export interface ShieldLocalEvent {
-  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'lists_expired' | 'protected_hit' | 'log';
+  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'dlp_hit' | 'lists_expired' | 'protected_hit' | 'log';
   [key: string]: unknown;
 }
 
@@ -208,6 +221,12 @@ export interface ShieldStats {
   quarantine: { ips: number; scoped: number; ttlMs: number };
   /** Addresses quarantined by other servers of the same workspace, and how many requests they refused here. */
   fleet: { enabled: boolean; addresses: number; refused: number };
+  /** Response check: what is in force and what it found. Values are never part of this. */
+  dlp: {
+    enabled: boolean; local: 'off' | 'detect' | 'swap'; mode: 'off' | 'detect' | 'swap'; rules: number; envValues: number;
+    responses: number; hits: number; swapped: number; swappedUntracked: number; masked: number; partial: number;
+    skipped: { budget: number; binary: number; size: number; error: number }; byClass: Record<string, number>;
+  };
   /** Known crawlers: what is in use, and how many requests matched a rule and were let through. */
   crawlers: {
     enabled: boolean;
@@ -325,6 +344,9 @@ export function shapePath(path: string, words?: boolean): string;
 
 /** True when a server-pushed rule is generic enough to match ordinary traffic (such rules are ignored). */
 export function ruleIsTooBroad(kind: 'ua' | 'prefix' | 'decoy', value: string): boolean;
+
+/** True when a literal prefix is too common in ordinary text to anchor a response rule on (such a section is refused). */
+export function dlpAnchorIsTooBroad(anchor: string): boolean;
 
 /** The capabilities an engine of this release announces with a rule update (`x-shield-caps`), without the usage report. */
 export const POLICY_CAPS: string;

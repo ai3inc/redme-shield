@@ -32,6 +32,32 @@ SHAPE_FACTOR = 6     # big lists / big headers may cost at most this many times 
 # most 1.5 times the plain request plus this slack (microseconds): one map lookup and one counter, not a scan.
 FLEET_FACTOR = 1.5
 FLEET_SLACK = {"node": 3, "python": 10, "go": 2}
+# Response check. With it off, a response costs what it cost before (the `dlp_off_*` rows are bounded like any other
+# request). With it on and nothing to find, the extra cost of a response over the same response with the check off
+# is at most this many microseconds: a 10 KB JSON document, a 1 MiB HTML page (the check gives up when its time
+# budget for one response is used up), one piece of a 1,000-piece event stream, a 10 KB document with 64
+# environment values looked for, and a response that is not text (decided from its headers alone).
+DLP_EXTRA_US = {
+    "node": {"10k_json": 60, "1m_html": 5000, "sse_piece": 5, "vault64_10k_json": 150, "not_target": 2},
+    "go": {"10k_json": 60, "1m_html": 5000, "sse_piece": 5, "vault64_10k_json": 150, "not_target": 2},
+    "python": {"10k_json": 400, "1m_html": 25000, "sse_piece": 30, "vault64_10k_json": 1000, "not_target": 10},
+}
+DLP_OFF_US = {"node": 15, "python": 60, "go": 20}  # a request and its response with the check off (the response writer does nothing)
+GO_DLP = {"10k_json": "10kJSON", "1m_html": "1mHTML", "sse_piece": "SSEPiece", "vault64_10k_json": "Vault6410kJSON", "not_target": "NotTarget"}
+
+
+def _dlp_gate(impl, cost, problems):
+    """`cost(name)` -> microseconds for scenario `name` (dlp_off_<x> / dlp_on_<x>), or None when the row is missing."""
+    for sc, limit in DLP_EXTRA_US[impl].items():
+        base = "10k_json" if sc == "vault64_10k_json" else sc
+        off, on = cost("off", base), cost("on", sc)
+        if off is None or on is None:
+            problems.append(f"{impl}/dlp_{sc}: benchmark missing")
+            continue
+        if off > DLP_OFF_US[impl]:
+            problems.append(f"{impl}/dlp_off_{base}: {off}us with the response check off (limit {DLP_OFF_US[impl]})")
+        if on - off > limit:
+            problems.append(f"{impl}/dlp_on_{sc}: {round(on - off, 3)}us more than with the response check off (limit {limit})")
 
 
 def main():
@@ -64,11 +90,16 @@ def _once(last=False):
                 problems.append(f"{impl}/{sc}: p50 {by[sc]['p50_us']}us is more than {SHAPE_FACTOR}x the plain request ({base}us): cost grows with list or input size")
         if by["normal_fleet2000"]["p50_us"] > base * FLEET_FACTOR + FLEET_SLACK[impl]:
             problems.append(f"{impl}/normal_fleet2000: p50 {by['normal_fleet2000']['p50_us']}us is more than {FLEET_FACTOR}x the plain request ({base}us) + {FLEET_SLACK[impl]}us")
+        _dlp_gate(impl, lambda state, sc: by.get(f"dlp_{state}_{sc}", {}).get("p50_us"), problems)
         for r in rows:
             if r["scenario"].startswith("email_") and r.get("ms", 0) > ADVERSARIAL_MS:
                 problems.append(f"{impl}/{r['scenario']}: {r['ms']}ms (limit {ADVERSARIAL_MS}ms)")
     if "--skip-go" not in sys.argv:
-        txt = subprocess.check_output(["go", "test", "-run", "^$", "-bench", ".", "-benchtime", "50000x"], cwd=os.path.join(ROOT, "go"), env=env, text=True)
+        godir = os.path.join(ROOT, "go")
+        txt = subprocess.check_output(["go", "test", "-run", "^$", "-bench", ".", "-skip", "DLP", "-benchtime", "50000x"], cwd=godir, env=env, text=True)
+        # The response-check benchmarks write up to 1 MiB per operation: fewer rounds.
+        txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*(10kJSON|SSEPiece|NotTarget)", "-benchtime", "20000x"], cwd=godir, env=env, text=True)
+        txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*1mHTML", "-benchtime", "300x"], cwd=godir, env=env, text=True)
         for m in re.finditer(r"^Benchmark(\w+?)(?:-\d+)?\s+\d+\s+([\d.]+) ns/op(?:\s+(\d+) B/op\s+(\d+) allocs/op)?", txt, re.M):
             name, us = m.group(1), float(m.group(2)) / 1000
             out.append({"impl": "go", "scenario": name, "mean_us": round(us, 3), "bytes_op": int(m.group(3) or 0), "allocs_op": int(m.group(4) or 0)})
@@ -80,6 +111,7 @@ def _once(last=False):
             problems.append("go/NormalFleet2000: benchmark missing")
         elif go["NormalFleet2000"] > go["Normal"] * FLEET_FACTOR + FLEET_SLACK["go"]:
             problems.append(f"go/NormalFleet2000: {go['NormalFleet2000']}us/op is more than {FLEET_FACTOR}x the plain request ({go['Normal']}us) + {FLEET_SLACK['go']}us")
+        _dlp_gate("go", lambda state, sc: go.get(f"DLP{state.capitalize()}{GO_DLP[sc]}"), problems)
     if "--json" in sys.argv:
         with open(sys.argv[sys.argv.index("--json") + 1], "w", encoding="utf-8") as fh:
             json.dump(out, fh, indent=1)

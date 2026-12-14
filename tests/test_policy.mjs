@@ -52,6 +52,7 @@ for (const c of V.policy) {
     assert.deepEqual(r.rejected, e.rejected || {});
     if (e.fleet) assert.deepEqual(r.sections.fleet, e.fleet);
     if (e.fleet_size !== undefined) assert.equal(r.sections.fleet.length, e.fleet_size);
+    if (e.dlp) assert.deepEqual({ mode: r.sections.dlp.mode, rules: r.sections.dlp.rules.map((x) => `${x.id}:${x.kind}:${x.act}`), dropped: r.sections.dlp.dropped }, e.dlp);
   });
 }
 
@@ -545,7 +546,7 @@ test('doctor: shows the plan and the policy sections of a signed answer, says wh
   try {
     const until = NOW() + 600;
     let r = await ask({ ip: [], ent: { plan: 'pro' }, policy: { rev: 3, fleet: { q: [['45.1.2.3', until]] } } }, true);
-    assert.equal(r.caps, 'p2;fleet1');
+    assert.equal(r.caps, 'p2;fleet1;dlp1');
     assert.deepEqual(r.rows, [{ level: 'info', area: 'plan', msg: 'Plan: pro. Policy sections received: fleet.', fix: '' }]);
     r = await ask({ ip: [], ent: { plan: 'ultra' }, policy: { rev: 3, fleet: { q: [['10.0.0.1', until]] } } }, true);
     assert.deepEqual(r.rows, [{ level: 'warn', area: 'plan', msg: 'Plan: ultra. Policy sections received: none. Not applied (failed a local check): fleet (private_address).', fix: '' }]);
