@@ -120,7 +120,7 @@ Python は `python -m redme_shield selftest`、Go は `go run github.com/ai3inc/
 | **複数サーバーの同時遮断** | サーバーごとに別 | 1か所で遮断すれば全サーバーに適用 | Pro と同じ |
 | **おとり** | よくあるパス33か所 | 自社サービスに合わせて変わるおとり | 攻撃AIに費用を使わせる4層の迷路 |
 | **新しい脆弱性の通知** | `scan` コマンドで自分で点検 | 利用中のパッケージに脆弱性が出たらメールで通知 | Pro と同じ |
-| **攻撃者の追跡** | なし | なし | VPN・Tor の裏にある実際のサーバーIPを特定 |
+| **攻撃者の追跡** | なし | なし | 攻撃ツールがわなに触れると実際のサーバーを特定 |
 | **攻撃者の通報** | なし | なし | AWS・Cloudflare・ISP に提出できる署名付き証拠レポート |
 | | [インストール](#インストール) | [**Shield Pro を始める**](https://redme.ai/ja/open-source#brain-upgrade) | [**Shield Ultra を始める**](https://redme.ai/ja/open-source#brain-upgrade) |
 

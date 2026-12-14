@@ -120,7 +120,7 @@ Python 用 `python -m redme_shield selftest`，Go 用 `go run github.com/ai3inc/
 | **多台服务器同步拦截** | 各服务器独立 | 一处拦截，所有服务器生效 | 与 Pro 相同 |
 | **诱饵** | 33 个常见路径 | 随你的服务变化的诱饵 | 让攻击 AI 不断消耗费用的 4 层迷宫 |
 | **新漏洞通知** | 自行运行 `scan` 命令检查 | 正在使用的软件包出现漏洞时邮件通知 | 与 Pro 相同 |
-| **追踪攻击者** | 没有 | 没有 | 找出 VPN 与 Tor 背后的真实服务器 IP |
+| **追踪攻击者** | 没有 | 没有 | 攻击工具触碰陷阱时找出真实服务器 |
 | **举报攻击者** | 没有 | 没有 | 可提交给 AWS、Cloudflare 与运营商的签名证据报告 |
 | | [安装](#安装) | [**开始使用 Shield Pro**](https://redme.ai/zh/open-source#brain-upgrade) | [**开始使用 Shield Ultra**](https://redme.ai/zh/open-source#brain-upgrade) |
 

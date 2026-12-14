@@ -120,7 +120,7 @@ Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/red
 | **여러 서버 동시 차단** | 서버마다 따로 | 한 곳에서 차단하면 모든 서버에 적용 | Pro와 같음 |
 | **미끼** | 흔한 경로 33개 | 내 서비스에 맞춰 바뀌는 미끼 | 공격 AI를 붙잡아 비용을 쓰게 하는 4단계 미로 |
 | **새 취약점 알림** | `scan` 명령으로 직접 점검 | 사용 중인 패키지에 취약점이 나오면 이메일 알림 | Pro와 같음 |
-| **공격자 추적** | 없음 | 없음 | VPN·Tor 뒤에 숨은 실제 서버 추적 |
+| **공격자 추적** | 없음 | 없음 | 공격 도구가 덫에 닿으면 실제 서버 추적 |
 | **공격자 신고** | 없음 | 없음 | AWS·Cloudflare·통신사에 낼 서명된 증거 리포트 |
 | | [설치](#설치) | [**Shield Pro 시작하기**](https://redme.ai/open-source#brain-upgrade) | [**Shield Ultra 시작하기**](https://redme.ai/open-source#brain-upgrade) |
 

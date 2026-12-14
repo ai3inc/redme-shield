@@ -120,7 +120,7 @@ Shield Pro and Shield Ultra cover the new attacks, data leaks and shared blockin
 | **Blocking across servers** | Each server on its own | Block once, applied to every server | Same as Pro |
 | **Decoys** | 33 common paths | Decoys that adapt to your service | A 4-layer maze that runs up the attacking AI's costs |
 | **New vulnerability alerts** | Run the `scan` command yourself | Email when a package you use is affected | Same as Pro |
-| **Tracing attackers** | No | No | Finds the real server behind VPN and Tor |
+| **Tracing attackers** | No | No | Finds the real server when an attack tool touches a trap |
 | **Reporting attackers** | No | No | Signed evidence reports for AWS, Cloudflare and ISPs |
 | | [Install](#install) | [**Get Shield Pro**](https://redme.ai/en/open-source#brain-upgrade) | [**Get Shield Ultra**](https://redme.ai/en/open-source#brain-upgrade) |
 
