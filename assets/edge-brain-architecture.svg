@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 484" width="1200" height="484" fill="none">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1200" y2="484" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#060911"/>
+      <stop offset="100%" stop-color="#0E1526"/>
+    </linearGradient>
+    <linearGradient id="edgeBox" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F2429"/>
+      <stop offset="100%" stop-color="#09151B"/>
+    </linearGradient>
+    <linearGradient id="brainBox" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1B1635"/>
+      <stop offset="100%" stop-color="#100D22"/>
+    </linearGradient>
+    <linearGradient id="appBox" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0B111E"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="484" rx="22" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="1198" height="482" rx="21" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header (56px outer horizontal padding) -->
+  <text x="56" y="52" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="23" font-weight="800">3-Tier Defense: Redme Shield (MIT) · Shield Pro · Shield Ultra</text>
+  <text x="56" y="78" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="13.5">New CVEs drop daily. Redme Shield answers known probe paths locally and pairs in 1 click with Shield Pro &amp; Shield Ultra.</text>
+
+  <!-- Column 1: Incoming Traffic (x=44..288, width=244, center=166) -->
+  <rect x="44" y="112" width="244" height="332" rx="16" fill="#150D16" stroke="#7F1D1D" stroke-opacity="0.7" stroke-width="1.5"/>
+  <text x="166" y="144" text-anchor="middle" fill="#FCA5A5" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11" font-weight="800" letter-spacing="0.8">1. INCOMING</text>
+  <text x="166" y="172" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="17" font-weight="800">Bots, Crawlers &amp; Users</text>
+  <text x="166" y="191" text-anchor="middle" fill="#94A3B8" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">Public edge traffic</text>
+
+  <rect x="64" y="210" width="204" height="62" rx="10" fill="#2A1219" stroke="#991B1B" stroke-opacity="0.6"/>
+  <text x="166" y="235" text-anchor="middle" fill="#FDA4AF" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">AI Recon Bots</text>
+  <text x="166" y="254" text-anchor="middle" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">.env · .git · CVE scans</text>
+
+  <rect x="64" y="284" width="204" height="62" rx="10" fill="#2A1219" stroke="#991B1B" stroke-opacity="0.6"/>
+  <text x="166" y="309" text-anchor="middle" fill="#FDA4AF" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Proxy Swarms</text>
+  <text x="166" y="328" text-anchor="middle" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">1 req per rotated IP</text>
+
+  <rect x="64" y="358" width="204" height="64" rx="10" fill="#0D2320" stroke="#065F46"/>
+  <text x="166" y="384" text-anchor="middle" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Users &amp; Known Crawlers</text>
+  <text x="166" y="403" text-anchor="middle" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">pass through · fail-open</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M292 278 L310 278" stroke="#475569" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="308,272 318,278 308,284" fill="#64748B"/>
+
+  <!-- Column 2: Tier 1 Redme Shield (x=322..598, width=276, center=460) -->
+  <rect x="322" y="112" width="276" height="332" rx="16" fill="url(#edgeBox)" stroke="#10B981" stroke-opacity="0.85" stroke-width="1.8"/>
+  <rect x="364" y="128" width="192" height="24" rx="7" fill="#064E3B"/>
+  <text x="460" y="144" text-anchor="middle" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="10.5" font-weight="800" letter-spacing="0.6">2. REDME SHIELD (MIT)</text>
+  <text x="460" y="174" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="17" font-weight="800">In-App OSS Edge</text>
+  <text x="460" y="193" text-anchor="middle" fill="#94A3B8" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">Node · Python · Go</text>
+
+  <rect x="344" y="206" width="232" height="48" rx="10" fill="#0B1B22" stroke="#1E3A3A"/>
+  <text x="460" y="226" text-anchor="middle" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Mirage HTTP 200</text>
+  <text x="460" y="243" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="10.5">Canary decoys on 33 known probe paths</text>
+  <rect x="344" y="262" width="232" height="48" rx="10" fill="#0B1B22" stroke="#1E3A3A"/>
+  <text x="460" y="282" text-anchor="middle" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Canary Replay</text>
+  <text x="460" y="299" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="10.5">Quarantine on credential-header replay</text>
+  <rect x="344" y="318" width="232" height="48" rx="10" fill="#0B1B22" stroke="#1E3A3A"/>
+  <text x="460" y="338" text-anchor="middle" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Known Crawlers Pass</text>
+  <text x="460" y="355" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="10.5">By published IP range, never User-Agent</text>
+  <rect x="344" y="374" width="232" height="48" rx="10" fill="#0B1B22" stroke="#1E3A3A"/>
+  <text x="460" y="394" text-anchor="middle" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Fail-Open · 0 Deps</text>
+  <text x="460" y="411" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="10.5">No network calls by default</text>
+
+  <!-- Bidirectional Arrow 2 <-> 3 -->
+  <path d="M602 256 L622 256" stroke="#818CF8" stroke-width="2.2" stroke-dasharray="4 3"/>
+  <polygon points="620,251 630,256 620,261" fill="#818CF8"/>
+  <path d="M630 286 L610 286" stroke="#34D399" stroke-width="2.2"/>
+  <polygon points="612,281 602,286 612,291" fill="#34D399"/>
+
+  <!-- Column 3: Tier 2 & 3 Shield Pro & Shield Ultra (x=634..910, width=276, center=772) -->
+  <rect x="634" y="112" width="276" height="332" rx="16" fill="url(#brainBox)" stroke="#6366F1" stroke-opacity="0.85" stroke-width="1.8"/>
+  <rect x="672" y="128" width="200" height="24" rx="7" fill="#312E81"/>
+  <text x="772" y="144" text-anchor="middle" fill="#C7D2FE" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="10.5" font-weight="800" letter-spacing="0.6">3. SHIELD PRO &amp; ULTRA</text>
+  <text x="772" y="174" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="17" font-weight="800">Threat Brain</text>
+  <text x="772" y="193" text-anchor="middle" fill="#A5B4FC" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">1-Click OAuth sync</text>
+
+  <rect x="656" y="210" width="232" height="62" rx="10" fill="#15122B" stroke="#3730A3"/>
+  <text x="772" y="235" text-anchor="middle" fill="#A5B4FC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Shield Pro Brain</text>
+  <text x="772" y="254" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">748K+/wk + Runtime SBOM</text>
+
+  <rect x="656" y="284" width="232" height="62" rx="10" fill="#15122B" stroke="#3730A3"/>
+  <text x="772" y="309" text-anchor="middle" fill="#A5B4FC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Pro Leak Guard</text>
+  <text x="772" y="328" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">Live Edge DLP canary swap</text>
+
+  <rect x="656" y="358" width="232" height="64" rx="10" fill="#23132C" stroke="#9333EA" stroke-opacity="0.7"/>
+  <text x="772" y="384" text-anchor="middle" fill="#F0ABFC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Shield Ultra</text>
+  <text x="772" y="403" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">Signed abuse takedown dossiers</text>
+
+  <!-- Clean Traffic Arrow -> Column 4 -->
+  <path d="M914 390 L932 390" stroke="#34D399" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="930,384 940,390 930,396" fill="#34D399"/>
+
+  <!-- Column 4: Protected Origin (x=944..1156, width=212, center=1050) -->
+  <rect x="944" y="112" width="212" height="332" rx="16" fill="url(#appBox)" stroke="#334155" stroke-width="1.5"/>
+  <text x="1050" y="144" text-anchor="middle" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11" font-weight="800" letter-spacing="0.8">4. ORIGIN APP</text>
+  <text x="1050" y="174" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="16.5" font-weight="800">Your App</text>
+  <text x="1050" y="193" text-anchor="middle" fill="#94A3B8" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">&amp; Dependencies</text>
+
+  <rect x="966" y="210" width="168" height="96" rx="10" fill="#0F172A" stroke="#1E293B"/>
+  <text x="1050" y="244" text-anchor="middle" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Probers Refused</text>
+  <text x="1050" y="263" text-anchor="middle" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">After a Decoy Hit</text>
+  <text x="1050" y="286" text-anchor="middle" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">30-minute local quarantine</text>
+
+  <rect x="966" y="326" width="168" height="96" rx="10" fill="#0F172A" stroke="#1E293B"/>
+  <text x="1050" y="360" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Users &amp; Crawlers</text>
+  <text x="1050" y="379" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Reach Your App</text>
+  <text x="1050" y="402" text-anchor="middle" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">µs-level overhead</text>
+</svg>

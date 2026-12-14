@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "redme-shield"
+version = "6.2.0"
+description = "The World's First Open-Source AI Attack Defense Harness — Zero-dependency 1-line ASGI middleware & active Mirage deception against autonomous AI hacking tools."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "AI3 Inc.", email = "support@redme.ai" }]
+keywords = ["ai-security", "ai-defense", "fastapi", "asgi", "waf", "deception", "honeypot", "canary"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Topic :: Internet :: WWW/HTTP :: WSGI :: Middleware",
+]
+
+[project.urls]
+Homepage = "https://redme.ai/open-source"
+Console = "https://redme.ai/app?tab=shield"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+py-modules = ["redmeshield"]

@@ -1,0 +1,72 @@
+{
+  "name": "redme-shield",
+  "version": "6.2.0",
+  "description": "Open-Source AI Attack Defense Harness — Zero-dependency 1-line middleware & Mirage HTTP 200 deception against autonomous AI hacking bots (Node.js, Python, Go) + 1-click Redme Shield Pro & Ultra pairing.",
+  "license": "MIT",
+  "type": "module",
+  "author": "AI3 Inc. <support@redme.ai> (https://redme.ai)",
+  "homepage": "https://redme.ai/open-source",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ai3inc/redme-shield.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ai3inc/redme-shield/issues",
+    "email": "support@redme.ai"
+  },
+  "bin": {
+    "redme-shield": "cli/redme-shield.mjs"
+  },
+  "main": "./node/redme-shield.mjs",
+  "types": "./node/redme-shield.d.ts",
+  "exports": {
+    ".": {
+      "types": "./node/redme-shield.d.ts",
+      "edge-light": "./node/redme-shield.edge.mjs",
+      "workerd": "./node/redme-shield.edge.mjs",
+      "default": "./node/redme-shield.mjs"
+    },
+    "./cli": "./cli/redme-shield.mjs"
+  },
+  "files": [
+    "node/redme-shield.mjs",
+    "node/redme-shield.edge.mjs",
+    "node/redme-shield.d.ts",
+    "cli/redme-shield.mjs",
+    "cli/doctor.mjs",
+    "python/redmeshield.py",
+    "go/redme_shield.go",
+    "docs/README.ko.md",
+    "docs/README.ja.md",
+    "docs/README.zh-CN.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/test_node_sdk.mjs tests/test_hardening.mjs tests/test_crawlers.mjs tests/test_doctor.mjs",
+    "bench": "node bench/bench_node.mjs",
+    "bench:check": "python3 bench/check.py",
+    "pack:check": "node bench/pack_check.mjs",
+    "facts": "node bench/facts.mjs"
+  },
+  "keywords": [
+    "ai-security",
+    "ai-defense",
+    "waf",
+    "deception",
+    "honeypot",
+    "canary-tokens",
+    "middleware",
+    "express",
+    "nextjs",
+    "fastapi",
+    "golang",
+    "cybersecurity",
+    "redme-shield"
+  ]
+}

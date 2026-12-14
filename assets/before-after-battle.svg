@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 548" width="1200" height="548" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="548" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070A12"/>
+      <stop offset="100%" stop-color="#0D1322"/>
+    </linearGradient>
+    <linearGradient id="redBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#FB7185"/>
+    </linearGradient>
+    <linearGradient id="greenBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="cardRed" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1A0E17"/>
+      <stop offset="100%" stop-color="#0F0B14"/>
+    </linearGradient>
+    <linearGradient id="cardGreen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0B1D1B"/>
+      <stop offset="100%" stop-color="#091319"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="548" rx="22" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="546" rx="21" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <rect x="56" y="34" width="402" height="28" rx="14" fill="#0B1D1B" stroke="#34D399" stroke-opacity="0.45"/>
+  <circle cx="76" cy="48" r="4.5" fill="#34D399"/>
+  <text x="90" y="52" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11" font-weight="700" letter-spacing="1">REPRODUCIBLE · RUN IT ON YOUR OWN MACHINE</text>
+
+  <text x="56" y="98" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="26" font-weight="800">What the Open-Source Engine Does, Measured</text>
+  <text x="56" y="126" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="14">redme-shield 6.2.0 · in-process benchmarks and checks that ship in the repository (bench/, tests/)</text>
+
+  <!-- Left card: cost -->
+  <rect x="44" y="156" width="538" height="268" rx="18" fill="url(#cardGreen)" stroke="#065F46" stroke-opacity="0.85" stroke-width="1.5"/>
+  <rect x="96" y="180" width="250" height="26" rx="8" fill="#064E3B"/>
+  <text x="221" y="197" text-anchor="middle" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11" font-weight="800" letter-spacing="0.7">COST PER ORDINARY REQUEST</text>
+  <g font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif">
+    <text x="96" y="246" fill="#E2E8F0" font-size="13" font-weight="700">Go</text>
+    <rect x="176" y="234" width="350" height="14" rx="7" fill="#1F2937"/><rect x="176" y="234" width="32" height="14" rx="7" fill="url(#greenBar)"/>
+    <text x="222" y="246" fill="#6EE7B7" font-size="12.5" font-weight="700">0.8 µs mean</text>
+    <text x="96" y="284" fill="#E2E8F0" font-size="13" font-weight="700">Node.js</text>
+    <rect x="176" y="272" width="350" height="14" rx="7" fill="#1F2937"/><rect x="176" y="272" width="48" height="14" rx="7" fill="url(#greenBar)"/>
+    <text x="238" y="284" fill="#6EE7B7" font-size="12.5" font-weight="700">1.2 µs p50 · 1.6 µs p99</text>
+    <text x="96" y="322" fill="#E2E8F0" font-size="13" font-weight="700">Python</text>
+    <rect x="176" y="310" width="350" height="14" rx="7" fill="#1F2937"/><rect x="176" y="310" width="350" height="14" rx="7" fill="url(#greenBar)"/>
+    <text x="190" y="322" fill="#052E24" font-size="12.5" font-weight="800">9.0 µs p50 · 17.5 µs p99</text>
+  </g>
+  <text x="96" y="356" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11.5">Same as 6.1.0 within noise. Request bodies are never read.</text>
+  <text x="96" y="376" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11.5">Measured on one 8-vCPU Linux x86-64 machine; yours will differ.</text>
+  <text x="96" y="402" fill="#6EE7B7" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">node bench/bench_node.mjs · python3 bench/bench_python.py</text>
+  <text x="96" y="416" fill="#6EE7B7" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">cd go &amp;&amp; go test -run '^$' -bench .</text>
+
+  <!-- Right card: behaviour -->
+  <rect x="618" y="156" width="538" height="268" rx="18" fill="url(#cardGreen)" stroke="#065F46" stroke-opacity="0.85" stroke-width="1.5"/>
+  <rect x="670" y="180" width="250" height="26" rx="8" fill="#064E3B"/>
+  <text x="795" y="197" text-anchor="middle" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11" font-weight="800" letter-spacing="0.7">WHO IS STOPPED, WHO IS NOT</text>
+  <text x="670" y="252" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="24" font-weight="800">0 / 200,000</text>
+  <text x="670" y="274" fill="#F1F5F9" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">ordinary requests refused</text>
+  <text x="670" y="292" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">browsers, bots, webhooks, typos</text>
+  <text x="905" y="252" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="24" font-weight="800">177 / 177</text>
+  <text x="905" y="274" fill="#F1F5F9" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">known-crawler addresses pass</text>
+  <text x="905" y="292" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">17 operators, by source address</text>
+  <text x="670" y="342" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="24" font-weight="800">10,000 / 10,000</text>
+  <text x="670" y="364" fill="#F1F5F9" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">fake crawler User-Agents</text>
+  <text x="670" y="382" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">get the decoy, then a 403</text>
+  <text x="905" y="342" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="24" font-weight="800">33 paths · 0 deps</text>
+  <text x="905" y="364" fill="#F1F5F9" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="12.5" font-weight="700">decoy paths, dependencies</text>
+  <text x="905" y="382" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">standard library only</text>
+  <text x="670" y="402" fill="#6EE7B7" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">node bench/facts.mjs</text>
+
+  <!-- Strip: operations telemetry (not a benchmark of this package) -->
+  <rect x="44" y="444" width="1112" height="72" rx="14" fill="#1A0E17" stroke="#FB7185" stroke-opacity="0.4"/>
+  <circle cx="74" cy="472" r="4.5" fill="#EF4444"/>
+  <text x="88" y="476" fill="#FDA4AF" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11" font-weight="700" letter-spacing="1">FRONTLINE TELEMETRY · 50+ LIVE ENDPOINTS</text>
+  <text x="88" y="500" fill="#E2E8F0" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="13"><tspan font-weight="700" fill="#FB7185">748,000+ weekly</tspan> autonomous AI hacking attempts observed across AI3's own production services.</text>
+  <text x="1128" y="476" text-anchor="end" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11">AI3 operations figure — not a benchmark of this package</text>
+</svg>

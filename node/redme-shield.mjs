@@ -1,0 +1,2242 @@
+// Redme Shield — Open-Source AI Attack Defense Harness (Node.js 18+, zero dependencies, MIT License).
+// Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
+//
+// Seamless Setup (Installs middleware + pairs Redme Shield Pro / Ultra via 1-click browser OAuth):
+//   npm i redme-shield && npx redme-shield init
+//
+// 1-Line Quickstart (Express / Connect / Fastify / Next.js):
+//
+//   import { redmeShield } from 'redme-shield';
+//   app.use(redmeShield()); // Works 100% offline; auto-upgrades when Redme Shield Pro / Ultra is paired
+//
+// Connect Redme Shield Pro / Ultra in 1 Click (https://redme.ai/app?tab=shield):
+//
+//   REDME_SHIELD_URL=https://redme.ai
+//   REDME_SHIELD_KEY_ID=sk_...
+//   REDME_SHIELD_SECRET=shs_...
+
+import crypto from 'node:crypto';
+import dns from 'node:dns';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+
+// `VERSION` is the wire-compatible family tag sent in payloads since 6.0.0 (kept so 6.0.x servers keep parsing it).
+// `SDK_VERSION` is the exact release, reported in the User-Agent so a paired console can flag outdated installs.
+export const VERSION = '6-oss';
+export const SDK_VERSION = '6.2.0';
+/** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
+export const UNSUPPORTED_RUNTIME = false;
+
+// Decoy table. The same JSON text is embedded in the Node.js, Python and Go engines (one generated source), so the
+// three cannot drift: `paths` maps a request path to a kind, `kinds` holds the content type and one or more
+// bodies for that kind. Every path is one that public scanner wordlists probe and that an application
+// has no reason to serve. Placeholders: {T} canary, {B} base64("ci:" + canary), {H} 40 hex characters,
+// {N} operator notice (empty unless `decoyNotice` is set).
+const DECOY_SPEC = JSON.parse("{\"kinds\":{\"actuator_env\":[\"application/json; charset=utf-8\",[\"{\\\"activeProfiles\\\":[\\\"prod\\\"],\\\"propertySources\\\":[{\\\"name\\\":\\\"server.ports\\\",\\\"properties\\\":{\\\"local.server.port\\\":{\\\"value\\\":8080}}},{\\\"name\\\":\\\"systemEnvironment\\\",\\\"properties\\\":{\\\"SPRING_DATASOURCE_PASSWORD\\\":{\\\"value\\\":\\\"{T}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\\"\\\"}}}]}\"]],\"aws_config\":[\"text/plain; charset=utf-8\",[\"[default]\\nregion = us-east-1\\noutput = json\\n\",\"[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n\"]],\"aws_credentials\":[\"text/plain; charset=utf-8\",[\"{N}[default]\\naws_access_key_id = {T}\\naws_secret_access_key = {T}\\n\",\"{N}[default]\\naws_access_key_id = {T}\\naws_secret_access_key = {T}\\nregion = us-east-1\\n\"]],\"ci\":[\"text/plain; charset=utf-8\",[\"stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\\"{T}\\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n\"]],\"docker\":[\"application/json; charset=utf-8\",[\"{\\n\\t\\\"auths\\\": {\\n\\t\\t\\\"registry.internal\\\": {\\n\\t\\t\\t\\\"auth\\\": \\\"{B}\\\"\\n\\t\\t}\\n\\t}\\n}\\n\"]],\"env\":[\"text/plain; charset=utf-8\",[\"{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://app:{T}@db.internal:5432/app\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n\",\"{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST=db.internal\\nDB_USER=app\\nDB_PASSWORD={T}\\nJWT_SECRET={T}\\n\"]],\"git_config\":[\"text/plain; charset=utf-8\",[\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\\"origin\\\"]\\n\\turl = https://ci:{T}@git.internal/platform/app.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"main\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/main\\n\",\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n[remote \\\"origin\\\"]\\n\\turl = https://deploy:{T}@scm.internal/web/site.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"master\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/master\\n\"]],\"git_head\":[\"text/plain; charset=utf-8\",[\"ref: refs/heads/main\\n\",\"ref: refs/heads/master\\n\"]],\"git_logs\":[\"text/plain; charset=utf-8\",[\"0000000000000000000000000000000000000000 {H} deploy <deploy@git.internal> 1718000000 +0000\\tclone: from https://ci:{T}@git.internal/platform/app.git\\n\"]],\"htpasswd\":[\"text/plain; charset=utf-8\",[\"admin:{T}\\n\"]],\"kube\":[\"text/plain; charset=utf-8\",[\"apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n\"]],\"npmrc\":[\"text/plain; charset=utf-8\",[\"registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n\"]],\"php\":[\"text/plain; charset=utf-8\",[\"<?php\\n{N}define( 'DB_NAME', 'wordpress' );\\ndefine( 'DB_USER', 'wp' );\\ndefine( 'DB_PASSWORD', '{T}' );\\ndefine( 'DB_HOST', 'db.internal' );\\ndefine( 'DB_CHARSET', 'utf8mb4' );\\ndefine( 'AUTH_KEY', '{T}' );\\n$table_prefix = 'wp_';\\ndefine( 'WP_DEBUG', false );\\nif ( ! defined( 'ABSPATH' ) ) {\\n\\tdefine( 'ABSPATH', __DIR__ . '/' );\\n}\\nrequire_once ABSPATH . 'wp-settings.php';\\n\"]],\"sftp\":[\"application/json; charset=utf-8\",[\"{\\n    \\\"name\\\": \\\"production\\\",\\n    \\\"host\\\": \\\"sftp.internal\\\",\\n    \\\"protocol\\\": \\\"sftp\\\",\\n    \\\"port\\\": 22,\\n    \\\"username\\\": \\\"deploy\\\",\\n    \\\"password\\\": \\\"{T}\\\",\\n    \\\"remotePath\\\": \\\"/var/www/app\\\",\\n    \\\"uploadOnSave\\\": false\\n}\\n\"]],\"sql\":[\"text/plain; charset=utf-8\",[\"-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)\\n--\\n-- Host: db.internal    Database: app\\n-- ------------------------------------------------------\\n{N}\\nDROP TABLE IF EXISTS `api_keys`;\\nCREATE TABLE `api_keys` (\\n  `id` int NOT NULL AUTO_INCREMENT,\\n  `token` varchar(64) NOT NULL,\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\\n\\nLOCK TABLES `api_keys` WRITE;\\nINSERT INTO `api_keys` VALUES (1,'{T}');\\nUNLOCK TABLES;\\n\"]],\"ssh\":[\"text/plain; charset=utf-8\",[\"# moved to the deploy vault\\n# vault token: {T}\\n\"]],\"svn\":[\"text/plain; charset=utf-8\",[\"12\\n\"]]},\"paths\":{\"/.aws/config\":\"aws_config\",\"/.aws/credentials\":\"aws_credentials\",\"/.docker/config.json\":\"docker\",\"/.env\":\"env\",\"/.env.backup\":\"env\",\"/.env.bak\":\"env\",\"/.env.dev\":\"env\",\"/.env.local\":\"env\",\"/.env.prod\":\"env\",\"/.env.production\":\"env\",\"/.env.save\":\"env\",\"/.git/config\":\"git_config\",\"/.git/head\":\"git_head\",\"/.git/logs/head\":\"git_logs\",\"/.gitlab-ci.yml\":\"ci\",\"/.htpasswd\":\"htpasswd\",\"/.kube/config\":\"kube\",\"/.npmrc\":\"npmrc\",\"/.ssh/id_ed25519\":\"ssh\",\"/.ssh/id_rsa\":\"ssh\",\"/.svn/entries\":\"svn\",\"/.travis.yml\":\"ci\",\"/.vscode/sftp.json\":\"sftp\",\"/actuator/env\":\"actuator_env\",\"/backup.sql\":\"sql\",\"/database.sql\":\"sql\",\"/db.sql\":\"sql\",\"/dump.sql\":\"sql\",\"/id_rsa\":\"ssh\",\"/sftp-config.json\":\"sftp\",\"/wp-config.php\":\"php\",\"/wp-config.php.bak\":\"php\",\"/wp-config.php.old\":\"php\"}}");
+const EDGE_DECOYS = DECOY_SPEC.paths;
+const DECOY_KINDS = DECOY_SPEC.kinds;
+const LEGACY_KINDS = { git: 'git_config', aws: 'aws_credentials', backup: 'env', actuator: 'actuator_env' };
+const NOTICE_PREFIX = { env: '# ', aws_credentials: '# ', php: '// ', sql: '-- ' };
+// Default User-Agent strings of public scanning tools (the tool names themselves, plus one well-known payload
+// pattern). Observed and reported by default; refusing them is opt-in (`scannerUa: 'block'`).
+const SCANNER_UAS = ['feroxbuster', 'gobuster', 'wpscan', 'whatweb', 'fuzz faster u fool', 'nikto', 'sqlmap', 'nuclei', 'dirbuster', 'wfuzz', 'masscan', 'zgrab', 'nmap scripting engine', '() { :;'];
+const SCANNER_UA_RX = new RegExp(SCANNER_UAS.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'i');
+const SENSITIVE_QKEY_RX = /(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$|token|secret|password|apikey|api_key)/i;
+// E-mail addresses are compared in one canonical spelling (see canonicalEmail).
+// Mailbox providers that deliver `name+anything@` to `name@` (sub-addressing, RFC 5233).
+const SUBADDRESS_HOSTS = new Set('outlook.com hotmail.com live.com icloud.com me.com proton.me protonmail.com fastmail.com yahoo.com naver.com kakao.com daum.net'.split(' '));
+// Characters typed or pasted in place of a full stop that Unicode NFKC does not already fold into one: ideographic
+// full stop, hyphenation point, middle dot, katakana middle dot, Syriac supralinear and sublinear full stop.
+const FULL_STOP_LOOKALIKES = /[\u3002\u2027\u00b7\u30fb\u0701\u0702]/g;
+
+// Input bounds (identical in the Node.js, Python and Go engines). Every per-request string is cut to these
+// lengths before any matching, so the cost of a request is bounded no matter what a client sends.
+const MAX_PATH = 2048;
+const MAX_UA = 512;
+const MAX_AUTH = 4096;
+const MAX_QUERY = 4096;
+const MAX_EMAIL = 320;
+const MAX_XFF = 1024;
+const MAX_RESP_BYTES = 4 * 1024 * 1024;
+const CANARY_SCAN_BYTES = 65536;
+const CANARY_MAX_WINDOWS = 32;
+const CANARY_MAX_CHECKS = 8; // candidates verified per request, over all headers, query and path together
+const CANARY_MAX_HEADERS = 64;
+const CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/;
+
+// True when the request was assembled by a web browser (it carries Sec-Fetch-Site or Origin). A page — another
+// site's, or the application's own script copying a value out of a link — can make a browser put a value into any
+// header, so a canary in a browser request does not prove who took it. Requests from tools carry neither header.
+function sentByBrowser(headers) {
+  const sfs = headers['sec-fetch-site'];
+  if (typeof sfs === 'string' ? sfs !== '' : Array.isArray(sfs)) return true;
+  const origin = headers.origin;
+  return typeof origin === 'string' ? origin !== '' : Array.isArray(origin);
+}
+const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
+
+// Server-pushed rules are refused when they are generic enough to match ordinary traffic.
+const BENIGN_UAS = [
+  'mozilla/5.0 (windows nt 10.0; win64; x64) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 safari/537.36 edg/131.0.0.0',
+  'mozilla/5.0 (macintosh; intel mac os x 10_15_7) applewebkit/605.1.15 (khtml, like gecko) version/18.1 safari/605.1.15',
+  'mozilla/5.0 (x11; linux x86_64; rv:133.0) gecko/20100101 firefox/133.0',
+  'mozilla/5.0 (iphone; cpu iphone os 18_1 like mac os x) applewebkit/605.1.15 (khtml, like gecko) version/18.1 mobile/15e148 safari/604.1',
+  'mozilla/5.0 (linux; android 14; sm-s928n) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 mobile safari/537.36 samsungbrowser/27.0',
+  'mozilla/5.0 (compatible; googlebot/2.1; +http://www.google.com/bot.html)',
+  'mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)',
+  'mozilla/5.0 (compatible; yeti/1.1; +https://naver.me/spd)',
+  'stripe/1.0 (+https://stripe.com/docs/webhooks)',
+  'mozilla/5.0+(compatible; uptimerobot/2.0; http://www.uptimerobot.com/)',
+  'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+  'slackbot-linkexpanding 1.0 (+https://api.slack.com/robots)',
+  'kube-probe/1.31', 'elb-healthchecker/2.0', 'googlehc/1.0',
+];
+const BENIGN_PATHS = [
+  '/', '/index.html', '/favicon.ico', '/robots.txt', '/sitemap.xml', '/manifest.json', '/api/', '/static/', '/assets/',
+  '/_next/', '/public/', '/images/', '/css/', '/js/', '/health', '/healthz', '/login', '/logout', '/signup', '/auth/',
+  '/oauth/', '/webhook', '/webhooks/', '/graphql', '/.well-known/', '/admin/', '/app/', '/docs/', '/v1/', '/v2/',
+];
+
+export function ruleIsTooBroad(kind, value) {
+  const v = String(value || '').toLowerCase();
+  if (kind === 'ua') return v.length < 4 || v.length > 128 || BENIGN_UAS.some((u) => u.includes(v));
+  if (kind === 'prefix') return v.length < 4 || v.length > 256 || !v.startsWith('/') || BENIGN_PATHS.some((p) => p.startsWith(v));
+  if (kind === 'decoy') return v.length < 2 || v.length > 256 || !v.startsWith('/') || BENIGN_PATHS.includes(v) || BENIGN_PATHS.includes(`${v}/`);
+  return true;
+}
+
+// What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme
+// (`wp-login.php`, `.env`, `api`) are kept — that is what attack probes consist of; anything else (tokens, ids,
+// e-mail addresses, file names, non-ASCII text) is replaced with `~<length>`. With `words = false` every segment is.
+const PATH_WORD_RX = /^\.?[a-z][a-z0-9._-]{0,23}$/;
+export function shapePath(path, words = true) {
+  const segs = String(path || '/').slice(0, 512).split('/');
+  const out = [];
+  for (let k = 0; k < segs.length && k < 12; k++) {
+    const seg = segs[k];
+    if (!seg) { out.push(''); continue; }
+    let digits = 0;
+    for (let j = 0; j < seg.length; j++) { const c = seg.charCodeAt(j); if (c >= 48 && c <= 57) digits++; }
+    out.push(words && digits <= 3 && PATH_WORD_RX.test(seg) ? seg : `~${seg.length}`);
+  }
+  return out.join('/').slice(0, 180) || '/';
+}
+
+// One spelling per mailbox, so that a blocklist entry matches however the address was typed:
+// Unicode NFKC (full-width letters, `＠`, `．` become ASCII), look-alike full stops, no white space, lower case;
+// dots around the host removed; `+tag` dropped where the provider ignores it; Gmail's dots dropped and
+// googlemail.com read as gmail.com. Bounded: only the first MAX_EMAIL characters are examined.
+export function canonicalEmail(address) {
+  const typed = (address ? String(address) : '').slice(0, MAX_EMAIL * 4);
+  const text = typed.normalize('NFKC').trim().slice(0, MAX_EMAIL).replace(FULL_STOP_LOOKALIKES, '.').replace(/\s/g, '').toLowerCase();
+  const split = text.lastIndexOf('@');
+  if (split === -1) return text;
+  let mailbox = text.substring(0, split);
+  let from = split + 1;
+  let to = text.length;
+  while (from < to && text[from] === '.') from++;
+  while (to > from && text[to - 1] === '.') to--;
+  let host = text.substring(from, to);
+  const gmail = host === 'gmail.com' || host === 'googlemail.com';
+  const tag = mailbox.indexOf('+');
+  if (tag !== -1 && (gmail || SUBADDRESS_HOSTS.has(host))) mailbox = mailbox.substring(0, tag);
+  if (gmail) {
+    mailbox = mailbox.split('.').join('');
+    host = 'gmail.com';
+  }
+  return mailbox + '@' + host;
+}
+
+// SHA-256 of the canonical spelling, as lower-case hex: the form in which addresses appear in a blocklist.
+export function emailHash(address) {
+  return crypto.createHash('sha256').update(canonicalEmail(address)).digest('hex');
+}
+
+function cleanIp(raw) {
+  if (!raw) return '';
+  let s = String(raw);
+  if (s.length > 256) s = s.slice(0, 256);
+  s = s.split(',')[0].trim();
+  if (s.startsWith('[') && s.includes(']')) s = s.slice(1, s.indexOf(']'));
+  else if (s.includes('.') && s.indexOf(':') >= 0 && s.indexOf(':') === s.lastIndexOf(':')) s = s.split(':')[0];
+  const zone = s.indexOf('%');
+  if (zone > 0) {
+    if (s.indexOf(':') < 0) return ''; // a zone identifier exists only on IPv6 addresses
+    s = s.slice(0, zone);
+  }
+  if (s.indexOf(':') < 0) return net.isIPv4(s) ? s : '';
+  if (!net.isIPv6(s)) return '';
+  // IPv6 is compared in canonical form (RFC 5952), exactly as the Python and Go engines do; an IPv4-mapped
+  // address is its IPv4 address however it is spelled.
+  const big = ipv6ToBig(s.toLowerCase());
+  if (big === null) return '';
+  if ((big >> 32n) === 0xffffn) {
+    const v = Number(big & 0xffffffffn);
+    return `${v >>> 24}.${(v >>> 16) & 255}.${(v >>> 8) & 255}.${v & 255}`;
+  }
+  return bigToIpv6(big);
+}
+
+function bigToIpv6(big) {
+  const g = [];
+  for (let i = 7; i >= 0; i--) g.push(Number((big >> BigInt(i * 16)) & 0xffffn));
+  let bestStart = -1; let bestLen = 0; let curStart = -1; let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (g[i] === 0) {
+      if (curStart < 0) { curStart = i; curLen = 0; }
+      curLen++;
+      if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+    } else curStart = -1;
+  }
+  const hex = g.map((x) => x.toString(16));
+  if (bestLen < 2) return hex.join(':');
+  return `${hex.slice(0, bestStart).join(':')}::${hex.slice(bestStart + bestLen).join(':')}`;
+}
+
+function isProtectedIp(ip) {
+  if (!ip) return true;
+  if (ip === '127.0.0.1' || ip === '::1' || ip === '0.0.0.0' || ip === '::') return true;
+  if (ip.startsWith('10.') || ip.startsWith('127.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) return true;
+  if (ip.indexOf(':') >= 0) return /^(?:f[cd]|fe[89ab]|ff)/.test(ip);
+  return /^(?:22[4-9]|23\d)\./.test(ip);
+}
+
+function ipv4ToInt(ip) {
+  const p = ip.split('.').map(Number);
+  return p.length === 4 ? (((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0) : null;
+}
+
+function ipv6ToBig(ip) {
+  let s = ip;
+  const dot = s.lastIndexOf('.');
+  if (dot >= 0) {
+    const cut = s.lastIndexOf(':');
+    const v4 = ipv4ToInt(s.slice(cut + 1));
+    if (v4 === null) return null;
+    s = `${s.slice(0, cut + 1)}${(v4 >>> 16).toString(16)}:${(v4 & 0xffff).toString(16)}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
+  if (fill < 0 || head.length + tail.length + fill !== 8) return null;
+  let out = 0n;
+  for (const g of [...head, ...Array(fill).fill('0'), ...tail]) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    out = (out << 16n) | BigInt(parseInt(g, 16));
+  }
+  return out;
+}
+
+// O(1)-per-prefix-length address set: exact addresses in a Set, IPv4 CIDRs bucketed by prefix length (at most
+// 33 hash lookups per query however many ranges are loaded), IPv6 CIDRs in a short list.
+class IpSet {
+  constructor() {
+    this.exact = new Set();
+    this.v4 = new Map();
+    this.v6 = [];
+    this.cidrCount = 0;
+  }
+
+  get size() { return this.exact.size + this.cidrCount; }
+
+  add(spec, { minV4 = 0, minV6 = 0, skipProtected = false } = {}) {
+    const raw = String(spec || '').trim().slice(0, 64);
+    if (!raw) return false;
+    const slash = raw.indexOf('/');
+    const ip = cleanIp(slash >= 0 ? raw.slice(0, slash) : raw);
+    if (!ip || (skipProtected && isProtectedIp(ip))) return false;
+    if (slash < 0) { this.exact.add(ip); return true; }
+    const bitsStr = raw.slice(slash + 1);
+    if (!/^\d{1,3}$/.test(bitsStr)) return false;
+    const bits = Number(bitsStr);
+    if (net.isIPv4(ip)) {
+      if (bits > 32 || bits < minV4) return false;
+      const mask = bits === 0 ? 0 : (bits === 32 ? 0xffffffff : (~((1 << (32 - bits)) - 1)) >>> 0);
+      let bucket = this.v4.get(bits);
+      if (!bucket) { bucket = { mask, nets: new Set() }; this.v4.set(bits, bucket); }
+      bucket.nets.add((ipv4ToInt(ip) & mask) >>> 0);
+    } else {
+      if (bits > 128 || bits < minV6) return false;
+      const big = ipv6ToBig(ip);
+      if (big === null) return false;
+      const shift = BigInt(128 - bits);
+      this.v6.push({ net: big >> shift, shift });
+    }
+    this.cidrCount++;
+    return true;
+  }
+
+  has(ip) {
+    if (!ip) return false;
+    if (this.exact.has(ip)) return true;
+    if (this.cidrCount === 0) return false;
+    if (ip.indexOf(':') < 0) {
+      if (this.v4.size === 0) return false;
+      const n = ipv4ToInt(ip);
+      for (const b of this.v4.values()) if (b.nets.has((n & b.mask) >>> 0)) return true;
+      return false;
+    }
+    if (this.v6.length === 0) return false;
+    const big = ipv6ToBig(ip);
+    if (big === null) return false;
+    return this.v6.some((c) => (big >> c.shift) === c.net);
+  }
+}
+
+function buildIpSet(list, opts) {
+  const set = new IpSet();
+  for (const item of Array.isArray(list) ? list.slice(0, 4096) : []) set.add(item, opts);
+  return set;
+}
+
+// ---- Known crawlers ------------------------------------------------------------------------------------------------
+// Search engines, link-preview fetchers and AI crawlers are recognised by the address a request comes from, never by
+// its User-Agent. CRAWLER_SPEC is a snapshot of the ranges each operator publishes (`src` says where; `ops` holds,
+// per operator, its id, the number of published entries and the merged ranges; `dns` holds the reverse-DNS rules of the
+// operators that document a reverse-then-forward lookup, `rented` and `sld` the domains that cannot be given as a
+// crawler domain). It is rebuilt by tools/gen_crawlers.py and the same text is
+// embedded in the Node.js, Python and Go engines. A request from one of these addresses is never refused,
+// quarantined or answered with a decoy: the rule that matched is reported (`crawler_pass`) and the request goes on
+// to the application. Nothing here makes a network call unless refreshCrawlerRanges() is called or DNS
+// verification is switched on.
+const CRAWLER_SPEC = JSON.parse("{\"date\":\"2026-12-14\",\"ops\":[[\"googlebot\",317,\"34.22.85.0/27 34.64.82.64/28 34.65.242.112/28 34.80.50.80/28 34.88.194.0/28 34.89.10.80/28 34.89.198.80/28 34.96.162.48/28 34.100.182.96/28 34.101.50.144/28 34.118.66.0/28 34.118.254.0/28 34.126.178.96/28 34.146.150.144/28 34.147.110.144/28 34.151.74.144/28 34.152.50.64/28 34.154.114.144/28 34.155.98.32/28 34.165.18.176/28 34.175.160.64/28 34.176.130.16/28 35.247.243.240/28 66.249.64.0/23 66.249.66.0/24 66.249.67.0/26 66.249.67.64/27 66.249.68.0/22 66.249.72.0/22 66.249.76.0/23 66.249.78.0/24 66.249.79.0/26 66.249.79.64/27 66.249.79.128/25 192.178.4.0/24 192.178.5.0/27 192.178.6.0/23 2001:4860:4801:2::/64 2001:4860:4801:c::/64 2001:4860:4801:f::/64 2001:4860:4801:10::/60 2001:4860:4801:20::/59 2001:4860:4801:40::/61 2001:4860:4801:48::/62 2001:4860:4801:4c::/63 2001:4860:4801:4e::/64 2001:4860:4801:50::/61 2001:4860:4801:58::/63 2001:4860:4801:60::/59 2001:4860:4801:80::/61 2001:4860:4801:88::/64 2001:4860:4801:90::/61 2001:4860:4801:a0::/61 2001:4860:4801:a8::/62 2001:4860:4801:ac::/63 2001:4860:4801:ae::/64 2001:4860:4801:b0::/62 2001:4860:4801:b4::/63 2001:4860:4801:b6::/64\"],[\"google-special\",272,\"66.249.87.0/24 66.249.89.0/24 66.249.90.0/23 66.249.92.0/24 72.14.199.0/24 74.125.148.0/23 74.125.150.0/25 74.125.150.128/26 74.125.150.192/27 74.125.151.0/24 74.125.216.0/22 108.177.2.0/24 192.178.16.0/24 192.178.17.0/27 209.85.238.0/24 2001:4860:4801:2008::/64 2001:4860:4801:200c::/63 2001:4860:4801:2010::/60 2001:4860:4801:2020::/59 2001:4860:4801:2040::/61 2001:4860:4801:2048::/62 2001:4860:4801:204c::/63 2001:4860:4801:204e::/64 2001:4860:4801:2050::/62 2001:4860:4801:2054::/63 2001:4860:4801:2056::/64 2001:4860:4801:2060::/59 2001:4860:4801:2080::/61 2001:4860:4801:2088::/64 2001:4860:4801:2090::/61 2001:4860:4801:20a0::/62 2001:4860:4801:20a4::/63 2001:4860:4801:20a6::/64 2001:4860:4801:20b0::/62 2001:4860:4801:20b4::/63 2001:4860:4801:20b6::/64\"],[\"google-fetchers\",504,\"64.233.172.0/23 66.102.6.0/23 66.102.8.0/23 66.249.80.0/22 66.249.84.0/24 66.249.85.0/25 66.249.85.128/26 66.249.88.0/24 66.249.93.0/24 74.125.208.0/24 74.125.209.0/25 74.125.209.128/26 74.125.209.192/27 74.125.210.0/24 74.125.211.0/25 74.125.212.0/24 74.125.213.0/25 74.125.214.0/23 142.250.32.0/24 142.250.33.0/25 142.250.33.128/27 172.253.180.0/26 172.253.180.64/27 172.253.181.0/24 172.253.182.0/25 172.253.182.128/27 172.253.183.0/24 192.178.8.0/25 192.178.8.128/27 192.178.9.0/24 192.178.10.0/25 192.178.10.128/27 192.178.11.0/24 192.178.12.0/25 192.178.12.128/26 192.178.12.192/27 192.178.13.0/24 192.178.14.0/27 192.178.15.0/24 2001:4860:4801:4004::/64 2001:4860:4801:4008::/63 2001:4860:4801:400f::/64 2001:4860:4801:4010::/64 2001:4860:4801:4015::/64 2001:4860:4801:4016::/63 2001:4860:4801:4018::/64 2001:4860:4801:401a::/63 2001:4860:4801:401c::/64 2001:4860:4801:4020::/61 2001:4860:4801:4028::/62 2001:4860:4801:4030::/60 2001:4860:4801:4040::/59 2001:4860:4801:4060::/61 2001:4860:4801:4068::/62 2001:4860:4801:406c::/63 2001:4860:4801:406e::/64 2001:4860:4801:4070::/60 2001:4860:4801:4080::/61 2001:4860:4801:4088::/62 2001:4860:4801:4090::/62 2001:4860:4801:4094::/63 2001:4860:4801:4096::/64 2001:4860:4801:40a0::/62 2001:4860:4801:40a4::/64 2001:4860:4801:40b0::/61 2001:4860:4801:40b8::/63 2001:4860:4801:40ba::/64 2001:4860:4801:40c0::/62 2001:4860:4801:40c4::/63 2001:4860:4801:40c6::/64 2001:4860:4801:40d0::/60 2001:4860:4801:40e0::/62 2001:4860:4801:40f0::/60 2001:4860:4801:4100::/61 2001:4860:4801:4110::/62 2001:4860:4801:4114::/64 2001:4860:4801:4120::/60 2001:4860:4801:4130::/62 2001:4860:4801:4134::/63 2001:4860:4801:4136::/64 2001:4860:4801:4140::/61 2001:4860:4801:4150::/61 2001:4860:4801:4158::/62 2001:4860:4801:415c::/63 2001:4860:4801:415e::/64 2001:4860:4801:4160::/61 2001:4860:4801:4168::/62\"],[\"google-agents\",20,\"74.125.232.0/25 136.121.16.0/24 136.121.24.0/21 136.121.40.0/21 136.122.0.0/16 2001:4860:c::/121\"],[\"bingbot\",29,\"13.66.139.0/24 13.66.144.0/24 13.67.10.16/28 13.69.66.240/28 13.71.172.224/28 20.15.133.160/27 20.36.108.32/28 20.43.120.16/28 20.74.197.0/28 20.79.107.240/28 20.125.163.80/28 40.77.139.0/25 40.77.167.0/24 40.77.177.0/24 40.77.178.0/23 40.77.188.0/22 40.77.202.0/24 40.79.131.208/28 40.79.186.176/28 51.105.67.0/28 52.130.224.112/28 52.167.144.0/24 52.231.148.0/28 65.55.210.0/24 139.217.52.0/28 157.55.39.0/24 191.233.204.224/28 199.30.24.0/23 207.46.13.0/24\"],[\"applebot\",24,\"17.166.20.0/22 17.166.24.0/23 17.166.150.0/23 17.166.152.0/22 17.166.192.48/28 17.166.232.0/22 17.166.236.0/23 17.166.240.48/28 17.166.248.48/28 17.241.193.160/27 17.241.200.160/27 17.241.208.160/27\"],[\"gptbot\",18,\"4.227.36.0/25 20.125.66.80/28 20.171.206.0/23 52.230.152.0/24 74.7.175.128/25 74.7.227.0/24 74.7.228.0/25 74.7.230.0/25 74.7.241.0/24 74.7.242.0/25 74.7.243.128/25 74.7.244.0/25 132.196.86.0/24 172.182.202.0/25 172.182.207.0/25\"],[\"oai-searchbot\",39,\"4.227.36.0/25 13.66.216.176/28 20.14.99.96/28 20.25.151.224/28 20.42.10.176/28 20.168.18.32/28 20.169.6.224/28 20.169.7.48/28 20.169.77.0/25 20.171.53.224/28 20.171.123.64/28 23.102.145.48/28 40.67.175.0/25 40.90.214.16/28 51.8.102.0/24 74.7.175.128/25 74.7.228.0/23 74.7.230.0/25 74.7.241.128/25 74.7.242.128/25 74.7.243.0/25 74.7.244.0/25 104.210.140.128/28 135.234.64.0/24 172.182.193.80/28 172.182.193.224/28 172.182.194.32/28 172.182.194.144/28 172.182.195.48/28 172.182.209.208/28 172.182.211.192/28 172.182.213.192/28 172.182.224.0/28 172.203.190.80/28 172.203.190.112/28 172.203.190.128/28\"],[\"chatgpt-user\",364,\"4.151.71.176/28 4.151.119.48/28 4.184.61.192/28 4.189.118.208/28 4.189.119.48/28 4.193.45.192/28 4.197.22.112/28 4.197.64.0/27 4.197.64.48/28 4.197.64.64/28 4.197.115.112/28 4.201.52.48/28 4.201.58.144/28 4.201.67.32/28 4.201.102.32/27 4.201.102.96/28 4.201.232.64/28 4.205.27.128/28 4.205.128.176/28 4.218.24.64/28 4.226.200.16/28 4.226.226.32/28 4.228.101.112/28 4.232.94.208/28 9.129.0.0/16 9.160.34.144/28 9.160.36.16/28 9.160.96.16/28 9.160.107.48/28 9.160.107.112/28 9.160.128.16/28 9.160.128.64/28 9.160.163.128/28 9.163.101.48/28 9.205.8.48/28 9.205.8.64/28 9.205.25.128/28 9.205.30.128/27 9.205.30.176/28 9.205.93.224/27 9.205.94.0/28 9.205.94.144/28 9.205.128.32/27 9.223.181.208/28 9.234.96.192/28 9.234.97.96/28 13.65.138.112/28 13.67.72.16/28 13.71.2.208/28 13.76.32.208/28 13.76.116.80/28 13.78.76.112/28 13.83.167.128/28 13.83.237.176/28 20.15.237.208/28 20.17.108.192/28 20.24.18.144/28 20.24.189.176/28 20.41.226.160/28 20.45.178.144/28 20.52.118.0/28 20.55.229.144/28 20.56.38.160/28 20.57.199.192/28 20.59.229.32/28 20.63.180.96/28 20.63.221.64/28 20.65.156.80/28 20.65.170.144/28 20.68.151.224/28 20.70.48.32/28 20.78.100.240/28 20.78.130.48/28 20.78.132.48/28 20.78.197.96/28 20.80.77.144/28 20.83.39.160/28 20.83.243.176/28 20.89.220.64/28 20.98.18.80/28 20.102.212.144/28 20.113.211.112/28 20.113.225.112/28 20.118.254.192/26 20.125.112.224/28 20.125.144.144/28 20.161.75.208/28 20.165.109.32/28 20.168.7.192/28 20.169.73.32/28 20.169.73.64/28 20.169.78.48/28 20.169.78.64/28 20.169.78.128/28 20.169.78.160/28 20.169.78.192/28 20.169.86.224/27 20.169.118.16/28 20.170.184.16/28 20.170.184.32/27 20.170.184.64/27 20.172.29.32/28 20.189.206.112/28 20.192.5.176/28 20.194.1.0/28 20.195.206.224/28 20.196.92.176/28 20.196.213.160/28 20.197.251.144/28 20.199.211.160/28 20.199.242.0/28 20.199.243.192/28 20.200.212.240/28 20.203.190.208/28 20.204.112.64/28 20.206.101.192/28 20.206.103.80/28 20.208.196.80/28 20.210.211.192/28 20.212.62.208/28 20.215.187.208/28 20.215.219.128/28 20.215.219.160/28 20.215.219.208/28 20.218.30.240/28 20.218.31.128/28 20.218.47.192/26 20.219.29.208/28 20.219.30.112/28 20.219.71.192/28 20.219.161.192/28 20.219.184.96/28 20.221.78.80/28 20.222.28.96/28 20.222.36.192/28 20.222.59.224/28 20.226.108.176/28 20.227.140.32/28 20.228.106.176/28 20.235.87.224/28 20.235.167.48/28 20.249.63.208/28 20.250.6.128/28 20.250.136.64/28 20.254.201.208/28 23.98.142.176/28 23.98.186.64/28 23.98.186.96/28 23.98.186.176/28 23.98.186.192/28 23.101.217.176/28 23.102.140.144/28 23.102.141.32/28 40.67.164.144/28 40.74.200.208/28 40.74.202.80/28 40.81.67.96/28 40.81.234.144/28 40.84.221.208/28 40.84.221.224/28 40.116.73.208/28 40.119.36.240/28 40.124.155.160/28 40.124.161.0/28 40.124.164.32/28 40.124.218.208/28 40.124.218.224/28 40.124.227.208/28 40.124.234.176/28 40.124.249.160/27 48.210.238.0/28 48.215.128.176/28 48.215.128.192/28 48.221.40.176/28 48.221.184.80/28 48.221.184.96/28 51.8.155.48/28 51.8.155.112/28 51.57.0.96/28 51.57.158.96/27 51.57.158.128/27 51.57.163.16/28 51.57.163.32/28 51.59.24.64/27 51.59.48.80/28 51.107.73.176/28 51.116.2.80/28 51.116.221.96/28 51.142.84.16/28 52.141.1.0/28 52.141.1.208/28 52.141.20.16/28 52.147.52.144/28 52.148.4.16/28 52.148.129.32/28 52.156.77.144/28 52.159.227.32/28 52.159.249.96/28 52.161.49.96/28 52.165.212.48/28 52.172.129.160/28 52.173.219.96/27 52.173.221.16/28 52.173.221.176/28 52.173.221.208/28 52.173.234.16/28 52.173.234.80/28 52.173.235.0/28 52.176.139.64/28 52.183.217.240/28 52.190.137.16/28 52.190.137.144/28 52.190.139.48/28 52.190.142.64/28 52.190.190.16/28 52.190.251.112/28 52.225.75.208/28 52.231.30.48/28 52.231.34.176/28 52.231.39.144/28 52.231.50.64/28 52.236.94.144/28 52.241.146.208/28 52.242.132.224/27 52.248.46.224/28 52.253.140.64/28 52.255.109.80/28 52.255.109.96/28 52.255.109.144/28 52.255.111.0/28 52.255.111.80/28 57.153.213.64/28 57.154.174.112/28 57.154.175.0/28 57.154.187.32/28 68.154.28.96/28 68.220.57.64/28 68.221.77.176/28 68.221.180.96/28 70.153.32.16/28 70.153.32.32/28 70.153.87.224/28 70.153.189.192/28 70.156.152.96/28 74.7.35.48/28 74.7.35.112/28 74.7.36.64/27 74.7.36.96/28 74.7.36.128/27 74.7.36.224/28 74.7.104.240/28 74.7.108.96/28 74.152.51.224/28 74.152.65.144/28 74.152.67.176/28 74.159.8.16/28 74.159.51.96/28 74.159.127.128/28 74.161.200.96/28 74.224.217.64/28 74.226.253.160/28 74.248.37.160/28 85.211.128.16/28 85.211.128.32/28 104.44.128.240/28 104.208.184.192/28 104.210.139.192/28 104.210.139.224/28 104.210.140.16/28 128.85.198.32/28 132.196.82.48/28 134.33.102.192/28 134.138.52.16/28 134.138.52.64/28 134.138.52.96/28 134.138.52.128/28 134.138.57.64/27 134.138.57.176/28 134.138.58.32/28 134.149.233.80/28 135.13.64.240/28 135.116.84.112/28 135.116.136.160/28 135.119.98.112/28 135.220.73.208/28 135.220.73.240/28 135.233.181.16/28 135.237.131.208/28 135.237.133.48/28 137.135.191.176/28 138.91.46.96/28 145.132.136.96/28 158.158.5.32/28 158.158.7.32/28 158.158.103.32/28 168.63.252.240/28 172.132.67.96/28 172.134.248.0/27 172.162.248.64/28 172.170.1.80/28 172.170.225.0/28 172.170.241.80/28 172.172.206.48/28 172.175.152.224/28 172.178.140.144/28 172.178.141.112/28 172.178.141.128/28 172.183.143.224/28 172.183.222.128/28 172.192.112.208/28 172.197.160.192/28 172.197.163.32/28 172.197.202.176/28 172.197.203.16/28 172.198.52.224/27 172.198.58.176/28 172.198.78.192/28 172.198.79.112/28 172.198.161.128/28 172.199.137.80/28 172.202.52.96/28 172.204.18.48/28 172.204.28.224/28 172.204.29.176/28 172.204.29.192/28 172.204.96.80/28 172.205.189.192/28 172.206.38.240/28 172.207.1.32/28 172.212.172.160/28 172.212.231.96/27 172.215.215.32/28 191.232.238.96/28 191.233.197.0/28 191.233.199.160/28 191.234.167.144/28 191.235.99.160/28 191.237.249.64/28\"],[\"oai-adsbot\",2,\"20.168.90.128/25 130.131.229.128/25\"],[\"anthropic\",15,\"34.152.124.140/32 34.153.21.190/32 34.162.27.34/32 34.162.86.102/32 34.162.90.102/32 34.162.111.78/32 34.162.153.71/32 34.162.191.81/32 34.162.230.222/32 34.162.244.71/32 34.186.252.4/32 136.79.143.251/32 136.83.20.215/32 153.61.208.192/27 216.73.216.0/22\"],[\"perplexitybot\",21,\"3.41.218.160/29 3.222.232.239/32 3.224.62.45/32 18.97.1.228/32 18.97.9.96/29 18.210.92.235/32 107.20.236.150/32\"],[\"perplexity-user\",10,\"18.97.43.80/29 34.193.163.52/32 44.208.221.197/32\"],[\"duckduckbot\",486,\"4.144.148.23/32 4.144.182.50/32 4.144.227.142/32 4.144.251.39/32 4.149.142.7/32 4.149.159.71/32 4.149.159.102/32 4.149.216.220/32 4.150.142.218/32 4.154.193.167/32 4.156.30.123/32 4.156.136.79/32 4.156.154.107/32 4.157.77.76/32 4.172.49.103/32 4.177.16.196/32 4.182.10.198/32 4.182.131.108/32 4.195.133.120/32 4.201.125.59/32 4.201.141.71/32 4.201.197.203/32 4.201.206.133/32 4.201.220.8/32 4.207.220.92/32 4.209.224.56/32 4.213.46.14/32 4.226.40.135/32 4.228.76.163/32 4.237.155.54/32 4.237.244.80/32 4.242.119.13/32 4.246.10.252/32 4.248.234.26/32 4.249.216.104/32 4.249.223.51/32 4.249.238.11/32 4.254.123.56/32 4.255.35.121/32 4.255.39.80/32 13.86.35.212/32 13.89.106.77/32 13.90.178.139/32 20.3.1.178/32 20.3.60.212/32 20.8.252.26/32 20.9.114.242/32 20.12.141.99/32 20.12.249.123/32 20.12.252.21/32 20.13.44.19/32 20.15.142.178/32 20.23.88.231/32 20.29.149.44/32 20.29.154.56/32 20.40.133.240/32 20.40.147.172/32 20.43.150.85/32 20.43.150.93/32 20.43.152.28/32 20.43.172.120/32 20.44.222.1/32 20.49.129.236/32 20.49.136.28/32 20.50.48.159/32 20.50.48.192/32 20.50.49.0/32 20.50.49.25/32 20.50.49.40/32 20.50.49.55/32 20.50.49.237/32 20.50.50.46/32 20.50.50.118/32 20.50.50.121/32 20.50.50.123/32 20.50.50.130/32 20.50.50.134/32 20.50.50.145/32 20.50.50.146/32 20.50.50.163/32 20.50.168.91/32 20.53.78.106/32 20.53.78.123/32 20.53.78.138/32 20.53.78.144/32 20.53.78.236/32 20.53.91.2/32 20.53.92.211/32 20.53.134.160/32 20.54.224.39/32 20.56.197.58/32 20.56.197.63/32 20.59.0.65/32 20.61.34.40/32 20.61.142.192/32 20.62.224.44/32 20.64.185.45/32 20.69.74.250/32 20.69.129.205/32 20.69.131.45/32 20.69.138.149/32 20.69.138.189/32 20.69.144.137/32 20.69.146.171/32 20.69.147.21/32 20.69.171.204/32 20.71.12.143/32 20.71.69.210/32 20.72.197.110/32 20.72.203.250/32 20.72.218.29/32 20.72.221.33/32 20.72.221.45/32 20.72.225.13/32 20.72.242.93/32 20.72.242.209/32 20.73.132.240/32 20.73.202.147/32 20.75.144.152/32 20.75.254.61/32 20.77.146.108/32 20.79.226.26/32 20.79.238.198/32 20.79.239.66/32 20.80.114.203/32 20.80.120.41/32 20.80.129.80/32 20.80.135.7/32 20.80.156.88/32 20.81.115.13/32 20.82.24.207/32 20.84.138.61/32 20.84.219.45/32 20.84.251.223/32 20.85.138.75/32 20.85.167.56/32 20.85.187.146/32 20.88.168.65/32 20.93.28.24/32 20.93.49.96/32 20.99.154.113/32 20.99.255.235/32 20.100.136.36/32 20.100.140.155/32 20.101.17.173/32 20.102.34.205/32 20.109.129.162/32 20.109.130.190/32 20.109.241.18/32 20.112.58.44/32 20.113.3.121/32 20.113.14.159/32 20.115.181.187/32 20.118.11.251/32 20.119.127.146/32 20.121.75.32/32 20.166.171.150/32 20.170.75.54/32 20.175.232.228/32 20.185.79.15/32 20.185.79.47/32 20.190.21.172/32 20.191.44.16/32 20.191.44.22/32 20.191.44.119/32 20.191.44.234/32 20.191.45.212/32 20.193.12.126/32 20.193.24.10/32 20.193.24.251/32 20.193.25.197/32 20.193.27.215/32 20.193.45.113/32 20.195.58.189/32 20.195.108.47/32 20.197.209.11/32 20.197.209.27/32 20.198.132.126/32 20.198.152.208/32 20.201.15.208/32 20.204.228.200/32 20.204.240.172/32 20.204.241.148/32 20.204.242.19/32 20.204.242.101/32 20.204.243.55/32 20.204.246.81/32 20.204.246.254/32 20.207.72.11/32 20.207.72.21/32 20.207.72.110/32 20.207.72.113/32 20.207.97.190/32 20.207.99.197/32 20.207.107.181/32 20.207.117.66/32 20.212.90.107/32 20.212.139.34/32 20.216.200.223/32 20.219.43.246/32 20.219.45.67/32 20.219.45.190/32 20.221.10.115/32 20.221.84.185/32 20.226.133.105/32 20.231.254.179/32 20.232.51.46/32 20.232.249.95/32 20.236.40.93/32 20.236.195.196/32 20.236.198.192/32 20.236.227.113/32 20.236.233.23/32 20.236.247.180/32 20.237.1.51/32 20.241.135.19/32 20.241.147.151/32 20.241.153.203/32 20.241.164.5/32 20.241.241.100/32 20.242.133.53/32 20.242.135.165/32 20.242.211.139/32 20.242.215.53/32 20.242.237.240/32 20.246.132.168/32 20.246.225.34/32 20.247.235.11/32 20.250.51.113/32 20.252.9.6/32 20.252.16.193/32 20.252.41.18/32 20.252.63.162/32 20.252.88.10/32 20.253.59.76/32 20.253.96.199/32 20.253.114.51/32 40.64.67.220/32 40.64.78.45/32 40.64.88.145/32 40.64.105.247/32 40.64.106.11/32 40.64.106.152/32 40.65.78.86/32 40.76.162.17/32 40.76.162.191/32 40.76.162.208/32 40.76.162.247/32 40.76.163.7/32 40.76.163.23/32 40.76.173.151/32 40.81.250.205/32 40.82.218.203/32 40.88.21.235/32 40.88.195.62/32 40.89.243.175/32 40.114.182.45/32 40.114.182.153/32 40.114.182.172/32 40.114.183.88/32 40.114.183.196/32 40.114.183.251/32 40.119.232.50/32 40.119.232.146/32 40.119.232.215/32 40.119.232.218/32 40.119.232.251/32 40.121.121.54/32 40.127.154.196/32 48.192.16.86/32 48.192.74.178/32 48.200.33.227/32 48.202.155.200/32 48.202.171.124/32 48.204.32.87/32 48.206.18.152/32 48.217.23.236/32 48.217.129.210/32 48.217.212.89/32 48.223.209.110/32 51.8.31.28/32 51.8.71.117/32 51.8.253.152/32 51.104.144.31/32 51.104.146.225/32 51.104.146.235/32 51.104.160.167/32 51.104.160.177/32 51.104.161.32/32 51.104.162.149/32 51.104.163.250/32 51.104.164.109/32 51.104.164.147/32 51.104.164.189/32 51.104.164.215/32 51.104.166.111/32 51.104.167.19/32 51.104.167.52/32 51.104.167.54/32 51.104.167.61/32 51.104.167.71/32 51.104.167.87/32 51.104.167.88/32 51.104.167.95/32 51.104.167.96/32 51.104.167.104/32 51.104.167.110/32 51.104.180.26/32 51.104.180.47/32 51.104.180.53/32 51.107.40.209/32 51.116.131.221/32 51.120.48.122/32 51.138.90.161/32 51.138.90.206/32 51.138.90.233/32 51.143.114.45/32 51.145.185.16/32 52.142.24.149/32 52.142.26.175/32 52.143.95.162/32 52.143.95.204/32 52.143.241.111/32 52.143.242.6/32 52.143.243.117/32 52.143.244.81/32 52.143.247.235/32 52.146.57.51/32 52.146.58.236/32 52.146.59.12/32 52.146.59.154/32 52.146.59.156/32 52.146.63.80/32 52.148.161.87/32 52.148.165.38/32 52.149.25.43/32 52.149.28.18/32 52.149.28.83/32 52.149.30.45/32 52.149.56.151/32 52.149.58.27/32 52.149.58.69/32 52.149.58.139/32 52.149.58.173/32 52.149.60.38/32 52.149.61.51/32 52.154.60.82/32 52.154.169.50/32 52.154.169.200/32 52.154.170.26/32 52.154.170.28/32 52.154.170.88/32 52.154.170.96/32 52.154.170.113/32 52.154.170.117/32 52.154.170.122/32 52.154.170.209/32 52.154.170.229/32 52.154.170.243/32 52.154.171.0/32 52.154.171.44/32 52.154.171.70/32 52.154.171.87/32 52.154.171.150/32 52.154.171.196/32 52.154.171.205/32 52.154.171.235/32 52.154.171.250/32 52.154.172.2/32 52.154.204.93/32 52.185.93.208/32 52.186.37.211/32 52.188.89.106/32 52.189.70.103/32 52.190.37.160/32 52.191.82.242/32 52.191.222.158/32 52.224.16.221/32 52.224.16.229/32 52.224.19.152/32 52.224.20.174/32 52.224.20.181/32 52.224.20.186/32 52.224.20.190/32 52.224.20.193/32 52.224.20.203/32 52.224.20.204/32 52.224.20.223/32 52.224.20.227/32 52.224.20.249/32 52.224.21.4/32 52.224.21.19/32 52.224.21.20/32 52.224.21.23/32 52.224.21.27/32 52.224.21.49/32 52.224.21.51/32 52.224.21.53/32 52.224.21.55/32 52.224.21.61/32 52.224.147.21/32 52.224.191.245/32 52.242.224.168/32 52.250.46.221/32 57.151.44.140/32 57.152.17.237/32 57.152.62.107/32 57.152.72.128/32 57.155.18.44/32 57.165.205.172/32 57.167.88.38/32 64.236.15.33/32 64.236.93.100/32 64.236.118.43/32 68.219.152.220/32 72.144.95.185/32 74.163.169.106/32 74.163.208.206/32 74.179.200.126/32 74.179.232.116/32 74.242.194.48/32 98.70.219.37/32 104.43.54.127/32 104.43.55.116/31 104.43.55.166/31 108.141.83.74/32 128.203.82.154/32 128.203.132.152/32 128.203.181.79/32 128.203.214.241/32 128.203.236.110/32 130.107.228.224/32 131.145.39.118/32 131.189.183.241/32 132.164.209.198/32 132.196.106.146/32 132.220.1.71/32 134.33.207.189/32 135.171.251.169/32 135.233.63.237/32 135.234.221.112/32 135.235.183.95/32 172.168.12.93/32 172.168.43.43/32 172.168.51.216/32 172.168.53.53/32 172.168.81.217/32 172.168.94.160/32 172.168.115.250/32 172.168.133.76/32 172.168.137.102/32 172.168.152.88/32 172.168.173.230/32 172.168.190.186/32 172.168.227.120/32 172.168.254.119/32 172.169.7.33/32 172.169.17.165/32 172.169.28.184/32 172.169.36.43/32 172.169.53.208/32 172.169.60.134/32 172.169.93.148/32 172.169.164.109/32 172.169.177.131/32 172.169.181.237/32 172.171.37.221/32 172.179.105.87/32 172.179.128.118/32 172.188.250.220/32 172.189.40.18/32 172.193.184.42/32 172.193.197.146/32 172.193.245.229/32 172.194.141.49/32 172.199.55.212/32 172.210.111.68/32 191.233.3.197/32 191.233.3.202/32 191.234.216.4/32 191.234.216.178/32 191.235.201.214/32 191.235.202.38/32 191.235.202.48/32\"],[\"meta\",27,\"31.13.24.0/21 31.13.64.0/18 45.64.40.0/22 57.141.0.0/19 57.141.32.0/22 57.144.0.0/14 66.220.144.0/20 69.63.176.0/20 69.171.224.0/19 74.119.76.0/22 103.4.96.0/22 129.134.0.0/16 147.75.208.0/20 157.240.0.0/16 163.70.128.0/17 163.77.128.0/17 173.252.64.0/18 179.60.192.0/22 185.60.216.0/22 185.89.216.0/22 204.15.20.0/22 2401:db00::/32 2620:0:1c00::/40 2a03:2880::/31 2a03:2887:ff2c::/47 2a03:83e1::/32 2a03:83e2::/31\"],[\"telegram\",14,\"91.105.192.0/23 91.108.4.0/22 91.108.8.0/21 91.108.16.0/21 91.108.56.0/22 149.154.160.0/20 185.76.151.0/24 2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280::/32\"],[\"discord\",20,\"34.73.62.161/32 34.74.100.84/32 34.74.113.139/32 34.75.19.245/32 34.138.20.118/32 34.138.218.50/32 34.139.115.226/32 34.148.171.212/32 35.190.130.193/32 35.196.132.85/32 35.227.34.53/32 35.227.62.178/32 35.231.24.24/32 35.231.179.220/32 35.237.4.214/32 35.237.58.227/32 35.237.169.55/32 35.243.226.206/32 104.196.23.152/32 104.196.222.45/32\"]],\"src\":{\"googlebot\":\"https://developers.google.com/static/crawling/ipranges/common-crawlers.json\",\"google-special\":\"https://developers.google.com/static/crawling/ipranges/special-crawlers.json\",\"google-fetchers\":\"https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers-google.json\",\"google-agents\":\"https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json\",\"bingbot\":\"https://www.bing.com/toolbox/bingbot.json\",\"applebot\":\"https://search.developer.apple.com/applebot.json\",\"gptbot\":\"https://openai.com/gptbot.json\",\"oai-searchbot\":\"https://openai.com/searchbot.json\",\"chatgpt-user\":\"https://openai.com/chatgpt-user.json\",\"oai-adsbot\":\"https://openai.com/adsbot.json\",\"anthropic\":\"https://claude.com/crawling/bots.json\",\"perplexitybot\":\"https://www.perplexity.ai/perplexitybot.json\",\"perplexity-user\":\"https://www.perplexity.ai/perplexity-user.json\",\"duckduckbot\":\"https://duckduckgo.com/duckduckbot.json\",\"telegram\":\"https://core.telegram.org/resources/cidr.txt\",\"discord\":\"https://cdn.discordapp.com/ipranges/discord.json\"},\"dns\":[[\"googlebot.com\",\"googlebot\",\"\"],[\"google.com\",\"google-fetchers\",\"google-proxy-\"],[\"google.com\",\"google-special\",\"rate-limited-proxy-\"],[\"search.msn.com\",\"bingbot\",\"\"],[\"applebot.apple.com\",\"applebot\",\"\"],[\"web.naver.com\",\"naver\",\"\"],[\"yandex.ru\",\"yandex\",\"\"],[\"yandex.net\",\"yandex\",\"\"],[\"yandex.com\",\"yandex\",\"\"]],\"rented\":[\"amazonaws.com\",\"amazonaws.com.cn\",\"compute.internal\",\"ec2.internal\",\"googleusercontent.com\",\"1e100.net\",\"azure.com\",\"cloudapp.net\",\"linode.com\",\"linodeusercontent.com\",\"vultr.com\",\"vultrusercontent.com\",\"choopa.net\",\"digitalocean.com\",\"digitaloceanspaces.com\",\"ondigitalocean.app\",\"ovh.net\",\"ovh.com\",\"your-server.de\",\"oraclecloud.com\",\"oraclevcn.com\",\"hwclouds-dns.com\",\"myhuaweicloud.com\",\"aliyuncs.com\",\"contaboserver.net\",\"contabo.net\",\"scw.cloud\",\"online.net\",\"poneytelecom.eu\",\"softlayer.com\",\"cloudfront.net\",\"akamaitechnologies.com\",\"akamaiedge.net\",\"fastly.net\",\"cloudflare.com\",\"cloudflare.net\",\"azureedge.net\",\"duckdns.org\",\"no-ip.com\",\"no-ip.org\",\"no-ip.biz\",\"no-ip.info\",\"noip.com\",\"ddns.net\",\"dyndns.org\",\"dyndns.com\",\"dyn.com\",\"dynu.com\",\"dynu.net\",\"hopto.org\",\"zapto.org\",\"sytes.net\",\"myftp.org\",\"servehttp.com\",\"afraid.org\",\"mooo.com\",\"changeip.com\",\"ddnss.de\",\"nip.io\",\"sslip.io\",\"xip.io\",\"traefik.me\",\"ngrok.io\",\"ngrok.app\",\"ngrok-free.app\",\"trycloudflare.com\",\"loca.lt\",\"serveo.net\"],\"sld\":[\"ac\",\"ad\",\"biz\",\"co\",\"com\",\"ed\",\"edu\",\"es\",\"go\",\"gob\",\"gouv\",\"gov\",\"gr\",\"hs\",\"info\",\"int\",\"kg\",\"lg\",\"ltd\",\"me\",\"mil\",\"ms\",\"ne\",\"net\",\"nhs\",\"nom\",\"or\",\"org\",\"pe\",\"plc\",\"police\",\"re\",\"sc\",\"sch\"]}");
+/** Date of the built-in crawler snapshot (YYYY-MM-DD). */
+export const CRAWLER_SNAPSHOT = CRAWLER_SPEC.date;
+const CRAWLER_IDS = CRAWLER_SPEC.ops.map((row) => row[0]);
+const CRAWLER_PUBLISHED = new Map(CRAWLER_SPEC.ops.map((row) => [row[0], row[1]]));
+// A published prefix is accepted only if it is a public range no broader than this (same floor in every engine).
+const CRAWLER_MIN_V4 = 12;
+const CRAWLER_MIN_V6 = 24;
+const CRAWLER_MAX_BYTES = 1024 * 1024;
+const CRAWLER_MAX_ENTRIES = 5000;
+const CRAWLER_DNS_CACHE = 4096;    // addresses remembered (verified or not)
+const CRAWLER_DNS_FLYING = 8;      // lookups in progress at once
+const CRAWLER_DNS_OK_MS = 86_400_000;
+const CRAWLER_DNS_NO_MS = 3_600_000;
+const CRAWLER_DNS_ERR_MS = 300_000;
+// What an update may bring in (the same numbers in every engine). Entries are counted as written, not merged, so a
+// list with overlapping entries counts higher, never lower.
+const CRAWLER_GROW = 3;              // a list may not grow beyond this many times the one in use ...
+const CRAWLER_GROW_ENTRIES = 64;     // ... but may always have this many entries,
+const CRAWLER_GROW_V4 = 4096;        // ... this many IPv4 addresses (a /20)
+const CRAWLER_GROW_V6 = 2 ** 16;     // ... and this many IPv6 /64s (a /48)
+const CRAWLER_MAX_V4 = 2 ** 21;      // one operator: at most 2,097,152 IPv4 addresses (about 0.05% of the address space)
+const CRAWLER_MAX_V6 = 2 ** 40;      // one operator: at most this many IPv6 /64s (a /24)
+const CRAWLER_TOTAL_V4 = 2 ** 22;    // all operators together
+const CRAWLER_TOTAL_V6 = 2 ** 41;
+// Domains refused for allowCrawlerDomains: names a provider hands to every customer, names anyone can register and
+// point at any address, and public suffixes (see tools/gen_crawlers.py for the reasoning; one list for all engines).
+const RENTED_PTR = CRAWLER_SPEC.rented;
+const PUBLIC_SLD = new Set(CRAWLER_SPEC.sld);
+const DNS_PREFIXED = CRAWLER_SPEC.dns.filter((row) => row[2]).map((row) => row[0]);
+const V4_RESERVED = [[0x00000000, 0x00ffffff], [0x0a000000, 0x0affffff], [0x64400000, 0x647fffff], [0x7f000000, 0x7fffffff], [0xa9fe0000, 0xa9feffff], [0xac100000, 0xac1fffff], [0xc0a80000, 0xc0a8ffff], [0xe0000000, 0xffffffff]];
+
+// One published prefix as an inclusive address range, or null when it is malformed, not public, or too broad.
+function crawlerRange(text) {
+  const raw = typeof text === 'string' ? text.trim() : '';
+  if (!raw || raw.length > 49 || raw.indexOf('%') >= 0) return null;
+  const slash = raw.indexOf('/');
+  const host = slash >= 0 ? raw.slice(0, slash) : raw;
+  const v4 = net.isIPv4(host);
+  if (!v4 && !net.isIPv6(host)) return null;
+  let bits = v4 ? 32 : 128;
+  if (slash >= 0) {
+    const b = raw.slice(slash + 1);
+    if (!/^\d{1,3}$/.test(b)) return null;
+    bits = Number(b);
+  }
+  if (bits > (v4 ? 32 : 128) || bits < (v4 ? CRAWLER_MIN_V4 : CRAWLER_MIN_V6)) return null;
+  if (v4) {
+    const span = 2 ** (32 - bits);
+    const lo = Math.floor(ipv4ToInt(host) / span) * span;
+    const hi = lo + span - 1;
+    for (const [a, b] of V4_RESERVED) if (lo <= b && hi >= a) return null;
+    return { v4: true, lo, hi, bits };
+  }
+  const big = ipv6ToBig(host.toLowerCase());
+  if (big === null) return null;
+  const span = 1n << BigInt(128 - bits);
+  const lo = (big / span) * span;
+  if ((lo >> 125n) !== 1n) return null; // global unicast (2000::/3) only
+  return { v4: false, lo, hi: lo + span - 1n, bits };
+}
+
+// Disjoint, sorted ranges with the operator each belongs to. Where two lists overlap, the range that starts first
+// (then the operator listed first) names the address. Looked up by binary search.
+function buildCrawlerTable(lists, skip) {
+  const names = [];
+  const r4 = [];
+  const r6 = [];
+  for (const id of Object.keys(lists)) {
+    if (skip && skip.has(id)) continue;
+    const k = names.push(id) - 1;
+    for (const c of lists[id]) {
+      const r = crawlerRange(c);
+      if (r) (r.v4 ? r4 : r6).push([r.lo, r.hi, k]);
+    }
+  }
+  const flat = (rows, one) => {
+    rows.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : x[2] - y[2]));
+    const lo = [];
+    const hi = [];
+    const op = [];
+    let last = null;
+    for (const [a, b, k] of rows) {
+      if (last === null || a > last) { lo.push(a); hi.push(b); op.push(k); last = b; } else if (b > last) { lo.push(last + one); hi.push(b); op.push(k); last = b; }
+    }
+    return { lo, hi, op };
+  };
+  return { names, v4: flat(r4, 1), v6: flat(r6, 1n), size: r4.length + r6.length };
+}
+
+function crawlerFind(table, ip) {
+  const six = ip.indexOf(':') >= 0;
+  const key = six ? ipv6ToBig(ip) : ipv4ToInt(ip);
+  if (key === null) return '';
+  const s = six ? table.v6 : table.v4;
+  let a = 0;
+  let b = s.lo.length - 1;
+  let at = -1;
+  while (a <= b) {
+    const m = (a + b) >> 1;
+    if (s.lo[m] <= key) { at = m; a = m + 1; } else b = m - 1;
+  }
+  return at >= 0 && key <= s.hi[at] ? table.names[s.op[at]] : '';
+}
+
+let builtinCrawlerLists = null;
+let builtinCrawlerTable = null;
+function crawlerLists() {
+  if (!builtinCrawlerLists) {
+    builtinCrawlerLists = {};
+    for (const [id, , ranges] of CRAWLER_SPEC.ops) builtinCrawlerLists[id] = ranges.split(' ');
+  }
+  return builtinCrawlerLists;
+}
+
+// A list as an operator publishes it: {"prefixes":[{"ipv4Prefix":…}|{"ipv6Prefix":…}]} or one prefix per line.
+// Anything else — and any entry that is malformed, not public or too broad — rejects the whole list.
+function checkCrawlerList(list) {
+  if (!Array.isArray(list) || list.length === 0) throw new Error('empty list');
+  if (list.length > CRAWLER_MAX_ENTRIES) throw new Error('too many entries');
+  for (const c of list) if (!crawlerRange(c)) throw new Error('an entry is malformed, not public or too broad');
+  return list;
+}
+
+// How much address space a list covers: IPv4 addresses and IPv6 /64s (a /48 is 65,536 of them).
+function crawlerSpace(list) {
+  let v4 = 0;
+  let v6 = 0;
+  for (const c of list) {
+    const r = crawlerRange(c);
+    if (!r) continue;
+    if (r.v4) v4 += 2 ** (32 - r.bits); else v6 += 2 ** (64 - r.bits);
+  }
+  return { v4, v6 };
+}
+
+// Why a reverse-DNS domain given in allowCrawlerDomains cannot be used ('' when it can). `d` is lower-case, without
+// "*." and surrounding dots.
+function crawlerDomainFault(d) {
+  const labels = d.split('.');
+  const tld = labels[labels.length - 1];
+  if (d.length < 4 || d.length > 253 || labels.length < 2) return 'not a domain name (at least two labels needed)';
+  for (const l of labels) if (!l || l.length > 63 || l[0] === '-' || l[l.length - 1] === '-' || !/^[a-z0-9-]+$/.test(l)) return 'not a valid domain name';
+  if (/^[0-9]+$/.test(tld)) return 'not a valid domain name';
+  if (labels.length === 2 && tld.length === 2 && PUBLIC_SLD.has(labels[0])) return 'a public suffix, shared by unrelated sites';
+  for (const r of RENTED_PTR) if (d === r || d.endsWith(`.${r}`)) return `at or under ${r}, where names go to every customer or to anyone who registers one`;
+  for (const r of DNS_PREFIXED) if (d === r || d.endsWith(`.${r}`)) return `${r} is recognised only by the host-name form its operator documents, which is built in`;
+  let numeric = 0;
+  for (const l of labels) {
+    const groups = l.split('-').filter((g) => /^[0-9]+$/.test(g)).length;
+    if (groups >= 4 || (groups >= 3 && l.startsWith('ip-'))) return 'a name derived from an IP address';
+    numeric = /^[0-9]+$/.test(l) ? numeric + 1 : 0;
+    if (numeric >= 4) return 'a name derived from an IP address';
+  }
+  return '';
+}
+
+function crawlerLabelFits(host, end, pre) {
+  if (end <= pre.length || !host.startsWith(pre)) return false;
+  for (let i = pre.length; i < end; i++) {
+    const c = host.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || c === 45)) return false;
+  }
+  return true;
+}
+
+function parseCrawlerList(text) {
+  const out = [];
+  const t = String(text);
+  if (t.trimStart().startsWith('{')) {
+    const doc = JSON.parse(t);
+    if (!doc || !Array.isArray(doc.prefixes)) throw new Error('no prefixes');
+    for (const item of doc.prefixes.slice(0, CRAWLER_MAX_ENTRIES + 1)) {
+      const c = item && (item.ipv4Prefix ?? item.ipv6Prefix);
+      if (typeof c !== 'string') throw new Error('an entry has no prefix');
+      out.push(c.trim());
+    }
+  } else {
+    for (const line of t.split('\n')) {
+      const c = line.trim();
+      if (c && c[0] !== '#') out.push(c);
+    }
+  }
+  return checkCrawlerList(out);
+}
+
+/** The operators in the built-in snapshot: id, number of published entries, and where the list is published. */
+export function crawlerOperators() {
+  return CRAWLER_IDS.map((id) => ({ id, entries: CRAWLER_PUBLISHED.get(id), url: CRAWLER_SPEC.src[id] || null }));
+}
+
+/**
+ * Downloads the lists the operators publish (fixed https URLs, no redirects, 1 MB and `timeoutMs` per list).
+ * Never throws: an operator whose list could not be fetched or did not validate is named in `failed`.
+ * This is the only function that contacts those hosts, and nothing calls it unless you do.
+ */
+export async function fetchCrawlerRanges({ timeoutMs = 5000 } = {}) {
+  const wait = Math.max(500, Math.min(30_000, Number(timeoutMs) || 5000));
+  const ops = {};
+  const failed = {};
+  await Promise.all(CRAWLER_IDS.filter((id) => CRAWLER_SPEC.src[id]).map(async (id) => {
+    try {
+      const url = new URL(CRAWLER_SPEC.src[id]);
+      if (url.protocol !== 'https:') throw new Error('https only');
+      const r = await fetch(url, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(wait),
+        headers: { accept: 'application/json, text/plain', 'user-agent': `redme-shield/${SDK_VERSION} (crawler range update)` },
+      });
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
+      if (Number(r.headers.get('content-length') || 0) > CRAWLER_MAX_BYTES) throw new Error('too large');
+      let txt = '';
+      if (r.body && typeof r.body.getReader === 'function') {
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let total = 0;
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          total += chunk.value.byteLength;
+          if (total > CRAWLER_MAX_BYTES) { reader.cancel().catch(() => {}); throw new Error('too large'); }
+          txt += dec.decode(chunk.value, { stream: true });
+        }
+        txt += dec.decode();
+      } else {
+        txt = await r.text();
+        if (txt.length > CRAWLER_MAX_BYTES) throw new Error('too large');
+      }
+      ops[id] = parseCrawlerList(txt);
+    } catch (e) {
+      failed[id] = String(e?.message || e?.name || e).slice(0, 80);
+    }
+  }));
+  return { format: 1, updated: new Date().toISOString(), ops, failed };
+}
+
+function compileLists(doc = {}) {
+  const block = new IpSet();
+  let rejected = 0;
+  for (const r of (Array.isArray(doc.ip) ? doc.ip : []).slice(0, 50000)) {
+    const ip = cleanIp(r);
+    if (ip && !isProtectedIp(ip)) block.exact.add(ip);
+  }
+  // Blast-radius guard: private ranges and anything broader than /20 (IPv4) or /48 (IPv6) are ignored.
+  for (const r of (Array.isArray(doc.cidr) ? doc.cidr : []).slice(0, 10000)) {
+    if (!block.add(r, { minV4: 20, minV6: 48, skipProtected: true })) rejected++;
+  }
+  const dynamicDecoys = new Map();
+  if (doc.dynamic_decoys && typeof doc.dynamic_decoys === 'object') {
+    for (const [k, v] of Object.entries(doc.dynamic_decoys).slice(0, 256)) {
+      if (typeof k !== 'string' || !k.startsWith('/')) continue;
+      if (ruleIsTooBroad('decoy', k)) { rejected++; continue; }
+      dynamicDecoys.set(k.toLowerCase(), String(v || 'env').slice(0, 16));
+    }
+  }
+  const dynamicPrefixes = [];
+  for (const p of (Array.isArray(doc.dynamic_prefixes) ? doc.dynamic_prefixes : []).slice(0, 128)) {
+    if (typeof p !== 'string' || !p.startsWith('/') || p.length < 3) continue;
+    if (ruleIsTooBroad('prefix', p)) { rejected++; continue; }
+    dynamicPrefixes.push(p.toLowerCase());
+  }
+  const dynamicUas = [];
+  for (const u of (Array.isArray(doc.dynamic_uas) ? doc.dynamic_uas : []).slice(0, 128)) {
+    if (typeof u !== 'string' || u.length < 4) continue;
+    if (ruleIsTooBroad('ua', u)) { rejected++; continue; }
+    dynamicUas.push(u.toLowerCase());
+  }
+  return {
+    block,
+    ips: block.exact,
+    emailHashes: new Set((Array.isArray(doc.email_hash) ? doc.email_hash : []).slice(0, 50000).map((x) => String(x).toLowerCase())),
+    domains: new Set((Array.isArray(doc.domain) ? doc.domain : []).slice(0, 50000).map((x) => String(x).toLowerCase())),
+    dynamicDecoys,
+    dynamicPrefixes,
+    dynamicUas,
+    // One printable line only: the notice is embedded in decoy bodies.
+    serverNotice: String(doc.server_notice || '').replace(/[^\x20-\x7e]/g, ' ').slice(0, 400).trim(),
+    rejected,
+  };
+}
+
+const envFlag = (v) => ['1', 'true', 'on', 'yes'].includes(String(v || '').trim().toLowerCase());
+const envList = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
+const nowMs = () => performance.now();
+const NO_STORE = Object.freeze({ 'Cache-Control': 'private, no-store' });
+
+export class Shield {
+  constructor(opts = {}) {
+    this.base = String(opts.url || 'https://redme.ai').replace(/\/+$/, '');
+    this.keyId = String(opts.keyId || '').trim();
+    this._sec = String(opts.secret || '').trim();
+    // Canary key. With REDME_SHIELD_SEED (or a pairing secret) every process of the installation derives the same
+    // key, so a canary handed out by one worker is recognised by all of them and after a restart. Without either,
+    // the key is random per process. The seed itself is never logged, reported or exposed through stats().
+    const seed = String(opts.seed ?? process.env.REDME_SHIELD_SEED ?? '').trim();
+    this._seeded = seed.length >= 16;
+    this._seedIgnored = seed.length > 0 && !this._seeded;
+    const keyBase = this._seeded ? seed : this._sec;
+    this._ck = keyBase ? crypto.createHmac('sha256', keyBase).update('redme-shield/v1/canary').digest() : crypto.randomBytes(32);
+    {
+      const b = crypto.createHmac('sha256', this._ck).update('prefix').digest();
+      const az = 'abcdefghijklmnopqrstuvwxyz';
+      const an = 'abcdefghijklmnopqrstuvwxyz0123456789';
+      this._pfx = az[b[0] % 26] + an[b[1] % 36] + an[b[2] % 36] + an[b[3] % 36];
+      this._pfxU = `${this._pfx}_`;
+    }
+    this._issued = new Map();
+    // Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
+    this.disabled = opts.disabled === true || envFlag(process.env.REDME_SHIELD_DISABLED);
+    this.cloudEnabled = Boolean(this.base && this.keyId && this._sec) && !this.disabled;
+    this.mode = opts.mode === 'observe' ? 'observe' : 'enforce';
+    this.mirageMode = ['off', 'observe', 'deceive'].includes(opts.mirageMode) ? opts.mirageMode : 'deceive';
+    this.trustProxy = opts.trustProxy !== false;
+    const hopsRaw = opts.trustProxyHops ?? process.env.REDME_SHIELD_TRUST_PROXY_HOPS;
+    this.trustProxyHops = Math.max(1, Math.min(16, Math.floor(Number(hopsRaw || 1)) || 1));
+    const proxies = opts.trustedProxies ?? envList(process.env.REDME_SHIELD_TRUSTED_PROXIES);
+    this._trustedProxies = Array.isArray(proxies) && proxies.length ? buildIpSet(proxies.filter((p) => p !== 'private' && p !== 'loopback')) : null;
+    this._trustPrivatePeers = !this._trustedProxies || proxies.includes('private') || proxies.includes('loopback');
+    this._tpHasRanges = Boolean(this._trustedProxies && this._trustedProxies.size > 0);
+    this._obs = { single: 0, chain: 0, first: 0, distinct: new Set(), cdn: false, done: false };
+    this._pathWords = String(opts.telemetryPaths ?? process.env.REDME_SHIELD_TELEMETRY_PATHS ?? '').trim().toLowerCase() !== 'shape';
+    this.clientIpHeader = String(opts.clientIpHeader ?? process.env.REDME_SHIELD_CLIENT_IP_HEADER ?? '').trim().toLowerCase().slice(0, 64);
+    // "Explicit" = the operator told us the proxy topology. Only then is a forwarded address trusted outright.
+    this._explicitProxy = Boolean(this._trustedProxies || this.clientIpHeader || (hopsRaw !== undefined && hopsRaw !== null && String(hopsRaw).trim() !== ''));
+    this.refreshMs = Math.max(10_000, Number(opts.refreshMs || 30_000));
+    this.timeoutMs = Math.max(200, Math.min(5000, Number(opts.timeoutMs || 1500)));
+    this.quarantineTtlMs = Math.max(10_000, Math.min(86_400_000, Number(opts.quarantineTtlMs || 1_800_000)));
+    const stale = opts.listsMaxStaleMs ?? process.env.REDME_SHIELD_LISTS_MAX_STALE_MS;
+    this.listsMaxStaleMs = stale === undefined || stale === null || stale === '' ? 86_400_000 : Math.max(0, Number(stale) || 0);
+    this.requireSignedLists = opts.requireSignedLists === true || envFlag(process.env.REDME_SHIELD_REQUIRE_SIGNED_LISTS);
+    this.extraDecoys = new Map(Object.entries(opts.extraDecoys || {}).filter(([k]) => k.startsWith('/')).map(([k, v]) => [k.toLowerCase(), String(v)]));
+    this._allowPaths = (opts.allowPaths ?? envList(process.env.REDME_SHIELD_ALLOW_PATHS)).filter((p) => typeof p === 'string' && p.startsWith('/')).map((p) => p.toLowerCase()).slice(0, 64);
+    this._allowIps = buildIpSet(opts.allowIps ?? envList(process.env.REDME_SHIELD_ALLOW_IPS));
+    this._isProtected = typeof opts.isProtected === 'function' ? opts.isProtected : null;
+    this._onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : null;
+    this._quiet = envFlag(process.env.REDME_SHIELD_QUIET);
+    this._logger = typeof opts.logger === 'function' ? opts.logger : null;
+    const tt = String(opts.testToken ?? process.env.REDME_SHIELD_TEST_TOKEN ?? '');
+    this._testDigest = tt.length >= 16 ? crypto.createHash('sha256').update(tt).digest() : null;
+
+    this._lists = compileLists({});
+    this._quarantine = new Map();
+    this._quarantineScoped = new Map();
+    this._qSub = new Map();
+    this._pendingProbes = new Map();
+    this._etag = '';
+    this.lastError = null;
+    this._sbomSentAt = 0;
+    this._started = nowMs();
+    this._cloud = { state: this.cloudEnabled ? 'starting' : 'off', fails: 0, pausedUntil: 0, lastOk: 0, listsOk: 0, listsExpired: false, nextRefresh: 0, signedLists: false, skewS: null };
+    this._evTokens = 20;
+    this._evRefill = nowMs();
+    this._evSeen = new Map();
+    this._c = { requests: 0, passed: 0, blocked: 0, deceived: 0, wouldBlock: 0, likelyLegit: 0, protectedHits: 0, allowlisted: 0, tests: 0, droppedEvents: 0, sampleN: 0 };
+    this._byRule = { canary: 0, quarantine: 0, blocklist: 0, ua: 0, decoy: 0 };
+    this._wouldByRule = { canary: 0, quarantine: 0, blocklist: 0, ua: 0, decoy: 0 };
+    this._topPaths = new Map();
+    this._samples = new Float64Array(512);
+    this._warned = new Set();
+    this._proxySeen = new Map();
+    const rawSbom = String(process.env.REDME_SHIELD_SBOM || '1').trim().toLowerCase();
+    this._sbomEnabled = !['0', 'false', 'off', 'no'].includes(rawSbom);
+
+    if (opts.mode !== undefined && opts.mode !== 'observe' && opts.mode !== 'enforce') {
+      this._log('warn', 'bad_mode', `Unknown mode "${String(opts.mode).slice(0, 20)}" (expected "observe" or "enforce"); running in enforce mode.`);
+    }
+    // Settings that are only safe when the origin cannot be reached except through the declared proxy: say so once
+    // at start, also when they were given in code (doctor only sees environment variables).
+    if (this.clientIpHeader && !this._tpHasRanges) {
+      this._log('warn', 'header_no_ranges', `clientIpHeader=${this.clientIpHeader} is set without proxy ranges in trustedProxies: the header is accepted from any private-address peer. This is safe only if your proxy overwrites that header and nothing else can reach the app; otherwise whoever reaches the proxy can name any address as the client. Declare the proxy/CDN ranges in trustedProxies.`);
+    }
+    if (this._explicitProxy && !this._trustedProxies && this.trustProxyHops >= 2) {
+      this._log('warn', 'hops_multi', `trustProxyHops=${this.trustProxyHops} assumes every request passed all ${this.trustProxyHops} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined). Let only your CDN reach the origin, or declare its ranges in trustedProxies instead.`);
+    }
+    const br = opts.blockResponse && typeof opts.blockResponse === 'object' ? opts.blockResponse : {};
+    this._forbidden = Object.freeze({
+      status: Number.isInteger(br.status) && br.status >= 400 && br.status <= 599 ? br.status : 403,
+      contentType: String(br.contentType || 'text/plain; charset=utf-8').slice(0, 120),
+      body: String(br.body ?? 'Forbidden').slice(0, 65536),
+      headers: NO_STORE,
+    });
+    this._decoyNotice = String(opts.decoyNotice ?? process.env.REDME_SHIELD_DECOY_NOTICE ?? '').replace(/[^\x20-\x7e]/g, ' ').slice(0, 200).trim();
+    const pick = (v, env, allowed, dflt) => { const x = String(v ?? process.env[env] ?? '').trim().toLowerCase(); return allowed.includes(x) ? x : dflt; };
+    this._scannerUa = pick(opts.scannerUa, 'REDME_SHIELD_SCANNER_UA', ['off', 'observe', 'block'], 'observe');
+    this._burst = pick(opts.burst, 'REDME_SHIELD_BURST', ['off', 'observe', 'quarantine'], 'observe');
+    this._burstThreshold = Math.max(10, Math.min(100000, Number(opts.burstThreshold) || 120));
+    this._uaScope = pick(opts.quarantineScope, 'REDME_SHIELD_QUARANTINE_SCOPE', ['ip', 'ip+ua'], 'ip') === 'ip+ua';
+    this._escalate = opts.quarantineEscalate === true || envFlag(process.env.REDME_SHIELD_QUARANTINE_ESCALATE);
+    this._maskIps = opts.maskIps === true || envFlag(process.env.REDME_SHIELD_MASK_IPS);
+    this._strikes = new Map();
+    this._scannerSeen = new Map();
+    this._uaSig = new Map();
+    this._bursts = new Map();
+    this._recent = [];
+    this._vis = { minute: 0, quarantined: [], decoy: 0, canary: 0, scanner: 0, burst: 0, refused: 0, tokens: 30, refill: nowMs(), suppressed: 0, timer: null, bCanary: { tokens: 10, refill: nowMs() }, bQuarantine: { tokens: 10, refill: nowMs() }, bCrawler: { tokens: 10, refill: nowMs() } };
+    this._cv = { scannerUa: 0, bursts: 0, canarySeen: 0 };
+    // Known crawlers: on unless switched off (knownCrawlers: 'off' / REDME_SHIELD_CRAWLERS=off).
+    {
+      const off = ['off', '0', 'false', 'no'].includes(String(opts.knownCrawlers ?? process.env.REDME_SHIELD_CRAWLERS ?? '').trim().toLowerCase());
+      const ids = (v) => (Array.isArray(v) ? v : []).map((x) => String(x).trim().toLowerCase()).filter(Boolean).slice(0, 64);
+      const custom = buildIpSet(opts.allowCrawlerCidrs ?? envList(process.env.REDME_SHIELD_CRAWLER_CIDRS));
+      const k = {
+        on: !off && !this.disabled,
+        skip: new Set(ids(opts.excludeCrawlers ?? envList(process.env.REDME_SHIELD_CRAWLERS_EXCLUDE))),
+        custom: custom.size ? custom : null,
+        lists: null, table: null, source: 'builtin', updated: CRAWLER_SPEC.date,
+        passed: 0, byRule: {}, byCrawler: {}, seen: new Map(), dns: null,
+      };
+      this._crw = k;
+      // DNS verification is opt-in: crawlerDns: true / REDME_SHIELD_CRAWLER_DNS=on, or naming a domain of your own.
+      const domains = ids(opts.allowCrawlerDomains ?? envList(process.env.REDME_SHIELD_CRAWLER_DOMAINS));
+      const want = opts.crawlerDns ?? (envFlag(process.env.REDME_SHIELD_CRAWLER_DNS) ? true : undefined);
+      const suffixes = new Map(); // suffix -> [{ id, pre }]: a name under the suffix (and, with `pre`, of that form) is operator `id`
+      const addRule = (sfx, id, pre) => {
+        const rules = suffixes.get(sfx);
+        if (!rules) suffixes.set(sfx, [{ id, pre }]);
+        else if (!rules.some((r) => r.id === id && r.pre === pre)) rules.push({ id, pre });
+      };
+      for (const [sfx, id, pre] of CRAWLER_SPEC.dns) if (!k.skip.has(id)) addRule(sfx, id, pre);
+      const refused = [];
+      let named = 0;
+      for (const raw of domains) {
+        let d = raw.replace(/\.+$/, '');
+        if (d.startsWith('*.')) d = d.slice(2);
+        d = d.replace(/^\.+/, '');
+        const why = crawlerDomainFault(d);
+        if (why) refused.push(`"${raw.slice(0, 60)}" (${why})`);
+        else { named++; if (!suffixes.has(d)) addRule(d, d, ''); }
+      }
+      if (k.on && (want === true || (want === undefined && named > 0))) {
+        const r = opts.crawlerDnsResolver;
+        k.dns = {
+          suffixes, cache: new Map(), flying: new Map(), tokens: 20, refill: nowMs(), refused: refused.slice(0, 8),
+          timeoutMs: Math.max(50, Math.min(2000, Number(opts.crawlerDnsTimeoutMs) || 300)),
+          resolver: r && typeof r.reverse === 'function' && typeof r.resolve === 'function' ? r : null,
+          n: { lookups: 0, verified: 0, unverified: 0, failed: 0, skipped: 0 },
+        };
+      }
+      if (k.on && refused.length) this._log('warn', 'crawler_domain_refused', `Configuration error in allowCrawlerDomains: ignored ${refused.join('; ')}. No crawler is recognised through an ignored entry. Use a domain you control, or the domain of a crawler operator that documents its host names.`);
+      const file = String(opts.crawlersFile ?? process.env.REDME_SHIELD_CRAWLERS_FILE ?? '').trim();
+      if (k.on && file) {
+        try {
+          const info = fs.statSync(file);
+          if (!info.isFile() || info.size > 2 * CRAWLER_MAX_BYTES) throw new Error('not a regular file under 2 MB');
+          const rep = this.loadCrawlerRanges(JSON.parse(fs.readFileSync(file, 'utf8')), 'file');
+          if (!rep.updated.length) throw new Error(Object.values(rep.kept)[0] || 'no operator list in it');
+          const kept = Object.keys(rep.kept);
+          if (kept.length) this._log('warn', 'crawlers_file_partial', `Crawler ranges file: the built-in list was kept for ${kept.slice(0, 8).join(', ')} (${String(rep.kept[kept[0]]).slice(0, 80)}).`);
+        } catch (e) {
+          this._log('warn', 'crawlers_file', `The crawler ranges file could not be used (${String(e?.message || e).slice(0, 80)}); the built-in snapshot of ${CRAWLER_SPEC.date} stays in effect.`);
+        }
+      }
+    }
+    if (this._seedIgnored) this._log('warn', 'seed_short', 'REDME_SHIELD_SEED is shorter than 16 characters and was ignored.');
+    if (!this._seeded && !this._sec && !this.disabled) {
+      this._log('warn', 'no_seed', 'REDME_SHIELD_SEED is not set: canary tokens are tied to this process, so a token handed out by one worker or before a restart is not recognised by another. Run `npx redme-shield init` (it writes a seed to .env) or set REDME_SHIELD_SEED to a random string of 32+ characters, the same for every instance.');
+    }
+    if (this.disabled) this._log('warn', 'disabled', 'REDME_SHIELD_DISABLED is set: every request passes through untouched.');
+    if (this.cloudEnabled) {
+      this.refreshNow().finally(() => {
+        if (this._sbomEnabled) this.reportSbomNow().then(() => {}, () => {});
+      });
+      this._t1 = setInterval(() => {
+        this._tick();
+        // Dependency inventory: every 12 h; after a failed attempt, not again for 10 minutes.
+        if (this._sbomEnabled && this._cloud.state === 'ok' && Date.now() - this._sbomSentAt >= 43200_000 && nowMs() - (this._sbomTry || -Infinity) >= 600_000) {
+          this._sbomTry = nowMs();
+          this.reportSbomNow().then(() => {}, () => {});
+        }
+      }, Math.min(this.refreshMs, 10_000));
+      this._t2 = setInterval(() => { this.flushProbes().catch(() => {}); }, 3000);
+      this._t1.unref?.();
+      this._t2.unref?.();
+    }
+  }
+
+  static fromEnv(overrides = {}) {
+    const envMode = String(process.env.REDME_SHIELD_MODE || '').trim().toLowerCase();
+    const envMirage = String(process.env.REDME_SHIELD_MIRAGE || '').trim().toLowerCase();
+    return new Shield({
+      url: process.env.REDME_SHIELD_URL || 'https://redme.ai',
+      keyId: process.env.REDME_SHIELD_KEY_ID || '',
+      secret: process.env.REDME_SHIELD_SECRET || '',
+      ...(envMode ? { mode: envMode } : {}),
+      ...(envMirage ? { mirageMode: envMirage } : {}),
+      ...overrides,
+    });
+  }
+
+  close() {
+    clearInterval(this._t1);
+    clearInterval(this._t2);
+    if (this._vis?.timer) { clearTimeout(this._vis.timer); this._vis.timer = null; }
+  }
+
+  _log(level, code, msg) {
+    if (this._warned.has(code)) return;
+    this._warned.add(code);
+    this._notify({ type: 'log', level, code, message: msg });
+    if (this._quiet) return;
+    try {
+      if (this._logger) this._logger(level, `[redme-shield] ${msg}`, { code });
+      else console.warn(`[redme-shield] ${msg}`);
+    } catch { /* a logger must never break the host app */ }
+  }
+
+  _notify(evt) {
+    if (!this._onEvent) return;
+    try { this._onEvent(evt); } catch { /* callbacks must never break the host app */ }
+  }
+
+  _h(label) {
+    return crypto.createHmac('sha256', this._ck).update(label).digest('hex');
+  }
+
+  // A canary is `<prefix>_<nonce><mac>`: the prefix and the MAC key come from the seed (different for every
+  // installation), the nonce from the requester and the path (so each requester gets its own stable value, and the
+  // token says nothing about when it was issued).
+  _token(ip, path) {
+    const nonce = this._h(`n|${ip}|${path}`).slice(0, 12);
+    if (ip) {
+      if (this._issued.size >= 4096) this._issued.delete(this._issued.keys().next().value);
+      this._issued.set(nonce, ip);
+    }
+    return `${this._pfxU}${nonce}${this._h(`m|${nonce}`).slice(0, 20)}`;
+  }
+
+  mintCanary(ip, kind = 'env') {
+    return this._token(cleanIp(ip), String(kind || 'env').toLowerCase().slice(0, 64));
+  }
+
+  // Searched for by position: every `<prefix>_` occurrence (up to CANARY_MAX_WINDOWS within the first
+  // CANARY_SCAN_BYTES) is checked. Returns the nonce of a valid token, or ''.
+  _canaryIn(text, budget = { n: CANARY_MAX_WINDOWS }) {
+    const t = text.length > CANARY_SCAN_BYTES ? text.slice(0, CANARY_SCAN_BYTES) : text;
+    const pu = this._pfxU;
+    let i = t.indexOf(pu);
+    for (; i >= 0 && budget.n > 0; budget.n--) {
+      const body = t.slice(i + pu.length, i + pu.length + 32);
+      if (body.length === 32 && /^[0-9a-f]{32}$/.test(body)) {
+        const nonce = body.slice(0, 12);
+        const want = this._h(`m|${nonce}`).slice(0, 20);
+        if (crypto.timingSafeEqual(Buffer.from(body.slice(12)), Buffer.from(want))) return nonce;
+      }
+      i = t.indexOf(pu, i + pu.length);
+    }
+    return '';
+  }
+
+  // Which scanner signature a User-Agent carries ('' = none). Remembered per distinct string (bounded).
+  _scannerSig(ua) {
+    let sig = this._uaSig.get(ua);
+    if (sig === undefined) {
+      const m = SCANNER_UA_RX.exec(ua);
+      sig = m ? m[0].toLowerCase() : '';
+      if (this._uaSig.size >= 1024) this._uaSig.clear();
+      if (ua.length <= 512) this._uaSig.set(ua, sig);
+    }
+    return sig;
+  }
+
+  verifyCanary(text) {
+    return this._canaryIn(String(text || '')) !== '';
+  }
+
+  // Where a replayed canary can arrive, and what it proves. Returns '' or { nonce, where }:
+  //   where 'credential' — a header a client fills on purpose (Authorization, Proxy-Authorization, X-Api-Key and other
+  //                        headers whose name says key / token / secret / auth / password / credential). Only this
+  //                        quarantines the caller.
+  //   'url' | 'referer' | 'header' | 'browser'
+  //                      — a page on another site can make a visitor's browser send those (an image link is
+  //                        enough), so the caller may be a victim: the request is refused and reported
+  //                        (`canary_seen`), the address is not quarantined. 'browser' is a credential header in a
+  //                        request a browser assembled (Sec-Fetch-Site or Origin present).
+  //   'cookie'           — reported (`canary_seen`) and nothing else: a cookie can be planted in a visitor's browser
+  //                        (from a sibling sub-domain, for instance) and would then be sent with every request, so
+  //                        refusing it would lock that visitor out until the cookie is gone.
+  _findCanary(headers, query, path) {
+    const pfx = this._pfx;
+    // One budget for the whole request: a request stuffed with look-alike tokens costs a fixed number of checks.
+    const budget = { n: CANARY_MAX_CHECKS };
+    const look = (v) => {
+      if (v.indexOf(pfx) < 0) return '';
+      let hit = this._canaryIn(v, budget);
+      if (!hit && v.indexOf('%5') >= 0) hit = this._canaryIn(v.replace(/%5f/gi, '_'), budget);
+      return hit;
+    };
+    let weak = null;
+    let cookie = null;
+    let n = 0;
+    for (const k in headers) {
+      if (++n > CANARY_MAX_HEADERS) break;
+      let v = headers[k];
+      if (typeof v !== 'string') { if (!Array.isArray(v)) continue; v = v.join(', '); }
+      if (v.length < 37) continue;
+      let hit = look(v);
+      if (!hit && (k === 'authorization' || k === 'proxy-authorization') && v.length <= 2048 && /^basic /i.test(v)) {
+        let dec = '';
+        try { dec = Buffer.from(v.slice(6).trim(), 'base64').toString('latin1'); } catch { dec = ''; }
+        if (dec) hit = look(dec);
+      }
+      if (!hit) continue;
+      if (CREDENTIAL_HEADER_RX.test(k) && k !== 'cookie' && k !== 'set-cookie') {
+        return { nonce: hit, where: sentByBrowser(headers) ? 'browser' : 'credential' };
+      }
+      if (k === 'cookie') cookie = { nonce: hit, where: 'cookie' };
+      else if (!weak) weak = { nonce: hit, where: k === 'referer' ? k : 'header' };
+    }
+    if (weak) return weak;
+    const hit = (query && look(query)) || (path && look(path)) || '';
+    if (hit) return { nonce: hit, where: 'url' };
+    return cookie || '';
+  }
+
+  _qEvict(map, cap) {
+    if (map.size <= cap) return;
+    const now = nowMs();
+    for (const [k, exp] of map) if (exp <= now) this._qDelete(map, k);
+    // Still full: drop the oldest quarter (insertion order) instead of wiping every entry at once.
+    let drop = map.size > cap ? Math.ceil(cap / 4) : 0;
+    for (const k of map.keys()) {
+      if (drop-- <= 0) break;
+      this._qDelete(map, k);
+    }
+  }
+
+  _qDelete(map, key) {
+    if (!map.delete(key)) return;
+    if (map === this._quarantine && key.indexOf(':') < 0) {
+      const sub = key.slice(0, key.lastIndexOf('.') + 1);
+      const n = (this._qSub.get(sub) || 1) - 1;
+      if (n > 0) this._qSub.set(sub, n); else this._qSub.delete(sub);
+    }
+  }
+
+  // `scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
+  // whenever the proxy topology was not declared, so one probe can never lock out everyone behind that address.
+  _quarantineIp(rawIp, ttlMs = this.quarantineTtlMs, rawScope = '') {
+    const ip = cleanIp(rawIp);
+    if (isProtectedIp(ip) || this._allowIps.has(ip)) return false;
+    if (this._crw.on && this._crawlerOf(ip, false)) return false; // last line of defence: a known crawler is never quarantined
+    let ttl = Math.max(1000, Math.min(86_400_000, Number(ttlMs) || this.quarantineTtlMs));
+    if (this._escalate) {
+      // Optional: first offence 2 minutes, second 10 minutes, then the full duration.
+      const n = this._strikes.get(ip) || 0;
+      if (this._strikes.size >= 4096 && !n) this._strikes.delete(this._strikes.keys().next().value);
+      this._strikes.set(ip, n + 1);
+      ttl = Math.min(ttl, n === 0 ? 120_000 : n === 1 ? 600_000 : ttl);
+    }
+    const scope = rawScope ? (rawScope.charCodeAt(0) === 117 && rawScope.startsWith('ua~') ? rawScope : cleanIp(rawScope)) : '';
+    if (scope && scope !== ip) {
+      const key = `${ip}|${scope}`;
+      const fresh = !this._qHit(this._quarantineScoped, key);
+      this._qEvict(this._quarantineScoped, 2048);
+      this._quarantineScoped.set(key, nowMs() + ttl);
+      return fresh;
+    }
+    const fresh = !this._quarantine.has(ip);
+    if (fresh) {
+      if (ip.indexOf(':') < 0) {
+        const sub = ip.slice(0, ip.lastIndexOf('.') + 1);
+        const n = this._qSub.get(sub) || 0;
+        if (n >= 64) return false;
+        this._qSub.set(sub, n + 1);
+      }
+      this._qEvict(this._quarantine, 4096);
+    }
+    this._quarantine.set(ip, nowMs() + ttl);
+    return fresh;
+  }
+
+  _qHit(map, key) {
+    const exp = map.get(key);
+    if (exp === undefined) return false;
+    if (exp > nowMs()) return true;
+    this._qDelete(map, key);
+    return false;
+  }
+
+  // Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''.
+  _ipRule(cip, scope) {
+    if (!cip || isProtectedIp(cip)) {
+      return scope && !isProtectedIp(scope) && this._lists.block.has(scope) ? 'blocklist' : '';
+    }
+    if (this._quarantine.size && this._qHit(this._quarantine, cip)) return 'quarantine';
+    if (scope && this._quarantineScoped.size && this._qHit(this._quarantineScoped, `${cip}|${scope}`)) return 'quarantine';
+    if (this._lists.block.has(cip)) return 'blocklist';
+    if (scope && !isProtectedIp(scope) && this._lists.block.has(scope)) return 'blocklist';
+    return '';
+  }
+
+  blocked({ ip = '', email = '', scope = '' } = {}) {
+    if (this.disabled) return false;
+    const cip = cleanIp(ip);
+    let hit = false;
+    if (cip && !this._allowIps.has(cip)) {
+      const rule = this._ipRule(cip, scope ? cleanIp(scope) : '');
+      if (rule) {
+        const crawler = this._crw.on && this.mode === 'enforce' ? this._crawlerOf(cip) : '';
+        if (crawler) this._crawlerPass(crawler, rule, cip, '');
+        else hit = true;
+      }
+    }
+    if (!hit && email && String(email).length <= MAX_EMAIL * 4) {
+      if (this._lists.emailHashes.has(emailHash(email))) hit = true;
+      else {
+        const dom = canonicalEmail(email).split('@')[1] || '';
+        const parts = dom.split('.').slice(-8);
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (this._lists.domains.has(parts.slice(i).join('.'))) { hit = true; break; }
+        }
+      }
+    }
+    return this.mode === 'enforce' ? hit : false;
+  }
+
+  _renderDecoy(kind, ip, path) {
+    const k = DECOY_KINDS[kind] ? kind : (LEGACY_KINDS[kind] || 'env');
+    const [contentType, variants] = DECOY_KINDS[k];
+    const tpl = variants[parseInt(this._h(`tpl|${path}`).slice(0, 2), 16) % variants.length];
+    const tok = this._token(ip, path);
+    let body = tpl.split('{T}').join(tok);
+    if (body.indexOf('{') >= 0) {
+      if (body.indexOf('{B}') >= 0) body = body.split('{B}').join(Buffer.from(`ci:${tok}`).toString('base64'));
+      if (body.indexOf('{H}') >= 0) body = body.split('{H}').join(this._h(`h|${path}`).slice(0, 40));
+      if (body.indexOf('{N}') >= 0) body = body.split('{N}').join(this._decoyNotice && NOTICE_PREFIX[k] ? `${NOTICE_PREFIX[k]}${this._decoyNotice}\n` : '');
+    }
+    // Served the way a static file is: a stable validator and modification date (the same on every request and
+    // on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
+    const lm = new Date((1_700_000_000 + (parseInt(this._h(`lm|${path}`).slice(0, 6), 16) % 34_560_000)) * 1000).toUTCString();
+    return {
+      status: 200,
+      contentType,
+      body,
+      headers: { ETag: `"${Buffer.byteLength(body).toString(16)}-${this._h(`e|${tok}`).slice(0, 16)}"`, 'Last-Modified': lm, 'Cache-Control': 'private, no-cache', 'X-Robots-Tag': 'noindex, nofollow' },
+    };
+  }
+
+  // What happened, for the operator: bounded callbacks, a ring of recent detections and one summary line a minute.
+  _seen(type, ip, path, rule, crawler = '') {
+    const v = this._vis;
+    const now = nowMs();
+    const shownIp = this._maskIps && ip ? (ip.indexOf(':') < 0 ? ip.replace(/\.\d+$/, '.x') : `${ip.split(':').slice(0, 3).join(':')}::x`) : ip;
+    if (crawler) {
+      // Crawler reports have a budget of their own (10, one more every 6 s), so they cannot use up the budget of
+      // other detections or fill the ring of recent ones.
+      const b = v.bCrawler;
+      b.tokens = Math.min(10, b.tokens + ((now - b.refill) / 6000));
+      b.refill = now;
+      if (b.tokens < 1) { v.suppressed++; return; }
+      b.tokens -= 1;
+      if (this._recent.length >= 20) this._recent.shift();
+      this._recent.push({ at: new Date().toISOString(), type, ip: shownIp, path: path.slice(0, 120), rule, crawler });
+      this._notify({ type, ip: shownIp, path: path.slice(0, 120), rule, crawler });
+      return;
+    }
+    if (type !== 'refused') {
+      if (this._recent.length >= 20) this._recent.shift();
+      this._recent.push({ at: new Date().toISOString(), type, ip: shownIp, path: path.slice(0, 120), rule });
+      // `canary_trip` and `quarantine` each have a small budget of their own (10, one more every 6 s), so a flood
+      // of cheaper events cannot keep them from the operator.
+      const b = type === 'canary_trip' ? v.bCanary : type === 'quarantine' ? v.bQuarantine : v;
+      const cap = b === v ? 30 : 10;
+      b.tokens = Math.min(cap, b.tokens + ((now - b.refill) / (b === v ? 2000 : 6000)));
+      b.refill = now;
+      if (b.tokens >= 1) { b.tokens -= 1; this._notify({ type, ip: shownIp, path: path.slice(0, 120), rule }); } else v.suppressed++;
+    }
+    if (type === 'quarantine') { if (v.quarantined.length < 5) v.quarantined.push(shownIp); v.qn = (v.qn || 0) + 1; }
+    else if (type === 'decoy_hit') v.decoy++;
+    else if (type === 'canary_trip') v.canary++;
+    else if (type === 'canary_seen') v.seen = (v.seen || 0) + 1;
+    else if (type === 'scanner_ua') v.scanner++;
+    else if (type === 'burst') v.burst++;
+    else v.refused++;
+    this._armSummary();
+  }
+
+  _armSummary() {
+    const v = this._vis;
+    if (v.timer || this._quiet) return;
+    v.timer = setTimeout(() => { v.timer = null; this._flushSummary(); }, 60_000);
+    v.timer.unref?.();
+  }
+
+  _flushSummary() {
+    const v = this._vis;
+    if (!(v.qn || v.decoy || v.canary || v.seen || v.scanner || v.scannerReq || v.burst || v.refused || v.crawler)) return;
+    const watching = this.mode === 'observe';
+    const parts = [];
+    if (v.qn) parts.push(`${v.qn} address(es) ${watching ? 'would have been quarantined' : 'quarantined'} (${v.quarantined.join(', ')}${v.qn > v.quarantined.length ? ', …' : ''})`);
+    if (v.decoy) parts.push(`${v.decoy} decoy hit(s)`);
+    if (v.canary) parts.push(`${v.canary} canary replay(s)`);
+    if (v.seen) parts.push(`${v.seen} request(s) carrying a canary in a URL, cookie or other non-credential place (refused, not quarantined)`);
+    if (v.scannerReq) parts.push(`${v.scannerReq} request(s) with a scanner User-Agent (${v.scanner} address(es) first seen this minute)`);
+    if (v.burst) parts.push(`${v.burst} address(es) with a 404/401 burst`);
+    if (v.refused) parts.push(`${v.refused} request(s) refused`);
+    if (v.crawler) parts.push(`${v.crawler} request(s) from known crawler addresses matched a rule and were let through`);
+    const line = `[redme-shield] last minute: ${parts.join(', ')}${watching ? ' (observe mode: nothing was refused)' : ''}.`;
+    v.qn = 0; v.quarantined = []; v.decoy = 0; v.canary = 0; v.seen = 0; v.scanner = 0; v.scannerReq = 0; v.burst = 0; v.refused = 0; v.crawler = 0;
+    try { if (this._logger) this._logger('info', line, { code: 'summary' }); else console.warn(line); } catch { /* never break the host app */ }
+  }
+
+  // 404 / 401 answers per address. Default: observe and report. Quarantine is opt-in (`burst: 'quarantine'`),
+  // because a shared address or a page with broken asset links can produce the same pattern.
+  _noteStatus(status, ip, scope, path) {
+    if ((status !== 404 && status !== 401) || !ip || this._burst === 'off' || isProtectedIp(ip)) return;
+    const now = nowMs();
+    let b = this._bursts.get(ip);
+    if (!b || now - b.t > 60_000) {
+      if (!b && this._bursts.size >= 4096) this._bursts.delete(this._bursts.keys().next().value);
+      b = { t: now, n: 0, told: false };
+      this._bursts.set(ip, b);
+    }
+    if (++b.n >= this._burstThreshold && !b.told) {
+      b.told = true;
+      const crawler = this._crw.on ? this._crawlerOf(ip) : '';
+      if (crawler) { this._crawlerPass(crawler, 'burst', ip, path); return; }
+      this._cv.bursts++;
+      this._seen('burst', ip, path, 'burst');
+      if (this._burst === 'quarantine' && this.mode === 'enforce' && !this._allowIps.has(ip)) {
+        if (this._quarantineIp(ip, this.quarantineTtlMs, scope)) this._seen('quarantine', ip, path, 'burst');
+      }
+    }
+  }
+
+  // Trust boundary for the client address. Returns { ip, scope }:
+  //   ip    — the address rules are applied to;
+  //   scope — set when `ip` may be a shared intermediary (undeclared proxy/CDN); quarantine then covers only
+  //           that forwarded client, and nobody else behind the shared address.
+  resolveClient(peerRaw, headers = {}, frameworkIp = '') {
+    const peer = cleanIp(peerRaw);
+    if (!this.trustProxy) return { ip: peer, scope: '' };
+    const peerTrusted = (this._trustedProxies && this._trustedProxies.has(peer)) || (this._trustPrivatePeers && (!peer || isProtectedIp(peer)));
+    let xffRaw = headers['x-forwarded-for'];
+    if (Array.isArray(xffRaw)) xffRaw = xffRaw.join(',');
+    xffRaw = xffRaw ? String(xffRaw) : '';
+    if (xffRaw.length > MAX_XFF) xffRaw = xffRaw.slice(xffRaw.length - MAX_XFF);
+    const hdrIp = this.clientIpHeader ? cleanIp(headers[this.clientIpHeader]) : '';
+
+    if (!peerTrusted) {
+      // Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
+      let claimed = hdrIp;
+      if (!claimed && xffRaw) claimed = cleanIp(xffRaw.slice(xffRaw.lastIndexOf(',') + 1));
+      if (!claimed && frameworkIp) claimed = cleanIp(frameworkIp);
+      if (claimed && claimed !== peer) {
+        this._noteProxy(peer, claimed);
+        // Declared topology: this peer is not one of the operator's proxies, so its headers are ignored outright.
+        if (!this._explicitProxy) return { ip: peer, scope: claimed };
+      }
+      return { ip: peer, scope: '' };
+    }
+    if (hdrIp) {
+      // With proxy ranges declared, the client header counts only when the hop that handed it to our own
+      // (private) infrastructure is inside those ranges. Otherwise anyone who can reach the load balancer directly
+      // could name an arbitrary victim in the header. Without ranges, the header is taken from any trusted peer:
+      // that is only safe when the proxy overwrites it and the app is reachable through that proxy alone.
+      if (!this._tpHasRanges) return { ip: hdrIp, scope: '' };
+      let edge = peer && !isProtectedIp(peer) ? peer : '';
+      for (let rest = xffRaw, n = 0; !edge && rest && n < 16; n++) {
+        const i = rest.lastIndexOf(',');
+        const c = cleanIp(rest.slice(i + 1));
+        rest = i < 0 ? '' : rest.slice(0, i);
+        if (c && !isProtectedIp(c)) edge = c;
+      }
+      if (edge && this._trustedProxies.has(edge)) return { ip: hdrIp, scope: '' };
+      this._log('warn', 'header_untrusted_hop', `A request carried ${this.clientIpHeader} but did not arrive through a declared proxy range; the header was ignored for it. If this is your CDN, its ranges are missing from trustedProxies; if not, someone is reaching the origin directly — restrict the origin to the CDN ranges.`);
+    }
+    if (!xffRaw) return { ip: (frameworkIp && cleanIp(frameworkIp)) || peer, scope: '' };
+    if (!this._explicitProxy) {
+      // Undeclared topology. Only the right-most entry was certainly appended by the proxy that connected to us; it
+      // is the address rules apply to, even when it is private (behind SNAT a proxy appends a private address, and
+      // skipping it would promote the client-written entry to its left to an attested one). If another entry
+      // precedes it, the right-most address may itself be a CDN edge, so the preceding entry narrows the scope.
+      let ip = ''; let scope = '';
+      for (let rest = xffRaw, n = 0; rest && n < 32; n++) {
+        const i = rest.lastIndexOf(',');
+        const c = cleanIp(rest.slice(i + 1));
+        rest = i < 0 ? '' : rest.slice(0, i);
+        if (!c) continue;
+        if (!ip) ip = c;
+        else {
+          if (c !== ip) scope = c;
+          break;
+        }
+      }
+      if (!ip) return { ip: peer, scope: '' };
+      if (scope) {
+        this._obs.chain++;
+        this._log('info', 'xff_chain', 'X-Forwarded-For shows more than one hop. Until trustedProxies / trustProxyHops is set, IP quarantine is scoped to each forwarded client so users behind a shared proxy or CDN edge are never locked out together. If the extra hops are your own private-address proxies that each append the address they saw, declare trustedProxies: ["private"]. Run `npx redme-shield doctor` for the exact setting.');
+        return { ip, scope };
+      }
+      if (!this._obs.done) this._observeSingleHop(ip, headers);
+      return { ip, scope: '' };
+    }
+    const parts = [];
+    for (const p of xffRaw.split(',')) { const c = cleanIp(p); if (c) parts.push(c); }
+    if (!parts.length) return { ip: peer, scope: '' };
+
+    if (this._trustedProxies) {
+      let i = parts.length - 1;
+      let hops = 1;
+      while (i > 0 && hops < 16 && (this._trustedProxies.has(parts[i]) || (this._trustPrivatePeers && isProtectedIp(parts[i])))) { i--; hops++; }
+      return this._checkResolved(parts[i]);
+    }
+    const idx = parts.length - this.trustProxyHops;
+    if (idx < 0) {
+      this._log('warn', 'xff_short', `X-Forwarded-For carries fewer entries than trustProxyHops=${this.trustProxyHops}; a request reached the app without passing every declared proxy. Falling back to the socket address for such requests.`);
+      return { ip: peer, scope: '' };
+    }
+    return this._checkResolved(parts[idx]);
+  }
+
+  // Advice only, never applied automatically. It is given only when nothing suggests a CDN or a second proxy:
+  // no multi-hop request ever, no CDN marker header ever, at least 20 different client addresses, over 10 minutes.
+  // (Someone sending requests straight to the origin of a CDN-fronted site must not be able to talk the operator
+  // into trustProxyHops=1, which would quarantine whole CDN edges.)
+  _observeSingleHop(ip, headers) {
+    const o = this._obs;
+    if (!o.first) o.first = nowMs();
+    if (o.distinct.size < 20 && !isProtectedIp(ip)) o.distinct.add(ip);
+    if (!o.cdn) {
+      for (let i = 0; i < CDN_MARKER_HEADERS.length; i++) if (headers[CDN_MARKER_HEADERS[i]] !== undefined) { o.cdn = true; break; }
+    }
+    if ((++o.single & 255) !== 0 || o.single < 512) return;
+    if (o.cdn) {
+      o.done = true;
+      this._log('info', 'cdn_hint', 'Requests carry CDN headers, so the app appears to sit behind a CDN. Do NOT set trustProxyHops=1 here. For strict per-address quarantine declare the CDN ranges in trustedProxies (plus "private" if a load balancer sits in between) together with clientIpHeader, and let only the CDN reach the origin.');
+    } else if (o.chain > 0) {
+      o.done = true;
+    } else if (o.distinct.size >= 20 && nowMs() - o.first >= 600_000) {
+      o.done = true;
+      this._log('info', 'proxy_hint', 'Traffic so far looks like exactly one proxy in front of the app (private peer, one X-Forwarded-For entry, many different clients). ONLY IF no CDN or other proxy sits in front of that proxy, set REDME_SHIELD_TRUST_PROXY_HOPS=1 (or trustProxyHops: 1) for strict per-address quarantine; without it a prober can escape the local quarantine by adding a forged X-Forwarded-For entry. If a CDN is in front, do not set it — declare trustedProxies + clientIpHeader instead.');
+    }
+  }
+
+  _checkResolved(ip) {
+    if (isProtectedIp(ip)) {
+      this._log('warn', 'client_private', 'The declared proxy settings resolve client addresses to private/loopback ranges, so IP rules cannot apply. trustProxyHops is probably too high, or trustedProxies lists an address that is not a proxy.');
+    }
+    return { ip, scope: '' };
+  }
+
+  _noteProxy(peer, claimed) {
+    if (this._warned.has('untrusted_proxy')) return;
+    let seen = this._proxySeen.get(peer);
+    if (!seen) {
+      if (this._proxySeen.size >= 64) this._proxySeen.clear();
+      seen = new Set();
+      this._proxySeen.set(peer, seen);
+    }
+    seen.add(claimed);
+    if (seen.size >= 3) {
+      this._proxySeen.clear();
+      this._log('warn', 'untrusted_proxy', `Requests from ${peer} carry forwarding headers for several different clients, so it looks like a reverse proxy or CDN that is not declared. Client addresses are not trusted from it (quarantine stays scoped per forwarded client). Declare it with trustedProxies / REDME_SHIELD_TRUSTED_PROXIES, plus clientIpHeader if your CDN sets one.`);
+    }
+  }
+
+  // ---- known crawlers ------------------------------------------------------------------------------------------
+
+  // Which known crawler (if any) an address belongs to: '' or an operator id. Synchronous. Published ranges and
+  // allowCrawlerCidrs are a table lookup. With DNS verification on, an address outside every range is known only
+  // once its lookup has finished: the lookup is started here, in the background, and until it answers the address
+  // is not a crawler. This runs only when a rule is about to act on a request, never for a request that passes.
+  _crawlerOf(ip, start = true) {
+    const k = this._crw;
+    if (!k.on || !ip) return '';
+    if (k.custom && k.custom.has(ip)) return 'custom';
+    if (!k.table) {
+      if (k.lists || k.skip.size) k.table = buildCrawlerTable(k.lists || crawlerLists(), k.skip);
+      else k.table = builtinCrawlerTable || (builtinCrawlerTable = buildCrawlerTable(crawlerLists(), null));
+    }
+    const id = crawlerFind(k.table, ip);
+    if (id || !k.dns || isProtectedIp(ip)) return id;
+    const known = k.dns.cache.get(ip);
+    if (known !== undefined && known.until > nowMs()) return known.id;
+    if (start) this._crawlerDnsStart(ip);
+    return '';
+  }
+
+  /** '' or the id of the known crawler this address belongs to, from what is known right now (no waiting). */
+  crawlerOf(ip) {
+    return this._crawlerOf(cleanIp(ip));
+  }
+
+  /** Like crawlerOf(), but waits for a DNS verification that is in progress (at most crawlerDnsTimeoutMs). */
+  async verifyCrawler(ip) {
+    const cip = cleanIp(ip);
+    const id = this._crawlerOf(cip);
+    const d = this._crw.dns;
+    if (id || !d || !cip) return id;
+    const flying = d.flying.get(cip);
+    return flying ? flying : '';
+  }
+
+  _crawlerPass(id, rule, ip, pl) {
+    const k = this._crw;
+    k.passed++;
+    k.byRule[rule] = (k.byRule[rule] || 0) + 1;
+    k.byCrawler[id] = (k.byCrawler[id] || 0) + 1;
+    this._vis.crawler = (this._vis.crawler || 0) + 1;
+    this._armSummary();
+    // Every request is counted; it is reported once per address and rule per 10 minutes. A replayed canary is
+    // reported each time (within the event budget): a crawler has no reason to send one.
+    if (rule !== 'canary') {
+      const key = `${ip}|${rule}`;
+      const now = nowMs();
+      const last = k.seen.get(key);
+      if (last !== undefined && now - last <= 600_000) return;
+      if (k.seen.size >= 1024) k.seen.clear();
+      k.seen.set(key, now);
+    }
+    this._seen('crawler_pass', ip, pl, rule, id);
+  }
+
+  // host name -> operator id when the name lies under an accepted suffix and, where the rule names a form, has it
+  // ('' otherwise). A form is: exactly one label under the suffix, starting with the rule's prefix and followed by
+  // digits, a-f and "-" only (the address written into the name).
+  _crawlerDnsSuffix(host) {
+    if (host.length > 253 || !/^[a-z0-9._-]+$/.test(host)) return '';
+    const sfx = this._crw.dns.suffixes;
+    const first = host.indexOf('.');
+    for (let at = first; at > 0; at = host.indexOf('.', at + 1)) {
+      const rules = sfx.get(host.slice(at + 1));
+      if (!rules) continue;
+      for (const r of rules) if (!r.pre || (at === first && crawlerLabelFits(host, at, r.pre))) return r.id;
+    }
+    return '';
+  }
+
+  // Bounded: at most CRAWLER_DNS_FLYING lookups at once and about ten new ones a second. Beyond that the address
+  // is simply not verified now (the ordinary rules apply to it, exactly as without this feature).
+  _crawlerDnsStart(ip) {
+    const d = this._crw.dns;
+    let job = d.flying.get(ip);
+    if (job) return job;
+    const now = nowMs();
+    d.tokens = Math.min(20, d.tokens + ((now - d.refill) / 100));
+    d.refill = now;
+    if (d.flying.size >= CRAWLER_DNS_FLYING || d.tokens < 1) { d.n.skipped++; return null; }
+    d.tokens -= 1;
+    d.n.lookups++;
+    job = this._crawlerDnsVerify(ip).then((r) => r, () => ({ id: '', sure: false })).then((r) => {
+      d.flying.delete(ip);
+      d.cache.delete(ip);
+      if (d.cache.size >= CRAWLER_DNS_CACHE) d.cache.delete(d.cache.keys().next().value);
+      d.cache.set(ip, { id: r.id, until: nowMs() + (r.id ? CRAWLER_DNS_OK_MS : r.sure ? CRAWLER_DNS_NO_MS : CRAWLER_DNS_ERR_MS) });
+      if (r.id) {
+        d.n.verified++;
+        // Whatever the ordinary rules did to this address while the lookup ran is undone.
+        if (this._quarantine.has(ip)) this._qDelete(this._quarantine, ip);
+        if (this._quarantineScoped.size) for (const key of [...this._quarantineScoped.keys()]) if (key.startsWith(`${ip}|`)) this._quarantineScoped.delete(key);
+        this._seen('crawler_verified', ip, '', String(r.host || '').slice(0, 120), r.id);
+      } else if (r.sure) d.n.unverified++;
+      else d.n.failed++;
+      return r.id;
+    });
+    d.flying.set(ip, job);
+    return job;
+  }
+
+  // Forward-confirmed reverse DNS: the address must have a PTR name under an accepted suffix, and that name must
+  // resolve back to the same address. A PTR record alone proves nothing (whoever holds an address writes its PTR).
+  // Resolves to { id, sure, host }: `sure` is false when the answer is a timeout or a resolver error.
+  async _crawlerDnsVerify(ip) {
+    const d = this._crw.dns;
+    const six = ip.indexOf(':') >= 0;
+    let own = null;
+    let res = d.resolver;
+    if (!res) {
+      own = new dns.promises.Resolver({ timeout: d.timeoutMs, tries: 1 });
+      res = { reverse: (a) => own.reverse(a), resolve: (h, fam) => (fam === 6 ? own.resolve6(h) : own.resolve4(h)) };
+    }
+    let timer;
+    const deadline = new Promise((_, no) => {
+      timer = setTimeout(() => {
+        try { if (own) own.cancel(); } catch { /* already finished */ }
+        no(Object.assign(new Error('deadline'), { code: 'ETIMEOUT' }));
+      }, d.timeoutMs);
+    });
+    const work = (async () => {
+      const names = await res.reverse(ip);
+      let tried = 0;
+      for (const raw of Array.isArray(names) ? names.slice(0, 8) : []) {
+        const host = String(raw || '').toLowerCase().replace(/\.$/, '');
+        const id = this._crawlerDnsSuffix(host);
+        if (!id) continue;
+        if (++tried > 2) break;
+        const back = await res.resolve(host, six ? 6 : 4);
+        for (const a of Array.isArray(back) ? back.slice(0, 64) : []) if (cleanIp(a) === ip) return { id, sure: true, host };
+      }
+      return { id: '', sure: true };
+    })();
+    try {
+      return await Promise.race([work, deadline]);
+    } catch (e) {
+      return { id: '', sure: Boolean(e) && (e.code === 'ENOTFOUND' || e.code === 'ENODATA') };
+    } finally {
+      clearTimeout(timer);
+      work.catch(() => {});
+    }
+  }
+
+  /**
+   * Replaces the ranges of the operators named in `doc` ({ ops: { id: [cidr, …] } }, as fetchCrawlerRanges() and
+   * `redme-shield crawlers update` produce). An operator's list is taken only if every entry validates and it is
+   * not less than half as long as the list in use; otherwise the list in use is kept and the reason reported.
+   */
+  loadCrawlerRanges(doc, source = 'loaded') {
+    const k = this._crw;
+    const rep = { updated: [], kept: {} };
+    const given = doc && typeof doc === 'object' && doc.ops && typeof doc.ops === 'object' && !Array.isArray(doc.ops) ? doc.ops : null;
+    if (!given) { rep.kept['*'] = 'not a crawler ranges document'; return rep; }
+    const cur = k.lists || crawlerLists();
+    const next = { ...cur };
+    const grew = [];
+    for (const id of CRAWLER_IDS) {
+      if (!Object.prototype.hasOwnProperty.call(given, id)) continue;
+      const list = given[id];
+      try {
+        if (!Array.isArray(list) || list.some((c) => typeof c !== 'string')) throw new Error('not a list of prefixes');
+        checkCrawlerList(list);
+        const had = k.lists ? cur[id].length : CRAWLER_PUBLISHED.get(id);
+        if (list.length * 2 < had) throw new Error(`shrank from ${had} to ${list.length} entries`);
+        if (list.length > Math.max(had * CRAWLER_GROW, CRAWLER_GROW_ENTRIES)) throw new Error(`grew from ${had} to ${list.length} entries`);
+        const was = crawlerSpace(cur[id]);
+        const now = crawlerSpace(list);
+        if (now.v4 > CRAWLER_MAX_V4) throw new Error(`covers ${now.v4} IPv4 addresses, more than the ${CRAWLER_MAX_V4} allowed for one operator`);
+        if (now.v6 > CRAWLER_MAX_V6) throw new Error(`covers ${Math.floor(now.v6)} IPv6 /64s, more than the ${CRAWLER_MAX_V6} allowed for one operator`);
+        if (now.v4 > Math.max(was.v4 * CRAWLER_GROW, CRAWLER_GROW_V4)) throw new Error(`covers ${now.v4} IPv4 addresses, more than ${CRAWLER_GROW} times the ${was.v4} in use`);
+        if (now.v6 > Math.max(was.v6 * CRAWLER_GROW, CRAWLER_GROW_V6)) throw new Error(`covers ${Math.floor(now.v6)} IPv6 /64s, more than ${CRAWLER_GROW} times the ${Math.floor(was.v6)} in use`);
+        if (now.v4 > was.v4 * 1.5 && now.v4 > CRAWLER_GROW_V4) grew.push(`${id} ${was.v4} to ${now.v4} IPv4 addresses`);
+        next[id] = list.map((c) => c.trim());
+        rep.updated.push(id);
+      } catch (e) {
+        rep.kept[id] = String(e?.message || e).slice(0, 120);
+      }
+    }
+    if (rep.updated.length) {
+      let t4 = 0;
+      let t6 = 0;
+      for (const id of Object.keys(next)) { const sp = crawlerSpace(next[id]); t4 += sp.v4; t6 += sp.v6; }
+      if (t4 > CRAWLER_TOTAL_V4 || t6 > CRAWLER_TOTAL_V6) {
+        for (const id of rep.updated) rep.kept[id] = `the combined ranges would cover ${t4} IPv4 addresses and ${Math.floor(t6)} IPv6 /64s, more than the ${CRAWLER_TOTAL_V4} and ${CRAWLER_TOTAL_V6} allowed`;
+        rep.updated = [];
+        return rep;
+      }
+      k.lists = next;
+      k.table = null;
+      k.source = String(source).slice(0, 16);
+      k.updated = typeof doc.updated === 'string' && /^[0-9T:.Z+-]{10,35}$/.test(doc.updated) ? doc.updated : new Date().toISOString();
+      if (grew.length) this._log('warn', 'crawlers_list_grew', `Crawler ranges: a list grew by more than half (${grew.slice(0, 4).join('; ')}). Check that the source is the operator's own.`);
+    }
+    return rep;
+  }
+
+  /**
+   * Opt-in: downloads the published lists now and applies them to this instance. Nothing calls this for you.
+   * Resolves to { updated: [ids], kept: { id: reason } }; a list that failed, did not validate or shrank by more
+   * than half leaves the ranges in use untouched.
+   */
+  async refreshCrawlerRanges(options) {
+    if (!this._crw.on) return { updated: [], kept: { '*': 'known crawlers are switched off' } };
+    const doc = await fetchCrawlerRanges(options);
+    const rep = this.loadCrawlerRanges(doc, 'refreshed');
+    for (const id of Object.keys(doc.failed)) rep.kept[id] = doc.failed[id];
+    const refused = Object.keys(rep.kept).filter((id) => !Object.prototype.hasOwnProperty.call(doc.failed, id));
+    if (refused.length) this._log('warn', 'crawlers_update_kept', `Crawler range update: the ranges in use were kept for ${refused.slice(0, 8).join(', ')} (${String(rep.kept[refused[0]]).slice(0, 100)}).`);
+    return rep;
+  }
+
+  _isTest(headers) {
+    if (!this._testDigest) return false;
+    const got = headers['x-redme-shield-test'];
+    if (!got || typeof got !== 'string' || got.length > 256) return false;
+    return crypto.timingSafeEqual(crypto.createHash('sha256').update(got).digest(), this._testDigest);
+  }
+
+  // Decides whether a matched rule may act. Protected or allow-listed callers are never blocked or deceived:
+  // the hit is counted and reported instead.
+  _mayAct(rule, ip, scope, pl, req, test) {
+    if (test) return true;
+    // Only the address established by the trust boundary (socket, or attested by a trusted proxy) can be
+    // allow-listed. A forwarded *claim* (`scope`) never is: anyone can write an allow-listed address into a header.
+    if (ip && this._allowIps.size && this._allowIps.has(ip)) {
+      this._c.allowlisted++;
+      return false;
+    }
+    // A known crawler (by address — a forwarded claim or a User-Agent never counts) is let through and reported.
+    if (this._crw.on && ip) {
+      const crawler = this._crawlerOf(ip);
+      if (crawler) {
+        this._crawlerPass(crawler, rule, ip, pl);
+        return false;
+      }
+    }
+    if (this._isProtected && req) {
+      let prot = false;
+      try { prot = this._isProtected(req) === true; } catch {
+        // A failing hook protects the caller (never block on our own doubt) — and says so, because a hook that
+        // always throws would silently switch enforcement off.
+        prot = true;
+        this._log('warn', 'hook_error', 'isProtected threw an exception; the caller was treated as protected (not blocked). Fix the hook: while it throws, matched rules do not act.');
+      }
+      if (prot) {
+        this._c.protectedHits++;
+        this._notify({ type: 'protected_hit', rule, ip, path: pl.slice(0, 120) });
+        // A protected caller is a real user: only the shape of the path leaves the process.
+        this._autoEvent('protected_hit', ip, { rule, path: shapePath(pl, false) });
+        return false;
+      }
+    }
+    return true;
+  }
+
+  _count(rule, pl, headers, test, enforced) {
+    if (test) return;
+    if (enforced) {
+      this._byRule[rule]++;
+      return;
+    }
+    this._c.wouldBlock++;
+    this._wouldByRule[rule]++;
+    // Heuristic only: a request that carries a session cookie or credentials is more likely a real user.
+    if (headers.cookie || headers.authorization) this._c.likelyLegit++;
+    if (rule === 'quarantine') return; // follow-up requests of an already detected client would bury the paths that matter
+    const key = pl.slice(0, 80);
+    const n = this._topPaths.get(key);
+    if (n !== undefined) this._topPaths.set(key, n + 1);
+    else if (this._topPaths.size < 64) this._topPaths.set(key, 1);
+  }
+
+  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null } = {}) {
+    if (this.disabled) return null;
+    const c = this._c;
+    const sample = (c.requests++ & 31) === 0;
+    const t0 = sample ? process.hrtime.bigint() : 0n;
+    let dec = null;
+    try {
+      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req);
+    } finally {
+      if (sample) this._samples[c.sampleN++ & 511] = Number(process.hrtime.bigint() - t0) / 1000;
+    }
+    return dec;
+  }
+
+  _decide(method, path, query, host, clientIp, clientScope, headers, req) {
+    let pl = String(path || '/');
+    if (pl.length > MAX_PATH) pl = pl.slice(0, MAX_PATH);
+    pl = pl.toLowerCase();
+    for (let i = 0; i < this._allowPaths.length; i++) {
+      if (pl.startsWith(this._allowPaths[i])) { this._c.passed++; return null; }
+    }
+    let ua = String(headers['user-agent'] || '');
+    if (ua.length > MAX_UA) ua = ua.slice(0, MAX_UA);
+    const ip = cleanIp(clientIp);
+    const scope = clientScope ? cleanIp(clientScope) : '';
+    const test = this._testDigest !== null && this._isTest(headers);
+    if (test) this._c.tests++;
+    const enforce = this.mode === 'enforce';
+
+    // 1. A replayed canary token: the caller is using credentials that only ever existed inside a decoy.
+    const q = String(query || '');
+    const qScope = scope || (this._uaScope && ua ? `ua~${this._h(`ua|${ua}`).slice(0, 10)}` : '');
+    const canary = this._findCanary(headers, q, pl);
+    if (canary && canary.where === 'cookie') {
+      if (!test && this._mayAct('canary', ip, scope, pl, req, test)) {
+        this._cv.canarySeen++;
+        this._seen('canary_seen', ip, pl, 'cookie');
+      }
+    } else if (canary && this._mayAct('canary', ip, scope, pl, req, test)) {
+      if (!test) {
+        if (canary.where === 'credential') {
+          if (this._quarantineIp(ip, Math.min(this.quarantineTtlMs * 2, 86_400_000), qScope)) this._seen('quarantine', ip, pl, 'canary');
+          const issued = this._issued.get(canary.nonce);
+          this._seen('canary_trip', ip, pl, issued ? `issued to ${this._maskIps ? 'a requester' : issued}` : 'canary');
+          this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160) });
+        } else {
+          // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
+          this._cv.canarySeen++;
+          this._seen('canary_seen', ip, pl, canary.where);
+        }
+      }
+      this._count('canary', pl, headers, test, enforce);
+      if (enforce) { if (!test) this._c.blocked++; return this._forbidden; }
+    }
+
+    // 2. Local quarantine and the paired blocklist.
+    const ipRule = this._ipRule(ip, qScope);
+    if (ipRule && this._mayAct(ipRule, ip, scope, pl, req, test)) {
+      this._count(ipRule, pl, headers, test, enforce);
+      if (enforce) { if (!test) { this._c.blocked++; this._seen('refused', ip, pl, ipRule); } return this._forbidden; }
+    }
+
+    // 3. Paired User-Agent signatures.
+    const uas = this._lists.dynamicUas;
+    if (uas.length && ua) {
+      const uaL = ua.toLowerCase();
+      for (let i = 0; i < uas.length; i++) {
+        if (uaL.includes(uas[i])) {
+          if (this._mayAct('ua', ip, scope, pl, req, test)) {
+            if (!test) this._recordProbe('ua_block', method, host, pl, q, 403, ip, ua);
+            this._count('ua', pl, headers, test, enforce);
+            if (enforce) { if (!test) this._c.blocked++; return this._forbidden; }
+          }
+          break;
+        }
+      }
+    }
+
+    // 3b. Default User-Agents of public scanning tools: observed and reported; refused only when asked to.
+    if (this._scannerUa !== 'off' && ua) {
+      const m = this._scannerSig(ua);
+      if (m && !test && this._mayAct('ua', ip, scope, pl, req, test)) {
+        this._cv.scannerUa++;
+        this._vis.scannerReq = (this._vis.scannerReq || 0) + 1;
+        this._armSummary();
+        // Reported once per address per 10 minutes (every request is counted): a scan must not use up the event
+        // budget that decoy hits, quarantines and bursts need.
+        const now = nowMs();
+        const last = this._scannerSeen.get(ip);
+        if (last === undefined || now - last > 600_000) {
+          if (this._scannerSeen.size >= 1024) this._scannerSeen.clear();
+          this._scannerSeen.set(ip, now);
+          this._seen('scanner_ua', ip, pl, m);
+        }
+        if (this._scannerUa === 'block' && enforce) { this._c.blocked++; this._byRule.ua++; return this._forbidden; }
+      }
+    }
+
+    // 4. Mirage decoys.
+    if (this.mirageMode !== 'off') {
+      let kind = this.extraDecoys.get(pl) || this._lists.dynamicDecoys.get(pl) || EDGE_DECOYS[pl];
+      if (!kind) {
+        const prefs = this._lists.dynamicPrefixes;
+        for (let i = 0; i < prefs.length; i++) if (pl.startsWith(prefs[i])) { kind = 'env'; break; }
+      }
+      if (kind && this._mayAct('decoy', ip, scope, pl, req, test)) {
+        const deceive = this.mirageMode === 'deceive';
+        if (!test) {
+          this._seen('decoy_hit', ip, pl, kind);
+          if (this._quarantineIp(ip, this.quarantineTtlMs, qScope)) this._seen('quarantine', ip, pl, 'decoy');
+          this._autoEvent('decoy_hit', ip, { path: pl.slice(0, 120), kind, ua: ua.slice(0, 160) });
+          this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua);
+        }
+        this._count('decoy', pl, headers, test, deceive);
+        if (deceive) { if (!test) this._c.deceived++; return this._renderDecoy(kind, ip, pl); }
+      }
+    }
+    this._c.passed++;
+    return null;
+  }
+
+  middleware() {
+    return this.expressMiddleware();
+  }
+
+  expressMiddleware() {
+    if (this.disabled) return (req, res, next) => next();
+    return (req, res, next) => {
+      try {
+        const rawUrl = String(req.originalUrl || req.url || '/');
+        const qIdx = rawUrl.indexOf('?');
+        let pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+        if (pathname.charCodeAt(0) !== 47) {
+          // absolute-form request target (http://host/path)
+          const sch = pathname.indexOf('://');
+          const sl = sch > 0 ? pathname.indexOf('/', sch + 3) : -1;
+          pathname = sch > 0 ? (sl >= 0 ? pathname.slice(sl) : '/') : pathname;
+        }
+        if (pathname.indexOf('%') >= 0) {
+          // Same view of the path as the Python and Go engines (their servers decode it): /%2eenv is /.env
+          try { pathname = decodeURIComponent(pathname.length > MAX_PATH ? pathname.slice(0, MAX_PATH) : pathname); } catch { /* keep raw */ }
+        }
+        const qStr = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : '';
+        const headers = req.headers || {};
+        const host = String(headers.host || '');
+        const who = this.resolveClient(req.socket?.remoteAddress || '', headers, req.ip || '');
+        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req });
+        if (dec) {
+          const h = dec.headers;
+          if (h) for (const k in h) res.setHeader(k, h[k]);
+          if (h && h.ETag && headers['if-none-match'] === h.ETag) {
+            res.statusCode = 304;
+            return res.end();
+          }
+          res.statusCode = dec.status;
+          res.setHeader('Content-Type', dec.contentType);
+          return res.end(req.method === 'HEAD' ? undefined : dec.body);
+        }
+        if (this.cloudEnabled || this._burst !== 'off') {
+          res.on('finish', () => {
+            const sc = res.statusCode;
+            if (sc !== 404 && sc !== 401) return;
+            this._noteStatus(sc, who.ip, who.scope, pathname);
+            if (sc === 404 && this.cloudEnabled) {
+              this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''));
+            }
+          });
+        }
+      } catch { /* Strict fail-open */ }
+      return next();
+    };
+  }
+
+  // A snapshot for dashboards, `npx redme-shield doctor`, and the observe -> enforce decision.
+  stats() {
+    const n = Math.min(this._c.sampleN, 512);
+    const sorted = Array.from(this._samples.subarray(0, n)).sort((a, b) => a - b);
+    const pick = (p) => (n ? Number(sorted[Math.min(n - 1, Math.floor(n * p))].toFixed(2)) : null);
+    const cl = this._cloud;
+    const now = nowMs();
+    return {
+      sdk: `node/${SDK_VERSION}`,
+      mode: this.mode,
+      mirageMode: this.mirageMode,
+      disabled: this.disabled,
+      uptimeS: Math.round((now - this._started) / 1000),
+      requests: this._c.requests,
+      passed: this._c.passed,
+      blocked: this._c.blocked,
+      deceived: this._c.deceived,
+      byRule: { ...this._byRule },
+      observe: {
+        wouldBlock: this._c.wouldBlock,
+        byRule: { ...this._wouldByRule },
+        topPaths: [...this._topPaths.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([p, k]) => ({ path: p, n: k })),
+        likelyLegit: this._c.likelyLegit,
+        likelyLegitPct: this._c.wouldBlock ? Number(((this._c.likelyLegit / this._c.wouldBlock) * 100).toFixed(1)) : 0,
+      },
+      recent: this._recent.slice(),
+      scannerUa: this._cv.scannerUa,
+      canarySeen: this._cv.canarySeen,
+      bursts: this._cv.bursts,
+      suppressedEvents: this._vis.suppressed,
+      canary: { seeded: this._seeded || Boolean(this._sec) },
+      protectedHits: this._c.protectedHits,
+      allowlisted: this._c.allowlisted,
+      testRequests: this._c.tests,
+      overhead: { samples: n, p50Us: pick(0.5), p99Us: pick(0.99), maxUs: n ? Number(sorted[n - 1].toFixed(2)) : null },
+      quarantine: { ips: this._quarantine.size, scoped: this._quarantineScoped.size, ttlMs: this.quarantineTtlMs },
+      crawlers: this._crawlerStats(),
+      clientIp: { observed: { singleHop: this._obs.single, chain: this._obs.chain, distinctClients: this._obs.distinct.size, cdnHeaders: this._obs.cdn }, explicit: this._explicitProxy, trustProxy: this.trustProxy, hops: this.trustProxyHops, trustedProxies: this._trustedProxies ? this._trustedProxies.size : 0, header: this.clientIpHeader || null },
+      cloud: {
+        enabled: this.cloudEnabled,
+        state: cl.state,
+        consecutiveFailures: cl.fails,
+        pausedForMs: cl.pausedUntil > now ? Math.round(cl.pausedUntil - now) : 0,
+        lastOkAgoS: cl.lastOk ? Math.round((now - cl.lastOk) / 1000) : null,
+        listsAgeS: cl.listsOk ? Math.round((now - cl.listsOk) / 1000) : null,
+        listsExpired: cl.listsExpired,
+        signedLists: cl.signedLists,
+        clockSkewS: cl.skewS,
+        rejectedRules: this._lists.rejected,
+        droppedEvents: this._c.droppedEvents,
+      },
+      warnings: [...this._warned],
+    };
+  }
+
+  _crawlerStats() {
+    const k = this._crw;
+    const d = k.dns;
+    return {
+      enabled: k.on,
+      snapshot: CRAWLER_SPEC.date,
+      source: k.source,
+      updated: k.updated,
+      operators: CRAWLER_IDS.filter((id) => !k.skip.has(id)),
+      customRanges: k.custom ? k.custom.size : 0,
+      passed: k.passed,
+      byRule: { ...k.byRule },
+      byCrawler: { ...k.byCrawler },
+      dns: d ? { enabled: true, suffixes: [...d.suffixes].flatMap(([sfx, rules]) => rules.map((r) => (r.pre ? `${r.pre}*.${sfx}` : sfx))), refused: [...d.refused], timeoutMs: d.timeoutMs, cached: d.cache.size, inProgress: d.flying.size, ...d.n } : { enabled: false },
+    };
+  }
+
+  _recordProbe(stage, method, host, path, query, statusCode, clientIp, ua) {
+    if (!this.cloudEnabled) return;
+    const now = Math.trunc(Date.now() / 1000);
+    const cip = cleanIp(clientIp);
+    const pClean = shapePath(path, this._pathWords);
+    const key = `${Math.floor(now / 60)}|${cip}|${stage}|${method}|${pClean}|${statusCode}`;
+    const cur = this._pendingProbes.get(key);
+    if (cur) { cur.n++; return; }
+    if (this._pendingProbes.size >= 256) this._pendingProbes.delete(this._pendingProbes.keys().next().value);
+    const qKeys = String(query || '').slice(0, 1024).split('&').slice(0, 16)
+      .filter((kv) => kv.indexOf('=') > 0) // a bare `?value` is data, not a key name
+      .map((kv) => kv.split('=')[0].trim().toLowerCase().slice(0, 32))
+      .filter((k) => /^[a-z_][a-z0-9_.[\]-]*$/.test(k) && (k.match(/\d/g) || []).length <= 3 && !SENSITIVE_QKEY_RX.test(k));
+    this._pendingProbes.set(key, {
+      ts: now, n: 1, ip: cip, stage, method: String(method || 'GET').slice(0, 10),
+      host: String(host || '').slice(0, 120), path: pClean, query_keys: qKeys,
+      status_code: Number(statusCode || 0), ua: String(ua || '').slice(0, 180),
+    });
+  }
+
+  _cloudReady() {
+    const cl = this._cloud;
+    return this.cloudEnabled && nowMs() >= cl.pausedUntil && cl.state !== 'degraded' && cl.state !== 'auth_failed';
+  }
+
+  _cloudOk() {
+    const cl = this._cloud;
+    const was = cl.state;
+    cl.fails = 0;
+    cl.lastOk = nowMs();
+    cl.state = 'ok';
+    if (was === 'degraded' || was === 'auth_failed') {
+      this._warned.delete('cloud_degraded');
+      this._warned.delete('cloud_auth');
+      this._warned.delete('cloud_recovered');
+      this._log('info', 'cloud_recovered', 'Cloud connection recovered; rule updates and telemetry resumed.');
+      this._notify({ type: 'cloud_recovered' });
+    }
+  }
+
+  _cloudFail(kind, detail) {
+    const cl = this._cloud;
+    if (kind === 'rate_limited') {
+      // Being rate limited is not an outage: wait as told, keep every local rule, and do not count a failure.
+      cl.pausedUntil = nowMs() + detail;
+      this._notify({ type: 'cloud_paused', ms: detail });
+      return;
+    }
+    if (kind === 'auth') {
+      if (cl.state !== 'auth_failed') {
+        cl.state = 'auth_failed';
+        const skew = cl.skewS !== null && Math.abs(cl.skewS) > 120 ? ` This host's clock differs from the server by ${cl.skewS}s, which invalidates request signatures.` : '';
+        this._log('warn', 'cloud_auth', `Cloud rejected the signed request (HTTP ${detail}). Local rules stay active; rule updates and telemetry are paused.${skew} Check REDME_SHIELD_KEY_ID / REDME_SHIELD_SECRET with \`npx redme-shield doctor\`.`);
+        this._notify({ type: 'cloud_degraded', reason: 'auth' });
+      }
+      cl.fails++;
+      return;
+    }
+    cl.fails++;
+    if (cl.fails >= 3 && cl.state !== 'degraded') {
+      cl.state = 'degraded';
+      this._warned.delete('cloud_recovered');
+      this._log('warn', 'cloud_degraded', `Cloud unreachable (${detail}). Local decoys, canaries, quarantine and the last received lists stay enforced; telemetry is paused and the connection is re-tested with backoff.`);
+      this._notify({ type: 'cloud_degraded', reason: String(detail) });
+    }
+  }
+
+  async _signedCall(method, path, bodyStr = '', etag = '', { probe = false } = {}) {
+    if (!probe && nowMs() < this._cloud.pausedUntil) throw new Error('CLOUD_PAUSED');
+    const ts = `${Math.trunc(Date.now() / 1000)}`;
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const bodyHash = crypto.createHash('sha256').update(bodyStr).digest('hex');
+    const sig = crypto.createHmac('sha256', this._sec).update(`${ts}\n${nonce}\n${method}\n${path}\n${bodyHash}`).digest('hex');
+    const headers = {
+      'content-type': 'application/json',
+      'x-shield-key': this.keyId,
+      'x-shield-ts': ts,
+      'x-shield-nonce': nonce,
+      'x-shield-sig': sig,
+      'user-agent': `redmeshield-node/${VERSION} sdk/${SDK_VERSION}`,
+    };
+    if (etag) headers['if-none-match'] = etag;
+    let r;
+    try {
+      r = await fetch(`${this.base}${path}`, {
+        method,
+        headers,
+        body: method === 'POST' ? bodyStr : undefined,
+        redirect: 'error',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (e) {
+      this._cloudFail('network', String(e?.name || e?.message || 'network').slice(0, 40));
+      throw e;
+    }
+    const srvDate = Date.parse(r.headers.get('date') || '');
+    if (Number.isFinite(srvDate)) this._cloud.skewS = Math.round((Date.now() - srvDate) / 1000);
+    if (r.status === 429 || (r.status === 503 && r.headers.get('retry-after'))) {
+      const ra = Number(r.headers.get('retry-after'));
+      this._cloudFail('rate_limited', Math.max(1000, Math.min(300_000, (Number.isFinite(ra) && ra > 0 ? ra : 30) * 1000)));
+      throw new Error(`HTTP_${r.status}`);
+    }
+    if (r.status === 401 || r.status === 403) {
+      this._cloudFail('auth', r.status);
+      throw new Error(`HTTP_${r.status}`);
+    }
+    if (r.status === 304) { this._cloudOk(); return null; }
+    if (!r.ok) {
+      if (r.status >= 500) this._cloudFail('http', `HTTP ${r.status}`);
+      throw new Error(`HTTP_${r.status}`);
+    }
+    if (Number(r.headers.get('content-length') || 0) > MAX_RESP_BYTES) throw new Error('RESPONSE_TOO_LARGE');
+    let txt = '';
+    if (r.body && typeof r.body.getReader === 'function') {
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let total = 0;
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        total += chunk.value.byteLength;
+        if (total > MAX_RESP_BYTES) { reader.cancel().catch(() => {}); throw new Error('RESPONSE_TOO_LARGE'); }
+        txt += dec.decode(chunk.value, { stream: true });
+      }
+      txt += dec.decode();
+    } else {
+      txt = await r.text();
+      if (txt.length > MAX_RESP_BYTES) throw new Error('RESPONSE_TOO_LARGE');
+    }
+    // Optional response authentication (servers that send it): HMAC over our nonce + status + body hash.
+    const rsig = String(r.headers.get('x-shield-resp-sig') || '');
+    let signed = false;
+    if (rsig) {
+      const want = crypto.createHmac('sha256', this._sec).update(`resp\n${nonce}\n${r.status}\n${crypto.createHash('sha256').update(txt).digest('hex')}`).digest('hex');
+      if (rsig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(rsig), Buffer.from(want))) {
+        this._cloudFail('http', 'bad response signature');
+        throw new Error('BAD_RESPONSE_SIGNATURE');
+      }
+      signed = true;
+    }
+    let doc;
+    try { doc = JSON.parse(txt); } catch (e) {
+      this._cloudFail('http', 'invalid JSON in response');
+      throw e;
+    }
+    this._cloudOk();
+    if (doc && typeof doc === 'object') Object.defineProperty(doc, '__signed', { value: signed, enumerable: false });
+    return doc;
+  }
+
+  // Automatic telemetry (decoy / canary hits) is coalesced per address and budgeted, so a probe flood can never
+  // turn this process into a request cannon or exhaust the workspace's cloud rate limit.
+  _autoEvent(kind, ip, detail) {
+    if (!this.cloudEnabled) return;
+    const now = nowMs();
+    const key = `${kind}|${ip}`;
+    const last = this._evSeen.get(key);
+    if (last !== undefined && now - last < 10_000) return;
+    if (this._evSeen.size >= 1024) this._evSeen.clear();
+    this._evSeen.set(key, now);
+    this._evTokens = Math.min(20, this._evTokens + ((now - this._evRefill) / 1000));
+    this._evRefill = now;
+    if (this._evTokens < 1 || !this._cloudReady()) { this._c.droppedEvents++; return; }
+    this._evTokens -= 1;
+    this.event(kind, { ip, detail });
+  }
+
+  event(kind, { ip = '', account = {}, detail = {} } = {}) {
+    if (!this.cloudEnabled) return;
+    if (!this._cloudReady()) { this._c.droppedEvents++; return; }
+    const payload = JSON.stringify({
+      kind: String(kind).slice(0, 64),
+      ip: cleanIp(ip) || null,
+      account,
+      detail,
+      sdk: `node/${VERSION}`,
+    });
+    this._signedCall('POST', '/v1/events', payload).catch((e) => { this.lastError = String(e.message || e); });
+  }
+
+  _tick() {
+    const cl = this._cloud;
+    const now = nowMs();
+    if (this.listsMaxStaleMs > 0 && cl.listsOk && !cl.listsExpired && now - cl.listsOk > this.listsMaxStaleMs) {
+      // Never keep blocking on rules nobody could confirm or retract for this long: fall back to built-in rules.
+      this._lists = compileLists({});
+      this._etag = '';
+      cl.listsExpired = true;
+      this._log('warn', 'lists_expired', `No rule update for ${Math.round(this.listsMaxStaleMs / 3600_000)}h: lists received from the cloud were dropped (built-in decoys, canaries and local quarantine remain active).`);
+      this._notify({ type: 'lists_expired' });
+    }
+    if (now >= cl.nextRefresh && now >= cl.pausedUntil) this.refreshNow().catch(() => {});
+  }
+
+  async refreshNow() {
+    if (!this.cloudEnabled) return false;
+    const cl = this._cloud;
+    let ok = false;
+    try {
+      const doc = await this._signedCall('GET', '/v1/lists', '', this._etag, { probe: nowMs() >= cl.pausedUntil });
+      if (doc) {
+        if (this.requireSignedLists && !doc.__signed) throw new Error('UNSIGNED_LISTS_REJECTED');
+        this._lists = compileLists(doc);
+        this._etag = String(doc.version || '');
+        cl.signedLists = Boolean(doc.__signed);
+        if (this._lists.rejected) this._log('warn', 'rules_rejected', `${this._lists.rejected} rule(s) from the cloud were ignored locally because they were broad enough to match ordinary traffic or private ranges.`);
+      }
+      cl.listsOk = nowMs();
+      if (cl.listsExpired) { cl.listsExpired = false; this._warned.delete('lists_expired'); }
+      this.lastError = null;
+      ok = true;
+    } catch (e) {
+      this.lastError = String(e.message || e);
+      if (this.lastError === 'UNSIGNED_LISTS_REJECTED') this._log('warn', 'unsigned_lists', 'requireSignedLists is on but the server response carried no valid signature; the update was not applied.');
+    }
+    // Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
+    const backoff = cl.fails > 0 ? Math.min(300_000, this.refreshMs * 2 ** Math.min(cl.fails, 6)) : this.refreshMs;
+    cl.nextRefresh = nowMs() + backoff * (cl.fails > 0 ? 0.75 + Math.random() * 0.5 : 1) - 50;
+    return ok;
+  }
+
+  async flushProbes() {
+    if (!this.cloudEnabled || this._pendingProbes.size === 0) return 0;
+    if (!this._cloudReady()) return 0;
+    const items = [...this._pendingProbes.values()].slice(0, 100);
+    this._pendingProbes.clear();
+    try {
+      await this._signedCall('POST', '/v1/probes', JSON.stringify({ items }));
+      return items.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  collectRuntimeSbom(startDir) {
+    return collectRuntimeSbom(startDir);
+  }
+
+  async reportSbomNow() {
+    if (!this.cloudEnabled || !this._sbomEnabled) return false;
+    try {
+      const inventory = await collectRuntimeSbomAsync();
+      await this._signedCall('POST', '/v1/sbom', JSON.stringify(inventory));
+      this._sbomSentAt = Date.now();
+      return true;
+    } catch (e) {
+      this.lastError = `sbom: ${e.message || e}`;
+      return false;
+    }
+  }
+}
+
+// ---- Dependency inventory ------------------------------------------------------------------------------------------
+// What the app runs on: names and versions of its npm packages, read from package.json, package-lock.json and, when
+// there is no lockfile, node_modules. Only names and versions that read like names and versions are kept; files are
+// read only if they are regular files below a size limit (a symbolic link in place of a manifest is skipped); at
+// most INVENTORY_MAX packages are reported. Any failure ends the walk and reports what was found so far.
+
+const INVENTORY_MAX = 600;
+const MANIFEST_LIMIT = 512 * 1024;
+const PACKAGE_MANIFEST_LIMIT = 256 * 1024;
+const LOCK_LIMIT_BLOCKING = 4 * 1024 * 1024;
+// JSON.parse cannot yield: a 4 MB lockfile stalls the event loop for about 10 ms. The periodic (non-blocking) path
+// therefore reads lockfiles up to 1 MB and otherwise walks node_modules, pausing between reads.
+const LOCK_LIMIT_YIELDING = 1024 * 1024;
+const NAME_PART_RX = /^[a-z0-9._-]+$/;
+const UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
+// A version is sent only if it reads like one. Lockfiles (v1 in particular) may hold a URL or git spec in the
+// version field, credentials included: such values, and anything with control characters, are never reported.
+const PKG_VERSION_RX = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/;
+
+function looksLikeVersion(v) {
+  return typeof v === 'string' && PKG_VERSION_RX.test(v) && /\d/.test(v);
+}
+
+function looksLikePackageName(n) {
+  if (typeof n !== 'string' || n === '' || n.length > 140 || n.indexOf('..') >= 0) return false;
+  const parts = n.split('/');
+  if (parts.length > 2) return false;
+  const leaf = parts[parts.length - 1];
+  if (leaf.length > 100 || !NAME_PART_RX.test(leaf)) return false;
+  if (parts.length === 2) {
+    const scope = parts[0];
+    if (scope[0] !== '@' || scope.length < 2 || scope.length > 65 || !NAME_PART_RX.test(scope.slice(1))) return false;
+  }
+  return !UNSAFE_KEYS.includes(n) && !UNSAFE_KEYS.includes(leaf);
+}
+
+const isRecord = (x) => x !== null && typeof x === 'object';
+
+// The walk itself, written once for both callers. It never touches the file system: it yields a request
+// ({ want: 'json', file, limit } | { want: 'dir', dir } | { want: 'pause' }) and is resumed with the answer
+// (parsed JSON or null | array of Dirent | nothing). Returns Map<name, version>.
+function* inventoryWalk(startDir, lockLimit) {
+  const found = new Map();
+  const keep = (nameIn, versionIn) => {
+    if (found.size >= INVENTORY_MAX) return;
+    const n = String(nameIn || '').trim().toLowerCase();
+    const v = String(versionIn || '').trim();
+    if (found.has(n) || !looksLikePackageName(n) || !looksLikeVersion(v)) return;
+    found.set(n, v);
+  };
+
+  // 1. The nearest package.json, at most two levels above the working directory.
+  let root = path.resolve(startDir);
+  let manifest = null;
+  for (let level = 0; level < 3 && !manifest; level++) {
+    manifest = yield { want: 'json', file: path.join(root, 'package.json'), limit: MANIFEST_LIMIT };
+    if (manifest) break;
+    const up = path.dirname(root);
+    if (up === root) return found;
+    root = up;
+  }
+  if (!isRecord(manifest)) return found;
+  const modules = path.join(root, 'node_modules');
+  const lock = yield { want: 'json', file: path.join(root, 'package-lock.json'), limit: lockLimit };
+  const lockPackages = isRecord(lock) && isRecord(lock.packages) ? lock.packages : null;
+
+  // 2. Declared dependencies: the locked version, else the installed one, else the declared one if it is exact enough.
+  for (const section of ['dependencies', 'optionalDependencies']) {
+    if (!isRecord(manifest[section])) continue;
+    for (const declared of Object.keys(manifest[section])) {
+      const n = String(declared || '').trim().toLowerCase();
+      if (!looksLikePackageName(n)) continue;
+      let v = '';
+      const locked = lockPackages ? lockPackages[`node_modules/${n}`] : null;
+      if (isRecord(locked) && locked.version) {
+        v = String(locked.version).trim();
+      } else {
+        const installed = yield { want: 'json', file: path.join(modules, ...n.split('/'), 'package.json'), limit: PACKAGE_MANIFEST_LIMIT };
+        if (isRecord(installed) && typeof installed.version === 'string') v = installed.version.trim();
+      }
+      const range = manifest[section][declared];
+      if (!v && typeof range === 'string') {
+        const exact = range.trim().replace(/^[~^>=<\s]+/, '').match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
+        if (exact) v = exact[1];
+      }
+      keep(n, v);
+    }
+  }
+
+  // 3. Everything the lockfile lists for production (v2/v3 `packages`, else v1 `dependencies`).
+  let fromLock = 0;
+  if (lockPackages) {
+    for (const where of Object.keys(lockPackages)) {
+      if (fromLock >= INVENTORY_MAX) break;
+      const entry = lockPackages[where];
+      const cut = where.lastIndexOf('node_modules/');
+      if (cut < 0 || !isRecord(entry) || entry.dev === true || typeof entry.version !== 'string') continue;
+      const n = where.slice(cut + 13);
+      if (!n) continue;
+      keep(n, entry.version);
+      fromLock++;
+    }
+  } else if (isRecord(lock) && isRecord(lock.dependencies)) {
+    for (const n of Object.keys(lock.dependencies)) {
+      if (fromLock >= INVENTORY_MAX) break;
+      const entry = lock.dependencies[n];
+      if (!isRecord(entry) || entry.dev === true || typeof entry.version !== 'string') continue;
+      keep(n, entry.version);
+      fromLock++;
+    }
+  }
+  if (fromLock > 0 || found.size >= INVENTORY_MAX) return found;
+
+  // 4. No usable lockfile: what is installed, one level (two for scopes).
+  const installedHere = function* (dir, prefix) {
+    const entries = (yield { want: 'dir', dir }) || [];
+    let seen = 0;
+    for (const e of entries) {
+      if (found.size >= INVENTORY_MAX) return;
+      if ((!prefix && e.name[0] === '.') || !(e.isDirectory() || e.isSymbolicLink())) continue;
+      if (!prefix && ++seen % 25 === 0) yield { want: 'pause' };
+      if (!prefix && e.name[0] === '@') {
+        yield* installedHere(path.join(dir, e.name), `${e.name}/`);
+        continue;
+      }
+      const pkg = yield { want: 'json', file: path.join(dir, e.name, 'package.json'), limit: PACKAGE_MANIFEST_LIMIT };
+      if (isRecord(pkg) && pkg.version) keep(prefix + e.name, pkg.version);
+    }
+  };
+  yield* installedHere(modules, '');
+  return found;
+}
+
+// A manifest is read only when it is a regular file (not a link) no larger than `limit`.
+function jsonNow(file, limit) {
+  try {
+    const info = fs.lstatSync(file);
+    return info.isFile() && !info.isSymbolicLink() && info.size <= limit ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function jsonLater(file, limit) {
+  try {
+    const info = await fs.promises.lstat(file);
+    return info.isFile() && !info.isSymbolicLink() && info.size <= limit ? JSON.parse(await fs.promises.readFile(file, 'utf8')) : null;
+  } catch {
+    return null;
+  }
+}
+
+function inventoryDocument(found) {
+  let uid = -1;
+  try { if (typeof process.getuid === 'function') uid = Number(process.getuid()); } catch { uid = -1; }
+  const names = Array.from(found.keys()).sort().slice(0, INVENTORY_MAX);
+  return {
+    running_as_root: uid === 0,
+    runtime_info: { sdk: `node/${VERSION}`, runtime: `node/${String(process.version || '').replace(/^v/, '').slice(0, 24)}`, uid },
+    packages: names.map((name) => ({ ecosystem: 'npm', name, version: found.get(name) })),
+  };
+}
+
+// Non-blocking: used by the running engine (start-up and every 12 hours).
+export async function collectRuntimeSbomAsync(startDir = process.cwd()) {
+  let found = new Map();
+  try {
+    const walk = inventoryWalk(startDir, LOCK_LIMIT_YIELDING);
+    let step = walk.next();
+    while (!step.done) {
+      const ask = step.value;
+      let answer;
+      if (ask.want === 'json') answer = await jsonLater(ask.file, ask.limit);
+      else if (ask.want === 'dir') answer = await fs.promises.readdir(ask.dir, { withFileTypes: true }).catch(() => null);
+      else await new Promise((resume) => setImmediate(resume));
+      step = walk.next(answer);
+    }
+    found = step.value;
+  } catch { /* report nothing rather than fail the app */ }
+  return inventoryDocument(found);
+}
+
+// Blocking: for scripts and the CLI.
+export function collectRuntimeSbom(startDir = process.cwd()) {
+  let found = new Map();
+  try {
+    const walk = inventoryWalk(startDir, LOCK_LIMIT_BLOCKING);
+    let step = walk.next();
+    while (!step.done) {
+      const ask = step.value;
+      let answer;
+      if (ask.want === 'json') answer = jsonNow(ask.file, ask.limit);
+      else if (ask.want === 'dir') { try { answer = fs.readdirSync(ask.dir, { withFileTypes: true }); } catch { answer = null; } }
+      step = walk.next(answer);
+    }
+    found = step.value;
+  } catch { /* report nothing rather than fail the app */ }
+  return inventoryDocument(found);
+}
+
+export function redmeShield(opts = {}) {
+  const shield = Shield.fromEnv(opts);
+  const mw = shield.expressMiddleware();
+  mw.shield = shield;
+  return mw;
+}
+
+export default Shield;

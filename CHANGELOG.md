@@ -1,0 +1,334 @@
+# Changelog
+
+## 6.2.0 — known crawlers are let through
+
+### Added
+
+- **Search engines, link-preview fetchers and AI crawlers are no longer refused, quarantined or given a decoy.**
+  They are recognised by source address only — a `User-Agent` or a forwarded claim never counts. The three engines
+  embed one snapshot (2026-12-14) of the ranges the operators publish: Googlebot and Google's special crawlers,
+  Google's own user-triggered fetchers and agents, Bingbot, Applebot, OpenAI (GPTBot, OAI-SearchBot, ChatGPT-User,
+  OAI-AdsBot), Anthropic, Perplexity, DuckDuckBot, Meta, Telegram and Discord. The rule a crawler request matched is
+  reported (`onEvent` → `crawler_pass`, `stats().crawlers`, the summary log line). The crawler table is consulted
+  only when a rule is about to act, so ordinary requests cost what they did in 6.1.0.
+- `excludeCrawlers`, `allowCrawlerCidrs`, `knownCrawlers: 'off'` (`REDME_SHIELD_CRAWLERS_EXCLUDE`,
+  `REDME_SHIELD_CRAWLER_CIDRS`, `REDME_SHIELD_CRAWLERS=off`), and the same options in Python and Go.
+- **Opt-in range update.** `npx redme-shield crawlers update` and `refreshCrawlerRanges()` /
+  `refresh_crawler_ranges()` / `RefreshCrawlerRanges(ctx)` download the published lists (fixed `https` URLs, no
+  redirects, 1 MB and 5 s per list). A list that fails, does not validate, is less than half or more than three times
+  as long as the one in use, or covers far more address space (three times the list in use, 2,097,152 IPv4 addresses
+  for one operator, 4,194,304 for all together) is not taken; the reason is returned and logged
+  (`crawlers_update_kept`, `crawlers_list_grew`), and `crawlers update` writes only lists the engine would take.
+  `REDME_SHIELD_CRAWLERS_FILE` loads a ranges file at start. Nothing is downloaded unless you ask.
+- **Opt-in verification by domain** (`crawlerDns`, `allowCrawlerDomains`, `REDME_SHIELD_CRAWLER_DNS`,
+  `REDME_SHIELD_CRAWLER_DOMAINS`): forward-confirmed reverse DNS for operators that document it (Google, Bing, Apple,
+  Naver, Yandex) and for domains you name. Runs in the background, cached, bounded, with a deadline; it never delays
+  a request and never makes a rule stricter. Reverse names count in the form the operator documents (Google:
+  `google-proxy-*` and `rate-limited-proxy-*` under `google.com`, reported with the id of the matching range list, so
+  `excludeCrawlers` switches off both). `allowCrawlerDomains` refuses, with a logged configuration error
+  (`crawler_domain_refused`, also reported by `doctor`), domains at or under names that cloud and server hosts give to
+  every customer, CDN edges, dynamic-DNS services, public suffixes and names derived from an IP address.
+- `npx redme-shield crawlers [list | check <ip> [--dns] | update]`; `doctor` reports the snapshot and warns when it is
+  older than 180 days.
+- `tools/gen_crawlers.py` rebuilds the snapshot; `tests/crawler_vectors.json` is run by all three test suites.
+
+### Behaviour you may notice
+
+- A crawler address that requests a decoy path now reaches your application (usually a 404) instead of the decoy.
+- A crawler address on a paired blocklist is no longer refused.
+- Requests relayed through an operator's user-triggered fetcher (link previews, `chatgpt-user`, `perplexity-user`,
+  `google-fetchers`, `google-agents`) pass like the operator's own crawler. These include general HTTP clients (Google
+  Apps Script, Cloud Tasks, Pub/Sub push, GPT Actions). Exclude those ids if that is not what you want; the README
+  explains why they are included by default.
+- Behind NAT or a layer-4 load balancer with no proxy writing `X-Forwarded-For` (Kubernetes
+  `externalTrafficPolicy: Cluster`), a forged `X-Forwarded-For: 66.249.66.1` makes anyone a Googlebot unless the
+  topology is declared; the README says how (`trustProxy: false`).
+- Not recognised: Slack (publishes neither ranges nor a DNS check), fetchers that run customers' code on Google Cloud
+  (`user-triggered-fetchers.json`, left out on purpose), Baidu.
+- Everything else is as in 6.1.0. No setting changed its default and no existing option was removed.
+
+### Repository
+
+- The source repository is public: https://github.com/ai3inc/redme-shield (`repository` and `bugs` are set in
+  `package.json`; README images and links point into the repository).
+
+## 6.1.0 — first public release
+
+Versions 6.0.0–6.0.4 were withdrawn from npm. 6.1.0 is the first release meant for general use. If you run a 6.0.x
+copy (from a mirror, a lockfile cache or a vendored file), replace it and read **Coming from a 6.0.x copy** below:
+6.0.x had defects that this release fixes, and canaries issued by 6.0.x are not recognised by 6.1.0.
+
+### What the open-source engine does — and what it does not
+
+- It answers 33 well-known probe paths (the ones public scanner wordlists contain and an application has no reason
+  to serve) with a decoy carrying a signed canary (29 of the 33 follow the syntax of the file they stand for); it then
+  refuses that client for 30 minutes and detects the canary when it comes back in a header, a cookie, a Basic
+  credential, the query string or the path — not in a request body. A tool that replays it in a credential header
+  is quarantined; a canary arriving in a URL or a browser request is refused and reported, nobody is quarantined;
+  one in a cookie is only reported.
+- It tells you: `onEvent`, `stats().recent`, one summary log line a minute.
+- It observes and reports the default User-Agents of public scanning tools and 404/401 bursts per address. It does
+  not refuse them unless you opt in.
+- It does **not** detect a scanner that avoids those 33 paths, credential stuffing, enumeration or scraping, and it
+  has no learned rules. Detection is per address: a client that changes address starts over.
+
+### Before you deploy — two things
+
+**1. Give the installation a seed.** `npx redme-shield init` writes `REDME_SHIELD_SEED` to `.env`; use the same value
+on every instance. Without it canaries are tied to one process (lost on restart, not shared between workers).
+
+**2. How many proxies sit in front of your app?**
+
+- **Exactly one** (one nginx, ALB or ingress, no CDN): set `REDME_SHIELD_TRUST_PROXY_HOPS=1`. Without it, an address
+  that probed can invent one `X-Forwarded-For` entry and escape the 30-minute local quarantine (a gap 6.0.4 did not
+  have). Decoys, canaries and paired blocklists keep working either way.
+- **Behind a CDN**: 6.0.4 could lock out every visitor behind the same CDN edge for up to 30 minutes after a single
+  probe. 6.1.0 prevents that with no settings. For strict per-address quarantine declare
+  `REDME_SHIELD_TRUSTED_PROXIES=<CDN ranges>` (plus `private` if a load balancer sits in between) together with
+  `REDME_SHIELD_CLIENT_IP_HEADER`.
+- **Declaring only `clientIpHeader`, or `trustProxyHops` of 2 or more, is safe only when the origin (load balancer)
+  is reachable from the CDN ranges alone.** Anyone who can reach the origin directly can name an arbitrary address as
+  the client and get that address quarantined.
+- The proxy in front of the app must append to or overwrite `X-Forwarded-For`
+  (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
+- `allowIps` applies only to the socket address or to an address attested by a declared proxy. Behind an undeclared
+  CDN the allow-list does not match.
+- If you still run a 6.0.x copy, replace it: there, one 100 KB string passed to `blocked({ email })` stalled the
+  process for about 14 seconds.
+- On edge runtimes (Next.js `middleware`, Workers) the engine does not run and **every request passes through**
+  (one log line). Use a Node.js runtime (`proxy.js`).
+
+No API was removed. Existing code keeps working without changes; new protections are either safe defaults or opt-in.
+Read **Before you deploy** first.
+
+### Hardening since 6.0.x
+
+- **Client address trust boundary (Node.js, Python, Go).** With a CDN or a second proxy in front of the app, 6.0 could
+  attribute a probe to the shared proxy address and quarantine it, refusing every other user behind that address for
+  up to 30 minutes. In an Express app configured with a permissive `trust proxy`, a forged `X-Forwarded-For` could also
+  get a third party's address quarantined. Forwarded addresses are now trusted only from declared proxies; with an
+  undeclared topology, quarantine is narrowed to the individual forwarded client. An allow-list entry is matched
+  only against the address established by that boundary, and with proxy ranges declared a client-address header is
+  honoured only from requests that came through those ranges.
+- **Telemetry could be used to cut the engine off from its rule server (paired mode).** A flood of probe requests
+  produced one outbound call per request (unbounded in Node.js), enough to exhaust the workspace's rate limit so rule
+  updates were refused for as long as the flood lasted. Automatic telemetry is now coalesced per address and budgeted;
+  a rate-limit response is honoured (`Retry-After`) and never treated as an outage.
+- **Unbounded work on client-controlled input.** Header, path, query and e-mail strings are now cut to fixed lengths
+  before matching (Go accepted headers up to 1 MB and scanned them with every signature; Python's e-mail
+  canonicalisation ran IDNA encoding on arbitrarily long input). In 6.0.x a single 100 KB e-mail-shaped string
+  passed to `blocked({ email })` stalled the Node.js or Python process for about 14 seconds.
+- **Over-broad rules from the rule server are refused locally.** A decoy prefix such as `/ap`, a `User-Agent`
+  signature such as `mozi`, or a decoy on `/` or `/login` would have matched ordinary traffic. Such rules are dropped
+  and counted (`stats().cloud.rejectedRules`). The Go engine now applies the same list-size caps as the other two.
+- **Host header reflection.** Decoy bodies echoed the raw `Host` header; decoys no longer contain the request host at all.
+- **SDK files.** `init` copies the engine file from inside the npm package and downloads nothing (6.0.x fetched it
+  again from a server, and during pairing fetched a workspace-specific build). A missing file is an error that
+  says how to reinstall. Install from npm; there is no hosted install script.
+- **`.env` handling by `init` (Node.js and Python CLIs alike).** Written through a temporary file and a rename; a new
+  `.env` is `0600`, an existing one keeps its mode (with a warning when group or others can read it); a symbolic
+  link is left untouched and you are told to set the values where it points; `.gitignore` is no longer edited —
+  you are told when `.env` is not listed.
+- **Only `REDME_SHIELD_*` environment variables are read.** Earlier builds also accepted an undocumented second
+  prefix for the URL, key id, secret and SBOM switch; it is gone.
+
+### Added
+
+- **Installation seed** (`REDME_SHIELD_SEED`, `seed`): canaries survive restarts and are shared by all workers and
+  instances; written by `init`, checked (never shown) by `doctor`.
+- **Operator visibility**: `onEvent` now also delivers `decoy_hit`, `canary_trip`, `canary_seen`, `quarantine`,
+  `scanner_ua` and `burst` (`canary_trip` and `quarantine` have budgets of their own, so a flood of other events
+  cannot hide them) (budgeted to about 30 a minute; the rest is counted in `stats().suppressedEvents`; `scanner_ua` is reported once
+  per address per 10 minutes and counted per request), `stats().recent` holds
+  the last 20 detections, and one summary line a minute goes to the logger. `maskIps` hides the last part of
+  addresses.
+- **Observe-only signals**: default User-Agents of public scanning tools (`scannerUa: 'block'` to refuse) and
+  404/401 bursts per address (`burst: 'quarantine'`, `burstThreshold`).
+- `quarantineScope: 'ip+ua'` and `quarantineEscalate` (both off by default), `blockResponse`, `decoyNotice`.
+
+- **Hardened dependency inventory (SBOM)**, developed in parallel and integrated here: the runtime collector never
+  follows a symlinked `package.json` / lockfile, enforces size caps, validates package names (`__proto__`,
+  `constructor`, path traversal are rejected) and versions (a URL, git spec or control characters in a `version`
+  field is never reported), prefers the lockfile over a `node_modules` walk, and runs without blocking the event
+  loop (`collectRuntimeSbomAsync`; lockfiles above 1 MB fall back to a yielding directory walk). `npx redme-shield
+  scan` reads project files only inside the real project root, parses every manifest line by line in linear time
+  (a crafted 64 KB lockfile used to take about 6 s), and `--json` prints JSON only. It inspects manifests and the
+  Dockerfile (dependencies, root execution, a copied `.env`) and no application source files.
+- `telemetryPaths: 'shape'` / `REDME_SHIELD_TELEMETRY_PATHS=shape`; `UNSUPPORTED_RUNTIME` export; one-time start-up
+  warnings for `clientIpHeader` without proxy ranges and for `trustProxyHops` ≥ 2.
+
+- `trustedProxies`, `clientIpHeader` (plus `REDME_SHIELD_TRUSTED_PROXIES`, `REDME_SHIELD_CLIENT_IP_HEADER`) and a
+  one-time warning when the engine sees an undeclared proxy.
+- False-positive guards: `isProtected(req)` hook (report instead of block), `allowPaths` (webhooks, health checks),
+  `allowIps`, `quarantineTtlMs`, and expiry of rule lists that could not be refreshed for 24 h (`listsMaxStaleMs`).
+- Cloud link state machine: `ok` / `degraded` / `auth_failed` / paused, exponential backoff with jitter, and local
+  notification through `onEvent` and `logger` (the app learns about a degraded link without relying on that link).
+  Local decoys, canaries, quarantine and the last received lists stay enforced in every state.
+- `shield.stats()`: counts by rule, what enforcement *would* have done in observe mode (top paths, share of hits that
+  carried a session), self-measured decision time (p50/p99), cloud link state, warnings.
+- `REDME_SHIELD_MODE`, `REDME_SHIELD_MIRAGE`, and the emergency switch `REDME_SHIELD_DISABLED=1`.
+- QA marker: requests carrying `x-redme-shield-test: <REDME_SHIELD_TEST_TOKEN>` exercise the rules without quarantine,
+  statistics or telemetry.
+- `npx redme-shield doctor` (`--json`, `--offline`).
+- Optional response signature verification for rule updates (`requireSignedLists`); effective once the server signs.
+- Exact SDK version in the `User-Agent` of cloud calls (`redmeshield-node/6-oss sdk/6.1.0`).
+- Go: `Options` / `NewWithOptions`, `ResolveClient`, `Stats`, `RefreshNow`, decoy bodies by kind, `ExtraDecoys`.
+- Python: `event(wait=True)` no longer waits on a paused or degraded link and still answers `block` from local lists.
+- Reproducible benchmarks (`bench/`), a CI performance gate and an npm tarball allow-list gate.
+
+### Coming from a 6.0.x copy — everything that behaves differently with no configuration change
+
+Decoys and canaries
+- Canaries are `<4-character prefix>_<32 hex>` with prefix and key derived from the installation seed (6.0.x:
+  `rms1_…` with an identifier that was the same for every unpaired installation and a timestamp inside). Tokens
+  issued by 6.0.x are not recognised. Each requester gets its own stable value.
+- Decoy bodies follow the syntax of the file type for 29 of the 33 paths (the SSH-key and `.htpasswd` paths answer
+  with a short text note), no longer contain the line
+  `# Authorized security telemetry active.` (set `decoyNotice` if you need a notice) and no longer echo the request
+  `Host`. Decoys carry `ETag` / `Last-Modified`, `Cache-Control: private, no-cache` and
+  `X-Robots-Tag: noindex, nofollow` (no `nosniff`); conditional and `HEAD` requests are answered accordingly.
+  No decoy contains a private-key block or a value in the format of a real service's credentials.
+- A refusal is a stock `403` (`Forbidden`, `text/plain`, `Cache-Control: private, no-store`) instead of the JSON body
+  `{"error":"forbidden"}`; `blockResponse` customises it.
+- 26 more decoy paths (version-control metadata, environment backups, SSH keys, cloud and cluster credentials, CI
+  files, editor deployment settings, agent tool configuration). If your app really serves one of them, list it in
+  `allowPaths`.
+- Replayed canaries are also found in Basic credentials, cookies, any header, the path, and URL-encoded.
+- Server-supplied `server_notice` text is no longer inserted into decoys.
+
+Client address and quarantine
+1. **Undeclared proxy topology** (no `trustedProxies` / `clientIpHeader` / `trustProxyHops`): quarantine is tied to
+   the address that connected to your infrastructure *and*, when another `X-Forwarded-For` entry precedes it, to that
+   forwarded client only. 6.0 quarantined the whole address, which locked out every user behind a CDN edge.
+   `shield.blocked({ ip })` for a shared address alone therefore returns `false`.
+2. **Known limit of that default.** A prober can escape the *local quarantine* by adding a forged
+   `X-Forwarded-For` entry: when it connects directly, **and also behind a single nginx/ALB**, and it is enough to add
+   the entry on the first probe only. 6.0.4 did not have this gap in those two layouts. Decoys, canary detection and
+   paired blocklists are unaffected. **With exactly one proxy in front of the app, set
+   `REDME_SHIELD_TRUST_PROXY_HOPS=1`** — this closes the gap and restores the 6.0 behaviour (except that Express
+   `req.ip` is no longer trusted from a public peer). A running app logs a one-time `proxy_hint` once its traffic
+   has shown, for at least ten minutes, many different clients through one hop and no sign of a CDN (`cdn_hint`
+   instead when CDN headers are seen); follow it only if no CDN or other proxy sits in front. A direct client that sends no forwarding header is quarantined by socket address, as
+   before.
+3. Two or more private-address proxies in a row with no settings: as in 6.0, the right-most `X-Forwarded-For`
+   entry is then a private address and IP quarantine does not act (6.1 still matches the paired blocklist against the
+   forwarded address). Declare `REDME_SHIELD_TRUSTED_PROXIES=private` if each proxy appends the address it saw and
+   nothing in front rewrites source addresses.
+4. Express `req.ip` computed by a permissive `trust proxy` is no longer trusted from a public peer.
+5. Node.js compares IPv6 addresses in canonical form and resolves hex IPv4-mapped addresses; it now enforces IPv6
+   ranges (/48 or narrower) from the rule server, as Python and Go already did.
+6. Node.js percent-decodes the path and accepts absolute-form request targets before decoy matching (`/%2eenv`).
+7. A full quarantine store drops expired entries and then the oldest quarter instead of everything.
+
+Rules and detection
+8. Rule lists expire 24 h after the last successful refresh (`listsMaxStaleMs: 0` keeps them indefinitely).
+9. Rules from the server that are broad enough to match ordinary traffic, and private ranges, are dropped locally —
+   a rule that used to fire may stop firing.
+10. `User-Agent` signatures are matched against the first 512 characters only. Canary tokens are looked for in every header value
+    (first 64 headers, first 64 KB of each), in Basic credentials, the query string and the path; at most 8
+    candidates are verified per request. **Only a canary that a tool sends in a credential header quarantines the
+    sender** (6.0.x quarantined on a canary in the query string too, which let a page on another site get its
+    visitors quarantined with an image link). Elsewhere — URL, `Referer`, other headers, any browser
+    request — the request is refused and reported as `canary_seen`. In a `Cookie` it is reported and the request
+    goes on.
+11. `blocked({ email })` ignores input longer than 1,280 characters; `canonicalEmail` / `emailHash` examine the
+    first 320 characters (results for valid addresses are unchanged).
+12. Decoy bodies echo the `Host` header only when it is a plain hostname and carry `X-Content-Type-Options: nosniff`.
+
+Cloud link and telemetry
+13. Node.js telemetry for decoy/canary hits: at most once per address per 10 s and within a budget; the rest is
+    dropped and counted. `shield.event()` called by your own code is not budgeted.
+14. A 429 pauses **every** cloud call, including list refresh, for `Retry-After` (5 minutes at most) and is not
+    counted as a failure. Refresh runs on a 10 s tick with backoff instead of a fixed 30 s timer; a failed dependency
+    inventory is retried after 10 minutes.
+15. Telemetry paths: only segments that read like a URL-dictionary word are sent; every other segment is replaced by
+    `~<length>` (`REDME_SHIELD_TELEMETRY_PATHS=shape` replaces all of them). Paths of `protected_hit` events are
+    sent as shape only. Query keys are sent only from `key=value`
+    pairs. Server-side statistics keyed on raw paths will see fewer distinct values.
+16. The `User-Agent` of cloud calls is `redmeshield-<lang>/6-oss sdk/6.1.0` (prefix unchanged).
+17. New one-time log lines on `console.warn` / stderr: `xff_chain`, `proxy_hint`, `cdn_hint`, `untrusted_proxy`,
+    `header_untrusted_hop`, `header_no_ranges`, `hops_multi`, `rules_rejected`, `cloud_*`, `lists_expired`, `hook_error`, `bad_mode`
+    (`REDME_SHIELD_QUIET=1` silences them).
+18. Python `event(wait=True)` answers from local lists instead of waiting when the link is paused or degraded.
+
+Packaging and API defaults
+19. `init` uses the SDK file inside the npm package instead of downloading it.
+20. Python `Shield(trust_proxy_hops=...)` defaults to `None` (undeclared) instead of `1`; Go `New()` reads the
+    `REDME_SHIELD_*` settings.
+21. The npm tarball no longer contains the three image files (about 1.8 MB → 0.1 MB) and now contains the
+    localized READMEs. On edge runtimes the package resolves to a stand-in that logs one line and passes every
+    request (6.0 failed at import time there).
+22. `REDME_SHIELD_MODE` / `REDME_SHIELD_MIRAGE` are read by `redmeShield()` / `fromEnv()` only, and an explicit
+    `mode` option wins over the variable. `REDME_SHIELD_DISABLED=1` always applies.
+
+### Known limitations (tracked for the next release)
+
+- **Undeclared topology with two or more private hops** (ingress behind a load balancer, Kubernetes services with
+  `externalTrafficPolicy: Cluster`, Docker bridge NAT): IP quarantine does not act, because a private right-most
+  entry cannot be told apart from an address rewritten by SNAT, where the entry to its left is client-written. An
+  earlier draft of this release skipped private entries automatically; that was withdrawn because it let a forged
+  header get a third party quarantined behind SNAT. Declare `trustedProxies: ['private']` where it is true.
+- **A proxy that forwards the client's `X-Forwarded-For` unchanged** (nginx without `proxy_set_header`) lets anyone
+  name any address — in every release. The proxy must append or overwrite the header.
+
+- **Local quarantine under an undeclared topology** can be escaped with a forged forwarding entry (item 2 above).
+  Planned: built-in ranges for major CDNs and platform auto-detection.
+- **Declared `clientIpHeader` without proxy ranges, and `trustProxyHops` ≥ 2**, trust whoever can reach the proxy in
+  front of the app: restrict the origin to your CDN. `doctor` warns about both.
+- **A scanner that skips the built-in decoy paths is not detected.** The list (33 paths, each taken from public
+  scanner wordlists) and the decoy bodies are public: someone who has read this package can recognise a decoy by its
+  text and skip the paths. Only the values inside (canary, prefix, hashes) differ per installation.
+  A directory-only wordlist (for example `raft-small-directories`, a common default) contains none of them: such a
+  scan shows up only as a 404 burst and, with its default User-Agent, as a `scanner_ua` sighting.
+- Local quarantine is **per process**: with N workers, a quarantined address is refused by the worker that saw the
+  probe (canaries are shared once a seed is set; quarantine state is not). IPv6 quarantine is per /128; an attacker with thousands of addresses can push older
+  entries out of the store; the 65th address of one /24 is not quarantined (NAT protection).
+- Shared addresses (carrier NAT, offices): one probing user gets the address quarantined for 30 minutes for
+  everyone behind it. `quarantineScope: 'ip+ua'` narrows that to the same User-Agent (a prober evades it by changing
+  its User-Agent); `quarantineEscalate` starts at two minutes (a prober gets more attempts per hour).
+- `isProtected` hooks that throw are treated as "protected" (with a one-time warning): a hook that throws only for
+  anonymous requests disables enforcement for them.
+- Code that calls `shield.event()` on every request can still exhaust the workspace rate limit under load.
+- The local guard against over-broad server rules is a fixed list and does not cover every common client string;
+  response signatures use the same shared secret as requests, so they do not protect against a compromised server.
+- Decoy matching is exact: `//.env`, `/./.env`, `/.env/`, `/.env;x` are not decoys. Canaries are not detected in
+  request bodies or in upper case, and at most 8 candidates are verified per request. A `User-Agent` signature beyond 512 characters is not seen.
+- Telemetry path shaping keeps lower-case word-like segments of up to 24 characters with at most three digits: user
+  names, name slugs, lower-case invite codes and lower-case file names in a URL that returned 404 are sent as
+  written (`REDME_SHIELD_TELEMETRY_PATHS=shape` turns that off).
+- Decoys answer `200` with `X-Robots-Tag: noindex, nofollow` so that search engines and archives do not keep them.
+  That header, on a file that looks static, is itself something a careful scanner can notice. Exposure scanners
+  and security-rating services run by third parties may still record a decoy as a leaked secret.
+- A canary in a cookie is reported (`canary_seen`) and nothing else, so a planted cookie cannot lock a visitor out;
+  the price is that a prober replaying a canary as a cookie is not refused for it.
+- An application that copies a value from a URL, a deep link or a cookie into an authentication header, used from a
+  client that sends neither `Sec-Fetch-Site` nor `Origin` (older browsers, native apps), can have a user quarantined
+  by someone who hands that user a canary. Use `isProtected` or `allowPaths` for such endpoints.
+- Not seen at all: a crawler that only follows links; guessing slower than 120 not-found answers a minute from one
+  address; wordlists of directory names or API routes (none of the 33 paths is in them). With default settings a
+  template scanner sent about 1,700 requests before its first decoy path in our measurement.
+- With several workers, quarantine is split between them (each process keeps its own list) even when a seed is set.
+- `burst: 'quarantine'` also quarantines a real user whose client produces many 404s.
+- Inside one decoy every secret is the same canary value, and every canary has the same shape and length, so a
+  reader can tell them from real keys of other formats. Decoy response headers are the engine's own, not those of
+  your framework's static files. Two requesters get different values for the same decoy path: comparing two
+  downloads shows it is generated. Planned for a later release.
+- A prober that adds `Sec-Fetch-Site` or `Origin` to a canary replay is refused and reported but not quarantined.
+- **Rotating `REDME_SHIELD_SEED`** invalidates every canary handed out before; there is no overlap period.
+- When paired: the rule server does not currently record `canary_trip`, `decoy_hit` and `protected_hit` events sent
+  to `/v1/events` (decoy hits are recorded through `/v1/probes`). Canary replays are therefore visible locally
+  only (`onEvent`, `stats()`, log).
+- A security scanner you run yourself may report
+  the decoys as exposures: allow-list it or use the QA marker.
+- A maximum-size rule list (about 4 MB) blocks the Node.js event loop for roughly 0.1 s while it is compiled.
+- Koa needs `koa-connect`; Fastify needs `@fastify/middie`; CommonJS `require()` works from Node.js 22 only; the Go
+  module path is not fetchable while the repository is private; the package is not on PyPI.
+- The CLI accepts an `http://` `--url` that the user sets themselves.
+
+### Compatibility
+
+- Verified against the rule-server source: its SDK-version parser reads the major version from the unchanged
+  `redmeshield-<lang>/6` prefix, so the longer `User-Agent` is handled exactly like 6.0.x.
+- Wire protocol unchanged: same endpoints, same request signature, same payload fields. A 6.1 client works against a
+  6.0 server (response signatures are simply absent) and a 6.0 client is unaffected by server-side signing.
+- `VERSION` stays `"6-oss"`; the new `SDK_VERSION` carries the exact release.

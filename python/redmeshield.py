@@ -1,0 +1,2764 @@
+"""Redme Shield — Open-Source AI Attack Defense Harness (Python 3.9+, zero dependencies, MIT License).
+Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
+
+Zero-Copy 1-Command Setup (Auto-pairs with Redme Shield Pro / Ultra via Browser OAuth):
+
+    npx redme-shield init
+    # or: python3 redmeshield.py init
+
+1-Line Quickstart (FastAPI / Starlette / ASGI & Flask / Django WSGI):
+
+    from redmeshield import ShieldMiddleware, ShieldWSGIMiddleware
+
+    app.add_middleware(ShieldMiddleware)          # FastAPI / Starlette / ASGI
+    # app.wsgi_app = ShieldWSGIMiddleware(app.wsgi_app)  # Flask / Gunicorn WSGI
+
+Connect Redme Shield Pro / Ultra in 1 Click (https://redme.ai/app?tab=shield):
+
+    export REDME_SHIELD_URL="https://redme.ai"
+    export REDME_SHIELD_KEY_ID="sk_..."
+    export REDME_SHIELD_SECRET="shs_..."
+
+Safety Guarantees:
+  - Strict Fail-Open: never raises into your application; network timeouts never block user traffic.
+  - Anti-SPOF Blast-Radius Guard: loopback/private IPs and overly broad CIDRs (< /20 IPv4, < /48 IPv6) are ignored.
+  - Zero Secret Leakage: OAuth codes, tokens, JWTs, and API keys in query strings are redacted locally.
+"""
+from __future__ import annotations
+
+import base64
+import bisect
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import queue
+import random
+import re
+import secrets
+import socket
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from email.utils import formatdate, parsedate_to_datetime
+
+__all__ = [
+    "Shield", "ShieldMiddleware", "ShieldWSGIMiddleware", "canonical_email", "collect_runtime_sbom", "email_hash",
+    "rule_is_too_broad", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
+]
+# VERSION is the wire-compatible family tag sent in payloads since 6.0.0; SDK_VERSION is the exact release,
+# reported in the User-Agent so a paired console can flag outdated installs.
+VERSION = "6-oss"
+SDK_VERSION = "6.2.0"
+
+_MAX_RESP_BYTES = 4 * 1024 * 1024
+# Input bounds (identical in the Node.js, Python and Go engines): every per-request string is cut to these lengths
+# before any matching, so the cost of a request is bounded no matter what a client sends.
+_MAX_PATH = 2048
+_MAX_UA = 512
+_MAX_AUTH = 4096
+_MAX_QUERY = 4096
+_MAX_EMAIL = 320
+_MAX_XFF = 1024
+# E-mail addresses are compared in one canonical spelling (see canonical_email).
+# Mailbox providers that deliver `name+anything@` to `name@` (sub-addressing, RFC 5233).
+_SUBADDRESS_HOSTS = frozenset(
+    "outlook.com hotmail.com live.com icloud.com me.com proton.me protonmail.com fastmail.com yahoo.com "
+    "naver.com kakao.com daum.net".split()
+)
+# Characters typed or pasted in place of a full stop that Unicode NFKC does not already fold into one: ideographic
+# full stop, hyphenation point, middle dot, katakana middle dot, Syriac supralinear and sublinear full stop.
+_FULL_STOP_LOOKALIKES = {cp: "." for cp in (0x3002, 0x2027, 0x00B7, 0x30FB, 0x0701, 0x0702)}
+
+# Decoy table. The same JSON text is embedded in the Node.js, Python and Go engines (one generated source), so the
+# three cannot drift: `paths` maps a request path to a kind, `kinds` holds the content type and one or more
+# bodies for that kind. Every path is one that public scanner wordlists probe and that an application
+# has no reason to serve. Placeholders: {T} canary, {B} base64("ci:" + canary), {H} 40 hex characters,
+# {N} operator notice (empty unless `decoy_notice` is set).
+_DECOY_SPEC = json.loads('{"kinds":{"actuator_env":["application/json; charset=utf-8",["{\\"activeProfiles\\":[\\"prod\\"],\\"propertySources\\":[{\\"name\\":\\"server.ports\\",\\"properties\\":{\\"local.server.port\\":{\\"value\\":8080}}},{\\"name\\":\\"systemEnvironment\\",\\"properties\\":{\\"SPRING_DATASOURCE_PASSWORD\\":{\\"value\\":\\"{T}\\",\\"origin\\":\\"System Environment Property \\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\"\\"}}}]}"]],"aws_config":["text/plain; charset=utf-8",["[default]\\nregion = us-east-1\\noutput = json\\n","[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n"]],"aws_credentials":["text/plain; charset=utf-8",["{N}[default]\\naws_access_key_id = {T}\\naws_secret_access_key = {T}\\n","{N}[default]\\naws_access_key_id = {T}\\naws_secret_access_key = {T}\\nregion = us-east-1\\n"]],"ci":["text/plain; charset=utf-8",["stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\"{T}\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n"]],"docker":["application/json; charset=utf-8",["{\\n\\t\\"auths\\": {\\n\\t\\t\\"registry.internal\\": {\\n\\t\\t\\t\\"auth\\": \\"{B}\\"\\n\\t\\t}\\n\\t}\\n}\\n"]],"env":["text/plain; charset=utf-8",["{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://app:{T}@db.internal:5432/app\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n","{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST=db.internal\\nDB_USER=app\\nDB_PASSWORD={T}\\nJWT_SECRET={T}\\n"]],"git_config":["text/plain; charset=utf-8",["[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\"origin\\"]\\n\\turl = https://ci:{T}@git.internal/platform/app.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\"main\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/main\\n","[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n[remote \\"origin\\"]\\n\\turl = https://deploy:{T}@scm.internal/web/site.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\"master\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/master\\n"]],"git_head":["text/plain; charset=utf-8",["ref: refs/heads/main\\n","ref: refs/heads/master\\n"]],"git_logs":["text/plain; charset=utf-8",["0000000000000000000000000000000000000000 {H} deploy <deploy@git.internal> 1718000000 +0000\\tclone: from https://ci:{T}@git.internal/platform/app.git\\n"]],"htpasswd":["text/plain; charset=utf-8",["admin:{T}\\n"]],"kube":["text/plain; charset=utf-8",["apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n"]],"npmrc":["text/plain; charset=utf-8",["registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n"]],"php":["text/plain; charset=utf-8",["<?php\\n{N}define( \'DB_NAME\', \'wordpress\' );\\ndefine( \'DB_USER\', \'wp\' );\\ndefine( \'DB_PASSWORD\', \'{T}\' );\\ndefine( \'DB_HOST\', \'db.internal\' );\\ndefine( \'DB_CHARSET\', \'utf8mb4\' );\\ndefine( \'AUTH_KEY\', \'{T}\' );\\n$table_prefix = \'wp_\';\\ndefine( \'WP_DEBUG\', false );\\nif ( ! defined( \'ABSPATH\' ) ) {\\n\\tdefine( \'ABSPATH\', __DIR__ . \'/\' );\\n}\\nrequire_once ABSPATH . \'wp-settings.php\';\\n"]],"sftp":["application/json; charset=utf-8",["{\\n    \\"name\\": \\"production\\",\\n    \\"host\\": \\"sftp.internal\\",\\n    \\"protocol\\": \\"sftp\\",\\n    \\"port\\": 22,\\n    \\"username\\": \\"deploy\\",\\n    \\"password\\": \\"{T}\\",\\n    \\"remotePath\\": \\"/var/www/app\\",\\n    \\"uploadOnSave\\": false\\n}\\n"]],"sql":["text/plain; charset=utf-8",["-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)\\n--\\n-- Host: db.internal    Database: app\\n-- ------------------------------------------------------\\n{N}\\nDROP TABLE IF EXISTS `api_keys`;\\nCREATE TABLE `api_keys` (\\n  `id` int NOT NULL AUTO_INCREMENT,\\n  `token` varchar(64) NOT NULL,\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\\n\\nLOCK TABLES `api_keys` WRITE;\\nINSERT INTO `api_keys` VALUES (1,\'{T}\');\\nUNLOCK TABLES;\\n"]],"ssh":["text/plain; charset=utf-8",["# moved to the deploy vault\\n# vault token: {T}\\n"]],"svn":["text/plain; charset=utf-8",["12\\n"]]},"paths":{"/.aws/config":"aws_config","/.aws/credentials":"aws_credentials","/.docker/config.json":"docker","/.env":"env","/.env.backup":"env","/.env.bak":"env","/.env.dev":"env","/.env.local":"env","/.env.prod":"env","/.env.production":"env","/.env.save":"env","/.git/config":"git_config","/.git/head":"git_head","/.git/logs/head":"git_logs","/.gitlab-ci.yml":"ci","/.htpasswd":"htpasswd","/.kube/config":"kube","/.npmrc":"npmrc","/.ssh/id_ed25519":"ssh","/.ssh/id_rsa":"ssh","/.svn/entries":"svn","/.travis.yml":"ci","/.vscode/sftp.json":"sftp","/actuator/env":"actuator_env","/backup.sql":"sql","/database.sql":"sql","/db.sql":"sql","/dump.sql":"sql","/id_rsa":"ssh","/sftp-config.json":"sftp","/wp-config.php":"php","/wp-config.php.bak":"php","/wp-config.php.old":"php"}}')
+_CRAWLER_SPEC = json.loads("{\"date\":\"2026-12-14\",\"ops\":[[\"googlebot\",317,\"34.22.85.0/27 34.64.82.64/28 34.65.242.112/28 34.80.50.80/28 34.88.194.0/28 34.89.10.80/28 34.89.198.80/28 34.96.162.48/28 34.100.182.96/28 34.101.50.144/28 34.118.66.0/28 34.118.254.0/28 34.126.178.96/28 34.146.150.144/28 34.147.110.144/28 34.151.74.144/28 34.152.50.64/28 34.154.114.144/28 34.155.98.32/28 34.165.18.176/28 34.175.160.64/28 34.176.130.16/28 35.247.243.240/28 66.249.64.0/23 66.249.66.0/24 66.249.67.0/26 66.249.67.64/27 66.249.68.0/22 66.249.72.0/22 66.249.76.0/23 66.249.78.0/24 66.249.79.0/26 66.249.79.64/27 66.249.79.128/25 192.178.4.0/24 192.178.5.0/27 192.178.6.0/23 2001:4860:4801:2::/64 2001:4860:4801:c::/64 2001:4860:4801:f::/64 2001:4860:4801:10::/60 2001:4860:4801:20::/59 2001:4860:4801:40::/61 2001:4860:4801:48::/62 2001:4860:4801:4c::/63 2001:4860:4801:4e::/64 2001:4860:4801:50::/61 2001:4860:4801:58::/63 2001:4860:4801:60::/59 2001:4860:4801:80::/61 2001:4860:4801:88::/64 2001:4860:4801:90::/61 2001:4860:4801:a0::/61 2001:4860:4801:a8::/62 2001:4860:4801:ac::/63 2001:4860:4801:ae::/64 2001:4860:4801:b0::/62 2001:4860:4801:b4::/63 2001:4860:4801:b6::/64\"],[\"google-special\",272,\"66.249.87.0/24 66.249.89.0/24 66.249.90.0/23 66.249.92.0/24 72.14.199.0/24 74.125.148.0/23 74.125.150.0/25 74.125.150.128/26 74.125.150.192/27 74.125.151.0/24 74.125.216.0/22 108.177.2.0/24 192.178.16.0/24 192.178.17.0/27 209.85.238.0/24 2001:4860:4801:2008::/64 2001:4860:4801:200c::/63 2001:4860:4801:2010::/60 2001:4860:4801:2020::/59 2001:4860:4801:2040::/61 2001:4860:4801:2048::/62 2001:4860:4801:204c::/63 2001:4860:4801:204e::/64 2001:4860:4801:2050::/62 2001:4860:4801:2054::/63 2001:4860:4801:2056::/64 2001:4860:4801:2060::/59 2001:4860:4801:2080::/61 2001:4860:4801:2088::/64 2001:4860:4801:2090::/61 2001:4860:4801:20a0::/62 2001:4860:4801:20a4::/63 2001:4860:4801:20a6::/64 2001:4860:4801:20b0::/62 2001:4860:4801:20b4::/63 2001:4860:4801:20b6::/64\"],[\"google-fetchers\",504,\"64.233.172.0/23 66.102.6.0/23 66.102.8.0/23 66.249.80.0/22 66.249.84.0/24 66.249.85.0/25 66.249.85.128/26 66.249.88.0/24 66.249.93.0/24 74.125.208.0/24 74.125.209.0/25 74.125.209.128/26 74.125.209.192/27 74.125.210.0/24 74.125.211.0/25 74.125.212.0/24 74.125.213.0/25 74.125.214.0/23 142.250.32.0/24 142.250.33.0/25 142.250.33.128/27 172.253.180.0/26 172.253.180.64/27 172.253.181.0/24 172.253.182.0/25 172.253.182.128/27 172.253.183.0/24 192.178.8.0/25 192.178.8.128/27 192.178.9.0/24 192.178.10.0/25 192.178.10.128/27 192.178.11.0/24 192.178.12.0/25 192.178.12.128/26 192.178.12.192/27 192.178.13.0/24 192.178.14.0/27 192.178.15.0/24 2001:4860:4801:4004::/64 2001:4860:4801:4008::/63 2001:4860:4801:400f::/64 2001:4860:4801:4010::/64 2001:4860:4801:4015::/64 2001:4860:4801:4016::/63 2001:4860:4801:4018::/64 2001:4860:4801:401a::/63 2001:4860:4801:401c::/64 2001:4860:4801:4020::/61 2001:4860:4801:4028::/62 2001:4860:4801:4030::/60 2001:4860:4801:4040::/59 2001:4860:4801:4060::/61 2001:4860:4801:4068::/62 2001:4860:4801:406c::/63 2001:4860:4801:406e::/64 2001:4860:4801:4070::/60 2001:4860:4801:4080::/61 2001:4860:4801:4088::/62 2001:4860:4801:4090::/62 2001:4860:4801:4094::/63 2001:4860:4801:4096::/64 2001:4860:4801:40a0::/62 2001:4860:4801:40a4::/64 2001:4860:4801:40b0::/61 2001:4860:4801:40b8::/63 2001:4860:4801:40ba::/64 2001:4860:4801:40c0::/62 2001:4860:4801:40c4::/63 2001:4860:4801:40c6::/64 2001:4860:4801:40d0::/60 2001:4860:4801:40e0::/62 2001:4860:4801:40f0::/60 2001:4860:4801:4100::/61 2001:4860:4801:4110::/62 2001:4860:4801:4114::/64 2001:4860:4801:4120::/60 2001:4860:4801:4130::/62 2001:4860:4801:4134::/63 2001:4860:4801:4136::/64 2001:4860:4801:4140::/61 2001:4860:4801:4150::/61 2001:4860:4801:4158::/62 2001:4860:4801:415c::/63 2001:4860:4801:415e::/64 2001:4860:4801:4160::/61 2001:4860:4801:4168::/62\"],[\"google-agents\",20,\"74.125.232.0/25 136.121.16.0/24 136.121.24.0/21 136.121.40.0/21 136.122.0.0/16 2001:4860:c::/121\"],[\"bingbot\",29,\"13.66.139.0/24 13.66.144.0/24 13.67.10.16/28 13.69.66.240/28 13.71.172.224/28 20.15.133.160/27 20.36.108.32/28 20.43.120.16/28 20.74.197.0/28 20.79.107.240/28 20.125.163.80/28 40.77.139.0/25 40.77.167.0/24 40.77.177.0/24 40.77.178.0/23 40.77.188.0/22 40.77.202.0/24 40.79.131.208/28 40.79.186.176/28 51.105.67.0/28 52.130.224.112/28 52.167.144.0/24 52.231.148.0/28 65.55.210.0/24 139.217.52.0/28 157.55.39.0/24 191.233.204.224/28 199.30.24.0/23 207.46.13.0/24\"],[\"applebot\",24,\"17.166.20.0/22 17.166.24.0/23 17.166.150.0/23 17.166.152.0/22 17.166.192.48/28 17.166.232.0/22 17.166.236.0/23 17.166.240.48/28 17.166.248.48/28 17.241.193.160/27 17.241.200.160/27 17.241.208.160/27\"],[\"gptbot\",18,\"4.227.36.0/25 20.125.66.80/28 20.171.206.0/23 52.230.152.0/24 74.7.175.128/25 74.7.227.0/24 74.7.228.0/25 74.7.230.0/25 74.7.241.0/24 74.7.242.0/25 74.7.243.128/25 74.7.244.0/25 132.196.86.0/24 172.182.202.0/25 172.182.207.0/25\"],[\"oai-searchbot\",39,\"4.227.36.0/25 13.66.216.176/28 20.14.99.96/28 20.25.151.224/28 20.42.10.176/28 20.168.18.32/28 20.169.6.224/28 20.169.7.48/28 20.169.77.0/25 20.171.53.224/28 20.171.123.64/28 23.102.145.48/28 40.67.175.0/25 40.90.214.16/28 51.8.102.0/24 74.7.175.128/25 74.7.228.0/23 74.7.230.0/25 74.7.241.128/25 74.7.242.128/25 74.7.243.0/25 74.7.244.0/25 104.210.140.128/28 135.234.64.0/24 172.182.193.80/28 172.182.193.224/28 172.182.194.32/28 172.182.194.144/28 172.182.195.48/28 172.182.209.208/28 172.182.211.192/28 172.182.213.192/28 172.182.224.0/28 172.203.190.80/28 172.203.190.112/28 172.203.190.128/28\"],[\"chatgpt-user\",364,\"4.151.71.176/28 4.151.119.48/28 4.184.61.192/28 4.189.118.208/28 4.189.119.48/28 4.193.45.192/28 4.197.22.112/28 4.197.64.0/27 4.197.64.48/28 4.197.64.64/28 4.197.115.112/28 4.201.52.48/28 4.201.58.144/28 4.201.67.32/28 4.201.102.32/27 4.201.102.96/28 4.201.232.64/28 4.205.27.128/28 4.205.128.176/28 4.218.24.64/28 4.226.200.16/28 4.226.226.32/28 4.228.101.112/28 4.232.94.208/28 9.129.0.0/16 9.160.34.144/28 9.160.36.16/28 9.160.96.16/28 9.160.107.48/28 9.160.107.112/28 9.160.128.16/28 9.160.128.64/28 9.160.163.128/28 9.163.101.48/28 9.205.8.48/28 9.205.8.64/28 9.205.25.128/28 9.205.30.128/27 9.205.30.176/28 9.205.93.224/27 9.205.94.0/28 9.205.94.144/28 9.205.128.32/27 9.223.181.208/28 9.234.96.192/28 9.234.97.96/28 13.65.138.112/28 13.67.72.16/28 13.71.2.208/28 13.76.32.208/28 13.76.116.80/28 13.78.76.112/28 13.83.167.128/28 13.83.237.176/28 20.15.237.208/28 20.17.108.192/28 20.24.18.144/28 20.24.189.176/28 20.41.226.160/28 20.45.178.144/28 20.52.118.0/28 20.55.229.144/28 20.56.38.160/28 20.57.199.192/28 20.59.229.32/28 20.63.180.96/28 20.63.221.64/28 20.65.156.80/28 20.65.170.144/28 20.68.151.224/28 20.70.48.32/28 20.78.100.240/28 20.78.130.48/28 20.78.132.48/28 20.78.197.96/28 20.80.77.144/28 20.83.39.160/28 20.83.243.176/28 20.89.220.64/28 20.98.18.80/28 20.102.212.144/28 20.113.211.112/28 20.113.225.112/28 20.118.254.192/26 20.125.112.224/28 20.125.144.144/28 20.161.75.208/28 20.165.109.32/28 20.168.7.192/28 20.169.73.32/28 20.169.73.64/28 20.169.78.48/28 20.169.78.64/28 20.169.78.128/28 20.169.78.160/28 20.169.78.192/28 20.169.86.224/27 20.169.118.16/28 20.170.184.16/28 20.170.184.32/27 20.170.184.64/27 20.172.29.32/28 20.189.206.112/28 20.192.5.176/28 20.194.1.0/28 20.195.206.224/28 20.196.92.176/28 20.196.213.160/28 20.197.251.144/28 20.199.211.160/28 20.199.242.0/28 20.199.243.192/28 20.200.212.240/28 20.203.190.208/28 20.204.112.64/28 20.206.101.192/28 20.206.103.80/28 20.208.196.80/28 20.210.211.192/28 20.212.62.208/28 20.215.187.208/28 20.215.219.128/28 20.215.219.160/28 20.215.219.208/28 20.218.30.240/28 20.218.31.128/28 20.218.47.192/26 20.219.29.208/28 20.219.30.112/28 20.219.71.192/28 20.219.161.192/28 20.219.184.96/28 20.221.78.80/28 20.222.28.96/28 20.222.36.192/28 20.222.59.224/28 20.226.108.176/28 20.227.140.32/28 20.228.106.176/28 20.235.87.224/28 20.235.167.48/28 20.249.63.208/28 20.250.6.128/28 20.250.136.64/28 20.254.201.208/28 23.98.142.176/28 23.98.186.64/28 23.98.186.96/28 23.98.186.176/28 23.98.186.192/28 23.101.217.176/28 23.102.140.144/28 23.102.141.32/28 40.67.164.144/28 40.74.200.208/28 40.74.202.80/28 40.81.67.96/28 40.81.234.144/28 40.84.221.208/28 40.84.221.224/28 40.116.73.208/28 40.119.36.240/28 40.124.155.160/28 40.124.161.0/28 40.124.164.32/28 40.124.218.208/28 40.124.218.224/28 40.124.227.208/28 40.124.234.176/28 40.124.249.160/27 48.210.238.0/28 48.215.128.176/28 48.215.128.192/28 48.221.40.176/28 48.221.184.80/28 48.221.184.96/28 51.8.155.48/28 51.8.155.112/28 51.57.0.96/28 51.57.158.96/27 51.57.158.128/27 51.57.163.16/28 51.57.163.32/28 51.59.24.64/27 51.59.48.80/28 51.107.73.176/28 51.116.2.80/28 51.116.221.96/28 51.142.84.16/28 52.141.1.0/28 52.141.1.208/28 52.141.20.16/28 52.147.52.144/28 52.148.4.16/28 52.148.129.32/28 52.156.77.144/28 52.159.227.32/28 52.159.249.96/28 52.161.49.96/28 52.165.212.48/28 52.172.129.160/28 52.173.219.96/27 52.173.221.16/28 52.173.221.176/28 52.173.221.208/28 52.173.234.16/28 52.173.234.80/28 52.173.235.0/28 52.176.139.64/28 52.183.217.240/28 52.190.137.16/28 52.190.137.144/28 52.190.139.48/28 52.190.142.64/28 52.190.190.16/28 52.190.251.112/28 52.225.75.208/28 52.231.30.48/28 52.231.34.176/28 52.231.39.144/28 52.231.50.64/28 52.236.94.144/28 52.241.146.208/28 52.242.132.224/27 52.248.46.224/28 52.253.140.64/28 52.255.109.80/28 52.255.109.96/28 52.255.109.144/28 52.255.111.0/28 52.255.111.80/28 57.153.213.64/28 57.154.174.112/28 57.154.175.0/28 57.154.187.32/28 68.154.28.96/28 68.220.57.64/28 68.221.77.176/28 68.221.180.96/28 70.153.32.16/28 70.153.32.32/28 70.153.87.224/28 70.153.189.192/28 70.156.152.96/28 74.7.35.48/28 74.7.35.112/28 74.7.36.64/27 74.7.36.96/28 74.7.36.128/27 74.7.36.224/28 74.7.104.240/28 74.7.108.96/28 74.152.51.224/28 74.152.65.144/28 74.152.67.176/28 74.159.8.16/28 74.159.51.96/28 74.159.127.128/28 74.161.200.96/28 74.224.217.64/28 74.226.253.160/28 74.248.37.160/28 85.211.128.16/28 85.211.128.32/28 104.44.128.240/28 104.208.184.192/28 104.210.139.192/28 104.210.139.224/28 104.210.140.16/28 128.85.198.32/28 132.196.82.48/28 134.33.102.192/28 134.138.52.16/28 134.138.52.64/28 134.138.52.96/28 134.138.52.128/28 134.138.57.64/27 134.138.57.176/28 134.138.58.32/28 134.149.233.80/28 135.13.64.240/28 135.116.84.112/28 135.116.136.160/28 135.119.98.112/28 135.220.73.208/28 135.220.73.240/28 135.233.181.16/28 135.237.131.208/28 135.237.133.48/28 137.135.191.176/28 138.91.46.96/28 145.132.136.96/28 158.158.5.32/28 158.158.7.32/28 158.158.103.32/28 168.63.252.240/28 172.132.67.96/28 172.134.248.0/27 172.162.248.64/28 172.170.1.80/28 172.170.225.0/28 172.170.241.80/28 172.172.206.48/28 172.175.152.224/28 172.178.140.144/28 172.178.141.112/28 172.178.141.128/28 172.183.143.224/28 172.183.222.128/28 172.192.112.208/28 172.197.160.192/28 172.197.163.32/28 172.197.202.176/28 172.197.203.16/28 172.198.52.224/27 172.198.58.176/28 172.198.78.192/28 172.198.79.112/28 172.198.161.128/28 172.199.137.80/28 172.202.52.96/28 172.204.18.48/28 172.204.28.224/28 172.204.29.176/28 172.204.29.192/28 172.204.96.80/28 172.205.189.192/28 172.206.38.240/28 172.207.1.32/28 172.212.172.160/28 172.212.231.96/27 172.215.215.32/28 191.232.238.96/28 191.233.197.0/28 191.233.199.160/28 191.234.167.144/28 191.235.99.160/28 191.237.249.64/28\"],[\"oai-adsbot\",2,\"20.168.90.128/25 130.131.229.128/25\"],[\"anthropic\",15,\"34.152.124.140/32 34.153.21.190/32 34.162.27.34/32 34.162.86.102/32 34.162.90.102/32 34.162.111.78/32 34.162.153.71/32 34.162.191.81/32 34.162.230.222/32 34.162.244.71/32 34.186.252.4/32 136.79.143.251/32 136.83.20.215/32 153.61.208.192/27 216.73.216.0/22\"],[\"perplexitybot\",21,\"3.41.218.160/29 3.222.232.239/32 3.224.62.45/32 18.97.1.228/32 18.97.9.96/29 18.210.92.235/32 107.20.236.150/32\"],[\"perplexity-user\",10,\"18.97.43.80/29 34.193.163.52/32 44.208.221.197/32\"],[\"duckduckbot\",486,\"4.144.148.23/32 4.144.182.50/32 4.144.227.142/32 4.144.251.39/32 4.149.142.7/32 4.149.159.71/32 4.149.159.102/32 4.149.216.220/32 4.150.142.218/32 4.154.193.167/32 4.156.30.123/32 4.156.136.79/32 4.156.154.107/32 4.157.77.76/32 4.172.49.103/32 4.177.16.196/32 4.182.10.198/32 4.182.131.108/32 4.195.133.120/32 4.201.125.59/32 4.201.141.71/32 4.201.197.203/32 4.201.206.133/32 4.201.220.8/32 4.207.220.92/32 4.209.224.56/32 4.213.46.14/32 4.226.40.135/32 4.228.76.163/32 4.237.155.54/32 4.237.244.80/32 4.242.119.13/32 4.246.10.252/32 4.248.234.26/32 4.249.216.104/32 4.249.223.51/32 4.249.238.11/32 4.254.123.56/32 4.255.35.121/32 4.255.39.80/32 13.86.35.212/32 13.89.106.77/32 13.90.178.139/32 20.3.1.178/32 20.3.60.212/32 20.8.252.26/32 20.9.114.242/32 20.12.141.99/32 20.12.249.123/32 20.12.252.21/32 20.13.44.19/32 20.15.142.178/32 20.23.88.231/32 20.29.149.44/32 20.29.154.56/32 20.40.133.240/32 20.40.147.172/32 20.43.150.85/32 20.43.150.93/32 20.43.152.28/32 20.43.172.120/32 20.44.222.1/32 20.49.129.236/32 20.49.136.28/32 20.50.48.159/32 20.50.48.192/32 20.50.49.0/32 20.50.49.25/32 20.50.49.40/32 20.50.49.55/32 20.50.49.237/32 20.50.50.46/32 20.50.50.118/32 20.50.50.121/32 20.50.50.123/32 20.50.50.130/32 20.50.50.134/32 20.50.50.145/32 20.50.50.146/32 20.50.50.163/32 20.50.168.91/32 20.53.78.106/32 20.53.78.123/32 20.53.78.138/32 20.53.78.144/32 20.53.78.236/32 20.53.91.2/32 20.53.92.211/32 20.53.134.160/32 20.54.224.39/32 20.56.197.58/32 20.56.197.63/32 20.59.0.65/32 20.61.34.40/32 20.61.142.192/32 20.62.224.44/32 20.64.185.45/32 20.69.74.250/32 20.69.129.205/32 20.69.131.45/32 20.69.138.149/32 20.69.138.189/32 20.69.144.137/32 20.69.146.171/32 20.69.147.21/32 20.69.171.204/32 20.71.12.143/32 20.71.69.210/32 20.72.197.110/32 20.72.203.250/32 20.72.218.29/32 20.72.221.33/32 20.72.221.45/32 20.72.225.13/32 20.72.242.93/32 20.72.242.209/32 20.73.132.240/32 20.73.202.147/32 20.75.144.152/32 20.75.254.61/32 20.77.146.108/32 20.79.226.26/32 20.79.238.198/32 20.79.239.66/32 20.80.114.203/32 20.80.120.41/32 20.80.129.80/32 20.80.135.7/32 20.80.156.88/32 20.81.115.13/32 20.82.24.207/32 20.84.138.61/32 20.84.219.45/32 20.84.251.223/32 20.85.138.75/32 20.85.167.56/32 20.85.187.146/32 20.88.168.65/32 20.93.28.24/32 20.93.49.96/32 20.99.154.113/32 20.99.255.235/32 20.100.136.36/32 20.100.140.155/32 20.101.17.173/32 20.102.34.205/32 20.109.129.162/32 20.109.130.190/32 20.109.241.18/32 20.112.58.44/32 20.113.3.121/32 20.113.14.159/32 20.115.181.187/32 20.118.11.251/32 20.119.127.146/32 20.121.75.32/32 20.166.171.150/32 20.170.75.54/32 20.175.232.228/32 20.185.79.15/32 20.185.79.47/32 20.190.21.172/32 20.191.44.16/32 20.191.44.22/32 20.191.44.119/32 20.191.44.234/32 20.191.45.212/32 20.193.12.126/32 20.193.24.10/32 20.193.24.251/32 20.193.25.197/32 20.193.27.215/32 20.193.45.113/32 20.195.58.189/32 20.195.108.47/32 20.197.209.11/32 20.197.209.27/32 20.198.132.126/32 20.198.152.208/32 20.201.15.208/32 20.204.228.200/32 20.204.240.172/32 20.204.241.148/32 20.204.242.19/32 20.204.242.101/32 20.204.243.55/32 20.204.246.81/32 20.204.246.254/32 20.207.72.11/32 20.207.72.21/32 20.207.72.110/32 20.207.72.113/32 20.207.97.190/32 20.207.99.197/32 20.207.107.181/32 20.207.117.66/32 20.212.90.107/32 20.212.139.34/32 20.216.200.223/32 20.219.43.246/32 20.219.45.67/32 20.219.45.190/32 20.221.10.115/32 20.221.84.185/32 20.226.133.105/32 20.231.254.179/32 20.232.51.46/32 20.232.249.95/32 20.236.40.93/32 20.236.195.196/32 20.236.198.192/32 20.236.227.113/32 20.236.233.23/32 20.236.247.180/32 20.237.1.51/32 20.241.135.19/32 20.241.147.151/32 20.241.153.203/32 20.241.164.5/32 20.241.241.100/32 20.242.133.53/32 20.242.135.165/32 20.242.211.139/32 20.242.215.53/32 20.242.237.240/32 20.246.132.168/32 20.246.225.34/32 20.247.235.11/32 20.250.51.113/32 20.252.9.6/32 20.252.16.193/32 20.252.41.18/32 20.252.63.162/32 20.252.88.10/32 20.253.59.76/32 20.253.96.199/32 20.253.114.51/32 40.64.67.220/32 40.64.78.45/32 40.64.88.145/32 40.64.105.247/32 40.64.106.11/32 40.64.106.152/32 40.65.78.86/32 40.76.162.17/32 40.76.162.191/32 40.76.162.208/32 40.76.162.247/32 40.76.163.7/32 40.76.163.23/32 40.76.173.151/32 40.81.250.205/32 40.82.218.203/32 40.88.21.235/32 40.88.195.62/32 40.89.243.175/32 40.114.182.45/32 40.114.182.153/32 40.114.182.172/32 40.114.183.88/32 40.114.183.196/32 40.114.183.251/32 40.119.232.50/32 40.119.232.146/32 40.119.232.215/32 40.119.232.218/32 40.119.232.251/32 40.121.121.54/32 40.127.154.196/32 48.192.16.86/32 48.192.74.178/32 48.200.33.227/32 48.202.155.200/32 48.202.171.124/32 48.204.32.87/32 48.206.18.152/32 48.217.23.236/32 48.217.129.210/32 48.217.212.89/32 48.223.209.110/32 51.8.31.28/32 51.8.71.117/32 51.8.253.152/32 51.104.144.31/32 51.104.146.225/32 51.104.146.235/32 51.104.160.167/32 51.104.160.177/32 51.104.161.32/32 51.104.162.149/32 51.104.163.250/32 51.104.164.109/32 51.104.164.147/32 51.104.164.189/32 51.104.164.215/32 51.104.166.111/32 51.104.167.19/32 51.104.167.52/32 51.104.167.54/32 51.104.167.61/32 51.104.167.71/32 51.104.167.87/32 51.104.167.88/32 51.104.167.95/32 51.104.167.96/32 51.104.167.104/32 51.104.167.110/32 51.104.180.26/32 51.104.180.47/32 51.104.180.53/32 51.107.40.209/32 51.116.131.221/32 51.120.48.122/32 51.138.90.161/32 51.138.90.206/32 51.138.90.233/32 51.143.114.45/32 51.145.185.16/32 52.142.24.149/32 52.142.26.175/32 52.143.95.162/32 52.143.95.204/32 52.143.241.111/32 52.143.242.6/32 52.143.243.117/32 52.143.244.81/32 52.143.247.235/32 52.146.57.51/32 52.146.58.236/32 52.146.59.12/32 52.146.59.154/32 52.146.59.156/32 52.146.63.80/32 52.148.161.87/32 52.148.165.38/32 52.149.25.43/32 52.149.28.18/32 52.149.28.83/32 52.149.30.45/32 52.149.56.151/32 52.149.58.27/32 52.149.58.69/32 52.149.58.139/32 52.149.58.173/32 52.149.60.38/32 52.149.61.51/32 52.154.60.82/32 52.154.169.50/32 52.154.169.200/32 52.154.170.26/32 52.154.170.28/32 52.154.170.88/32 52.154.170.96/32 52.154.170.113/32 52.154.170.117/32 52.154.170.122/32 52.154.170.209/32 52.154.170.229/32 52.154.170.243/32 52.154.171.0/32 52.154.171.44/32 52.154.171.70/32 52.154.171.87/32 52.154.171.150/32 52.154.171.196/32 52.154.171.205/32 52.154.171.235/32 52.154.171.250/32 52.154.172.2/32 52.154.204.93/32 52.185.93.208/32 52.186.37.211/32 52.188.89.106/32 52.189.70.103/32 52.190.37.160/32 52.191.82.242/32 52.191.222.158/32 52.224.16.221/32 52.224.16.229/32 52.224.19.152/32 52.224.20.174/32 52.224.20.181/32 52.224.20.186/32 52.224.20.190/32 52.224.20.193/32 52.224.20.203/32 52.224.20.204/32 52.224.20.223/32 52.224.20.227/32 52.224.20.249/32 52.224.21.4/32 52.224.21.19/32 52.224.21.20/32 52.224.21.23/32 52.224.21.27/32 52.224.21.49/32 52.224.21.51/32 52.224.21.53/32 52.224.21.55/32 52.224.21.61/32 52.224.147.21/32 52.224.191.245/32 52.242.224.168/32 52.250.46.221/32 57.151.44.140/32 57.152.17.237/32 57.152.62.107/32 57.152.72.128/32 57.155.18.44/32 57.165.205.172/32 57.167.88.38/32 64.236.15.33/32 64.236.93.100/32 64.236.118.43/32 68.219.152.220/32 72.144.95.185/32 74.163.169.106/32 74.163.208.206/32 74.179.200.126/32 74.179.232.116/32 74.242.194.48/32 98.70.219.37/32 104.43.54.127/32 104.43.55.116/31 104.43.55.166/31 108.141.83.74/32 128.203.82.154/32 128.203.132.152/32 128.203.181.79/32 128.203.214.241/32 128.203.236.110/32 130.107.228.224/32 131.145.39.118/32 131.189.183.241/32 132.164.209.198/32 132.196.106.146/32 132.220.1.71/32 134.33.207.189/32 135.171.251.169/32 135.233.63.237/32 135.234.221.112/32 135.235.183.95/32 172.168.12.93/32 172.168.43.43/32 172.168.51.216/32 172.168.53.53/32 172.168.81.217/32 172.168.94.160/32 172.168.115.250/32 172.168.133.76/32 172.168.137.102/32 172.168.152.88/32 172.168.173.230/32 172.168.190.186/32 172.168.227.120/32 172.168.254.119/32 172.169.7.33/32 172.169.17.165/32 172.169.28.184/32 172.169.36.43/32 172.169.53.208/32 172.169.60.134/32 172.169.93.148/32 172.169.164.109/32 172.169.177.131/32 172.169.181.237/32 172.171.37.221/32 172.179.105.87/32 172.179.128.118/32 172.188.250.220/32 172.189.40.18/32 172.193.184.42/32 172.193.197.146/32 172.193.245.229/32 172.194.141.49/32 172.199.55.212/32 172.210.111.68/32 191.233.3.197/32 191.233.3.202/32 191.234.216.4/32 191.234.216.178/32 191.235.201.214/32 191.235.202.38/32 191.235.202.48/32\"],[\"meta\",27,\"31.13.24.0/21 31.13.64.0/18 45.64.40.0/22 57.141.0.0/19 57.141.32.0/22 57.144.0.0/14 66.220.144.0/20 69.63.176.0/20 69.171.224.0/19 74.119.76.0/22 103.4.96.0/22 129.134.0.0/16 147.75.208.0/20 157.240.0.0/16 163.70.128.0/17 163.77.128.0/17 173.252.64.0/18 179.60.192.0/22 185.60.216.0/22 185.89.216.0/22 204.15.20.0/22 2401:db00::/32 2620:0:1c00::/40 2a03:2880::/31 2a03:2887:ff2c::/47 2a03:83e1::/32 2a03:83e2::/31\"],[\"telegram\",14,\"91.105.192.0/23 91.108.4.0/22 91.108.8.0/21 91.108.16.0/21 91.108.56.0/22 149.154.160.0/20 185.76.151.0/24 2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280::/32\"],[\"discord\",20,\"34.73.62.161/32 34.74.100.84/32 34.74.113.139/32 34.75.19.245/32 34.138.20.118/32 34.138.218.50/32 34.139.115.226/32 34.148.171.212/32 35.190.130.193/32 35.196.132.85/32 35.227.34.53/32 35.227.62.178/32 35.231.24.24/32 35.231.179.220/32 35.237.4.214/32 35.237.58.227/32 35.237.169.55/32 35.243.226.206/32 104.196.23.152/32 104.196.222.45/32\"]],\"src\":{\"googlebot\":\"https://developers.google.com/static/crawling/ipranges/common-crawlers.json\",\"google-special\":\"https://developers.google.com/static/crawling/ipranges/special-crawlers.json\",\"google-fetchers\":\"https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers-google.json\",\"google-agents\":\"https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json\",\"bingbot\":\"https://www.bing.com/toolbox/bingbot.json\",\"applebot\":\"https://search.developer.apple.com/applebot.json\",\"gptbot\":\"https://openai.com/gptbot.json\",\"oai-searchbot\":\"https://openai.com/searchbot.json\",\"chatgpt-user\":\"https://openai.com/chatgpt-user.json\",\"oai-adsbot\":\"https://openai.com/adsbot.json\",\"anthropic\":\"https://claude.com/crawling/bots.json\",\"perplexitybot\":\"https://www.perplexity.ai/perplexitybot.json\",\"perplexity-user\":\"https://www.perplexity.ai/perplexity-user.json\",\"duckduckbot\":\"https://duckduckgo.com/duckduckbot.json\",\"telegram\":\"https://core.telegram.org/resources/cidr.txt\",\"discord\":\"https://cdn.discordapp.com/ipranges/discord.json\"},\"dns\":[[\"googlebot.com\",\"googlebot\",\"\"],[\"google.com\",\"google-fetchers\",\"google-proxy-\"],[\"google.com\",\"google-special\",\"rate-limited-proxy-\"],[\"search.msn.com\",\"bingbot\",\"\"],[\"applebot.apple.com\",\"applebot\",\"\"],[\"web.naver.com\",\"naver\",\"\"],[\"yandex.ru\",\"yandex\",\"\"],[\"yandex.net\",\"yandex\",\"\"],[\"yandex.com\",\"yandex\",\"\"]],\"rented\":[\"amazonaws.com\",\"amazonaws.com.cn\",\"compute.internal\",\"ec2.internal\",\"googleusercontent.com\",\"1e100.net\",\"azure.com\",\"cloudapp.net\",\"linode.com\",\"linodeusercontent.com\",\"vultr.com\",\"vultrusercontent.com\",\"choopa.net\",\"digitalocean.com\",\"digitaloceanspaces.com\",\"ondigitalocean.app\",\"ovh.net\",\"ovh.com\",\"your-server.de\",\"oraclecloud.com\",\"oraclevcn.com\",\"hwclouds-dns.com\",\"myhuaweicloud.com\",\"aliyuncs.com\",\"contaboserver.net\",\"contabo.net\",\"scw.cloud\",\"online.net\",\"poneytelecom.eu\",\"softlayer.com\",\"cloudfront.net\",\"akamaitechnologies.com\",\"akamaiedge.net\",\"fastly.net\",\"cloudflare.com\",\"cloudflare.net\",\"azureedge.net\",\"duckdns.org\",\"no-ip.com\",\"no-ip.org\",\"no-ip.biz\",\"no-ip.info\",\"noip.com\",\"ddns.net\",\"dyndns.org\",\"dyndns.com\",\"dyn.com\",\"dynu.com\",\"dynu.net\",\"hopto.org\",\"zapto.org\",\"sytes.net\",\"myftp.org\",\"servehttp.com\",\"afraid.org\",\"mooo.com\",\"changeip.com\",\"ddnss.de\",\"nip.io\",\"sslip.io\",\"xip.io\",\"traefik.me\",\"ngrok.io\",\"ngrok.app\",\"ngrok-free.app\",\"trycloudflare.com\",\"loca.lt\",\"serveo.net\"],\"sld\":[\"ac\",\"ad\",\"biz\",\"co\",\"com\",\"ed\",\"edu\",\"es\",\"go\",\"gob\",\"gouv\",\"gov\",\"gr\",\"hs\",\"info\",\"int\",\"kg\",\"lg\",\"ltd\",\"me\",\"mil\",\"ms\",\"ne\",\"net\",\"nhs\",\"nom\",\"or\",\"org\",\"pe\",\"plc\",\"police\",\"re\",\"sc\",\"sch\"]}")
+_EDGE_DECOYS = _DECOY_SPEC["paths"]
+_DECOY_KINDS = _DECOY_SPEC["kinds"]
+_LEGACY_KINDS = {"git": "git_config", "aws": "aws_credentials", "backup": "env", "actuator": "actuator_env"}
+_NOTICE_PREFIX = {"env": "# ", "aws_credentials": "# ", "php": "// ", "sql": "-- "}
+# Default User-Agent strings of public scanning tools (the tool names themselves, plus one well-known payload
+# pattern). Observed and reported by default; refusing them is opt-in (`scanner_ua="block"`).
+_SCANNER_UAS = ("feroxbuster", "gobuster", "wpscan", "whatweb", "fuzz faster u fool", "nikto", "sqlmap", "nuclei", "dirbuster", "wfuzz", "masscan", "zgrab", "nmap scripting engine", "() { :;")
+_SCANNER_UA_RX = re.compile("|".join(re.escape(x) for x in _SCANNER_UAS), re.I)
+_HEX32_RX = re.compile(r"[0-9a-f]{32}\Z")
+_BASIC_RX = re.compile(r"basic ", re.I)
+_PCT5F_RX = re.compile(r"%5f", re.I)
+_SECRET_QKEY_RX = re.compile(
+    r"(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$"
+    r"|token|secret|password|apikey|api_key)",
+    re.I,
+)
+_PATH_WORD_RX = re.compile(r"\.?[a-z][a-z0-9._-]{0,23}\Z")
+_QKEY_RX = re.compile(r"[a-z_][a-z0-9_.\[\]-]*\Z")
+_SBOM_NAME_RX = re.compile(r"[a-z0-9][a-z0-9._-]{0,119}\Z")
+_SBOM_VER_RX = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_!-]{0,63}\Z")
+_CANARY_SCAN_BYTES = 65536
+_CANARY_MAX_WINDOWS = 32
+_CANARY_MAX_CHECKS = 8  # candidates verified per request, over all headers, query and path together
+_CANARY_MAX_HEADERS = 64
+_CREDENTIAL_HEADER_RX = re.compile(r"auth|key|token|secret|passw|credential")
+_CDN_MARKER_HEADERS = ("cf-ray", "cf-connecting-ip", "cdn-loop", "x-amz-cf-id", "x-vercel-id", "fastly-client-ip", "true-client-ip", "x-azure-fdid", "x-akamai-edgescape")
+_HOST_RX = re.compile(r"[A-Za-z0-9.-]{1,253}\Z")
+_NO_STORE = [("Cache-Control", "private, no-store")]
+
+
+class _Decision(tuple):
+    """(status, content_type, body) plus `.headers`: extra response headers as (name, value) pairs."""
+
+    headers: list = []
+
+
+def _decision(status, content_type, body, headers):
+    d = _Decision((status, content_type, body))
+    d.headers = headers
+    return d
+
+# Server-pushed rules are refused when they are generic enough to match ordinary traffic.
+_BENIGN_UAS = (
+    "mozilla/5.0 (windows nt 10.0; win64; x64) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 safari/537.36 edg/131.0.0.0",
+    "mozilla/5.0 (macintosh; intel mac os x 10_15_7) applewebkit/605.1.15 (khtml, like gecko) version/18.1 safari/605.1.15",
+    "mozilla/5.0 (x11; linux x86_64; rv:133.0) gecko/20100101 firefox/133.0",
+    "mozilla/5.0 (iphone; cpu iphone os 18_1 like mac os x) applewebkit/605.1.15 (khtml, like gecko) version/18.1 mobile/15e148 safari/604.1",
+    "mozilla/5.0 (linux; android 14; sm-s928n) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 mobile safari/537.36 samsungbrowser/27.0",
+    "mozilla/5.0 (compatible; googlebot/2.1; +http://www.google.com/bot.html)",
+    "mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "mozilla/5.0 (compatible; yeti/1.1; +https://naver.me/spd)",
+    "stripe/1.0 (+https://stripe.com/docs/webhooks)",
+    "mozilla/5.0+(compatible; uptimerobot/2.0; http://www.uptimerobot.com/)",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "slackbot-linkexpanding 1.0 (+https://api.slack.com/robots)",
+    "kube-probe/1.31", "elb-healthchecker/2.0", "googlehc/1.0",
+)
+_BENIGN_PATHS = (
+    "/", "/index.html", "/favicon.ico", "/robots.txt", "/sitemap.xml", "/manifest.json", "/api/", "/static/", "/assets/",
+    "/_next/", "/public/", "/images/", "/css/", "/js/", "/health", "/healthz", "/login", "/logout", "/signup", "/auth/",
+    "/oauth/", "/webhook", "/webhooks/", "/graphql", "/.well-known/", "/admin/", "/app/", "/docs/", "/v1/", "/v2/",
+)
+
+
+def rule_is_too_broad(kind: str, value: str) -> bool:
+    v = str(value or "").lower()
+    if kind == "ua":
+        return len(v) < 4 or len(v) > 128 or any(v in u for u in _BENIGN_UAS)
+    if kind == "prefix":
+        return len(v) < 4 or len(v) > 256 or not v.startswith("/") or any(p.startswith(v) for p in _BENIGN_PATHS)
+    if kind == "decoy":
+        return len(v) < 2 or len(v) > 256 or not v.startswith("/") or v in _BENIGN_PATHS or (v + "/") in _BENIGN_PATHS
+    return True
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirects disabled", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
+def shape_path(path: str, words: bool = True) -> str:
+    """What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme
+    (`wp-login.php`, `.env`, `api`) are kept — that is what attack probes consist of; anything else (tokens, ids,
+    e-mail addresses, file names, non-ASCII text) becomes `~<length>`. With `words=False` every segment does."""
+    out = []
+    for seg in (path or "/")[:512].split("/")[:12]:
+        if not seg:
+            out.append("")
+        elif words and sum(1 for ch in seg if "0" <= ch <= "9") <= 3 and _PATH_WORD_RX.match(seg):
+            out.append(seg)
+        else:
+            out.append(f"~{len(seg)}")
+    return "/".join(out)[:180] or "/"
+
+
+def _ascii_host(host: str) -> str:
+    """A host name in its ASCII (IDNA) form, so that `bücher.example` and `xn--bcher-kva.example` are one host.
+    Sharp s, final sigma and the zero-width joiners are folded first, as registries treat them as equivalent."""
+    folded = host.replace("\u00df", "ss").replace("\u03c2", "\u03c3").replace("\u200d", "").replace("\u200c", "")
+    # A label longer than 63 characters is not a valid host name: skip the (slow) IDNA step for it.
+    if folded.isascii() or any(len(label) > 63 for label in folded.split(".")):
+        return folded
+    try:
+        return folded.encode("idna").decode("ascii")
+    except Exception:
+        return folded
+
+
+def canonical_email(address: str) -> str:
+    """One spelling per mailbox, so that a blocklist entry matches however the address was typed: Unicode NFKC
+    (full-width letters, `＠`, `．` become ASCII), look-alike full stops, no white space, lower case; dots around
+    the host removed; `+tag` dropped where the provider ignores it; Gmail's dots dropped and googlemail.com read as
+    gmail.com. Bounded: only the first _MAX_EMAIL characters are examined."""
+    typed = str(address or "")[: _MAX_EMAIL * 4]
+    text = unicodedata.normalize("NFKC", typed).strip()[:_MAX_EMAIL]
+    text = "".join(text.translate(_FULL_STOP_LOOKALIKES).split()).lower()
+    cut = text.rfind("@")
+    if cut < 0:
+        return text
+    mailbox, host = text[:cut], _ascii_host(text[cut + 1:].strip("."))
+    gmail = host in ("gmail.com", "googlemail.com")
+    tag = mailbox.find("+")
+    if tag >= 0 and (gmail or host in _SUBADDRESS_HOSTS):
+        mailbox = mailbox[:tag]
+    if gmail:
+        mailbox, host = mailbox.replace(".", ""), "gmail.com"
+    return mailbox + "@" + host
+
+
+def email_hash(address: str) -> str:
+    """SHA-256 of the canonical spelling, lower-case hex: the form in which addresses appear in a blocklist."""
+    return hashlib.sha256(canonical_email(address).encode()).hexdigest()
+
+
+def collect_runtime_sbom() -> dict[str, object]:
+    """What the app runs on: names and versions of the installed Python distributions, and whether the process is
+    root. Standard library only. A distribution whose metadata cannot be read, or whose name or version does not
+    read like one, is left out; at most 600 are reported; any failure reports what was found so far."""
+    found = {}
+    try:
+        from importlib import metadata
+        for item in metadata.distributions():
+            try:
+                label = re.sub(r"[-_.]+", "-", str(item.metadata["Name"] or "").strip()).lower()  # PEP 503 form
+                version = str(item.version or "").strip()
+            except Exception:
+                continue
+            if _SBOM_NAME_RX.match(label) and _SBOM_VER_RX.match(version):
+                found[label] = version
+    except Exception:
+        pass
+    try:
+        uid = int(os.geteuid()) if hasattr(os, "geteuid") else -1
+    except Exception:
+        uid = -1
+    return {
+        "running_as_root": uid == 0,
+        "runtime_info": {"sdk": f"py/{VERSION}", "runtime": "python/" + sys.version.partition(" ")[0][:24], "uid": uid},
+        "packages": [{"ecosystem": "PyPI", "name": n, "version": found[n]} for n in sorted(found)[:600]],
+    }
+
+
+def _parse_ip(raw: str | None):
+    if not raw:
+        return None
+    s = raw if len(raw) <= 256 else raw[:256]
+    s = s.split(",")[0].strip()
+    if s.startswith("[") and "]" in s:
+        s = s[1:s.index("]")]
+    elif s.count(":") == 1 and "." in s:
+        s = s.split(":", 1)[0]
+    if "%" in s:
+        if ":" not in s:
+            return None  # a zone identifier exists only on IPv6 addresses
+        s = s.split("%", 1)[0]  # zone ids never take part in a comparison
+    try:
+        a = ipaddress.ip_address(s)
+        if a.version == 6 and a.ipv4_mapped:
+            a = a.ipv4_mapped
+        return a
+    except ValueError:
+        return None
+
+
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_protected_ip(a) -> bool:
+    if a is None:
+        return True
+    if a.version == 4:
+        # Integer comparisons instead of network objects: this runs several times per request.
+        n = int(a)
+        top = n >> 24
+        return (top == 10 or top == 127 or n == 0 or 224 <= top <= 239 or (n >> 20) == 0xAC1 or (n >> 16) == 0xC0A8
+                or (n >> 16) == 0xA9FE or (n >> 22) == 0x191)
+    if a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified:
+        return True
+    return any(a in n for n in _RFC1918_NETS if n.version == 6)
+
+
+def _is_protected_net(n) -> bool:
+    if n.is_loopback or n.is_link_local or n.is_multicast or n.is_unspecified:
+        return True
+    return any(n.overlaps(p) for p in _RFC1918_NETS if p.version == n.version)
+
+
+class _IpSet:
+    """Address set with O(1) lookups per prefix length: exact addresses in a set, CIDRs bucketed by prefix length
+    (at most 33 IPv4 hash lookups per query however many ranges are loaded), IPv6 CIDRs in a short list."""
+
+    __slots__ = ("exact", "v4", "v6", "cidr_count")
+
+    def __init__(self):
+        self.exact: set[str] = set()
+        self.v4: dict[int, set[int]] = {}
+        self.v6: list[tuple[int, int]] = []
+        self.cidr_count = 0
+
+    def __len__(self) -> int:
+        return len(self.exact) + self.cidr_count
+
+    def add(self, spec, min_v4: int = 0, min_v6: int = 0, skip_protected: bool = False) -> bool:
+        raw = str(spec or "").strip()[:64]
+        if not raw:
+            return False
+        if "/" not in raw:
+            a = _parse_ip(raw)
+            if a is None or (skip_protected and _is_protected_ip(a)):
+                return False
+            self.exact.add(str(a))
+            return True
+        try:
+            n = ipaddress.ip_network(raw, strict=False)
+        except ValueError:
+            return False
+        if n.prefixlen < (min_v4 if n.version == 4 else min_v6) or (skip_protected and _is_protected_net(n)):
+            return False
+        if n.version == 4:
+            shift = 32 - n.prefixlen
+            self.v4.setdefault(shift, set()).add(int(n.network_address) >> shift)
+        else:
+            shift = 128 - n.prefixlen
+            self.v6.append((int(n.network_address) >> shift, shift))
+        self.cidr_count += 1
+        return True
+
+    def has(self, a, sa: str) -> bool:
+        if sa in self.exact:
+            return True
+        if not self.cidr_count:
+            return False
+        n = int(a)
+        if a.version == 4:
+            for shift, nets in self.v4.items():
+                if (n >> shift) in nets:
+                    return True
+            return False
+        return any((n >> shift) == net for net, shift in self.v6)
+
+
+def _build_ip_set(items) -> _IpSet:
+    s = _IpSet()
+    for it in list(items or [])[:4096]:
+        s.add(it)
+    return s
+
+
+def _as_list(v) -> list:
+    return v if isinstance(v, list) else []
+
+
+# ---- Known crawlers ------------------------------------------------------------------------------------------------
+# Search engines, link-preview fetchers and AI crawlers are recognised by the address a request comes from, never by
+# its User-Agent. _CRAWLER_SPEC (near the top of this file) is a snapshot of the ranges each operator publishes: `src`
+# says where; `ops` holds, per operator, its id, the number of published entries and the merged ranges; `dns` holds
+# the reverse-DNS rules of the operators that document a reverse-then-forward lookup, `rented` and `sld` the domains
+# that cannot be given as a crawler domain. It is rebuilt by tools/gen_crawlers.py
+# and the same text is embedded in the Node.js, Python and Go engines. A request from one of these addresses is never
+# refused, quarantined or answered with a decoy: the rule that matched is reported ("crawler_pass") and the request
+# goes on to the application. Nothing here makes a network call unless refresh_crawler_ranges() is called or DNS
+# verification is switched on.
+CRAWLER_SNAPSHOT = _CRAWLER_SPEC["date"]  # date of the built-in snapshot, YYYY-MM-DD
+_CRAWLER_IDS = tuple(row[0] for row in _CRAWLER_SPEC["ops"])
+_CRAWLER_PUBLISHED = {row[0]: row[1] for row in _CRAWLER_SPEC["ops"]}
+# A published prefix is accepted only if it is a public range no broader than this (same floor in every engine).
+_CRAWLER_MIN_V4 = 12
+_CRAWLER_MIN_V6 = 24
+_CRAWLER_MAX_BYTES = 1024 * 1024
+_CRAWLER_MAX_ENTRIES = 5000
+_CRAWLER_DNS_CACHE = 4096   # addresses remembered (verified or not)
+_CRAWLER_DNS_FLYING = 8     # lookups in progress at once
+_CRAWLER_DNS_PER_BLOCK = 2  # ... of which at most this many for one /24 (IPv4) or /48 (IPv6): the system resolver cannot
+#                             be interrupted, so a zone that answers slowly holds its lookups for as long as the resolver waits
+_CRAWLER_DNS_OK_S = 86400.0
+_CRAWLER_DNS_NO_S = 3600.0
+_CRAWLER_DNS_ERR_S = 300.0
+# What an update may bring in (the same numbers in every engine). Entries are counted as written, not merged, so a
+# list with overlapping entries counts higher, never lower.
+_CRAWLER_GROW = 3              # a list may not grow beyond this many times the one in use ...
+_CRAWLER_GROW_ENTRIES = 64     # ... but may always have this many entries,
+_CRAWLER_GROW_V4 = 4096        # ... this many IPv4 addresses (a /20)
+_CRAWLER_GROW_V6 = 2 ** 16     # ... and this many IPv6 /64s (a /48)
+_CRAWLER_MAX_V4 = 2 ** 21      # one operator: at most 2,097,152 IPv4 addresses (about 0.05% of the address space)
+_CRAWLER_MAX_V6 = 2 ** 40      # one operator: at most this many IPv6 /64s (a /24)
+_CRAWLER_TOTAL_V4 = 2 ** 22    # all operators together
+_CRAWLER_TOTAL_V6 = 2 ** 41
+# Domains refused for allow_crawler_domains: names a provider hands to every customer, names anyone can register and
+# point at any address, and public suffixes (see tools/gen_crawlers.py for the reasoning; one list for all engines).
+_RENTED_PTR = tuple(_CRAWLER_SPEC["rented"])
+_PUBLIC_SLD = frozenset(_CRAWLER_SPEC["sld"])
+_DNS_PREFIXED = tuple(row[0] for row in _CRAWLER_SPEC["dns"] if row[2])
+_V4_RESERVED = ((0x00000000, 0x00FFFFFF), (0x0A000000, 0x0AFFFFFF), (0x64400000, 0x647FFFFF), (0x7F000000, 0x7FFFFFFF),
+                (0xA9FE0000, 0xA9FEFFFF), (0xAC100000, 0xAC1FFFFF), (0xC0A80000, 0xC0A8FFFF), (0xE0000000, 0xFFFFFFFF))
+_DNS_HOST_RX = re.compile(r"[a-z0-9._-]+\Z")
+_DNS_LABEL_RX = re.compile(r"[a-z0-9-]+\Z")
+_ISO_RX = re.compile(r"[0-9T:.Z+-]{10,35}\Z")
+
+
+def _crawler_range(text):
+    """One published prefix as (version, first, last), or None when it is malformed, not public, or too broad."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or len(raw) > 49 or "%" in raw:
+        return None
+    host, slash, bits_s = raw.partition("/")
+    try:
+        a = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    width = 32 if a.version == 4 else 128
+    bits = width
+    if slash:
+        if not (bits_s.isascii() and bits_s.isdigit() and len(bits_s) <= 3):
+            return None
+        bits = int(bits_s)
+    if bits > width or bits < (_CRAWLER_MIN_V4 if a.version == 4 else _CRAWLER_MIN_V6):
+        return None
+    span = 1 << (width - bits)
+    lo = int(a) // span * span
+    hi = lo + span - 1
+    if a.version == 4:
+        for x, y in _V4_RESERVED:
+            if lo <= y and hi >= x:
+                return None
+    elif lo >> 125 != 1:  # global unicast (2000::/3) only
+        return None
+    return a.version, lo, hi, bits
+
+
+def _crawler_space(items) -> tuple:
+    """How much address space a list covers: (IPv4 addresses, IPv6 /64s). A /48 is 65,536 /64s."""
+    v4 = 0
+    v6 = 0.0
+    for c in items:
+        r = _crawler_range(c)
+        if r is None:
+            continue
+        if r[0] == 4:
+            v4 += 1 << (32 - r[3])
+        else:
+            v6 += 2.0 ** (64 - r[3])
+    return v4, v6
+
+
+def _crawler_domain_fault(d: str) -> str:
+    """Why a reverse-DNS domain given in allow_crawler_domains cannot be used ("" when it can). `d` is lower-case,
+    without "*." and surrounding dots."""
+    labels = d.split(".")
+    tld = labels[-1]
+    if len(d) < 4 or len(d) > 253 or len(labels) < 2:
+        return "not a domain name (at least two labels needed)"
+    for lab in labels:
+        if not lab or len(lab) > 63 or lab[0] == "-" or lab[-1] == "-" or not _DNS_LABEL_RX.match(lab):
+            return "not a valid domain name"
+    if tld.isdigit():
+        return "not a valid domain name"
+    if len(labels) == 2 and len(tld) == 2 and labels[0] in _PUBLIC_SLD:
+        return "a public suffix, shared by unrelated sites"
+    for r in _RENTED_PTR:
+        if d == r or d.endswith("." + r):
+            return f"at or under {r}, where names go to every customer or to anyone who registers one"
+    for r in _DNS_PREFIXED:
+        if d == r or d.endswith("." + r):
+            return f"{r} is recognised only by the host-name form its operator documents, which is built in"
+    numeric = 0
+    for lab in labels:
+        groups = sum(1 for g in lab.split("-") if g.isdigit() and g.isascii())
+        if groups >= 4 or (groups >= 3 and lab.startswith("ip-")):
+            return "a name derived from an IP address"
+        numeric = numeric + 1 if lab.isdigit() and lab.isascii() else 0
+        if numeric >= 4:
+            return "a name derived from an IP address"
+    return ""
+
+
+def _crawler_block(sa: str) -> str:
+    """The /24 (IPv4) or /48 (IPv6) a canonical address string belongs to."""
+    if ":" in sa:
+        try:
+            return str(int(ipaddress.ip_address(sa)) >> 80)
+        except ValueError:
+            return sa
+    return sa.rsplit(".", 1)[0]
+
+
+def _crawler_label_fits(host: str, end: int, pre: str) -> bool:
+    """host[:end] must be `pre` followed by one or more of 0-9, a-f and "-" (an address written into the name)."""
+    if end <= len(pre) or not host.startswith(pre):
+        return False
+    for ch in host[len(pre):end]:
+        if not ("0" <= ch <= "9" or "a" <= ch <= "f" or ch == "-"):
+            return False
+    return True
+
+
+def _build_crawler_table(lists: dict, skip=None) -> dict:
+    """Disjoint, sorted ranges with the operator each belongs to. Where two lists overlap, the range that starts
+    first (then the operator listed first) names the address. Looked up by binary search."""
+    names: list = []
+    rows: dict = {4: [], 6: []}
+    for op, cidrs in lists.items():
+        if skip and op in skip:
+            continue
+        k = len(names)
+        names.append(op)
+        for c in cidrs:
+            r = _crawler_range(c)
+            if r:
+                rows[r[0]].append((r[1], k, r[2]))
+    table: dict = {"names": names, "size": len(rows[4]) + len(rows[6])}
+    for fam in (4, 6):
+        los: list = []
+        his: list = []
+        ops: list = []
+        last = -1
+        for lo, k, hi in sorted(rows[fam], key=lambda r: (r[0], r[1])):
+            if lo > last:
+                los.append(lo)
+                his.append(hi)
+                ops.append(k)
+                last = hi
+            elif hi > last:
+                los.append(last + 1)
+                his.append(hi)
+                ops.append(k)
+                last = hi
+        table[fam] = (los, his, ops)
+    return table
+
+
+def _crawler_find(table: dict, a) -> str:
+    los, his, ops = table[a.version]
+    n = int(a)
+    at = bisect.bisect_right(los, n) - 1
+    return table["names"][ops[at]] if at >= 0 and n <= his[at] else ""
+
+
+_builtin_crawler_lists: dict | None = None
+_builtin_crawler_table: dict | None = None
+
+
+def _crawler_lists() -> dict:
+    global _builtin_crawler_lists
+    if _builtin_crawler_lists is None:
+        _builtin_crawler_lists = {row[0]: row[2].split(" ") for row in _CRAWLER_SPEC["ops"]}
+    return _builtin_crawler_lists
+
+
+def _check_crawler_list(items) -> list:
+    """Anything that is not a list of valid public prefixes rejects the whole list."""
+    if not isinstance(items, list) or not items:
+        raise ValueError("empty list")
+    if len(items) > _CRAWLER_MAX_ENTRIES:
+        raise ValueError("too many entries")
+    for c in items:
+        if _crawler_range(c) is None:
+            raise ValueError("an entry is malformed, not public or too broad")
+    return items
+
+
+def _parse_crawler_list(text: str) -> list:
+    """A list as an operator publishes it: {"prefixes":[{"ipv4Prefix":…}|{"ipv6Prefix":…}]} or one prefix per line."""
+    out = []
+    if text.lstrip().startswith("{"):
+        doc = json.loads(text)
+        prefixes = doc.get("prefixes") if isinstance(doc, dict) else None
+        if not isinstance(prefixes, list):
+            raise ValueError("no prefixes")
+        for item in prefixes[:_CRAWLER_MAX_ENTRIES + 1]:
+            c = None
+            if isinstance(item, dict):
+                c = item.get("ipv4Prefix")
+                if c is None:
+                    c = item.get("ipv6Prefix")
+            if not isinstance(c, str):
+                raise ValueError("an entry has no prefix")
+            out.append(c.strip())
+    else:
+        for line in text.split("\n"):
+            c = line.strip()
+            if c and c[0] != "#":
+                out.append(c)
+    return _check_crawler_list(out)
+
+
+def crawler_operators() -> list:
+    """The operators in the built-in snapshot: id, number of published entries, and where the list is published."""
+    return [{"id": op, "entries": _CRAWLER_PUBLISHED[op], "url": _CRAWLER_SPEC["src"].get(op)} for op in _CRAWLER_IDS]
+
+
+def fetch_crawler_ranges(timeout: float = 5.0) -> dict:
+    """Downloads the lists the operators publish (fixed https URLs, no redirects, 1 MB and `timeout` seconds per
+    list, one after the other). Never raises: an operator whose list could not be fetched or did not validate is
+    named in "failed". This is the only function that contacts those hosts, and nothing calls it unless you do."""
+    wait = max(0.5, min(30.0, float(timeout or 5.0)))
+    ops: dict = {}
+    failed: dict = {}
+    for op in _CRAWLER_IDS:
+        url = _CRAWLER_SPEC["src"].get(op)
+        if not url:
+            continue
+        try:
+            if not url.startswith("https://"):
+                raise ValueError("https only")
+            req = urllib.request.Request(url, headers={"Accept": "application/json, text/plain", "User-Agent": f"redme-shield/{SDK_VERSION} (crawler range update)"})
+            deadline = time.monotonic() + wait
+            chunks = []
+            total = 0
+            with _OPENER.open(req, timeout=wait) as r:
+                if getattr(r, "status", 200) != 200:
+                    raise ValueError(f"HTTP {r.status}")
+                while True:
+                    b = r.read(65536)
+                    if not b:
+                        break
+                    total += len(b)
+                    if total > _CRAWLER_MAX_BYTES:
+                        raise ValueError("too large")
+                    if time.monotonic() > deadline:
+                        raise ValueError("timeout")
+                    chunks.append(b)
+            ops[op] = _parse_crawler_list(b"".join(chunks).decode("utf-8-sig"))
+        except urllib.error.HTTPError as e:
+            failed[op] = f"HTTP {e.code}"
+            e.close()
+        except Exception as e:  # noqa: BLE001 - reported, never raised
+            failed[op] = (str(e) or type(e).__name__)[:80]
+    return {"format": 1, "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ops": ops, "failed": failed}
+
+
+class _SystemResolver:
+    """The system resolver. LookupError = the name or record does not exist (a definite answer); anything else
+    raised = the lookup failed."""
+
+    @staticmethod
+    def reverse(ip: str) -> list:
+        try:
+            name, aliases, _ = socket.gethostbyaddr(ip)
+        except socket.herror as e:
+            if e.args and e.args[0] in (1, 4):  # HOST_NOT_FOUND, NO_DATA
+                raise LookupError("no PTR record") from None
+            raise
+        except socket.gaierror as e:
+            if e.args and e.args[0] in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
+                raise LookupError("no PTR record") from None
+            raise
+        return [name] + list(aliases)
+
+    @staticmethod
+    def resolve(host: str, family: int) -> list:
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET6 if family == 6 else socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror as e:
+            if e.args and e.args[0] in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
+                raise LookupError("no such host") from None
+            raise
+        return [i[4][0] for i in infos]
+
+
+
+def _compile_lists(doc: dict) -> dict:
+    block = _IpSet()
+    rejected = 0
+    for raw in _as_list(doc.get("ip"))[:50000]:
+        a = _parse_ip(str(raw))
+        if a and not _is_protected_ip(a):
+            block.exact.add(str(a))
+    # Blast-radius guard: private ranges and anything broader than /20 (IPv4) or /48 (IPv6) are ignored.
+    for raw in _as_list(doc.get("cidr"))[:10000]:
+        if not block.add(raw, 20, 48, True):
+            rejected += 1
+    dyn_decoys = {}
+    raw_dd = doc.get("dynamic_decoys") or {}
+    if isinstance(raw_dd, dict):
+        for k, v in list(raw_dd.items())[:256]:
+            if not isinstance(k, str) or not k.startswith("/"):
+                continue
+            if rule_is_too_broad("decoy", k):
+                rejected += 1
+                continue
+            dyn_decoys[k.lower()] = str(v or "env")[:16]
+    dyn_prefixes = []
+    for p in _as_list(doc.get("dynamic_prefixes"))[:128]:
+        if not isinstance(p, str) or not p.startswith("/") or len(p) < 3:
+            continue
+        if rule_is_too_broad("prefix", p):
+            rejected += 1
+            continue
+        dyn_prefixes.append(p.lower())
+    dyn_uas = []
+    for u in _as_list(doc.get("dynamic_uas"))[:128]:
+        if not isinstance(u, str) or len(u) < 4:
+            continue
+        if rule_is_too_broad("ua", u):
+            rejected += 1
+            continue
+        dyn_uas.append(u.lower())
+    return {
+        "block": block,
+        "ip": block.exact,
+        "email_hash": {str(x).lower() for x in _as_list(doc.get("email_hash"))[:50000]},
+        "domain": {str(x).lower() for x in _as_list(doc.get("domain"))[:50000]},
+        "dynamic_decoys": dyn_decoys,
+        "dynamic_prefixes": tuple(dyn_prefixes),
+        "dynamic_uas": tuple(dyn_uas),
+        # One printable line only: the notice is embedded in decoy bodies.
+        "server_notice": re.sub(r"[^\x20-\x7e]", " ", str(doc.get("server_notice") or ""))[:400].strip(),
+        "rejected": rejected,
+    }
+
+
+def _scrub_query_keys(query: str) -> list[str]:
+    if not query:
+        return []
+    keys = []
+    for part in query[:1024].split("&")[:16]:
+        if "=" not in part[1:]:
+            continue  # a bare `?value` is data, not a key name
+        name = part.partition("=")[0].strip().lower()[:32]
+        if _QKEY_RX.match(name) and sum(1 for ch in name if "0" <= ch <= "9") <= 3 and not _SECRET_QKEY_RX.search(name):
+            keys.append(name)
+    return keys
+
+
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _env_list(name: str) -> list[str]:
+    return [x.strip() for x in (os.environ.get(name) or "").split(",") if x.strip()]
+
+
+_RULES = ("canary", "quarantine", "blocklist", "ua", "decoy")
+
+
+class Shield:
+    """Zero-dependency Open-Core Defense & Deception Client."""
+
+    def __init__(
+        self,
+        url: str = "",
+        key_id: str = "",
+        secret: str = "",
+        *,
+        mode: str = "enforce",
+        mirage_mode: str = "deceive",
+        refresh: float = 30.0,
+        timeout: float = 1.5,
+        trust_proxy: bool = True,
+        trust_proxy_hops: int | None = None,
+        extra_decoys: dict[str, str] | None = None,
+        cache_path: str | None = None,
+        disabled: bool = False,
+        trusted_proxies: list[str] | None = None,
+        client_ip_header: str | None = None,
+        allow_paths: list[str] | None = None,
+        allow_ips: list[str] | None = None,
+        is_protected=None,
+        on_event=None,
+        logger=None,
+        quarantine_ttl: float = 1800.0,
+        lists_max_stale: float | None = None,
+        require_signed_lists: bool = False,
+        test_token: str | None = None,
+        telemetry_paths: str | None = None,
+        seed: str | None = None,
+        decoy_notice: str | None = None,
+        block_response: dict | None = None,
+        scanner_ua: str | None = None,
+        burst: str | None = None,
+        burst_threshold: int = 120,
+        quarantine_scope: str | None = None,
+        quarantine_escalate: bool = False,
+        mask_ips: bool = False,
+        known_crawlers=None,
+        exclude_crawlers: list[str] | None = None,
+        allow_crawler_cidrs: list[str] | None = None,
+        crawler_dns: bool | None = None,
+        allow_crawler_domains: list[str] | None = None,
+        crawler_dns_timeout: float = 0.3,
+        crawler_dns_resolver=None,
+        crawlers_file: str | None = None,
+    ):
+        self.base = (url or "https://redme.ai").rstrip("/")
+        self.key_id = (key_id or "").strip()
+        self._sec = (secret or "").strip()
+        # Canary key. With REDME_SHIELD_SEED (or a pairing secret) every process of the installation derives the same
+        # key, so a canary handed out by one worker is recognised by all of them and after a restart. Without either,
+        # the key is random per process. The seed itself is never logged, reported or exposed through stats().
+        seed_v = (seed if seed is not None else (os.environ.get("REDME_SHIELD_SEED") or "")).strip()
+        self._seeded = len(seed_v) >= 16
+        self._seed_ignored = bool(seed_v) and not self._seeded
+        key_base = seed_v if self._seeded else self._sec
+        self._ck = hmac.new(key_base.encode(), b"redme-shield/v1/canary", hashlib.sha256).digest() if key_base else secrets.token_bytes(32)
+        _b = hmac.new(self._ck, b"prefix", hashlib.sha256).digest()
+        _az, _an = "abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz0123456789"
+        self._pfx = _az[_b[0] % 26] + _an[_b[1] % 36] + _an[_b[2] % 36] + _an[_b[3] % 36]
+        self._pfx_u = self._pfx + "_"
+        self._issued: dict[str, str] = {}
+        br = block_response if isinstance(block_response, dict) else {}
+        b_status = br.get("status")
+        b_body = br.get("body", "Forbidden")
+        self._forbidden = _decision(
+            b_status if isinstance(b_status, int) and 400 <= b_status <= 599 else 403,
+            str(br.get("content_type") or "text/plain; charset=utf-8")[:120],
+            (b_body if isinstance(b_body, bytes) else str(b_body).encode("utf-8"))[:65536],
+            _NO_STORE,
+        )
+        self._decoy_notice = re.sub(r"[^\x20-\x7e]", " ", decoy_notice if decoy_notice is not None else (os.environ.get("REDME_SHIELD_DECOY_NOTICE") or ""))[:200].strip()
+
+        def _pick(v, env, allowed, dflt):
+            x = (v if v is not None else (os.environ.get(env) or "")).strip().lower()
+            return x if x in allowed else dflt
+
+        self._scanner_ua = _pick(scanner_ua, "REDME_SHIELD_SCANNER_UA", ("off", "observe", "block"), "observe")
+        self._burst = _pick(burst, "REDME_SHIELD_BURST", ("off", "observe", "quarantine"), "observe")
+        self._burst_threshold = max(10, min(100000, int(burst_threshold or 120)))
+        self._ua_scope = _pick(quarantine_scope, "REDME_SHIELD_QUARANTINE_SCOPE", ("ip", "ip+ua"), "ip") == "ip+ua"
+        self._escalate = bool(quarantine_escalate) or _env_flag("REDME_SHIELD_QUARANTINE_ESCALATE")
+        self._mask_ips = bool(mask_ips) or _env_flag("REDME_SHIELD_MASK_IPS")
+        self._strikes: dict[str, int] = {}
+        self._scanner_seen: dict[str, float] = {}
+        self._ua_sig: dict[str, str] = {}
+        self._bursts: dict[str, list] = {}
+        self._recent: list[dict] = []
+        self._vis = {"qn": 0, "quarantined": [], "decoy": 0, "canary": 0, "seen": 0, "scanner": 0, "scanner_req": 0, "burst": 0, "refused": 0,
+                     "tokens": 30.0, "refill": time.monotonic(), "suppressed": 0, "timer": None,
+                     "b_canary": {"tokens": 10.0, "refill": time.monotonic()}, "b_quarantine": {"tokens": 10.0, "refill": time.monotonic()},
+                     "b_crawler": {"tokens": 10.0, "refill": time.monotonic()}, "crawler": 0}
+        self._cv = {"scanner_ua": 0, "bursts": 0, "canary_seen": 0}
+        # Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
+        self.disabled = bool(disabled) or _env_flag("REDME_SHIELD_DISABLED")
+        self.cloud_enabled = bool(self.base and self.key_id and self._sec) and not self.disabled
+        self.mode = mode if mode in ("observe", "enforce") else "enforce"
+        self.mirage_mode = mirage_mode if mirage_mode in ("off", "observe", "deceive") else "deceive"
+        self.refresh = max(10.0, float(refresh))
+        self.timeout = max(0.2, min(5.0, float(timeout)))
+        self.trust_proxy = bool(trust_proxy)
+        hops_raw = trust_proxy_hops if trust_proxy_hops is not None else (os.environ.get("REDME_SHIELD_TRUST_PROXY_HOPS") or None)
+        try:
+            self.trust_proxy_hops = max(1, min(16, int(hops_raw or 1)))
+        except (TypeError, ValueError):
+            self.trust_proxy_hops = 1
+        proxies = trusted_proxies if trusted_proxies is not None else _env_list("REDME_SHIELD_TRUSTED_PROXIES")
+        self._trusted_proxies = _build_ip_set([p for p in proxies if p not in ("private", "loopback")]) if proxies else None
+        self._trust_private_peers = (not proxies) or "private" in proxies or "loopback" in proxies
+        self._tp_has_ranges = bool(self._trusted_proxies is not None and len(self._trusted_proxies) > 0)
+        self._obs = {"single": 0, "chain": 0, "first": 0.0, "distinct": set(), "cdn": False, "done": False}
+        self._path_words = (telemetry_paths if telemetry_paths is not None else (os.environ.get("REDME_SHIELD_TELEMETRY_PATHS") or "")).strip().lower() != "shape"
+        self._bad_mode = mode if mode not in ("observe", "enforce") else None
+        self.client_ip_header = (client_ip_header if client_ip_header is not None else (os.environ.get("REDME_SHIELD_CLIENT_IP_HEADER") or "")).strip().lower()[:64]
+        # "Explicit" = the operator told us the proxy topology. Only then is a forwarded address trusted outright.
+        self._explicit_proxy = bool(self._trusted_proxies is not None or self.client_ip_header or hops_raw is not None)
+        self.quarantine_ttl = max(10.0, min(86400.0, float(quarantine_ttl or 1800.0)))
+        if lists_max_stale is None:
+            env_stale = os.environ.get("REDME_SHIELD_LISTS_MAX_STALE_MS")
+            lists_max_stale = (float(env_stale) / 1000.0) if env_stale else 86400.0
+        self.lists_max_stale = max(0.0, float(lists_max_stale))
+        self.require_signed_lists = bool(require_signed_lists) or _env_flag("REDME_SHIELD_REQUIRE_SIGNED_LISTS")
+        self.cache_path = cache_path or None  # where the last received lists are kept between restarts
+        self.extra_decoys = {k.lower(): str(v) for k, v in (extra_decoys or {}).items() if k.startswith("/")}
+        ap = allow_paths if allow_paths is not None else _env_list("REDME_SHIELD_ALLOW_PATHS")
+        self._allow_paths = tuple(p.lower() for p in ap if isinstance(p, str) and p.startswith("/"))[:64]
+        self._allow_ips = _build_ip_set(allow_ips if allow_ips is not None else _env_list("REDME_SHIELD_ALLOW_IPS"))
+        self._is_protected = is_protected if callable(is_protected) else None
+        self._on_event = on_event if callable(on_event) else None
+        self._logger = logger if callable(logger) else None
+        self._quiet = _env_flag("REDME_SHIELD_QUIET")
+        tt = test_token if test_token is not None else (os.environ.get("REDME_SHIELD_TEST_TOKEN") or "")
+        self._test_digest = hashlib.sha256(tt.encode()).digest() if len(tt) >= 16 else None
+
+        self._lock = threading.Lock()
+        self._lists = _compile_lists({})
+        self._disposable = set()  # host names of throw-away mailbox providers, from the paired lists
+        self._local_quarantine: dict[str, float] = {}
+        self._scoped_quarantine: dict[str, float] = {}
+        self._q_sub: dict[str, int] = {}
+        self._etag: str | None = None
+        self._q: queue.Queue = queue.Queue(maxsize=256)
+        self._pending_probes: dict[str, dict] = {}
+        self.last_error = None  # text of the most recent background failure, for diagnostics
+        self.last_refresh: float = 0.0
+        self._sbom_sent_at: float = 0.0
+        self._started = time.monotonic()
+        self._cloud = {"state": "starting" if self.cloud_enabled else "off", "fails": 0, "paused_until": 0.0, "last_ok": 0.0,
+                       "lists_ok": 0.0, "lists_expired": False, "next_refresh": 0.0, "signed_lists": False, "skew_s": None}
+        self._ev_tokens = 20.0
+        self._ev_refill = time.monotonic()
+        self._ev_seen: dict[str, float] = {}
+        self._c = {"requests": 0, "passed": 0, "blocked": 0, "deceived": 0, "would_block": 0, "likely_legit": 0,
+                   "protected_hits": 0, "allowlisted": 0, "tests": 0, "dropped_events": 0, "sample_n": 0}
+        self._by_rule = dict.fromkeys(_RULES, 0)
+        self._would_by_rule = dict.fromkeys(_RULES, 0)
+        self._top_paths: dict[str, int] = {}
+        self._samples = [0.0] * 512
+        self._warned: set[str] = set()
+        self._proxy_seen: dict[str, set] = {}
+        raw_sbom = (os.environ.get("REDME_SHIELD_SBOM") or "1").strip().lower()
+        self._sbom_enabled: bool = raw_sbom not in ("0", "false", "off", "no")
+        # Known crawlers: on unless switched off (known_crawlers="off" / REDME_SHIELD_CRAWLERS=off).
+        kc = known_crawlers if known_crawlers is not None else (os.environ.get("REDME_SHIELD_CRAWLERS") or "")
+        kc_off = kc is False or str(kc).strip().lower() in ("off", "0", "false", "no")
+
+        def _ids(v) -> list:
+            return [x for x in (str(i).strip().lower() for i in (v if isinstance(v, (list, tuple)) else [])) if x][:64]
+
+        custom = _build_ip_set(allow_crawler_cidrs if allow_crawler_cidrs is not None else _env_list("REDME_SHIELD_CRAWLER_CIDRS"))
+        self._crw_lock = threading.Lock()
+        self._crw: dict = {
+            "on": not kc_off and not self.disabled,
+            "skip": set(_ids(exclude_crawlers if exclude_crawlers is not None else _env_list("REDME_SHIELD_CRAWLERS_EXCLUDE"))),
+            "custom": custom if len(custom) else None,
+            "lists": None, "table": None, "source": "builtin", "updated": _CRAWLER_SPEC["date"],
+            "passed": 0, "by_rule": {}, "by_crawler": {}, "seen": {}, "dns": None,
+        }
+        # DNS verification is opt-in: crawler_dns=True / REDME_SHIELD_CRAWLER_DNS=on, or naming a domain of your own.
+        domains = _ids(allow_crawler_domains if allow_crawler_domains is not None else _env_list("REDME_SHIELD_CRAWLER_DOMAINS"))
+        want_dns = crawler_dns if crawler_dns is not None else (True if _env_flag("REDME_SHIELD_CRAWLER_DNS") else None)
+        suffixes: dict = {}  # suffix -> [(id, pre)]: a name under the suffix (and, with `pre`, of that form) is operator `id`
+
+        def _add_rule(sfx: str, op: str, pre: str) -> None:
+            rules = suffixes.setdefault(sfx, [])
+            if (op, pre) not in rules:
+                rules.append((op, pre))
+
+        for sfx, op, pre in _CRAWLER_SPEC["dns"]:
+            if op not in self._crw["skip"]:
+                _add_rule(sfx, op, pre)
+        refused = []
+        named = 0
+        for raw_d in domains:
+            dom = raw_d.rstrip(".")
+            if dom.startswith("*."):
+                dom = dom[2:]
+            dom = dom.lstrip(".")
+            why = _crawler_domain_fault(dom)
+            if why:
+                refused.append(f'"{raw_d[:60]}" ({why})')
+            else:
+                named += 1
+                if dom not in suffixes:
+                    _add_rule(dom, dom, "")
+        if self._crw["on"] and (want_dns is True or (want_dns is None and named > 0)):
+            try:
+                dns_wait = max(0.05, min(2.0, float(crawler_dns_timeout or 0.3)))
+            except (TypeError, ValueError):
+                dns_wait = 0.3
+            usable = crawler_dns_resolver is not None and callable(getattr(crawler_dns_resolver, "reverse", None)) and callable(getattr(crawler_dns_resolver, "resolve", None))
+            self._crw["dns"] = {
+                "suffixes": suffixes, "cache": {}, "flying": {}, "tokens": 20.0, "refill": time.monotonic(), "timeout": dns_wait,
+                "resolver": crawler_dns_resolver if usable else _SystemResolver, "refused": refused[:8], "blocks": {},
+                "n": {"lookups": 0, "verified": 0, "unverified": 0, "failed": 0, "skipped": 0},
+            }
+        if self._crw["on"] and refused:
+            self._log("warn", "crawler_domain_refused", f"Configuration error in allow_crawler_domains: ignored {'; '.join(refused)}. No crawler is recognised through an ignored entry. Use a domain you control, or the domain of a crawler operator that documents its host names.")
+        c_file = (crawlers_file if crawlers_file is not None else (os.environ.get("REDME_SHIELD_CRAWLERS_FILE") or "")).strip()
+        if self._crw["on"] and c_file:
+            try:
+                if not os.path.isfile(c_file) or os.path.getsize(c_file) > 2 * _CRAWLER_MAX_BYTES:
+                    raise ValueError("not a regular file under 2 MB")
+                with open(c_file, "r", encoding="utf-8") as fh:
+                    c_rep = self.load_crawler_ranges(json.load(fh), "file")
+                if not c_rep["updated"]:
+                    raise ValueError(next(iter(c_rep["kept"].values()), "no operator list in it"))
+                if c_rep["kept"]:
+                    first = next(iter(c_rep["kept"]))
+                    self._log("warn", "crawlers_file_partial", f"Crawler ranges file: the built-in list was kept for {', '.join(list(c_rep['kept'])[:8])} ({str(c_rep['kept'][first])[:80]}).")
+            except Exception as e:  # noqa: BLE001 - a bad file must never stop the app
+                self._log("warn", "crawlers_file", f"The crawler ranges file could not be used ({(str(e) or type(e).__name__)[:80]}); the built-in snapshot of {_CRAWLER_SPEC['date']} stays in effect.")
+
+        if self._bad_mode is not None:
+            self._log("warn", "bad_mode", f'Unknown mode "{str(self._bad_mode)[:20]}" (expected "observe" or "enforce"); running in enforce mode.')
+        # Settings that are only safe when the origin cannot be reached except through the declared proxy: say so
+        # once at start, also when they were given in code (doctor only sees environment variables).
+        if self.client_ip_header and not self._tp_has_ranges:
+            self._log("warn", "header_no_ranges", f"client_ip_header={self.client_ip_header} is set without proxy ranges in trusted_proxies: the header is accepted from any private-address peer. This is safe only if your proxy overwrites that header and nothing else can reach the app; otherwise whoever reaches the proxy can name any address as the client. Declare the proxy/CDN ranges in trusted_proxies.")
+        if self._explicit_proxy and self._trusted_proxies is None and self.trust_proxy_hops >= 2:
+            self._log("warn", "hops_multi", f"trust_proxy_hops={self.trust_proxy_hops} assumes every request passed all {self.trust_proxy_hops} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined). Let only your CDN reach the origin, or declare its ranges in trusted_proxies instead.")
+        if self._seed_ignored:
+            self._log("warn", "seed_short", "REDME_SHIELD_SEED is shorter than 16 characters and was ignored.")
+        if not self._seeded and not self._sec and not self.disabled:
+            self._log("warn", "no_seed", "REDME_SHIELD_SEED is not set: canary tokens are tied to this process, so a token handed out by one worker or before a restart is not recognised by another. Run `npx redme-shield init` (it writes a seed to .env) or set REDME_SHIELD_SEED to a random string of 32+ characters, the same for every instance.")
+        if self.disabled:
+            self._log("warn", "disabled", "REDME_SHIELD_DISABLED is set: every request passes through untouched.")
+        if self.cache_path and not self.disabled and os.path.exists(self.cache_path):
+            try:
+                age = max(0.0, time.time() - os.path.getmtime(self.cache_path))
+                # A cache older than the staleness limit is ignored: nobody could retract those rules meanwhile.
+                if not self.lists_max_stale or age <= self.lists_max_stale:
+                    with open(self.cache_path, "r", encoding="utf-8") as fh:
+                        self._lists = _compile_lists(json.load(fh))
+                    self._cloud["lists_ok"] = time.monotonic() - age
+            except Exception:
+                pass
+
+        if self.cloud_enabled:
+            for target in (self._refresh_loop, self._event_loop, self._probe_loop):
+                t = threading.Thread(target=target, daemon=True)
+                t.start()
+
+    @classmethod
+    def from_env(cls, **overrides) -> "Shield":
+        env_mode = (os.environ.get("REDME_SHIELD_MODE") or "").strip().lower()
+        env_mirage = (os.environ.get("REDME_SHIELD_MIRAGE") or "").strip().lower()
+        if env_mode and "mode" not in overrides:
+            overrides["mode"] = env_mode
+        if env_mirage and "mirage_mode" not in overrides:
+            overrides["mirage_mode"] = env_mirage
+        return cls(
+            url=os.environ.get("REDME_SHIELD_URL") or "https://redme.ai",
+            key_id=os.environ.get("REDME_SHIELD_KEY_ID") or "",
+            secret=os.environ.get("REDME_SHIELD_SECRET") or "",
+            cache_path=os.environ.get("REDME_SHIELD_CACHE") or overrides.pop("cache_path", None),
+            **overrides,
+        )
+
+    # ---- local notifications -------------------------------------------------------------------------------------
+
+    def _log(self, level: str, code: str, msg: str) -> None:
+        if code in self._warned:
+            return
+        self._warned.add(code)
+        self._notify({"type": "log", "level": level, "code": code, "message": msg})
+        if self._quiet:
+            return
+        try:
+            if self._logger:
+                self._logger(level, f"[redme-shield] {msg}", {"code": code})
+            else:
+                sys.stderr.write(f"[redme-shield] {msg}\n")
+        except Exception:
+            pass
+
+    def _notify(self, evt: dict) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(evt)
+        except Exception:
+            pass
+
+    # ---- canaries ------------------------------------------------------------------------------------------------
+
+    def _h(self, label: str) -> str:
+        return hmac.new(self._ck, label.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+
+    def _token(self, ip: str, path: str) -> str:
+        """A canary is `<prefix>_<nonce><mac>`: the prefix and the MAC key come from the seed (different for every
+        installation), the nonce from the requester and the path (so each requester gets its own stable value, and
+        the token says nothing about when it was issued)."""
+        nonce = self._h(f"n|{ip}|{path}")[:12]
+        if ip:
+            if len(self._issued) >= 4096:
+                self._issued.pop(next(iter(self._issued)), None)
+            self._issued[nonce] = ip
+        return self._pfx_u + nonce + self._h(f"m|{nonce}")[:20]
+
+    def mint_canary(self, ip: str | None, kind: str = "env") -> str:
+        a = _parse_ip(ip)
+        return self._token(str(a) if a is not None else "", (kind or "env").lower()[:64])
+
+    def _canary_in(self, text: str, budget: list | None = None) -> str:
+        """Searched for by position: every `<prefix>_` occurrence (up to 32 within the first 64 KB) is checked.
+        Returns the nonce of a valid token, or ''."""
+        t = text[:_CANARY_SCAN_BYTES] if len(text) > _CANARY_SCAN_BYTES else text
+        pu = self._pfx_u
+        i = t.find(pu)
+        if budget is None:
+            budget = [_CANARY_MAX_WINDOWS]
+        while i >= 0 and budget[0] > 0:
+            body = t[i + 5:i + 37]
+            if len(body) == 32 and _HEX32_RX.match(body):
+                nonce = body[:12]
+                if hmac.compare_digest(body[12:], self._h(f"m|{nonce}")[:20]):
+                    return nonce
+            i = t.find(pu, i + 5)
+            budget[0] -= 1
+        return ""
+
+    def verify_canary(self, token: str) -> bool:
+        return self._canary_in(token or "") != ""
+
+    def _look(self, v: str, budget: list) -> str:
+        if self._pfx not in v:
+            return ""
+        hit = self._canary_in(v, budget)
+        if not hit and "%5" in v:
+            hit = self._canary_in(_PCT5F_RX.sub("_", v), budget)
+        return hit
+
+    def _scanner_sig(self, ua: str) -> str:
+        """Which scanner signature a User-Agent carries ('' = none). Remembered per distinct string (bounded)."""
+        sig = self._ua_sig.get(ua)
+        if sig is None:
+            m = _SCANNER_UA_RX.search(ua)
+            sig = m.group(0).lower() if m else ""
+            if len(self._ua_sig) >= 1024:
+                self._ua_sig.clear()
+            if len(ua) <= 512:
+                self._ua_sig[ua] = sig
+        return sig
+
+    def _find_canary(self, hdr: dict, query: str, path: str):
+        """Where a replayed canary can arrive, and what it proves. Returns None or (nonce, where).
+
+        where "credential": a header a client fills on purpose (Authorization, Proxy-Authorization, X-Api-Key and
+        other headers whose name says key / token / secret / auth / password / credential). Only this quarantines
+        the caller. The URL, Referer, another header, or a credential header in a request a browser assembled
+        (Sec-Fetch-Site or Origin present) can be filled by a page on another site through a visitor's browser (an
+        image link is enough), so the caller may be a victim: the request is refused and reported (`canary_seen`),
+        the address is not quarantined. A canary in a Cookie is reported and nothing else: a cookie can be planted
+        in a visitor's browser and would then be sent with every request, so refusing it would lock that visitor
+        out until the cookie is gone."""
+        pfx = self._pfx
+        # One budget for the whole request: a request stuffed with look-alike tokens costs a fixed number of checks.
+        budget = [_CANARY_MAX_CHECKS]
+        weak = None
+        cookie = None
+        n = 0
+        for k, v in hdr.items():
+            n += 1
+            if n > _CANARY_MAX_HEADERS:
+                break
+            if len(v) < 37:
+                continue
+            hit = self._look(v, budget) if pfx in v else ""
+            if not hit and (k == "authorization" or k == "proxy-authorization") and len(v) <= 2048 and _BASIC_RX.match(v):
+                try:
+                    dec = base64.b64decode(v[6:].strip() + "===", validate=False).decode("latin1")
+                except Exception:
+                    dec = ""
+                hit = self._look(dec, budget) if dec else ""
+            if not hit:
+                continue
+            if _CREDENTIAL_HEADER_RX.search(k) and k != "cookie" and k != "set-cookie":
+                return (hit, "browser" if (hdr.get("sec-fetch-site") or hdr.get("origin")) else "credential")
+            if k == "cookie":
+                cookie = (hit, "cookie")
+            elif weak is None:
+                weak = (hit, "referer" if k == "referer" else "header")
+        if weak is not None:
+            return weak
+        if (query and pfx in query) or pfx in path:
+            hit = self._look(query, budget) or self._look(path, budget)
+            if hit:
+                return (hit, "url")
+        return cookie
+
+    def _q_delete(self, store: dict, key: str) -> None:
+        if store.pop(key, None) is None:
+            return
+        if store is self._local_quarantine and ":" not in key:
+            sub = key[:key.rfind(".") + 1]
+            n = self._q_sub.get(sub, 1) - 1
+            if n > 0:
+                self._q_sub[sub] = n
+            else:
+                self._q_sub.pop(sub, None)
+
+    def _q_evict(self, store: dict, cap: int) -> None:
+        if len(store) <= cap:
+            return
+        now_m = time.monotonic()
+        for k in [k for k, exp in store.items() if exp <= now_m]:
+            self._q_delete(store, k)
+        if len(store) > cap:
+            # Still full: drop the oldest quarter (insertion order) instead of wiping every entry at once.
+            for k in list(store)[:max(1, cap // 4)]:
+                self._q_delete(store, k)
+
+    def _quarantine_ip(self, ip: str | None, ttl: float | None = None, scope: str | None = None) -> bool:
+        """`scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
+        whenever the proxy topology was not declared, so one probe never locks out everyone behind that address.
+        Returns True when the address (or address + scope) was not quarantined before."""
+        a = _parse_ip(ip)
+        if _is_protected_ip(a):
+            return False
+        sa = str(a)
+        if len(self._allow_ips) and self._allow_ips.has(a, sa):
+            return False
+        if self._crw["on"] and self._crawler_of(a, sa, False):
+            return False  # last line of defence: a known crawler is never quarantined
+        ttl = max(1.0, min(86400.0, float(ttl or self.quarantine_ttl)))
+        if scope and scope.startswith("ua~"):
+            ssc = scope
+        else:
+            sc = _parse_ip(scope) if scope else None
+            ssc = str(sc) if sc is not None else ""
+        with self._lock:
+            if self._escalate:
+                # Optional: first offence 2 minutes, second 10 minutes, then the full duration.
+                n = self._strikes.get(sa, 0)
+                if len(self._strikes) >= 4096 and not n:
+                    self._strikes.pop(next(iter(self._strikes)), None)
+                self._strikes[sa] = n + 1
+                ttl = min(ttl, 120.0 if n == 0 else 600.0 if n == 1 else ttl)
+            now_m = time.monotonic()
+            if ssc and ssc != sa:
+                key = f"{sa}|{ssc}"
+                fresh = not (self._scoped_quarantine.get(key, 0.0) > now_m)
+                self._q_evict(self._scoped_quarantine, 2048)
+                self._scoped_quarantine[key] = now_m + ttl
+                return fresh
+            fresh = sa not in self._local_quarantine
+            if fresh:
+                if a.version == 4:
+                    sub = sa[:sa.rfind(".") + 1]
+                    n = self._q_sub.get(sub, 0)
+                    if n >= 64:
+                        return False
+                    self._q_sub[sub] = n + 1
+                self._q_evict(self._local_quarantine, 4096)
+            self._local_quarantine[sa] = now_m + ttl
+            return fresh
+
+    def _q_hit(self, store: dict, key: str) -> bool:
+        exp = store.get(key)
+        if exp is None:
+            return False
+        if exp > time.monotonic():
+            return True
+        with self._lock:
+            self._q_delete(store, key)
+        return False
+
+    def _ip_rule(self, a, sa: str, sc, ssc: str) -> str:
+        """Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''."""
+        block = self._lists["block"]
+        scope_ok = sc is not None and not _is_protected_ip(sc)
+        if a is None or _is_protected_ip(a):
+            return "blocklist" if scope_ok and block.has(sc, ssc) else ""
+        if self._local_quarantine and self._q_hit(self._local_quarantine, sa):
+            return "quarantine"
+        if sc is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{sa}|{ssc}"):
+            return "quarantine"
+        if block.has(a, sa):
+            return "blocklist"
+        if scope_ok and block.has(sc, ssc):
+            return "blocklist"
+        return ""
+
+    def _local_hit(self, ip: str | None = None, email: str | None = None, scope: str | None = None) -> bool:
+        hit = False
+        a = _parse_ip(ip)
+        if a is not None:
+            sa = str(a)
+            if not (len(self._allow_ips) and self._allow_ips.has(a, sa)):
+                sc = _parse_ip(scope) if scope else None
+                rule = self._ip_rule(a, sa, sc, str(sc) if sc is not None else "")
+                if rule:
+                    crawler = self._crawler_of(a, sa) if self._crw["on"] else ""
+                    if crawler:
+                        self._crawler_pass(crawler, rule, sa, "")
+                    else:
+                        hit = True
+        if not hit and email and len(email) <= _MAX_EMAIL * 4:
+            lists = self._lists
+            if email_hash(email) in lists["email_hash"]:
+                hit = True
+            else:
+                dom = canonical_email(email).rpartition("@")[2]
+                parts = dom.split(".")[-8:]
+                if any(".".join(parts[i:]) in lists["domain"] for i in range(len(parts) - 1)):
+                    hit = True
+        return hit
+
+    def blocked(self, ip: str | None = None, email: str | None = None, scope: str | None = None) -> bool:
+        if self.disabled or self.mode != "enforce":
+            return False
+        return self._local_hit(ip, email, scope)
+
+    def _failed(self, area: str, exc: Exception) -> None:
+        self.last_error = area + ": " + str(exc)
+
+    def is_disposable(self, address: str) -> bool:
+        dom = canonical_email(address).rpartition("@")[2]
+        if not dom:
+            return False
+        parts = dom.split(".")[-8:]
+        return any(".".join(parts[i:]) in self._disposable for i in range(len(parts) - 1))
+
+    def _render_decoy(self, kind: str, ip: str, path: str):
+        k = kind if kind in _DECOY_KINDS else _LEGACY_KINDS.get(kind, "env")
+        content_type, variants = _DECOY_KINDS[k]
+        tpl = variants[int(self._h(f"tpl|{path}")[:2], 16) % len(variants)]
+        tok = self._token(ip, path)
+        body = tpl.replace("{T}", tok)
+        if "{" in body:
+            if "{B}" in body:
+                body = body.replace("{B}", base64.b64encode(f"ci:{tok}".encode()).decode())
+            if "{H}" in body:
+                body = body.replace("{H}", self._h(f"h|{path}")[:40])
+            if "{N}" in body:
+                body = body.replace("{N}", f"{_NOTICE_PREFIX[k]}{self._decoy_notice}\n" if self._decoy_notice and k in _NOTICE_PREFIX else "")
+        raw_body = body.encode("utf-8")
+        # Served the way a static file is: a stable validator and modification date (the same on every request and
+        # on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
+        lm = formatdate(1_700_000_000 + int(self._h(f"lm|{path}")[:6], 16) % 34_560_000, usegmt=True)
+        etag = f'"{len(raw_body):x}-{self._h(f"e|{tok}")[:16]}"'
+        return _decision(200, content_type, raw_body, [("ETag", etag), ("Last-Modified", lm), ("Cache-Control", "private, no-cache"), ("X-Robots-Tag", "noindex, nofollow")])
+
+    # ---- what happened, for the operator -------------------------------------------------------------------------
+
+    def _seen(self, typ: str, ip: str, path: str, rule: str, crawler: str = "") -> None:
+        """Bounded callbacks, a ring of recent detections and one summary line a minute."""
+        v = self._vis
+        shown = ip
+        if self._mask_ips and ip:
+            shown = re.sub(r"\.\d+$", ".x", ip) if ":" not in ip else ":".join(ip.split(":")[:3]) + "::x"
+        if crawler:
+            # Crawler reports have a budget of their own (10, one more every 6 s), so they cannot use up the budget
+            # of other detections or fill the ring of recent ones.
+            b = v["b_crawler"]
+            now = time.monotonic()
+            b["tokens"] = min(10.0, b["tokens"] + (now - b["refill"]) / 6.0)
+            b["refill"] = now
+            if b["tokens"] < 1.0:
+                v["suppressed"] += 1
+                return
+            b["tokens"] -= 1.0
+            if len(self._recent) >= 20:
+                self._recent.pop(0)
+            self._recent.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": typ, "ip": shown, "path": path[:120], "rule": rule, "crawler": crawler})
+            self._notify({"type": typ, "ip": shown, "path": path[:120], "rule": rule, "crawler": crawler})
+            return
+        if typ != "refused":
+            if len(self._recent) >= 20:
+                self._recent.pop(0)
+            self._recent.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": typ, "ip": shown, "path": path[:120], "rule": rule})
+            now = time.monotonic()
+            # `canary_trip` and `quarantine` each have a small budget of their own (10, one more every 6 s), so a
+            # flood of cheaper events cannot keep them from the operator.
+            b = v["b_canary"] if typ == "canary_trip" else v["b_quarantine"] if typ == "quarantine" else v
+            own = b is not v
+            b["tokens"] = min(10.0 if own else 30.0, b["tokens"] + (now - b["refill"]) / (6.0 if own else 2.0))
+            b["refill"] = now
+            if b["tokens"] >= 1.0:
+                b["tokens"] -= 1.0
+                self._notify({"type": typ, "ip": shown, "path": path[:120], "rule": rule})
+            else:
+                v["suppressed"] += 1
+        if typ == "quarantine":
+            if len(v["quarantined"]) < 5:
+                v["quarantined"].append(shown)
+            v["qn"] += 1
+        elif typ == "decoy_hit":
+            v["decoy"] += 1
+        elif typ == "canary_trip":
+            v["canary"] += 1
+        elif typ == "canary_seen":
+            v["seen"] += 1
+        elif typ == "scanner_ua":
+            v["scanner"] += 1
+        elif typ == "burst":
+            v["burst"] += 1
+        else:
+            v["refused"] += 1
+        self._arm_summary()
+
+    def _arm_summary(self) -> None:
+        v = self._vis
+        if v["timer"] is None and not self._quiet:
+            t = threading.Timer(60.0, self._flush_summary)
+            t.daemon = True
+            v["timer"] = t
+            t.start()
+
+    def _flush_summary(self) -> None:
+        v = self._vis
+        v["timer"] = None
+        if not (v["qn"] or v["decoy"] or v["canary"] or v["seen"] or v["scanner"] or v["scanner_req"] or v["burst"] or v["refused"] or v["crawler"]):
+            return
+        parts = []
+        if v["qn"]:
+            parts.append(f"{v['qn']} address(es) {'would have been quarantined' if self.mode == 'observe' else 'quarantined'} ({', '.join(v['quarantined'])}{', …' if v['qn'] > len(v['quarantined']) else ''})")
+        if v["decoy"]:
+            parts.append(f"{v['decoy']} decoy hit(s)")
+        if v["canary"]:
+            parts.append(f"{v['canary']} canary replay(s)")
+        if v["seen"]:
+            parts.append(f"{v['seen']} request(s) carrying a canary in a URL, cookie or other non-credential place (refused, not quarantined)")
+        if v["scanner_req"]:
+            parts.append(f"{v['scanner_req']} request(s) with a scanner User-Agent ({v['scanner']} address(es) first seen this minute)")
+        if v["burst"]:
+            parts.append(f"{v['burst']} address(es) with a 404/401 burst")
+        if v["refused"]:
+            parts.append(f"{v['refused']} request(s) refused")
+        if v["crawler"]:
+            parts.append(f"{v['crawler']} request(s) from known crawler addresses matched a rule and were let through")
+        line = f"[redme-shield] last minute: {', '.join(parts)}{' (observe mode: nothing was refused)' if self.mode == 'observe' else ''}."
+        v.update(qn=0, quarantined=[], decoy=0, canary=0, seen=0, scanner=0, scanner_req=0, burst=0, refused=0, crawler=0)
+        try:
+            if self._logger:
+                self._logger("info", line, {"code": "summary"})
+            else:
+                sys.stderr.write(line + "\n")
+        except Exception:
+            pass
+
+    def _note_status(self, status: int, a, scope, path: str) -> None:
+        """404 / 401 answers per address. Default: observe and report. Quarantine is opt-in (burst="quarantine"),
+        because a shared address or a page with broken asset links can produce the same pattern."""
+        if (status != 404 and status != 401) or a is None or self._burst == "off" or _is_protected_ip(a):
+            return
+        sa = str(a)
+        now = time.monotonic()
+        b = self._bursts.get(sa)
+        if b is None or now - b[0] > 60.0:
+            if b is None and len(self._bursts) >= 4096:
+                self._bursts.pop(next(iter(self._bursts)), None)
+            b = self._bursts[sa] = [now, 0, False]
+        b[1] += 1
+        if b[1] >= self._burst_threshold and not b[2]:
+            b[2] = True
+            crawler = self._crawler_of(a, sa) if self._crw["on"] else ""
+            if crawler:
+                self._crawler_pass(crawler, "burst", sa, path)
+                return
+            self._cv["bursts"] += 1
+            self._seen("burst", sa, path, "burst")
+            if self._burst == "quarantine" and self.mode == "enforce" and not (len(self._allow_ips) and self._allow_ips.has(a, sa)):
+                if self._quarantine_ip(sa, self.quarantine_ttl, str(scope) if scope is not None else ""):
+                    self._seen("quarantine", sa, path, "burst")
+
+    # ---- client address trust boundary ---------------------------------------------------------------------------
+
+    def resolve_client(self, peer_raw: str | None, headers: dict | None = None, framework_ip: str | None = None) -> tuple[str, str]:
+        """Returns (ip, scope). `ip` is the address rules apply to. `scope` is set when `ip` may be a shared
+        intermediary (undeclared proxy/CDN): quarantine then covers only that forwarded client."""
+        a, sc = self._resolve(peer_raw, headers or {}, framework_ip)
+        return (str(a) if a is not None else ""), (str(sc) if sc is not None else "")
+
+    def _resolve(self, peer_raw, headers: dict, framework_ip=None):
+        pa = _parse_ip(peer_raw)
+        if not self.trust_proxy:
+            return pa, None
+        tp = self._trusted_proxies
+        peer_trusted = (tp is not None and pa is not None and tp.has(pa, str(pa))) or (self._trust_private_peers and _is_protected_ip(pa))
+        xff_raw = headers.get("x-forwarded-for") or ""
+        if len(xff_raw) > _MAX_XFF:
+            xff_raw = xff_raw[-_MAX_XFF:]
+        hdr_a = _parse_ip(headers.get(self.client_ip_header)) if self.client_ip_header else None
+
+        if not peer_trusted:
+            # Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
+            claimed = hdr_a
+            if claimed is None and xff_raw:
+                claimed = _parse_ip(xff_raw.rsplit(",", 1)[-1])
+            if claimed is None and framework_ip:
+                claimed = _parse_ip(framework_ip)
+            if claimed is not None and claimed != pa:
+                self._note_proxy(str(pa) if pa is not None else "", str(claimed))
+                # Declared topology: this peer is not one of the operator's proxies, so its headers are ignored outright.
+                if not self._explicit_proxy:
+                    return pa, claimed
+            return pa, None
+        if hdr_a is not None:
+            # With proxy ranges declared, the client header counts only when the hop that handed it to our own
+            # (private) infrastructure is inside those ranges. Otherwise anyone who can reach the load balancer
+            # directly could name an arbitrary victim in the header. Without ranges, the header is taken from any
+            # trusted peer: only safe when the proxy overwrites it and the app is reachable through it alone.
+            if not self._tp_has_ranges:
+                return hdr_a, None
+            edge = pa if (pa is not None and not _is_protected_ip(pa)) else None
+            if edge is None and xff_raw:
+                for piece in xff_raw.split(",")[:-17:-1]:
+                    cand = _parse_ip(piece)
+                    if cand is not None and not _is_protected_ip(cand):
+                        edge = cand
+                        break
+            if edge is not None and tp.has(edge, str(edge)):
+                return hdr_a, None
+            self._log("warn", "header_untrusted_hop", f"A request carried {self.client_ip_header} but did not arrive through a declared proxy range; the header was ignored for it. If this is your CDN, its ranges are missing from trusted_proxies; if not, someone is reaching the origin directly — restrict the origin to the CDN ranges.")
+        if not xff_raw:
+            fa = _parse_ip(framework_ip) if framework_ip else None
+            return (fa if fa is not None else pa), None
+        if not self._explicit_proxy:
+            # Undeclared topology. Only the right-most entry was certainly appended by the proxy that connected to us;
+            # it is the address rules apply to, even when it is private (behind SNAT a proxy appends a private
+            # address, and skipping it would promote the client-written entry to its left to an attested one). If
+            # another entry precedes it, the right-most address may itself be a CDN edge, so the preceding entry
+            # narrows the scope.
+            last = prev = None
+            for piece in xff_raw.split(",")[:-33:-1]:
+                cand = _parse_ip(piece)
+                if cand is None:
+                    continue
+                if last is None:
+                    last = cand
+                else:
+                    prev = cand
+                    break
+            if last is None:
+                return pa, None
+            if prev is not None and prev != last:
+                self._obs["chain"] += 1
+                self._log("info", "xff_chain", "X-Forwarded-For shows more than one hop. Until trusted_proxies / trust_proxy_hops is set, IP quarantine is scoped to each forwarded client so users behind a shared proxy or CDN edge are never locked out together. If the extra hops are your own private-address proxies that each append the address they saw, declare trusted_proxies=['private']. Run `npx redme-shield doctor` for the exact setting.")
+                return last, prev
+            if not self._obs["done"]:
+                self._observe_single_hop(last, headers)
+            return last, None
+        parts = [x for x in (_parse_ip(p) for p in xff_raw.split(",")) if x is not None]
+        if not parts:
+            return pa, None
+        if tp is not None:
+            i = len(parts) - 1
+            hops = 1
+            while i > 0 and hops < 16 and (tp.has(parts[i], str(parts[i])) or (self._trust_private_peers and _is_protected_ip(parts[i]))):
+                i -= 1
+                hops += 1
+            return self._check_resolved(parts[i]), None
+        idx = len(parts) - self.trust_proxy_hops
+        if idx < 0:
+            self._log("warn", "xff_short", f"X-Forwarded-For carries fewer entries than trust_proxy_hops={self.trust_proxy_hops}; a request reached the app without passing every declared proxy. Falling back to the socket address for such requests.")
+            return pa, None
+        return self._check_resolved(parts[idx]), None
+
+    def _observe_single_hop(self, a, headers: dict) -> None:
+        """Advice only, never applied automatically. It is given only when nothing suggests a CDN or a second proxy:
+        no multi-hop request ever, no CDN marker header ever, at least 20 different client addresses, over 10 minutes.
+        (Someone sending requests straight to the origin of a CDN-fronted site must not be able to talk the operator
+        into trust_proxy_hops=1, which would quarantine whole CDN edges.)"""
+        o = self._obs
+        if not o["first"]:
+            o["first"] = time.monotonic()
+        if len(o["distinct"]) < 20 and not _is_protected_ip(a):
+            o["distinct"].add(int(a))
+        if not o["cdn"]:
+            for name in _CDN_MARKER_HEADERS:
+                if name in headers:
+                    o["cdn"] = True
+                    break
+        o["single"] += 1
+        if o["single"] & 255 or o["single"] < 512:
+            return
+        if o["cdn"]:
+            o["done"] = True
+            self._log("info", "cdn_hint", "Requests carry CDN headers, so the app appears to sit behind a CDN. Do NOT set trust_proxy_hops=1 here. For strict per-address quarantine declare the CDN ranges in trusted_proxies (plus 'private' if a load balancer sits in between) together with client_ip_header, and let only the CDN reach the origin.")
+        elif o["chain"] > 0:
+            o["done"] = True
+        elif len(o["distinct"]) >= 20 and time.monotonic() - o["first"] >= 600.0:
+            o["done"] = True
+            self._log("info", "proxy_hint", "Traffic so far looks like exactly one proxy in front of the app (private peer, one X-Forwarded-For entry, many different clients). ONLY IF no CDN or other proxy sits in front of that proxy, set REDME_SHIELD_TRUST_PROXY_HOPS=1 (or trust_proxy_hops=1) for strict per-address quarantine; without it a prober can escape the local quarantine by adding a forged X-Forwarded-For entry. If a CDN is in front, do not set it — declare trusted_proxies + client_ip_header instead.")
+
+    def _check_resolved(self, a):
+        if _is_protected_ip(a):
+            self._log("warn", "client_private", "The declared proxy settings resolve client addresses to private/loopback ranges, so IP rules cannot apply. trust_proxy_hops is probably too high, or trusted_proxies lists an address that is not a proxy.")
+        return a
+
+    def _note_proxy(self, peer: str, claimed: str) -> None:
+        if "untrusted_proxy" in self._warned:
+            return
+        seen = self._proxy_seen.get(peer)
+        if seen is None:
+            if len(self._proxy_seen) >= 64:
+                self._proxy_seen.clear()
+            seen = self._proxy_seen[peer] = set()
+        seen.add(claimed)
+        if len(seen) >= 3:
+            self._proxy_seen.clear()
+            self._log("warn", "untrusted_proxy", f"Requests from {peer} carry forwarding headers for several different clients, so it looks like a reverse proxy or CDN that is not declared. Client addresses are not trusted from it (quarantine stays scoped per forwarded client). Declare it with trusted_proxies / REDME_SHIELD_TRUSTED_PROXIES, plus client_ip_header if your CDN sets one.")
+
+    # ---- decisions -----------------------------------------------------------------------------------------------
+
+    # ---- known crawlers ------------------------------------------------------------------------------------------
+
+    def _crawler_of(self, a, sa: str, start: bool = True) -> str:
+        """Which known crawler (if any) an address belongs to: "" or an operator id. Never waits. Published ranges
+        and allow_crawler_cidrs are a table lookup. With DNS verification on, an address outside every range is known
+        only once its lookup has finished: the lookup is started here, in the background, and until it answers the
+        address is not a crawler. This runs only when a rule is about to act on a request, never for one that passes."""
+        k = self._crw
+        if not k["on"] or a is None:
+            return ""
+        if k["custom"] is not None and k["custom"].has(a, sa):
+            return "custom"
+        table = k["table"]
+        if table is None:
+            global _builtin_crawler_table
+            if k["lists"] is not None or k["skip"]:
+                table = _build_crawler_table(k["lists"] or _crawler_lists(), k["skip"])
+            else:
+                if _builtin_crawler_table is None:
+                    _builtin_crawler_table = _build_crawler_table(_crawler_lists())
+                table = _builtin_crawler_table
+            k["table"] = table
+        op = _crawler_find(table, a)
+        d = k["dns"]
+        if op or d is None or _is_protected_ip(a):
+            return op
+        known = d["cache"].get(sa)
+        if known is not None and known[1] > time.monotonic():
+            return known[0]
+        if start:
+            self._crawler_dns_start(sa)
+        return ""
+
+    def crawler_of(self, ip: str | None) -> str:
+        """"" or the id of the known crawler this address belongs to, from what is known right now (no waiting)."""
+        a = _parse_ip(ip)
+        return self._crawler_of(a, str(a)) if a is not None else ""
+
+    def verify_crawler(self, ip: str | None) -> str:
+        """Like crawler_of(), but waits for a DNS verification that is in progress (at most crawler_dns_timeout)."""
+        a = _parse_ip(ip)
+        if a is None:
+            return ""
+        sa = str(a)
+        op = self._crawler_of(a, sa)
+        d = self._crw["dns"]
+        if op or d is None:
+            return op
+        job = d["flying"].get(sa)
+        if job is not None:
+            job["done"].wait(d["timeout"] + 0.05)
+        known = d["cache"].get(sa)
+        return known[0] if known is not None and known[1] > time.monotonic() else ""
+
+    def _crawler_pass(self, op: str, rule: str, sa: str, pl: str) -> None:
+        k = self._crw
+        k["passed"] += 1
+        k["by_rule"][rule] = k["by_rule"].get(rule, 0) + 1
+        k["by_crawler"][op] = k["by_crawler"].get(op, 0) + 1
+        self._vis["crawler"] += 1
+        self._arm_summary()
+        # Every request is counted; it is reported once per address and rule per 10 minutes. A replayed canary is
+        # reported each time (within the event budget): a crawler has no reason to send one.
+        if rule != "canary":
+            key = f"{sa}|{rule}"
+            now = time.monotonic()
+            last = k["seen"].get(key)
+            if last is not None and now - last <= 600.0:
+                return
+            if len(k["seen"]) >= 1024:
+                k["seen"].clear()
+            k["seen"][key] = now
+        self._seen("crawler_pass", sa, pl, rule, op)
+
+    def _crawler_dns_suffix(self, host: str) -> str:
+        """host name -> operator id when the name lies under an accepted suffix and, where the rule names a form, has it
+        ("" otherwise). A form is: exactly one label under the suffix, starting with the rule's prefix and followed by
+        digits, a-f and "-" only (the address written into the name)."""
+        if len(host) > 253 or not _DNS_HOST_RX.match(host):
+            return ""
+        sfx = self._crw["dns"]["suffixes"]
+        first = host.find(".")
+        at = first
+        while at > 0:
+            for op, pre in sfx.get(host[at + 1:], ()):
+                if not pre or (at == first and _crawler_label_fits(host, at, pre)):
+                    return op
+            at = host.find(".", at + 1)
+        return ""
+
+    def _crawler_dns_start(self, sa: str):
+        """Bounded: at most _CRAWLER_DNS_FLYING lookups at once and about ten new ones a second. Beyond that the
+        address is simply not verified now (the ordinary rules apply to it, exactly as without this feature)."""
+        d = self._crw["dns"]
+        with self._crw_lock:
+            job = d["flying"].get(sa)
+            if job is not None:
+                return job
+            now = time.monotonic()
+            d["tokens"] = min(20.0, d["tokens"] + (now - d["refill"]) * 10.0)
+            d["refill"] = now
+            block = _crawler_block(sa)
+            if len(d["flying"]) >= _CRAWLER_DNS_FLYING or d["tokens"] < 1.0 or d["blocks"].get(block, 0) >= _CRAWLER_DNS_PER_BLOCK:
+                d["n"]["skipped"] += 1
+                return None
+            d["tokens"] -= 1.0
+            d["n"]["lookups"] += 1
+            d["blocks"][block] = d["blocks"].get(block, 0) + 1
+            job = {"done": threading.Event(), "block": block}
+            d["flying"][sa] = job
+        try:
+            threading.Thread(target=self._crawler_dns_job, args=(sa, job), daemon=True, name="redme-shield-dns").start()
+        except Exception:  # noqa: BLE001 - no thread available: not verified now
+            with self._crw_lock:
+                d["flying"].pop(sa, None)
+                self._crawler_dns_block_done(d, block)
+            job["done"].set()
+            return None
+        return job
+
+    @staticmethod
+    def _crawler_dns_block_done(d: dict, block: str) -> None:
+        left = d["blocks"].get(block, 1) - 1
+        if left > 0:
+            d["blocks"][block] = left
+        else:
+            d["blocks"].pop(block, None)
+
+    def _crawler_dns_job(self, sa: str, job: dict) -> None:
+        d = self._crw["dns"]
+        t0 = time.monotonic()
+        op, sure, host = "", False, ""
+        try:
+            op, sure, host = self._crawler_dns_verify(sa)
+        except LookupError:
+            sure = True
+        except Exception:  # noqa: BLE001 - a resolver error is "not verified now"
+            sure = False
+        # The system resolver cannot be interrupted, so the deadline is applied to the answer: one that took longer
+        # than the time allowed counts as a failed lookup, whatever it says.
+        if time.monotonic() - t0 > d["timeout"]:
+            op, sure = "", False
+        with self._crw_lock:
+            d["flying"].pop(sa, None)
+            self._crawler_dns_block_done(d, job["block"])
+            d["cache"].pop(sa, None)
+            if len(d["cache"]) >= _CRAWLER_DNS_CACHE:
+                d["cache"].pop(next(iter(d["cache"])), None)
+            d["cache"][sa] = (op, time.monotonic() + (_CRAWLER_DNS_OK_S if op else _CRAWLER_DNS_NO_S if sure else _CRAWLER_DNS_ERR_S))
+            d["n"]["verified" if op else "unverified" if sure else "failed"] += 1
+        if op:
+            # Whatever the ordinary rules did to this address while the lookup ran is undone.
+            with self._lock:
+                self._q_delete(self._local_quarantine, sa)
+                for key in [x for x in self._scoped_quarantine if x.startswith(sa + "|")]:
+                    self._scoped_quarantine.pop(key, None)
+            self._seen("crawler_verified", sa, "", host[:120], op)
+        job["done"].set()
+
+    def _crawler_dns_verify(self, sa: str):
+        """Forward-confirmed reverse DNS: the address must have a PTR name under an accepted suffix, and that name
+        must resolve back to the same address. A PTR record alone proves nothing (whoever holds an address writes
+        its PTR). Returns (operator id, definite answer, host name)."""
+        res = self._crw["dns"]["resolver"]
+        six = ":" in sa
+        names = res.reverse(sa)
+        tried = 0
+        for raw in list(names)[:8] if isinstance(names, (list, tuple)) else []:
+            host = str(raw or "").lower()
+            if host.endswith("."):
+                host = host[:-1]
+            op = self._crawler_dns_suffix(host)
+            if not op:
+                continue
+            tried += 1
+            if tried > 2:
+                break
+            back = res.resolve(host, 6 if six else 4)
+            for item in list(back)[:64] if isinstance(back, (list, tuple)) else []:
+                b = _parse_ip(str(item))
+                if b is not None and str(b) == sa:
+                    return op, True, host
+        return "", True, ""
+
+    def load_crawler_ranges(self, doc, source: str = "loaded") -> dict:
+        """Replaces the ranges of the operators named in `doc` ({"ops": {id: [cidr, …]}}, as fetch_crawler_ranges()
+        and `redme-shield crawlers update` produce). An operator's list is taken only if every entry validates and
+        it is not less than half as long as the list in use; otherwise the list in use is kept and the reason
+        reported. Returns {"updated": [ids], "kept": {id: reason}}."""
+        k = self._crw
+        rep: dict = {"updated": [], "kept": {}}
+        given = doc.get("ops") if isinstance(doc, dict) else None
+        if not isinstance(given, dict):
+            rep["kept"]["*"] = "not a crawler ranges document"
+            return rep
+        cur = k["lists"] or _crawler_lists()
+        nxt = dict(cur)
+        grew = []
+        for op in _CRAWLER_IDS:
+            if op not in given:
+                continue
+            items = given[op]
+            try:
+                if not isinstance(items, list) or any(not isinstance(c, str) for c in items):
+                    raise ValueError("not a list of prefixes")
+                _check_crawler_list(items)
+                had = len(cur[op]) if k["lists"] is not None else _CRAWLER_PUBLISHED[op]
+                if len(items) * 2 < had:
+                    raise ValueError(f"shrank from {had} to {len(items)} entries")
+                if len(items) > max(had * _CRAWLER_GROW, _CRAWLER_GROW_ENTRIES):
+                    raise ValueError(f"grew from {had} to {len(items)} entries")
+                was4, was6 = _crawler_space(cur[op])
+                now4, now6 = _crawler_space(items)
+                if now4 > _CRAWLER_MAX_V4:
+                    raise ValueError(f"covers {now4} IPv4 addresses, more than the {_CRAWLER_MAX_V4} allowed for one operator")
+                if now6 > _CRAWLER_MAX_V6:
+                    raise ValueError(f"covers {int(now6)} IPv6 /64s, more than the {_CRAWLER_MAX_V6} allowed for one operator")
+                if now4 > max(was4 * _CRAWLER_GROW, _CRAWLER_GROW_V4):
+                    raise ValueError(f"covers {now4} IPv4 addresses, more than {_CRAWLER_GROW} times the {was4} in use")
+                if now6 > max(was6 * _CRAWLER_GROW, _CRAWLER_GROW_V6):
+                    raise ValueError(f"covers {int(now6)} IPv6 /64s, more than {_CRAWLER_GROW} times the {int(was6)} in use")
+                if now4 > was4 * 1.5 and now4 > _CRAWLER_GROW_V4:
+                    grew.append(f"{op} {was4} to {now4} IPv4 addresses")
+                nxt[op] = [c.strip() for c in items]
+                rep["updated"].append(op)
+            except ValueError as e:
+                rep["kept"][op] = str(e)[:120]
+        if rep["updated"]:
+            t4 = 0
+            t6 = 0.0
+            for op in nxt:
+                sp4, sp6 = _crawler_space(nxt[op])
+                t4 += sp4
+                t6 += sp6
+            if t4 > _CRAWLER_TOTAL_V4 or t6 > _CRAWLER_TOTAL_V6:
+                for op in rep["updated"]:
+                    rep["kept"][op] = f"the combined ranges would cover {t4} IPv4 addresses and {int(t6)} IPv6 /64s, more than the {_CRAWLER_TOTAL_V4} and {_CRAWLER_TOTAL_V6} allowed"
+                rep["updated"] = []
+                return rep
+            when = doc.get("updated")
+            k["lists"] = nxt
+            k["table"] = None
+            k["source"] = str(source)[:16]
+            k["updated"] = when if isinstance(when, str) and _ISO_RX.match(when) else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if grew:
+                self._log("warn", "crawlers_list_grew", f"Crawler ranges: a list grew by more than half ({'; '.join(grew[:4])}). Check that the source is the operator's own.")
+        return rep
+
+    def refresh_crawler_ranges(self, timeout: float = 5.0) -> dict:
+        """Opt-in: downloads the published lists now and applies them to this instance. Nothing calls this for you.
+        Blocking (call it from a start-up hook or a scheduled job, not from a request). Returns
+        {"updated": [ids], "kept": {id: reason}}; a list that failed, did not validate or shrank by more than half
+        leaves the ranges in use untouched."""
+        if not self._crw["on"]:
+            return {"updated": [], "kept": {"*": "known crawlers are switched off"}}
+        doc = fetch_crawler_ranges(timeout)
+        rep = self.load_crawler_ranges(doc, "refreshed")
+        rep["kept"].update(doc["failed"])
+        refused = [op for op in rep["kept"] if op not in doc["failed"]]
+        if refused:
+            self._log("warn", "crawlers_update_kept", f"Crawler range update: the ranges in use were kept for {', '.join(refused[:8])} ({str(rep['kept'][refused[0]])[:100]}).")
+        return rep
+
+    def _crawler_stats(self) -> dict:
+        k = self._crw
+        d = k["dns"]
+        dns = {"enabled": False}
+        if d is not None:
+            dns = {"enabled": True, "suffixes": [f"{pre}*.{sfx}" if pre else sfx for sfx, rules in d["suffixes"].items() for _op, pre in rules], "refused": list(d["refused"]), "timeout_s": d["timeout"], "cached": len(d["cache"]), "in_progress": len(d["flying"]), **d["n"]}
+        return {
+            "enabled": k["on"],
+            "snapshot": _CRAWLER_SPEC["date"],
+            "source": k["source"],
+            "updated": k["updated"],
+            "operators": [op for op in _CRAWLER_IDS if op not in k["skip"]],
+            "custom_ranges": len(k["custom"]) if k["custom"] is not None else 0,
+            "passed": k["passed"],
+            "by_rule": dict(k["by_rule"]),
+            "by_crawler": dict(k["by_crawler"]),
+            "dns": dns,
+        }
+
+    def _may_act(self, rule: str, a, sa: str, sc, ssc: str, pl: str, req, test: bool) -> bool:
+        """Protected or allow-listed callers are never blocked or deceived: the hit is counted and reported instead."""
+        if test:
+            return True
+        al = self._allow_ips
+        # Only the address established by the trust boundary (socket, or attested by a trusted proxy) can be
+        # allow-listed. A forwarded *claim* (`sc`) never is: anyone can write an allow-listed address into a header.
+        if len(al) and a is not None and al.has(a, sa):
+            self._c["allowlisted"] += 1
+            return False
+        # A known crawler (by address — a forwarded claim or a User-Agent never counts) is let through and reported.
+        if self._crw["on"] and a is not None:
+            crawler = self._crawler_of(a, sa)
+            if crawler:
+                self._crawler_pass(crawler, rule, sa, pl)
+                return False
+        if self._is_protected is not None and req is not None:
+            try:
+                prot = self._is_protected(req) is True
+            except Exception:
+                # A failing hook protects the caller (never block on our own doubt) — and says so, because a hook
+                # that always raises would silently switch enforcement off.
+                prot = True
+                self._log("warn", "hook_error", "is_protected raised an exception; the caller was treated as protected (not blocked). Fix the hook: while it raises, matched rules do not act.")
+            if prot:
+                self._c["protected_hits"] += 1
+                self._notify({"type": "protected_hit", "rule": rule, "ip": sa, "path": pl[:120]})
+                # A protected caller is a real user: only the shape of the path leaves the process.
+                self._auto_event("protected_hit", sa, {"rule": rule, "path": shape_path(pl, False)})
+                return False
+        return True
+
+    def _count(self, rule: str, pl: str, hdr: dict, test: bool, enforced: bool) -> None:
+        if test:
+            return
+        if enforced:
+            self._by_rule[rule] += 1
+            return
+        self._c["would_block"] += 1
+        self._would_by_rule[rule] += 1
+        # Heuristic only: a request that carries a session cookie or credentials is more likely a real user.
+        if hdr.get("cookie") or hdr.get("authorization"):
+            self._c["likely_legit"] += 1
+        if rule == "quarantine":
+            return  # follow-up requests of an already detected client would bury the paths that matter
+        key = pl[:80]
+        if key in self._top_paths:
+            self._top_paths[key] += 1
+        elif len(self._top_paths) < 64:
+            self._top_paths[key] = 1
+
+    def decide_request(
+        self, method: str, path: str, query: str = "", host: str = "", client_ip: str | None = None,
+        headers: dict | None = None, *, client_scope: str | None = None, req=None, _lower: bool = False, _pre=None,
+    ) -> tuple[int, str, bytes] | None:
+        if self.disabled:
+            return None
+        c = self._c
+        n = c["requests"]
+        c["requests"] = n + 1
+        if _pre is None:
+            _pre = (_parse_ip(client_ip), _parse_ip(client_scope) if client_scope else None)
+        if n & 31:
+            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower)
+        t0 = time.perf_counter_ns()
+        try:
+            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower)
+        finally:
+            self._samples[c["sample_n"] & 511] = (time.perf_counter_ns() - t0) / 1000.0
+            c["sample_n"] += 1
+
+    def _decide(self, method, path, query, host, a, sc, headers, req, lower):
+        c = self._c
+        hdr = headers or {}
+        if not lower and hdr:
+            hdr = {str(k).lower(): str(v) for k, v in hdr.items()}
+        pl = path or "/"
+        if len(pl) > _MAX_PATH:
+            pl = pl[:_MAX_PATH]
+        pl = pl.lower()
+        for ap in self._allow_paths:
+            if pl.startswith(ap):
+                c["passed"] += 1
+                return None
+        ua = hdr.get("user-agent", "")
+        if len(ua) > _MAX_UA:
+            ua = ua[:_MAX_UA]
+        sa = str(a) if a is not None else ""
+        ssc = str(sc) if sc is not None else ""
+        test = False
+        if self._test_digest is not None:
+            got = hdr.get("x-redme-shield-test")
+            if got and len(got) <= 256 and hmac.compare_digest(hashlib.sha256(got.encode("utf-8", "replace")).digest(), self._test_digest):
+                test = True
+                c["tests"] += 1
+        enforce = self.mode == "enforce"
+        L = self._lists
+
+        # 1. A replayed canary token: the caller is using credentials that only ever existed inside a decoy.
+        q = query or ""
+        q_scope = ssc or (f"ua~{self._h('ua|' + ua)[:10]}" if self._ua_scope and ua else "")
+        canary = self._find_canary(hdr, q, pl)
+        if canary and canary[1] == "cookie":
+            if not test and self._may_act("canary", a, sa, sc, ssc, pl, req, test):
+                self._cv["canary_seen"] += 1
+                self._seen("canary_seen", sa, pl, "cookie")
+        elif canary and self._may_act("canary", a, sa, sc, ssc, pl, req, test):
+            if not test:
+                if canary[1] == "credential":
+                    if self._quarantine_ip(sa, min(self.quarantine_ttl * 2, 86400.0), q_scope):
+                        self._seen("quarantine", sa, pl, "canary")
+                    issued = self._issued.get(canary[0])
+                    self._seen("canary_trip", sa, pl, (f"issued to {'a requester' if self._mask_ips else issued}") if issued else "canary")
+                    self._auto_event("canary_trip", sa, {"path": shape_path(pl, self._path_words), "ua": ua[:160]})
+                else:
+                    # Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
+                    self._cv["canary_seen"] += 1
+                    self._seen("canary_seen", sa, pl, canary[1])
+            self._count("canary", pl, hdr, test, enforce)
+            if enforce:
+                if not test:
+                    c["blocked"] += 1
+                return self._forbidden
+
+        # 2. Local quarantine and the paired blocklist.
+        ip_rule = self._ip_rule(a, sa, sc, ssc)
+        if not ip_rule and q_scope and not ssc and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{sa}|{q_scope}"):
+            ip_rule = "quarantine"
+        if ip_rule and self._may_act(ip_rule, a, sa, sc, ssc, pl, req, test):
+            self._count(ip_rule, pl, hdr, test, enforce)
+            if enforce:
+                if not test:
+                    c["blocked"] += 1
+                    self._seen("refused", sa, pl, ip_rule)
+                return self._forbidden
+
+        # 3. Paired User-Agent signatures.
+        uas = L["dynamic_uas"]
+        if uas and ua:
+            ua_l = ua.lower()
+            for sig in uas:
+                if sig in ua_l:
+                    if self._may_act("ua", a, sa, sc, ssc, pl, req, test):
+                        if not test:
+                            self._record_probe("ua_block", method, host, pl, q, 403, sa, ua)
+                        self._count("ua", pl, hdr, test, enforce)
+                        if enforce:
+                            if not test:
+                                c["blocked"] += 1
+                            return self._forbidden
+                    break
+
+        # 3b. Default User-Agents of public scanning tools: observed and reported; refused only when asked to.
+        if self._scanner_ua != "off" and ua:
+            m = self._scanner_sig(ua)
+            if m and not test and self._may_act("ua", a, sa, sc, ssc, pl, req, test):
+                self._cv["scanner_ua"] += 1
+                self._vis["scanner_req"] += 1
+                self._arm_summary()
+                # Reported once per address per 10 minutes (every request is counted): a scan must not use up the
+                # event budget that decoy hits, quarantines and bursts need.
+                now_s = time.monotonic()
+                last_s = self._scanner_seen.get(sa)
+                if last_s is None or now_s - last_s > 600.0:
+                    if len(self._scanner_seen) >= 1024:
+                        self._scanner_seen.clear()
+                    self._scanner_seen[sa] = now_s
+                    self._seen("scanner_ua", sa, pl, m)
+                if self._scanner_ua == "block" and enforce:
+                    c["blocked"] += 1
+                    self._by_rule["ua"] += 1
+                    return self._forbidden
+
+        # 4. Mirage decoys.
+        if self.mirage_mode != "off":
+            kind = self.extra_decoys.get(pl) or L["dynamic_decoys"].get(pl) or _EDGE_DECOYS.get(pl)
+            if not kind and L["dynamic_prefixes"] and pl.startswith(L["dynamic_prefixes"]):
+                kind = "env"
+            if kind and self._may_act("decoy", a, sa, sc, ssc, pl, req, test):
+                deceive = self.mirage_mode == "deceive"
+                if not test:
+                    self._seen("decoy_hit", sa, pl, kind)
+                    if self._quarantine_ip(sa, self.quarantine_ttl, q_scope):
+                        self._seen("quarantine", sa, pl, "decoy")
+                    self._auto_event("decoy_hit", sa, {"path": pl[:120], "kind": kind, "ua": ua[:160]})
+                    self._record_probe("decoy_hit", method, host, pl, q, 200, sa, ua)
+                self._count("decoy", pl, hdr, test, deceive)
+                if deceive:
+                    if not test:
+                        c["deceived"] += 1
+                    return self._render_decoy(kind, sa, pl)
+        c["passed"] += 1
+        return None
+
+    def stats(self) -> dict:
+        """A snapshot for dashboards, `npx redme-shield doctor`, and the observe -> enforce decision."""
+        c = self._c
+        n = min(c["sample_n"], 512)
+        srt = sorted(self._samples[:n])
+
+        def pick(p):
+            return round(srt[min(n - 1, int(n * p))], 2) if n else None
+
+        cl = self._cloud
+        now = time.monotonic()
+        wb = c["would_block"]
+        return {
+            "sdk": f"py/{SDK_VERSION}",
+            "mode": self.mode,
+            "mirage_mode": self.mirage_mode,
+            "disabled": self.disabled,
+            "uptime_s": round(now - self._started),
+            "requests": c["requests"],
+            "passed": c["passed"],
+            "blocked": c["blocked"],
+            "deceived": c["deceived"],
+            "by_rule": dict(self._by_rule),
+            "observe": {
+                "would_block": wb,
+                "by_rule": dict(self._would_by_rule),
+                "top_paths": [{"path": p, "n": k} for p, k in sorted(self._top_paths.items(), key=lambda kv: -kv[1])[:10]],
+                "likely_legit": c["likely_legit"],
+                "likely_legit_pct": round(c["likely_legit"] / wb * 100, 1) if wb else 0,
+            },
+            "recent": list(self._recent),
+            "scanner_ua": self._cv["scanner_ua"],
+            "canary_seen": self._cv["canary_seen"],
+            "bursts": self._cv["bursts"],
+            "suppressed_events": self._vis["suppressed"],
+            "canary": {"seeded": self._seeded or bool(self._sec)},
+            "protected_hits": c["protected_hits"],
+            "allowlisted": c["allowlisted"],
+            "test_requests": c["tests"],
+            "overhead": {"samples": n, "p50_us": pick(0.5), "p99_us": pick(0.99), "max_us": round(srt[-1], 2) if n else None},
+            "quarantine": {"ips": len(self._local_quarantine), "scoped": len(self._scoped_quarantine), "ttl_s": self.quarantine_ttl},
+            "crawlers": self._crawler_stats(),
+            "client_ip": {"observed": {"single_hop": self._obs["single"], "chain": self._obs["chain"], "distinct_clients": len(self._obs["distinct"]), "cdn_headers": self._obs["cdn"]}, "explicit": self._explicit_proxy, "trust_proxy": self.trust_proxy, "hops": self.trust_proxy_hops,
+                          "trusted_proxies": len(self._trusted_proxies) if self._trusted_proxies is not None else 0,
+                          "header": self.client_ip_header or None},
+            "cloud": {
+                "enabled": self.cloud_enabled,
+                "state": cl["state"],
+                "consecutive_failures": cl["fails"],
+                "paused_for_s": round(max(0.0, cl["paused_until"] - now), 1),
+                "last_ok_ago_s": round(now - cl["last_ok"]) if cl["last_ok"] else None,
+                "lists_age_s": round(now - cl["lists_ok"]) if cl["lists_ok"] else None,
+                "lists_expired": cl["lists_expired"],
+                "signed_lists": cl["signed_lists"],
+                "clock_skew_s": cl["skew_s"],
+                "rejected_rules": self._lists["rejected"],
+                "dropped_events": c["dropped_events"],
+            },
+            "warnings": sorted(self._warned),
+        }
+
+    def _record_probe(self, stage: str, method: str, host: str, path: str, query: str,
+                      status_code: int, client_ip: str | None, ua: str) -> None:
+        if not self.cloud_enabled:
+            return
+        now = int(time.time())
+        a = _parse_ip(client_ip)
+        cip = str(a) if a else ""
+        p_clean = shape_path(path, self._path_words)
+        # One report per minute for the same address, stage, method, path and status; repeats are counted.
+        same = (now // 60, cip, stage, method, p_clean, status_code)
+        with self._lock:
+            waiting = self._pending_probes.get(same)
+            if waiting is not None:
+                waiting["n"] += 1
+                return
+            if len(self._pending_probes) >= 256:
+                del self._pending_probes[next(iter(self._pending_probes))]
+            self._pending_probes[same] = {
+                "ts": now, "n": 1, "ip": cip, "stage": stage, "method": (method or "GET")[:10],
+                "host": (host or "")[:120], "path": p_clean, "query_keys": _scrub_query_keys(query),
+                "status_code": int(status_code or 0), "ua": (ua or "")[:180],
+            }
+
+    # ---- cloud link ----------------------------------------------------------------------------------------------
+
+    def _cloud_ready(self) -> bool:
+        cl = self._cloud
+        return self.cloud_enabled and time.monotonic() >= cl["paused_until"] and cl["state"] not in ("degraded", "auth_failed")
+
+    def _cloud_ok(self) -> None:
+        cl = self._cloud
+        was = cl["state"]
+        cl["fails"] = 0
+        cl["last_ok"] = time.monotonic()
+        cl["state"] = "ok"
+        if was in ("degraded", "auth_failed"):
+            self._warned.difference_update(("cloud_degraded", "cloud_auth", "cloud_recovered"))
+            self._log("info", "cloud_recovered", "Cloud connection recovered; rule updates and telemetry resumed.")
+            self._notify({"type": "cloud_recovered"})
+
+    def _cloud_fail(self, kind: str, detail) -> None:
+        cl = self._cloud
+        if kind == "rate_limited":
+            # Being rate limited is not an outage: wait as told, keep every local rule, and do not count a failure.
+            cl["paused_until"] = time.monotonic() + float(detail)
+            self._notify({"type": "cloud_paused", "s": float(detail)})
+            return
+        if kind == "auth":
+            if cl["state"] != "auth_failed":
+                cl["state"] = "auth_failed"
+                sk = cl["skew_s"]
+                skew = f" This host's clock differs from the server by {sk}s, which invalidates request signatures." if sk is not None and abs(sk) > 120 else ""
+                self._log("warn", "cloud_auth", f"Cloud rejected the signed request (HTTP {detail}). Local rules stay active; rule updates and telemetry are paused.{skew} Check REDME_SHIELD_KEY_ID / REDME_SHIELD_SECRET with `npx redme-shield doctor`.")
+                self._notify({"type": "cloud_degraded", "reason": "auth"})
+            cl["fails"] += 1
+            return
+        cl["fails"] += 1
+        if cl["fails"] >= 3 and cl["state"] != "degraded":
+            cl["state"] = "degraded"
+            self._warned.discard("cloud_recovered")
+            self._log("warn", "cloud_degraded", f"Cloud unreachable ({detail}). Local decoys, canaries, quarantine and the last received lists stay enforced; telemetry is paused and the connection is re-tested with backoff.")
+            self._notify({"type": "cloud_degraded", "reason": str(detail)})
+
+    def _auto_event(self, kind: str, ip: str, detail: dict) -> None:
+        """Automatic telemetry (decoy / canary hits) is coalesced per address and budgeted, so a probe flood can never
+        turn this process into a request cannon or exhaust the workspace's cloud rate limit."""
+        if not self.cloud_enabled:
+            return
+        now = time.monotonic()
+        key = f"{kind}|{ip}"
+        last = self._ev_seen.get(key)
+        if last is not None and now - last < 10.0:
+            return
+        if len(self._ev_seen) >= 1024:
+            self._ev_seen.clear()
+        self._ev_seen[key] = now
+        self._ev_tokens = min(20.0, self._ev_tokens + (now - self._ev_refill))
+        self._ev_refill = now
+        if self._ev_tokens < 1.0 or not self._cloud_ready():
+            self._c["dropped_events"] += 1
+            return
+        self._ev_tokens -= 1.0
+        self.event(kind, ip=ip, detail=detail)
+
+    def event(self, kind: str, *, ip: str | None = None, account: dict | None = None,
+              detail: dict | None = None, wait: bool = False) -> dict | None:
+        allow = {"verdict": "allow", "fail_open": True}
+        if not self.cloud_enabled:
+            return dict(allow) if wait else None
+        a = _parse_ip(ip)
+        ev = {
+            "kind": str(kind)[:64],
+            "ip": str(a) if a else None,
+            "account": account or {},
+            "detail": detail or {},
+            "sdk": f"py/{VERSION}",
+        }
+        if not wait:
+            if not self._cloud_ready():
+                self._c["dropped_events"] += 1
+                return None
+            try:
+                self._q.put_nowait(ev)
+            except queue.Full:
+                self._c["dropped_events"] += 1
+            return None
+        # Synchronous verdict. When the cloud cannot answer (down, rate limited, slow) the caller is never stalled
+        # and never left without the rules this process already holds: a local list hit still answers "block".
+        if self._cloud_ready():
+            try:
+                raw = self._call("POST", "/v1/events", json.dumps(ev).encode(), timeout=self.timeout)
+                return json.loads(raw) if raw else allow
+            except Exception as e:
+                self._failed("event", e)
+        try:
+            email = (account or {}).get("email") if isinstance(account, dict) else None
+            if self.blocked(ip=ip, email=email if isinstance(email, str) else None):
+                return {"verdict": "block", "fail_open": True, "local": True}
+        except Exception:
+            pass
+        return allow
+
+    def _call(self, method: str, path: str, body: bytes = b"", timeout: float = 4.0, etag: str | None = None, probe: bool = False) -> bytes | None:
+        return self._call2(method, path, body, timeout, etag, probe)[0]
+
+    def _call2(self, method: str, path: str, body: bytes = b"", timeout: float = 4.0, etag: str | None = None, probe: bool = False, mark_ok: bool = True):
+        if not probe and time.monotonic() < self._cloud["paused_until"]:
+            raise RuntimeError("cloud_paused")
+        # Request signature: HMAC-SHA256 over time, nonce, method, path and the body's SHA-256, one per line.
+        ts = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        signed = f"{ts}\n{nonce}\n{method}\n{path}\n{hashlib.sha256(body).hexdigest()}"
+        sig = hmac.new(self._sec.encode(), signed.encode(), hashlib.sha256).hexdigest()
+        headers = {
+            "content-type": "application/json",
+            "x-shield-key": self.key_id,
+            "x-shield-ts": ts,
+            "x-shield-nonce": nonce,
+            "x-shield-sig": sig,
+            "user-agent": f"redmeshield-py/{VERSION} sdk/{SDK_VERSION}",
+        }
+        if etag:
+            headers["if-none-match"] = etag
+        req = urllib.request.Request(self.base + path, data=body if method == "POST" else None, method=method, headers=headers)
+        try:
+            with _OPENER.open(req, timeout=timeout) as resp:
+                self._note_skew(resp.headers)
+                data = resp.read(_MAX_RESP_BYTES + 1)
+                if len(data) > _MAX_RESP_BYTES:
+                    raise RuntimeError(f"response larger than {_MAX_RESP_BYTES} bytes")
+                # Optional response authentication (servers that send it): HMAC over our nonce + status + body hash.
+                rsig = resp.headers.get("x-shield-resp-sig") or ""
+                signed = False
+                if rsig:
+                    want = hmac.new(self._sec.encode(), f"resp\n{nonce}\n{resp.status}\n{hashlib.sha256(data).hexdigest()}".encode(), hashlib.sha256).hexdigest()
+                    if not hmac.compare_digest(rsig, want):
+                        self._cloud_fail("http", "bad response signature")
+                        raise RuntimeError("bad_response_signature")
+                    signed = True
+                if mark_ok:
+                    self._cloud_ok()
+                return data, signed
+        except urllib.error.HTTPError as e:
+            self._note_skew(e.headers)
+            if e.code == 304:
+                self._cloud_ok()
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                return None, False
+            ra_raw = e.headers.get("Retry-After") if e.headers else None
+            if e.code == 429 or (e.code == 503 and ra_raw):
+                try:
+                    ra = float(ra_raw)
+                except (TypeError, ValueError):
+                    ra = 30.0
+                self._cloud_fail("rate_limited", max(1.0, min(300.0, ra if ra > 0 else 30.0)))
+            elif e.code in (401, 403):
+                self._cloud_fail("auth", e.code)
+            elif e.code >= 500:
+                self._cloud_fail("http", f"HTTP {e.code}")
+            try:
+                e.close()
+            except Exception:
+                pass
+            raise
+        except RuntimeError:
+            raise
+        except Exception as e:
+            self._cloud_fail("network", type(e).__name__)
+            raise
+
+    def _note_skew(self, hdrs) -> None:
+        try:
+            d = hdrs.get("Date") if hdrs else None
+            if d:
+                self._cloud["skew_s"] = round(time.time() - parsedate_to_datetime(d).timestamp())
+        except Exception:
+            pass
+
+    def _expire_lists_if_stale(self) -> None:
+        cl = self._cloud
+        if self.lists_max_stale > 0 and cl["lists_ok"] and not cl["lists_expired"] and time.monotonic() - cl["lists_ok"] > self.lists_max_stale:
+            # Never keep blocking on rules nobody could confirm or retract for this long: fall back to built-in rules.
+            with self._lock:
+                self._lists = _compile_lists({})
+                self._etag = None
+            cl["lists_expired"] = True
+            self._log("warn", "lists_expired", f"No rule update for {round(self.lists_max_stale / 3600)}h: lists received from the cloud were dropped (built-in decoys, canaries and local quarantine remain active).")
+            self._notify({"type": "lists_expired"})
+
+    def refresh_now(self) -> bool:
+        if not self.cloud_enabled:
+            return False
+        cl = self._cloud
+        ok = False
+        try:
+            raw, signed = self._call2("GET", "/v1/lists", timeout=5.0, etag=self._etag, probe=time.monotonic() >= cl["paused_until"], mark_ok=False)
+            if raw is not None:
+                if self.require_signed_lists and not signed:
+                    raise RuntimeError("unsigned_lists_rejected")
+                try:
+                    doc = json.loads(raw)
+                    if not isinstance(doc, dict):
+                        raise ValueError("not an object")
+                except ValueError:
+                    self._cloud_fail("http", "invalid JSON in response")
+                    raise
+                self._cloud_ok()
+                compiled = _compile_lists(doc)
+                with self._lock:
+                    self._lists = compiled
+                    self._etag = doc.get("version")
+                cl["signed_lists"] = signed
+                if compiled["rejected"]:
+                    self._log("warn", "rules_rejected", f"{compiled['rejected']} rule(s) from the cloud were ignored locally because they were broad enough to match ordinary traffic or private ranges.")
+                if self.cache_path:
+                    part = f"{self.cache_path}.part"
+                    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(doc, fh)
+                    os.replace(part, self.cache_path)
+            cl["lists_ok"] = time.monotonic()
+            if cl["lists_expired"]:
+                cl["lists_expired"] = False
+                self._warned.discard("lists_expired")
+            self.last_refresh, self.last_error = time.time(), None
+            ok = True
+        except Exception as e:
+            self._failed("lists", e)
+            if "unsigned_lists_rejected" in str(e):
+                self._log("warn", "unsigned_lists", "require_signed_lists is on but the server response carried no valid signature; the update was not applied.")
+        # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
+        fails = cl["fails"]
+        backoff = min(300.0, self.refresh * (2 ** min(fails, 6))) if fails > 0 else self.refresh
+        cl["next_refresh"] = time.monotonic() + backoff * ((0.75 + random.random() * 0.5) if fails > 0 else 1.0)
+        return ok
+
+    def collect_runtime_sbom(self) -> dict[str, object]:
+        """The same inventory as the module-level function."""
+        return collect_runtime_sbom()
+
+    def report_sbom_now(self) -> bool:
+        if not self.cloud_enabled or not self._sbom_enabled:
+            return False
+        try:
+            inventory = json.dumps(collect_runtime_sbom(), separators=(",", ":")).encode()
+            self._call("POST", "/v1/sbom", inventory, timeout=6.0)
+            self._sbom_sent_at = time.time()
+            return True
+        except Exception as e:
+            self._failed("sbom", e)
+            self._sbom_sent_at = time.time() - 43200 + 600  # retry in 10 minutes, not on every refresh
+            return False
+
+    def _refresh_loop(self) -> None:
+        while True:
+            try:
+                self._expire_lists_if_stale()
+                cl = self._cloud
+                now = time.monotonic()
+                if now >= cl["next_refresh"] and now >= cl["paused_until"]:
+                    self.refresh_now()
+                    if self._sbom_enabled and cl["state"] == "ok" and (self._sbom_sent_at == 0.0 or time.time() - self._sbom_sent_at >= 43200):
+                        self.report_sbom_now()
+            except Exception:
+                pass
+            time.sleep(min(self.refresh, 10.0))
+
+    def _event_loop(self) -> None:
+        while True:
+            ev = self._q.get()
+            if not self._cloud_ready():
+                self._c["dropped_events"] += 1
+                continue
+            try:
+                self._call("POST", "/v1/events", json.dumps(ev).encode(), timeout=4.0)
+            except Exception as e:
+                self._failed("event", e)
+
+    def _probe_loop(self) -> None:
+        while True:
+            time.sleep(3.0)
+            if not self._cloud_ready():
+                continue
+            with self._lock:
+                if not self._pending_probes:
+                    continue
+                items = [*self._pending_probes.values()][:100]
+                self._pending_probes.clear()
+            try:
+                self._call("POST", "/v1/probes", json.dumps({"items": items}).encode(), timeout=4.0)
+            except Exception as e:
+                self._failed("probes", e)
+
+
+
+
+_REASONS = {200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 503: "Service Unavailable"}
+
+
+class ShieldMiddleware:
+    """1-line ASGI middleware for FastAPI, Starlette, Litestar, or Quart.
+
+    An `is_protected` hook receives the ASGI `scope` of the request."""
+
+    def __init__(self, app, shield: Shield | None = None):
+        self.app = app
+        self.shield = Shield.from_env() if shield is None else shield
+
+    async def __call__(self, scope, receive, send):
+        sh = self.shield
+        if scope.get("type") != "http" or sh.disabled:
+            return await self.app(scope, receive, send)
+        method = "GET"
+        path = "/"
+        query = ""
+        host = ""
+        client_ip = ""
+        headers: dict = {}
+        try:
+            for hk, hv in (scope.get("headers") or []):
+                name = hk.decode("latin1").lower()
+                val = hv.decode("latin1")
+                # Several lines with the same name are one comma-separated list (as Node.js, Go and WSGI see them).
+                headers[name] = f"{headers[name]}, {val}" if name in headers else val
+            peer_ip = (scope.get("client") or ("", 0))[0]
+            pre = sh._resolve(peer_ip, headers)
+            client_ip = str(pre[0]) if pre[0] is not None else ""
+            method = scope.get("method", "GET")
+            path = scope.get("path", "/")
+            query = (scope.get("query_string") or b"").decode("latin1")
+            host = headers.get("host", "")
+            decision = sh.decide_request(method, path, query, host, None, headers, req=scope, _lower=True, _pre=pre)
+            if decision is not None:
+                code, ct, body = decision
+                extra = getattr(decision, "headers", None) or []
+                out = [(k.lower().encode("latin1"), v.encode("latin1")) for k, v in extra]
+                etag = next((v for k, v in extra if k == "ETag"), None)
+                if etag and headers.get("if-none-match") == etag:
+                    await send({"type": "http.response.start", "status": 304, "headers": out})
+                    await send({"type": "http.response.body", "body": b""})
+                    return
+                out += [(b"content-type", ct.encode("latin1")), (b"content-length", str(len(body)).encode("latin1"))]
+                await send({"type": "http.response.start", "status": code, "headers": out})
+                await send({"type": "http.response.body", "body": b"" if method == "HEAD" else body})
+                return
+        except Exception:
+            pass
+        if not sh.cloud_enabled and sh._burst == "off":
+            return await self.app(scope, receive, send)
+        status_holder = [200]
+
+        async def _send_wrap(msg):
+            if msg.get("type") == "http.response.start":
+                status_holder[0] = int(msg.get("status", 200))
+            await send(msg)
+
+        await self.app(scope, receive, _send_wrap)
+        if status_holder[0] == 404 or status_holder[0] == 401:
+            try:
+                sh._note_status(status_holder[0], pre[0], pre[1], path)
+            except Exception:
+                pass
+        if status_holder[0] == 404 and sh.cloud_enabled:
+            try:
+                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""))
+            except Exception:
+                pass
+
+
+class ShieldWSGIMiddleware:
+    """1-line WSGI middleware for Flask, Django WSGI, Gunicorn, or uWSGI.
+
+    An `is_protected` hook receives the WSGI `environ` of the request."""
+
+    def __init__(self, app, shield: Shield | None = None):
+        self.app = app
+        self.shield = Shield.from_env() if shield is None else shield
+
+    def __call__(self, environ, start_response):
+        sh = self.shield
+        if sh.disabled:
+            return self.app(environ, start_response)
+        method = "GET"
+        path = "/"
+        query = ""
+        host = ""
+        client_ip = ""
+        headers = {}
+        try:
+            method = environ.get("REQUEST_METHOD", "GET")
+            path = environ.get("PATH_INFO", "/") or "/"
+            query = environ.get("QUERY_STRING", "") or ""
+            host = environ.get("HTTP_HOST") or environ.get("SERVER_NAME", "")
+            for k, v in environ.items():
+                if k.startswith("HTTP_"):
+                    headers[k[5:].replace("_", "-").lower()] = str(v)
+            pre = sh._resolve(environ.get("REMOTE_ADDR", "") or "", headers)
+            decision = sh.decide_request(method, path, query, host, None, headers, req=environ, _lower=True, _pre=pre)
+            if decision is not None:
+                code, ct, body = decision
+                extra = list(getattr(decision, "headers", None) or [])
+                etag = next((v for k, v in extra if k == "ETag"), None)
+                if etag and headers.get("if-none-match") == etag:
+                    start_response("304 Not Modified", extra)
+                    return [b""]
+                start_response(f"{code} {_REASONS.get(code, 'Error')}", extra + [("Content-Type", ct), ("Content-Length", str(len(body)))])
+                return [b"" if method == "HEAD" else body]
+        except Exception:
+            pass
+        if not sh.cloud_enabled and sh._burst == "off":
+            return self.app(environ, start_response)
+        status_holder = [200]
+
+        def _sr_wrap(status, response_headers, exc_info=None):
+            try:
+                status_holder[0] = int(str(status).split(" ", 1)[0])
+            except Exception:
+                pass
+            return start_response(status, response_headers, exc_info)
+
+        resp = self.app(environ, _sr_wrap)
+        if status_holder[0] == 404 or status_holder[0] == 401:
+            try:
+                sh._note_status(status_holder[0], pre[0], pre[1], path)
+            except Exception:
+                pass
+        if status_holder[0] == 404 and sh.cloud_enabled:
+            try:
+                client_ip = sh.resolve_client(environ.get("REMOTE_ADDR", "") or "", headers)[0]
+                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""))
+            except Exception:
+                pass
+        return resp
+
+
+def _env_ignored(env_path: str) -> bool:
+    """True when a .gitignore next to .env lists it (plain `.env`, `/.env`, `.env*` or `*.env`)."""
+    try:
+        gi = os.path.join(os.path.dirname(os.path.abspath(env_path)), ".gitignore")
+        rows = [ln.strip() for ln in open(gi, "r", encoding="utf-8").read().splitlines()]
+        return any(r in (".env", "/.env", ".env*", "/.env*", "*.env", ".env.*") for r in rows)
+    except OSError:
+        return False
+
+
+def _env_open_note(env_path: str) -> str:
+    """A warning when .env can be read by group or others ('' otherwise). The mode itself is never changed."""
+    try:
+        mode = os.stat(env_path).st_mode & 0o777
+    except OSError:
+        return ""
+    if mode & 0o044 and os.name != "nt":
+        return f".env can be read by other users on this machine (mode {mode:o}); its mode was left as it was. Consider chmod 600 .env."
+    return ""
+
+
+def _write_env(env_path: str, text: str) -> None:
+    """Temporary file next to .env, then rename. A new .env gets mode 0600; an existing one keeps its mode."""
+    try:
+        mode = os.stat(env_path).st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    tmp = f"{env_path}.tmp.{os.getpid()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, env_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _ensure_seed(env_path: str) -> str:
+    """Writes REDME_SHIELD_SEED to .env once. The value is never printed.
+
+    Written to a temporary file next to .env and renamed over it, so a failure half-way cannot lose what .env
+    already held. A new .env gets mode 0600; an existing one keeps the mode it had. A symbolic link is left alone ("symlink"): the caller tells the operator to set the
+    seed where that link points. Returns environment | present | created | symlink | failed."""
+    try:
+        if os.environ.get("REDME_SHIELD_SEED"):
+            return "environment"
+        if os.path.islink(env_path):
+            return "symlink"
+        text = open(env_path, "r", encoding="utf-8").read() if os.path.exists(env_path) else ""
+        if re.search(r"^\s*REDME_SHIELD_SEED\s*=\s*\S", text, re.M):
+            return "present"
+        import secrets
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "# Redme Shield: canary seed (keep secret; the same value on every instance of this app)\n"
+        text += f'REDME_SHIELD_SEED="{secrets.token_hex(32)}"\n'
+        _write_env(env_path, text)
+        return "created"
+    except Exception:
+        return "failed"
+
+
+def _cli_init(argv: list[str]) -> int:
+    import subprocess
+    import sys
+
+    base_url = os.environ.get("REDME_SHIELD_URL") or "https://redme.ai"
+    standalone = "--standalone" in argv or "--offline" in argv
+    no_browser = "--no-browser" in argv
+    app_slug = re.sub(r"[^a-z0-9-]+", "-", os.path.basename(os.getcwd()).lower()).strip("-")[:38] or "web-app"
+    for i, a in enumerate(argv):
+        if a == "--url" and i + 1 < len(argv):
+            base_url = argv[i + 1].rstrip("/")
+        elif a == "--app" and i + 1 < len(argv):
+            app_slug = re.sub(r"[^a-z0-9-]+", "-", argv[i + 1].lower()).strip("-")[:38] or "web-app"
+
+    print(f"\n[Redme] Redme Shield v{VERSION} — Autonomous AI Attack Defense Harness (Python)")
+    if standalone:
+        seed_state = _ensure_seed(os.path.join(os.getcwd(), ".env"))
+        if seed_state == "created":
+            print("  ✓ Wrote REDME_SHIELD_SEED to .env (keep it secret; use the same value on every instance).")
+            if not _env_ignored(os.path.join(os.getcwd(), ".env")):
+                print("  ! .env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).")
+            if _env_open_note(os.path.join(os.getcwd(), ".env")):
+                print("  ! " + _env_open_note(os.path.join(os.getcwd(), ".env")))
+        elif seed_state == "symlink":
+            print("  ! .env is a symbolic link and was left untouched. Set REDME_SHIELD_SEED (32+ random characters) in the file it points to.")
+        elif seed_state == "failed":
+            print("  ! Could not write REDME_SHIELD_SEED to .env; set it yourself to a random string of 32+ characters.")
+        print("  ✓ Standalone mode ready. Add ShieldMiddleware in 1 line:")
+        print("    from redmeshield import Shield, ShieldMiddleware")
+        print("    app.add_middleware(ShieldMiddleware, shield=Shield.from_env())\n")
+        return 0
+
+    req = urllib.request.Request(
+        f"{base_url}/api/shield/cli/start",
+        data=json.dumps({"product": app_slug, "stack": "python"}).encode(),
+        method="POST",
+        headers={"content-type": "application/json", "user-agent": f"redmeshield-py-cli/{VERSION}"},
+    )
+    with _OPENER.open(req, timeout=10) as resp:
+        sess = json.loads(resp.read().decode())
+
+    print("  -> Pair with Redme Shield Pro / Ultra (Zero Copy-Paste Browser OAuth)")
+    print(f"     Verification Code : {sess['user_code']}")
+    print(f"     Authorization URL : {sess['authorize_url']}")
+    auth_url = str(sess.get("authorize_url", ""))
+    if not no_browser and (auth_url.startswith("https://") or auth_url.startswith("http://127.0.0.1") or auth_url.startswith("http://localhost")):
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif sys.platform.startswith("linux"):
+                subprocess.Popen(["xdg-open", auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    deadline = time.time() + int(sess.get("expires_in", 600))
+    interval = max(1.5, float(sess.get("interval", 2)))
+    sys.stdout.write("     Waiting for browser approval ")
+    sys.stdout.flush()
+    paired = None
+    while time.time() < deadline:
+        time.sleep(interval)
+        preq = urllib.request.Request(
+            f"{base_url}/api/shield/cli/poll",
+            data=json.dumps({"device_code": sess["device_code"], "poll_secret": sess["poll_secret"]}).encode(),
+            method="POST",
+            headers={"content-type": "application/json", "user-agent": f"redmeshield-py-cli/{VERSION}"},
+        )
+        with _OPENER.open(preq, timeout=10) as presp:
+            pdoc = json.loads(presp.read().decode())
+        if pdoc.get("status") == "approved" and pdoc.get("key_id") and pdoc.get("secret"):
+            paired = pdoc
+            break
+        sys.stdout.write(".")
+        sys.stdout.flush()
+    print("")
+    if not paired:
+        raise RuntimeError("Timed out waiting for browser authorization.")
+
+    def _clean_env(v: str) -> str:
+        return re.sub(r'[\r\n\0"$\\`]', "", str(v or "")).strip()
+
+    env_path = os.path.join(os.getcwd(), ".env")
+    lines = open(env_path, "r", encoding="utf-8").read().splitlines() if os.path.exists(env_path) else []
+    kv_key_id = _clean_env(paired["key_id"])
+    kv = {
+        "REDME_SHIELD_URL": _clean_env(base_url),
+        "REDME_SHIELD_KEY_ID": _clean_env(paired["key_id"]),
+        "REDME_SHIELD_SECRET": _clean_env(paired["secret"]),
+    }
+    out_lines = []
+    for ln in lines:
+        k = ln.split("=", 1)[0].strip() if "=" in ln else ""
+        if k in kv:
+            out_lines.append(f'{k}="{kv.pop(k)}"')
+        else:
+            out_lines.append(ln)
+    if kv:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.append("# Redme Shield")
+        for k, v in kv.items():
+            out_lines.append(f'{k}="{v}"')
+    if os.path.islink(env_path):
+        print("  ! .env is a symbolic link and was left untouched. Put these three values in the file it points to:")
+        print(f"    REDME_SHIELD_URL, REDME_SHIELD_KEY_ID={kv_key_id}, REDME_SHIELD_SECRET (shown once in the console)")
+        return 1
+    _write_env(env_path, "\n".join(out_lines) + "\n")
+    if _env_open_note(env_path):
+        print("  ! " + _env_open_note(env_path))
+    if not _env_ignored(env_path):
+        print("  ! .env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).")
+
+    print("[Redme] Paired & Configured Automatically — Zero Copy-Paste")
+    print(f"  • Key ID : {paired['key_id']} (secret written to .env)\n")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    if len(_sys.argv) > 1 and _sys.argv[1] == "init":
+        raise SystemExit(_cli_init(_sys.argv[2:]))
+    print(f"Redme Shield Python Edge Engine v{VERSION} — Run 'python3 redmeshield.py init' to pair Redme Shield Pro / Ultra.")
