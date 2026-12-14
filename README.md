@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # local runtime SBOM & Dockerfile roo
 - **Detect Recon Early, Then Shut It Out:** `redme-shield` watches, in process memory, for 33 paths that common scanner wordlists include (`/.env`, `/.git/config`, `/.aws/credentials`, `/id_rsa`, `/backup.sql` …). The first hit is answered with a decoy carrying a signed canary (29 of the 33 follow the syntax of the file they stand for; the SSH-key and `.htpasswd` paths answer with a short text note), the client is refused from then on, and the canary is detected when it comes back in a header, a cookie, a Basic credential, the query string or the path (request bodies are never read)—with [built-in guards](#running-it-safely-in-production) against blocking legitimate users. A scanner that never touches one of those paths is not detected by the open-source engine on its own.
 
 <p align="center">
-  <img src="assets/before-after-battle.svg" alt="What the open-source engine does, measured: per-request cost in Go, Node.js and Python; ordinary requests refused 0 of 200,000; known-crawler addresses passing 177 of 177 — reproducible with bench/" width="100%" />
+  <img src="assets/how-it-works.png" alt="How it works: a scanner that asks for /.env gets a 200 decoy carrying a canary, then a 403 for the next 30 minutes; everyone else reaches your app as before" width="100%" />
 </p>
 
 ### What You Get Out of the Box (MIT Open Source)
@@ -195,6 +195,10 @@ npx redme-shield scan --app my-service     # local runtime SBOM & Dockerfile roo
 ---
 
 ## Running It Safely in Production
+
+<p align="center">
+  <img src="assets/fact-zero-refused.png" alt="0 ordinary requests refused out of 200,000 from browsers, monitors and webhooks — reproducible with node bench/facts.mjs" width="100%" />
+</p>
 
 A defense that blocks a paying customer gets uninstalled. These controls exist so that never happens.
 
@@ -295,6 +299,10 @@ What the open-source engine does not see, as measured:
 - **Canaries inside request bodies.**
 
 ### 4. Search engines, link previews and AI crawlers are let through
+
+<p align="center">
+  <img src="assets/fact-crawlers-pass.png" alt="177 of 177 known crawler addresses pass; crawlers are recognised by address, never by User-Agent — reproducible with node bench/facts.mjs" width="100%" />
+</p>
 
 A request from a known crawler is never refused, quarantined or answered with a decoy — whatever path it asks for,
 and also when its address is on a paired blocklist. The rule that would have acted is reported instead
@@ -459,6 +467,10 @@ It never prints a secret, opens no port, and sends no telemetry. For QA traffic,
 
 ### Measured overhead
 
+<p align="center">
+  <img src="assets/fact-overhead.png" alt="About 1 µs added per request, measured in-process: Go 0.81 µs, Node.js 1.24 µs, Python 8.98 µs" width="100%" />
+</p>
+
 6.2.0 costs the same as 6.1.0 on ordinary requests: the crawler table is consulted only when a rule is about to act. On one 8-vCPU Linux machine, alternating the two versions three times (p50 (p99) µs; Go mean µs): ordinary request Node.js 1.23 (1.56) → **1.24 (1.60)**, Python 8.81 (16.7) → **8.98 (17.5)**, Go 0.82 → **0.81**; request from a quarantined address 1.21 → **1.44**, 9.77 → **10.3**, 1.25 → **1.26** (the address is checked against the crawler table before it is refused); new decoy hit 19.4 → **20.9**, 49.1 → **52.4**, 8.48 → **8.65**; a crawler address asking for a decoy path (let through) costs **1.99**, **10.9** and **1.13**. The table below is the 6.0.4 → 6.1.0 comparison on another machine. `node bench/facts.mjs` reproduces the behaviour figures in the picture above (ordinary requests refused, crawler addresses passed).
 
 Time added by the middleware itself to one request, measured in-process (no network), on a 4-vCPU Linux x86-64 cloud instance with Node.js 22.24, Python 3.11.2 (WSGI middleware) and Go 1.22.10, best of two runs, 6.0.4 and 6.1.0 measured on the same instance in the same session:
@@ -495,7 +507,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="assets/edge-brain-architecture.svg" alt="Architecture: incoming traffic, the in-app open-source engine (decoys, canary replay, known crawlers pass, fail-open), optional Shield Pro and Ultra, your app" width="100%" />
+  <img src="assets/architecture.png" alt="Architecture: Redme Shield runs inside your server process, in front of your app, and works offline; Shield Pro and Ultra are optional" width="100%" />
 </p>
 
 | Capability | **Redme Shield** *(MIT Open Source)* | **Shield Pro** *(Cloud Brain)* | **Shield Ultra** *(Active Counter-Strike)* |

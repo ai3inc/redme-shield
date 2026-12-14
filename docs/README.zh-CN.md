@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # 面向 worker / 容器 / CI 的本�
 - **尽早发现侦察,随后将其拒之门外：** `redme-shield` 在进程内存中监视常见扫描器词表中包含的 33 个路径(`/.env`、`/.git/config`、`/.aws/credentials`、`/id_rsa`、`/backup.sql` 等)。第一次命中时返回带有签名金丝雀的诱饵(33 个中有 29 个符合对应文件的语法,SSH 密钥和 `.htpasswd` 路径以一段简短文本应答),此后拒绝该客户端的请求,并在金丝雀通过请求头、Cookie、Basic 凭据、查询串或路径返回时检测到它(不读取请求体)。同时内置了避免误伤正常用户的[保护机制](#在生产环境中安全使用)。从不触碰这些路径的扫描器,仅靠开源引擎无法发现。
 
 <p align="center">
-  <img src="../assets/before-after-battle.svg" alt="开源引擎实测: Go、Node.js、Python 的单请求开销;20 万个普通请求中被拒绝 0 个;177 个已知爬虫地址中放行 177 个 — 可用 bench/ 复现" width="100%" />
+  <img src="../assets/how-it-works.png" alt="工作方式: 请求 /.env 的扫描器先得到带金丝雀的诱饵(200),此后 30 分钟内一律 403;其他请求照常到达你的应用" width="100%" />
 </p>
 
 ---
@@ -197,6 +197,10 @@ npx redme-shield scan --app my-service     # 面向 worker / 容器 / CI 的本�
 ---
 
 ## 在生产环境中安全使用
+
+<p align="center">
+  <img src="../assets/fact-zero-refused.png" alt="来自浏览器、监控和 Webhook 的 20 万个普通请求中被拒绝 0 个 — 可用 node bench/facts.mjs 复现" width="100%" />
+</p>
 
 会拦截正常客户的防护工具,迟早会被卸载。以下功能正是为了避免这种情况。
 
@@ -289,6 +293,10 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 ### 4. 搜索引擎、链接预览和 AI 爬虫直接放行
 
+<p align="center">
+  <img src="../assets/fact-crawlers-pass.png" alt="177 个已知爬虫地址中放行 177 个;按地址而非 User-Agent 识别爬虫 — 可用 node bench/facts.mjs 复现" width="100%" />
+</p>
+
 来自已知爬虫的请求,无论请求哪个路径,即使其地址在已配对的封禁列表中,也不会被拒绝、隔离或返回诱饵。原本会生效的规则会被上报(`onEvent` → `crawler_pass`、`stats().crawlers`),请求继续交给你的应用。
 
 **识别爬虫只看来源地址,从不看 `User-Agent`。** 从 Google 公布的地址段之外发来、自称 `Googlebot` 的请求得不到任何优待。引擎内置了各运营方所公布地址段的快照(`CRAWLER_SNAPSHOT`,可用 `npx redme-shield crawlers` 查看)。
@@ -376,6 +384,10 @@ Python(`python -m redme_shield doctor`)和 Go(`go run …/cmd/redme-shield@lates
 
 ### 实测开销
 
+<p align="center">
+  <img src="../assets/fact-overhead.png" alt="每个请求约增加 1 µs(进程内实测): Go 0.81 µs、Node.js 1.24 µs、Python 8.98 µs" width="100%" />
+</p>
+
 6.2.0 处理普通请求的开销与 6.1.0 相同(只有在规则将要生效时才查询爬虫表)。在一台 8 vCPU 的 Linux 机器上交替运行两个版本各 3 次(p50 (p99) µs,Go 为平均 µs): 普通请求 Node.js 1.23 (1.56) → **1.24 (1.60)**,Python 8.81 (16.7) → **8.98 (17.5)**,Go 0.82 → **0.81**;来自已隔离地址的请求 1.21 → **1.44**,9.77 → **10.3**,1.25 → **1.26**(拒绝前先查爬虫表);新的诱饵命中 19.4 → **20.9**,49.1 → **52.4**,8.48 → **8.65**;爬虫地址请求诱饵路径(放行)为 **1.99**、**10.9**、**1.13**。下表是在另一台机器上测得的 6.0.4 → 6.1.0 对比。上图中的行为数据(普通请求被拒绝数、爬虫地址放行数)可用 `node bench/facts.mjs` 复现。
 
 中间件自身为单个请求增加的时间,在进程内测量(不含网络,Linux x86-64 云实例 4 vCPU,Node.js 22.24、Python 3.11.2(WSGI 中间件)、Go 1.22.10,取两次运行中较好的值)。
@@ -410,7 +422,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/edge-brain-architecture.svg" alt="架构: 入站流量、应用内的开源引擎(诱饵、金丝雀重放、已知爬虫放行、fail-open)、可选的 Shield Pro 与 Ultra、你的应用" width="100%" />
+  <img src="../assets/architecture.png" alt="架构: Redme Shield 运行在你的服务器进程内、应用之前,可离线工作;Shield Pro 与 Ultra 为可选" width="100%" />
 </p>
 
 | 能力 | **Redme Shield** *(MIT 开源)* | **Shield Pro** *(云端大脑)* | **Shield Ultra** *(主动反击)* |

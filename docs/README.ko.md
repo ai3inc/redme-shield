@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # 워커·컨테이너·CI 용 로컬
 - **정찰을 일찍 감지하고 이후 요청을 차단:** `redme-shield`는 흔히 쓰이는 스캐너 단어 목록에 들어 있는 경로 33개(`/.env`, `/.git/config`, `/.aws/credentials`, `/id_rsa`, `/backup.sql` 등)를 인메모리에서 지켜봅니다. 첫 요청에는 서명된 카나리가 든 미끼를 돌려주고(33개 중 29개는 해당 파일의 문법을 따르고, SSH 키와 `.htpasswd` 경로는 짧은 텍스트로 답합니다), 이후 그 클라이언트의 요청은 거절하며, 카나리가 헤더·쿠키·Basic 인증·쿼리·경로로 돌아오면 탐지합니다(요청 본문은 읽지 않습니다). 정상 사용자를 막지 않도록 [보호 장치](#운영-환경에서-안전하게-쓰기)가 들어 있습니다. 이 경로들을 한 번도 건드리지 않는 스캐너는 오픈소스 엔진 단독으로는 감지하지 못합니다.
 
 <p align="center">
-  <img src="../assets/before-after-battle.svg" alt="오픈소스 엔진 실측: Go·Node.js·Python 요청당 비용, 일반 요청 20만 건 중 거절 0, 알려진 크롤러 주소 177개 중 177개 통과 — bench/ 로 재현" width="100%" />
+  <img src="../assets/how-it-works.png" alt="동작 방식: /.env 를 요청한 스캐너는 카나리가 든 미끼(200)를 받고 이후 30분 동안 403, 그 밖의 요청은 그대로 앱에 도달" width="100%" />
 </p>
 
 ### MIT 오픈소스 기본 제공 기능
@@ -195,6 +195,10 @@ npx redme-shield scan --app my-service     # 워커·컨테이너·CI 용 로컬
 ---
 
 ## 운영 환경에서 안전하게 쓰기
+
+<p align="center">
+  <img src="../assets/fact-zero-refused.png" alt="브라우저·모니터·웹훅의 일반 요청 20만 건 중 거절 0 — node bench/facts.mjs 로 재현" width="100%" />
+</p>
 
 정상 고객을 막는 방어 도구는 결국 삭제됩니다. 아래 기능은 그런 일이 생기지 않게 하려고 넣었습니다.
 
@@ -287,6 +291,10 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 ### 4. 검색엔진·링크 미리보기·AI 크롤러는 통과시킵니다
 
+<p align="center">
+  <img src="../assets/fact-crawlers-pass.png" alt="알려진 크롤러 주소 177개 중 177개 통과. 크롤러는 User-Agent 가 아니라 주소로 식별 — node bench/facts.mjs 로 재현" width="100%" />
+</p>
+
 알려진 크롤러의 요청은 어떤 경로를 요청하든, 연동된 차단 목록에 주소가 올라 있어도 거절·격리되거나 미끼 응답을 받지 않습니다. 대신 적용됐을 규칙이 보고되고(`onEvent` → `crawler_pass`, `stats().crawlers`) 요청은 애플리케이션으로 넘어갑니다.
 
 **크롤러는 `User-Agent` 가 아니라 출발 주소로만 알아봅니다.** Google 이 공개한 대역 밖에서 `Googlebot` 이라고 자칭하는 요청은 아무 혜택도 받지 않습니다. 엔진에는 각 운영사가 공개한 대역의 스냅샷(`CRAWLER_SNAPSHOT`, `npx redme-shield crawlers` 로 확인)이 들어 있습니다.
@@ -374,6 +382,10 @@ npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워�
 
 ### 실측 오버헤드
 
+<p align="center">
+  <img src="../assets/fact-overhead.png" alt="요청당 추가 비용 약 1 µs(프로세스 내 실측): Go 0.81 µs, Node.js 1.24 µs, Python 8.98 µs" width="100%" />
+</p>
+
 6.2.0 의 일반 요청 비용은 6.1.0 과 같습니다(크롤러 표는 규칙이 적용되려는 순간에만 조회). 8 vCPU Linux 한 대에서 두 버전을 번갈아 3회 측정(p50 (p99) µs, Go 는 평균 µs): 일반 요청 Node.js 1.23 (1.56) → **1.24 (1.60)**, Python 8.81 (16.7) → **8.98 (17.5)**, Go 0.82 → **0.81**; 격리된 주소의 요청 1.21 → **1.44**, 9.77 → **10.3**, 1.25 → **1.26**(거절 전에 크롤러 표를 확인); 새 미끼 적중 19.4 → **20.9**, 49.1 → **52.4**, 8.48 → **8.65**; 크롤러 주소가 미끼 경로를 요청(통과)하면 **1.99**, **10.9**, **1.13**. 아래 표는 다른 장비에서 잰 6.0.4 → 6.1.0 비교입니다. 위 그림의 동작 수치(일반 요청 거절 수, 크롤러 주소 통과 수)는 `node bench/facts.mjs` 로 재현됩니다.
 
 미들웨어가 요청 하나에 더하는 시간입니다. 프로세스 안에서 측정했습니다(네트워크 제외, Linux x86-64 클라우드 인스턴스 4 vCPU, Node.js 22.24 · Python 3.11.2(WSGI 미들웨어) · Go 1.22.10, 2회 중 좋은 값).
@@ -408,7 +420,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/edge-brain-architecture.svg" alt="아키텍처: 들어오는 트래픽, 앱 안의 오픈소스 엔진(미끼·카나리 재사용·알려진 크롤러 통과·fail-open), 선택 사항인 Shield Pro·Ultra, 내 앱" width="100%" />
+  <img src="../assets/architecture.png" alt="아키텍처: Redme Shield 는 내 서버 프로세스 안, 앱 앞에서 동작하며 오프라인으로도 동작. Shield Pro·Ultra 는 선택 사항" width="100%" />
 </p>
 
 | 기능 | **Redme Shield** *(MIT 오픈소스)* | **Shield Pro** *(클라우드 두뇌)* | **Shield Ultra** *(해킹 AI 역공격)* |

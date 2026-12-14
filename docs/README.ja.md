@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # ワーカー・コンテナー・CI
 - **偵察を早期に検知し、以降を遮断：** `redme-shield`は、一般的なスキャナーのワードリストに含まれる 33 個のパス(`/.env`・`/.git/config`・`/.aws/credentials`・`/id_rsa`・`/backup.sql` など)をインメモリで監視します。最初のアクセスには署名付きカナリア入りのデコイを返し(33 個のうち 29 個は該当ファイルの文法に従い、SSH 鍵と `.htpasswd` のパスは短いテキストで応答します)、以降そのクライアントのリクエストを拒否し、カナリアがヘッダー・Cookie・Basic 認証・クエリ文字列・パスで戻ってくると検知します(リクエスト本文は読みません)。正規ユーザーをブロックしないための[保護機能](#本番環境で安全に使う)を備えています。これらのパスに一度も触れないスキャナーは、オープンソースエンジン単体では検知できません。
 
 <p align="center">
-  <img src="../assets/before-after-battle.svg" alt="オープンソースエンジンの実測: Go・Node.js・Python のリクエストあたりコスト、通常リクエスト 20 万件中の拒否 0、既知クローラーのアドレス 177 件中 177 件通過 — bench/ で再現可能" width="100%" />
+  <img src="../assets/how-it-works.png" alt="仕組み: /.env を要求したスキャナーにはカナリア入りのデコイ(200)を返し、その後 30 分間は 403。それ以外のリクエストはそのままアプリに届く" width="100%" />
 </p>
 
 ---
@@ -197,6 +197,10 @@ npx redme-shield scan --app my-service     # ワーカー・コンテナー・CI
 ---
 
 ## 本番環境で安全に使う
+
+<p align="center">
+  <img src="../assets/fact-zero-refused.png" alt="ブラウザー・監視・Webhook からの通常リクエスト 20 万件中、拒否 0 — node bench/facts.mjs で再現可能" width="100%" />
+</p>
 
 正規ユーザーをブロックする防御ツールは、いずれ外されます。以下はそれを防ぐための機能です。
 
@@ -289,6 +293,10 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 ### 4. 検索エンジン・リンクプレビュー・AI クローラーは通過させます
 
+<p align="center">
+  <img src="../assets/fact-crawlers-pass.png" alt="既知クローラーのアドレス 177 件中 177 件通過。クローラーは User-Agent ではなくアドレスで識別 — node bench/facts.mjs で再現可能" width="100%" />
+</p>
+
 既知のクローラーからのリクエストは、どのパスを要求しても、連携したブロックリストにアドレスが載っていても、拒否・隔離されず、デコイも返されません。代わりに、適用されるはずだったルールが報告され(`onEvent` → `crawler_pass`、`stats().crawlers`)、リクエストはアプリケーションへ渡されます。
 
 **クローラーは `User-Agent` ではなく送信元アドレスだけで識別します。** Google が公開するレンジの外から `Googlebot` を名乗るリクエストは、何の特別扱いも受けません。エンジンには各運営者が公開するレンジのスナップショット(`CRAWLER_SNAPSHOT`、`npx redme-shield crawlers` で確認)が組み込まれています。
@@ -376,6 +384,10 @@ npx redme-shield doctor          # CI では --json、読み取り専用の通�
 
 ### 実測オーバーヘッド
 
+<p align="center">
+  <img src="../assets/fact-overhead.png" alt="リクエストあたりの追加コストは約 1 µs(インプロセス実測): Go 0.81 µs、Node.js 1.24 µs、Python 8.98 µs" width="100%" />
+</p>
+
 6.2.0 の通常リクエストのコストは 6.1.0 と同じです(クローラーの表はルールが適用されようとするときだけ参照)。8 vCPU の Linux 1 台で 2 つのバージョンを交互に 3 回計測(p50 (p99) µs、Go は平均 µs): 通常リクエスト Node.js 1.23 (1.56) → **1.24 (1.60)**、Python 8.81 (16.7) → **8.98 (17.5)**、Go 0.82 → **0.81**。隔離済みアドレスからのリクエスト 1.21 → **1.44**、9.77 → **10.3**、1.25 → **1.26**(拒否の前にクローラーの表を確認)。新規のデコイヒット 19.4 → **20.9**、49.1 → **52.4**、8.48 → **8.65**。クローラーのアドレスがデコイパスを要求した場合(通過)は **1.99**、**10.9**、**1.13**。下の表は別のマシンで計測した 6.0.4 → 6.1.0 の比較です。上の図の動作に関する数値(通常リクエストの拒否数、クローラーアドレスの通過数)は `node bench/facts.mjs` で再現できます。
 
 ミドルウェア自体が 1 リクエストに加える時間です。プロセス内で計測しました(ネットワークを除く、Linux x86-64 クラウドインスタンス 4 vCPU、Node.js 22.24・Python 3.11.2(WSGI ミドルウェア)・Go 1.22.10、2 回のうち良い方の値)。
@@ -410,7 +422,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/edge-brain-architecture.svg" alt="構成: 流入トラフィック、アプリ内のオープンソースエンジン(デコイ・カナリア再利用・既知クローラー通過・fail-open)、任意の Shield Pro・Ultra、あなたのアプリ" width="100%" />
+  <img src="../assets/architecture.png" alt="構成: Redme Shield はサーバープロセス内、アプリの手前で動作し、オフラインでも動作。Shield Pro・Ultra は任意" width="100%" />
 </p>
 
 | 機能 | **Redme Shield** *(MIT OSS)* | **Shield Pro** *(クラウド頭脳)* | **Shield Ultra** *(能動反撃)* |

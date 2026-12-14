@@ -31,7 +31,7 @@
   <text x="90" y="52" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11" font-weight="700" letter-spacing="1">REPRODUCIBLE · RUN IT ON YOUR OWN MACHINE</text>
 
   <text x="56" y="98" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="26" font-weight="800">What the Open-Source Engine Does, Measured</text>
-  <text x="56" y="126" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="14">redme-shield 6.2.0 · in-process benchmarks and checks that ship in the repository (bench/, tests/)</text>
+  <text x="56" y="126" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="14">In-process benchmarks and checks that ship in the repository (bench/, tests/)</text>
 
   <!-- Left card: cost -->
   <rect x="44" y="156" width="538" height="268" rx="18" fill="url(#cardGreen)" stroke="#065F46" stroke-opacity="0.85" stroke-width="1.5"/>
@@ -48,7 +48,7 @@
     <rect x="176" y="310" width="350" height="14" rx="7" fill="#1F2937"/><rect x="176" y="310" width="350" height="14" rx="7" fill="url(#greenBar)"/>
     <text x="190" y="322" fill="#052E24" font-size="12.5" font-weight="800">9.0 µs p50 · 17.5 µs p99</text>
   </g>
-  <text x="96" y="356" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11.5">Same as 6.1.0 within noise. Request bodies are never read.</text>
+  <text x="96" y="356" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11.5">Request bodies are never read.</text>
   <text x="96" y="376" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif" font-size="11.5">Measured on one 8-vCPU Linux x86-64 machine; yours will differ.</text>
   <text x="96" y="402" fill="#6EE7B7" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">node bench/bench_node.mjs · python3 bench/bench_python.py</text>
   <text x="96" y="416" fill="#6EE7B7" font-family="SF Mono,Menlo,Consolas,monospace" font-size="10.5">cd go &amp;&amp; go test -run '^$' -bench .</text>
