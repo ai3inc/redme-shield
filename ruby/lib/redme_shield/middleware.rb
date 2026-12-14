@@ -1,0 +1,59 @@
+# frozen_string_literal: true
+
+module RedmeShield
+  # Rack middleware. Put it first:
+  #
+  #   use RedmeShield::Middleware                                    # config.ru, Sinatra
+  #   config.middleware.insert_before 0, RedmeShield::Middleware     # Rails (the Railtie does this for you)
+  #
+  # Options are those of RedmeShield::Shield (mode:, trusted_proxies:, …); without any, REDME_SHIELD_* is read from
+  # the environment. Pass `shield:` to share one engine between several mounts.
+  class Middleware
+    attr_reader :shield
+
+    def initialize(app, shield: nil, **opts)
+      @app = app
+      @shield = shield || Shield.from_env(**opts)
+    end
+
+    def call(env)
+      return @app.call(env) if @shield.disabled
+
+      ctx = nil
+      begin
+        headers = {}
+        env.each do |k, v|
+          next unless v.is_a?(String)
+
+          if k.start_with?('HTTP_')
+            headers[k[5..].downcase.tr('_', '-')] = v
+          elsif %w[CONTENT_TYPE CONTENT_LENGTH].include?(k)
+            headers[k.downcase.tr('_', '-')] = v
+          end
+        end
+        path = RedmeShield.decode_path("#{env['SCRIPT_NAME']}#{env['PATH_INFO']}")
+        path = '/' if path.empty?
+        ip, scope = @shield.resolve_client(env['REMOTE_ADDR'], headers)
+        method = env['REQUEST_METHOD'].to_s
+        ctx = [ip, scope, path, method, headers['host'].to_s, env['QUERY_STRING'].to_s, headers['user-agent'].to_s]
+        dec = @shield.decide_request(method: method, path: path, query: ctx[5], host: ctx[4], client_ip: ip, client_scope: scope, headers: headers, req: env)
+        if dec
+          h = dec.headers.dup
+          return [304, h, []] if h['etag'] && headers['if-none-match'] == h['etag']
+
+          h['content-type'] = dec.content_type
+          h['content-length'] = dec.body.bytesize.to_s
+          return [dec.status, h, method == 'HEAD' ? [] : [dec.body]]
+        end
+      rescue StandardError
+        ctx = nil # strict fail-open: the application answers as if the engine were not there
+      end
+      response = @app.call(env)
+      if ctx
+        status = response[0].to_i
+        @shield.note_response(status, ctx[0], ctx[1], ctx[2], method: ctx[3], host: ctx[4], query: ctx[5], ua: ctx[6]) if [404, 401].include?(status)
+      end
+      response
+    end
+  end
+end

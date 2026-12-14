@@ -72,6 +72,27 @@ import redmeshield "github.com/ai3inc/redme-shield/go/v6"
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
 ```
 
+**PHP** (7.4+)
+
+```bash
+composer require ai3inc/redme-shield
+vendor/bin/redme-shield init
+```
+
+Laravel needs nothing more. For WordPress and plain PHP, `init` prints the two lines to add. More: [PHP](docs/php.md).
+
+**Ruby** (3.1+)
+
+```bash
+bundle add redme-shield
+bundle exec redme-shield init
+```
+```ruby
+use RedmeShield::Middleware               # Sinatra and any Rack app (Rails needs nothing more)
+```
+
+More: [Ruby](docs/ruby.md).
+
 Flask, Django, Next.js, Fastify, Koa, Gin, Fiber and others: see [Adding it to your framework](docs/guide.md#add-it-to-your-framework).
 
 The engine reads its settings from environment variables, not from the `.env` file itself. If your app does not load `.env`, start it with `node --env-file=.env app.js` or [the equivalent for your stack](docs/guide.md#30-second-quickstart).
@@ -83,7 +104,7 @@ npx redme-shield selftest     # shows a scanner being blocked and a normal visit
 npx redme-shield doctor       # checks your settings and tells you what to fix
 ```
 
-Python: `python -m redme_shield selftest`. Go: `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`.
+Python: `python -m redme_shield selftest`. Go: `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`. PHP: `vendor/bin/redme-shield doctor`. Ruby: `bundle exec redme-shield doctor`.
 
 ## Before you turn it on in production
 

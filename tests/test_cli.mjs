@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, upsertEnvBytes, ensureSeed, replaceFile, checkEnvWritable, installBundledSdk, detectPackageManager, installCommand, detectProjectStack, mountGuide, sameOriginAddress, validPairedKey, serverSeconds, browserCommand, findOnWindowsPath, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
+import { runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, upsertEnvBytes, ensureSeed, replaceFile, rewriteInPlace, checkEnvWritable, installBundledSdk, detectPackageManager, installCommand, detectProjectStack, mountGuide, sameOriginAddress, validPairedKey, serverSeconds, browserCommand, findOnWindowsPath, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
 
 for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k];
 const V = JSON.parse(fs.readFileSync(new URL('./cli_vectors.json', import.meta.url), 'utf8'));
@@ -167,6 +167,94 @@ test('.env: where a rename is not possible (a single file mounted into a contain
   } finally { fs.renameSync = realRename; fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// A full disk, as far as one process can make it: a file may not grow beyond a few KB, so a write that extends a file
+// fails with an error (the signal is ignored). Returns the child's output, or null where that cannot be arranged.
+function runLimited(code, env) {
+  if (process.platform === 'win32' || !fs.existsSync('/bin/sh')) return null;
+  const r = spawnSync('/bin/sh', ['-c', 'trap "" XFSZ; ulimit -f 8 || exit 97; exec "$0" "$@"', process.execPath, '--input-type=module', '-e', code], { env: { ...process.env, ...env }, encoding: 'utf8' });
+  return r.status === 97 ? null : `${r.stdout}${r.stderr}`;
+}
+const bigEnv = () => `APP_KEY=base64:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=\n${Array.from({ length: 1500 }, (_, i) => `VAR_${String(i).padStart(4, '0')}=value-${String(i).padStart(4, '0')}\n`).join('')}`;
+const CLI_URL = JSON.stringify(new URL('../cli/redme-shield.mjs', import.meta.url).href);
+
+test('.env: when the disk is full the existing file is left exactly as it was', { skip: process.platform === 'win32' }, (t) => {
+  const dir = tmp();
+  try {
+    const p = path.join(dir, '.env');
+    const old = bigEnv();
+    fs.writeFileSync(p, old, { mode: 0o600 });
+    const out = runLimited(`import fs from 'node:fs'; import { upsertEnvFile } from ${CLI_URL}; try { upsertEnvFile(process.env.RMS_FILE, { REDME_SHIELD_SEED: 'abc' }); console.log('written'); } catch (e) { console.log('failed'); }`, { RMS_FILE: p });
+    if (out === null) return t.skip('file size limits cannot be set here');
+    assert.equal(out.trim(), 'failed');
+    assert.equal(fs.readFileSync(p, 'utf8'), old, 'nothing the file held was lost');
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp.')), [], 'no temporary file left behind');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.env: rewriting in place puts the old bytes back when the new ones do not fit, and cuts nothing first', { skip: process.platform === 'win32' }, (t) => {
+  const dir = tmp();
+  try {
+    const p = path.join(dir, '.env');
+    const old = bigEnv();
+    fs.writeFileSync(p, old);
+    const body = `APP_KEY=base64:changed\n${old.slice(old.indexOf('\n') + 1)}# Redme Shield\nREDME_SHIELD_SEED="x"\n`;
+    // The in-place write itself, under a file size limit: a line changes in the middle (bytes are overwritten before
+    // the write fails where the file has to grow), or lines are only added at the end.
+    for (const [name, next] of [['a line in the middle changes', body], ['lines added at the end', `${old}${'NEW_VAR=value\n'.repeat(200)}`]]) {
+      fs.writeFileSync(p, old);
+      fs.writeFileSync(path.join(dir, 'new'), next);
+      const out = runLimited(`import fs from 'node:fs'; import { rewriteInPlace } from ${CLI_URL}; try { rewriteInPlace(process.env.RMS_FILE, fs.readFileSync(process.env.RMS_NEW)); console.log('written'); } catch (e) { console.log('failed'); }`, { RMS_FILE: p, RMS_NEW: path.join(dir, 'new') });
+      if (out === null) return t.skip('file size limits cannot be set here');
+      assert.equal(out.trim(), 'failed', name);
+      assert.equal(fs.readFileSync(p, 'utf8'), old, `${name}: the file holds what it held`);
+    }
+    // Without a limit, with the rename failing: grown, shortened and edited in the middle, the same file with the new content.
+    const realRename = fs.renameSync;
+    try {
+      fs.renameSync = () => { const e = new Error('EBUSY'); e.code = 'EBUSY'; throw e; };
+      fs.chmodSync(p, 0o640);
+      const inode = fs.statSync(p).ino;
+      for (const next of [body, 'short\n', `${old}more\n`, `${old.slice(0, 5000)}X${old.slice(5001)}`, '']) {
+        replaceFile(p, Buffer.from(next));
+        assert.equal(fs.readFileSync(p, 'utf8'), next);
+        assert.equal(fs.statSync(p).ino, inode, 'the same file');
+        assert.equal(fs.statSync(p).mode & 0o777, 0o640);
+      }
+    } finally { fs.renameSync = realRename; }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.env: a temporary file that cannot be created (the name is too long for the folder) leaves the existing file alone', { skip: process.platform === 'win32' }, (t) => {
+  const dir = tmp();
+  try {
+    const p = path.join(dir, `.env-${'x'.repeat(245)}`);
+    try { fs.writeFileSync(p, 'A=1\nB=2\n'); } catch { return t.skip('this file system does not take a 250-character name'); }
+    assert.throws(() => replaceFile(p, Buffer.from('A=1\nB=2\nC=3\n')), /ENAMETOOLONG|name too long/i);
+    assert.equal(fs.readFileSync(p, 'utf8'), 'A=1\nB=2\n', 'the file was not touched, in place or otherwise');
+    assert.deepEqual(fs.readdirSync(dir), [path.basename(p)]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.env: a temporary file that cannot be written leaves the existing file alone and is not left behind', { skip: process.platform === 'win32' }, () => {
+  const dir = tmp();
+  const realWrite = fs.writeSync;
+  const realTruncate = fs.ftruncateSync;
+  try {
+    const p = path.join(dir, '.env');
+    fs.writeFileSync(p, 'A=1\nB=2\n');
+    const cuts = [];
+    let tmpFd = null;
+    const realOpen = fs.openSync;
+    fs.openSync = (f, ...a) => { const fd = realOpen(f, ...a); if (String(f).includes('.tmp.')) tmpFd = fd; return fd; };
+    fs.writeSync = (fd, ...a) => { if (fd === tmpFd) { const e = new Error('ENOSPC: no space left on device'); e.code = 'ENOSPC'; throw e; } return realWrite(fd, ...a); };
+    fs.ftruncateSync = (fd, n) => { cuts.push(n); return realTruncate(fd, n); };
+    try { assert.throws(() => upsertEnvFile(p, { REDME_SHIELD_SEED: 'abc' }), /ENOSPC/); } finally { fs.openSync = realOpen; }
+    assert.equal(fs.readFileSync(p, 'utf8'), 'A=1\nB=2\n');
+    assert.deepEqual(cuts, [], 'the file was never cut');
+    assert.deepEqual(fs.readdirSync(dir), ['.env']);
+  } finally { fs.writeSync = realWrite; fs.ftruncateSync = realTruncate; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('.env: a symbolic link is never followed, and a path that is not a regular file is refused before anything is issued', { skip: process.platform === 'win32' }, () => {
   const dir = tmp({ 'shared.env': 'OTHER=1\n' });
   try {
@@ -247,6 +335,21 @@ test('init: asks once, installs this exact version with the project\'s package m
     assert.match(out, /Express: in server\.js, before your routes:\n {2}import \{ redmeShield \} from 'redme-shield';\n {2}app\.use\(redmeShield\(\)\);/);
     assert.ok(out.includes(ENV_LOAD_NOTE.node));
     assert.ok(!out.includes('.gitignore'), '.env is ignored here: nothing to say');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('help shows the three plans of the README with their prices, the pointer to the latest prices, and the plain one-line description', async () => {
+  const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.3.0"}}' });
+  try {
+    const help = await capture(() => runCli(['node', 'redme-shield', '--help'], dir, { ...IO }));
+    const init = await capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], dir, { ...IO, isInteractive: () => false }));
+    for (const want of ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back']) assert.ok(help.out.includes(want), want);
+    assert.match(help.out, /^Redme Shield CLI v6\.3\.0 — open-source AI hacking shield\n/);
+    assert.match(help.out, /\n  Latest prices: https:\/\/redme\.ai\n\nCommands:/);
+    assert.match(help.out, /Cloud connection: see https:\/\/redme\.ai\n?$/);
+    for (const { out } of [help, init]) assert.doesNotMatch(out, /Starter|15 domains|trial|Harness/);
+    assert.match(init.out, /Connect to Redme Cloud anytime: npx redme-shield init \(plans and prices: https:\/\/redme\.ai\)/);
+    assert.doesNotMatch(init.out, /\$\s?\d/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

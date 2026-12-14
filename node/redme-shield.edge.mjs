@@ -6,7 +6,7 @@
 // lets every request through. Nothing is protected while it is in use — run the engine in a Node.js runtime
 // (Next.js: proxy.js, or a route handler / custom server on the Node.js runtime).
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.2.1';
+export const SDK_VERSION = '6.3.0';
 export const CRAWLER_SNAPSHOT = '';
 export const UNSUPPORTED_RUNTIME = true;
 

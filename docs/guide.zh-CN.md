@@ -127,6 +127,22 @@ Node.js 包 **只支持 ESM**(使用 `import`；从 Node.js 22 起可以用 `req
 
 **Go 模块路径。** 模块路径是 `github.com/ai3inc/redme-shield/go/v6`。Go 从 v2 起要求路径中带有主版本号，所以无法用 `…/go@v6.x` 获取。发布标签是 `go/v6.x.y`。单文件副本依然可用：`npx redme-shield init --stack go --offline` 会写出 `internal/redmeshield/redme_shield.go`。
 
+### PHP 与 Ruby
+
+检查方式与其他语言相同:诱饵、拦截规则和已知爬虫名单完全一致。
+
+```bash
+# PHP 7.4+:原生 PHP、WordPress、Laravel、PSR-15(Slim、Mezzio)
+composer require ai3inc/redme-shield
+vendor/bin/redme-shield init                # 或:init --offline
+
+# Ruby 3.1+:Rack(含 Rails 和 Sinatra)
+bundle add redme-shield
+bundle exec redme-shield init               # 或:init --offline
+```
+
+Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加一行 `use RedmeShield::Middleware` 即可。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
+
 ### 在自己的机器上验证
 
 ```bash

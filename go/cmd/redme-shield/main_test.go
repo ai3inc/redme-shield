@@ -10,9 +10,11 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -284,6 +286,30 @@ func TestInitPairsWritesEnv0600AndPrintsNoSecret(t *testing.T) {
 	}
 }
 
+func TestHelpShowsTheThreePlansOfTheReadmeWithTheirPricesAndThePointerToTheLatestPrices(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	_, help, _ := runCLI(t, nil, dir, "--help")
+	_, init, _ := runCLI(t, nil, dir, "init", "--offline")
+	for _, want := range []string{"Open source", "$0, free forever", "Stopping common scans", "Shield Pro", "$49/mo", "$490/yr (2 months free)", "Live services that handle customer data", "Shield Ultra", "$199/mo", "$1,990/yr (2 months free)", "Attacks that keep coming back"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("the help does not show %q:\n%s", want, help)
+		}
+	}
+	if !strings.HasPrefix(help, "Redme Shield CLI v6.3.0 — open-source AI hacking shield\n") {
+		t.Errorf("first line:\n%s", help)
+	}
+	if !strings.Contains(help, "\n  Latest prices: https://redme.ai\n\nCommands") || !strings.HasSuffix(strings.TrimRight(help, "\n"), "\nCloud connection: see https://redme.ai") {
+		t.Errorf("the pointers to the site are missing:\n%s", help)
+	}
+	if m := regexp.MustCompile(`Starter|15 domains|trial|Harness`).FindString(help + init); m != "" {
+		t.Errorf("%q is back", m)
+	}
+	if !strings.Contains(init, "Connect to Redme Cloud anytime:") || !strings.Contains(init, "(plans and prices: https://redme.ai)") || regexp.MustCompile(`\$\s?\d`).MatchString(init) {
+		t.Errorf("the end of the offline init:\n%s", init)
+	}
+}
+
 func TestOfflineInitMakesNoCallAndSymlinkIsLeftAlone(t *testing.T) {
 	clearShieldEnv(t)
 	dir := t.TempDir()
@@ -506,6 +532,151 @@ func TestWhereARenameIsNotPossibleTheFileIsRewrittenInPlaceAndAHardLinkStaysALin
 	b, _ := os.ReadFile(other)
 	if string(a) != string(b) {
 		t.Errorf("the second name was left with the old content: %q vs %q", b, a)
+	}
+}
+
+// A full disk, as far as one process can make it: a file may not grow beyond a few KB, so a write that extends a file
+// fails with an error (the signal is ignored). The test binary runs itself again, as the helper test named, under that
+// limit; ok is false where this cannot be arranged.
+func runLimited(t *testing.T, helper string, env ...string) (out string, ok bool) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return "", false
+	}
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		return "", false
+	}
+	cmd := exec.Command("/bin/sh", "-c", `trap "" XFSZ; ulimit -f 8 || exit 97; exec "$0" -test.run="^`+helper+`$"`, os.Args[0])
+	cmd.Env = append(append(os.Environ(), env...), "RMS_HELPER=1")
+	raw, err := cmd.CombinedOutput()
+	if ee, isExit := err.(*exec.ExitError); isExit && ee.ExitCode() == 97 {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func bigEnv() string {
+	var b strings.Builder
+	b.WriteString("APP_KEY=base64:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=\n")
+	for i := 0; i < 1500; i++ {
+		b.WriteString("VAR_" + strings.Repeat("0", 4-len(strconv.Itoa(i))) + strconv.Itoa(i) + "=value-" + strconv.Itoa(i) + "\n")
+	}
+	return b.String()
+}
+
+// Helper process of TestWhenTheDiskIsFullTheExistingEnvIsLeftExactlyAsItWas; does nothing in an ordinary run.
+func TestHelperFullDisk(t *testing.T) {
+	if os.Getenv("RMS_HELPER") != "1" {
+		t.Skip("helper process")
+	}
+	if _, _, err := upsertEnvFile(os.Getenv("RMS_FILE"), []kv{{"REDME_SHIELD_SEED", "abc"}}); err != nil {
+		os.Stdout.WriteString("RESULT failed\n")
+		return
+	}
+	os.Stdout.WriteString("RESULT written\n")
+}
+
+// Helper process of TestRewritingInPlaceMustPutTheOldBytesBack...; does nothing in an ordinary run.
+func TestHelperInPlace(t *testing.T) {
+	if os.Getenv("RMS_HELPER") != "1" {
+		t.Skip("helper process")
+	}
+	data, _ := os.ReadFile(os.Getenv("RMS_NEW"))
+	if err := rewriteInPlace(os.Getenv("RMS_FILE"), data); err != nil {
+		os.Stdout.WriteString("RESULT failed\n")
+		return
+	}
+	os.Stdout.WriteString("RESULT written\n")
+}
+
+func TestWhenTheDiskIsFullTheExistingEnvIsLeftExactlyAsItWas(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".env")
+	old := bigEnv()
+	if err := os.WriteFile(p, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, ok := runLimited(t, "TestHelperFullDisk", "RMS_FILE="+p)
+	if !ok {
+		t.Skip("file size limits cannot be set here")
+	}
+	if !strings.Contains(out, "RESULT failed") {
+		t.Fatalf("the write did not fail: %s", out)
+	}
+	if raw, _ := os.ReadFile(p); string(raw) != old {
+		t.Errorf("the file lost what it held: %d bytes of %d", len(raw), len(old))
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp.*")); len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}
+
+func TestATemporaryFileThatCannotBeCreatedBecauseTheNameIsTooLongLeavesTheExistingFileAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file names")
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".env-"+strings.Repeat("x", 245))
+	if err := os.WriteFile(p, []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Skip("this file system does not take a 250-character name")
+	}
+	if err := replaceFile(p, []byte("A=1\nB=2\nC=3\n"), 0o600); err == nil {
+		t.Fatal("the write was reported as done")
+	}
+	if raw, _ := os.ReadFile(p); string(raw) != "A=1\nB=2\n" {
+		t.Errorf("the file was touched: %q", raw)
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 1 {
+		t.Errorf("files left behind: %v", left)
+	}
+}
+
+func TestRewritingInPlaceMustPutTheOldBytesBackWhenTheNewOnesDoNotFitAndCutsNothingFirst(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".env")
+	old := bigEnv()
+	if err := os.WriteFile(p, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := "APP_KEY=base64:changed\n" + old[strings.Index(old, "\n")+1:] + "# Redme Shield\nREDME_SHIELD_SEED=\"x\"\n"
+	// The in-place write itself, under a file size limit: a line changes in the middle (bytes are overwritten before the
+	// write fails where the file has to grow), or lines are only added at the end.
+	for name, next := range map[string]string{"a line in the middle changes": body, "lines added at the end": old + strings.Repeat("NEW_VAR=value\n", 200)} {
+		if err := os.WriteFile(p, []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "new"), []byte(next), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, ok := runLimited(t, "TestHelperInPlace", "RMS_FILE="+p, "RMS_NEW="+filepath.Join(dir, "new"))
+		if !ok {
+			t.Skip("file size limits cannot be set here")
+		}
+		if !strings.Contains(out, "RESULT failed") {
+			t.Fatalf("%s: the write did not fail: %s", name, out)
+		}
+		if raw, _ := os.ReadFile(p); string(raw) != old {
+			t.Errorf("%s: the file holds %d bytes, not the %d it held", name, len(raw), len(old))
+		}
+	}
+	if err := os.WriteFile(p, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Without a limit, with the rename failing: grown, shortened and edited in the middle, the same file with the new content.
+	real := renameFile
+	renameFile = func(string, string) error { return &os.LinkError{Op: "rename", Err: syscall.EBUSY} }
+	defer func() { renameFile = real }()
+	_ = os.Chmod(p, 0o640)
+	before, _ := os.Stat(p)
+	for _, next := range []string{body, "short\n", old + "more\n", old[:5000] + "X" + old[5001:], ""} {
+		if err := replaceFile(p, []byte(next), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(p)
+		after, _ := os.Stat(p)
+		if string(raw) != next || !os.SameFile(before, after) || after.Mode().Perm() != 0o640 {
+			t.Errorf("not the same file with the new content: %d bytes, want %d", len(raw), len(next))
+		}
 	}
 }
 

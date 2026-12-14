@@ -1,4 +1,4 @@
-// Redme Shield — Open-Source AI Attack Defense Harness (Node.js 18+, zero dependencies, MIT License).
+// Redme Shield — open-source AI hacking shield (Node.js 18+, zero dependencies, MIT License).
 // Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
 //
 // Seamless Setup (Installs middleware + pairs Redme Shield Pro / Ultra via 1-click browser OAuth):
@@ -24,7 +24,7 @@ import path from 'node:path';
 // `VERSION` is the wire-compatible family tag sent in payloads since 6.0.0 (kept so 6.0.x servers keep parsing it).
 // `SDK_VERSION` is the exact release, reported in the User-Agent so a paired console can flag outdated installs.
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.2.1';
+export const SDK_VERSION = '6.3.0';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 

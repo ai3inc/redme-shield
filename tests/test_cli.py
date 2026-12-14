@@ -176,6 +176,20 @@ class CliInit(unittest.TestCase):
             self.assertEqual(env2.count("REDME_SHIELD_KEY_ID="), 1)
             self.assertIn("sk_demo-app_aaaaaaaaaaaa", env2)
 
+    def test_help_shows_the_three_plans_of_the_readme_with_their_prices_and_the_pointer_to_the_latest_prices(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, help_out = run(["--help"], d)
+            _, init_out = run(["init", "--offline"], d)
+            for want in ("Open source", "$0, free forever", "Stopping common scans", "Shield Pro", "$49/mo", "$490/yr (2 months free)", "Live services that handle customer data", "Shield Ultra", "$199/mo", "$1,990/yr (2 months free)", "Attacks that keep coming back"):
+                self.assertIn(want, help_out)
+            self.assertTrue(help_out.startswith("Redme Shield CLI v6.3.0 — open-source AI hacking shield\n"))
+            self.assertIn("\n  Latest prices: https://redme.ai\n\nCommands:", help_out)
+            self.assertRegex(help_out, r"Cloud connection: see https://redme\.ai\n?$")
+            for out in (help_out, init_out):
+                self.assertNotRegex(out, r"Starter|15 domains|trial|Harness")
+            self.assertIn("Connect to Redme Cloud anytime: python -m redme_shield init (plans and prices: https://redme.ai)", init_out)
+            self.assertNotRegex(init_out, r"\$\s?\d")
+
     def test_offline_init_makes_no_call_and_notes_gitignore_and_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             class Never:
@@ -373,6 +387,104 @@ class EnvFileKeepsWhatItFinds(unittest.TestCase):
         with open(other) as a, open(p) as b:
             self.assertEqual(a.read(), b.read())
         self.assertEqual(os.stat(p).st_nlink, 2)
+
+    # A full disk, as far as one process can make it: a file may not grow beyond a few KB, so a write that extends a
+    # file fails with an error (the signal is ignored). Returns the child's output, or None where that cannot be arranged.
+    @staticmethod
+    def _run_limited(code, env):
+        if os.name == "nt" or not os.path.exists("/bin/sh"):
+            return None
+        r = subprocess.run(["/bin/sh", "-c", 'trap "" XFSZ; ulimit -f 8 || exit 97; exec "$0" "$@"', sys.executable, "-I", "-c", code],
+                           env={**os.environ, **env}, capture_output=True, text=True)
+        return None if r.returncode == 97 else r.stdout + r.stderr
+
+    @staticmethod
+    def _big_env():
+        return "APP_KEY=base64:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=\n" + "".join(f"VAR_{i:04d}=value-{i:04d}\n" for i in range(1500))
+
+    def test_when_the_disk_is_full_the_existing_env_is_left_exactly_as_it_was(self):
+        d = _tmp_project({".env": self._big_env()})
+        p = os.path.join(d, ".env")
+        os.chmod(p, 0o600)
+        old = self._big_env()
+        code = ("import os, sys; sys.path.insert(0, %r)\nfrom redme_shield import cli\n"
+                "try:\n    cli.upsert_env_file(os.environ['RMS_FILE'], {'REDME_SHIELD_SEED': 'abc'}); print('written')\n"
+                "except OSError:\n    print('failed')\n") % os.path.join(HERE, "..", "python")
+        out = self._run_limited(code, {"RMS_FILE": p})
+        if out is None:
+            self.skipTest("file size limits cannot be set here")
+        self.assertEqual(out.strip(), "failed")
+        with open(p) as f:
+            self.assertEqual(f.read(), old, "nothing the file held was lost")
+        self.assertEqual([n for n in os.listdir(d) if ".tmp." in n], [], "no temporary file left behind")
+
+    def test_rewriting_in_place_puts_the_old_bytes_back_when_the_new_ones_do_not_fit_and_cuts_nothing_first(self):
+        d = _tmp_project({".env": self._big_env()})
+        p = os.path.join(d, ".env")
+        old = self._big_env()
+        new = "APP_KEY=base64:changed\n" + old[old.index("\n") + 1:] + '# Redme Shield\nREDME_SHIELD_SEED="x"\n'
+        with open(os.path.join(d, "new"), "w") as f:
+            f.write(new)
+        # The in-place write itself, under a file size limit: a line changes in the middle (bytes are overwritten before the
+        # write fails where the file has to grow), or lines are only added at the end.
+        code = ("import os, sys; sys.path.insert(0, %r)\nfrom redme_shield import cli\n"
+                "try:\n    cli._eng._cli_rewrite_in_place(os.environ['RMS_FILE'], open(os.environ['RMS_NEW'], 'rb').read()); print('written')\n"
+                "except OSError:\n    print('failed')\n") % os.path.join(HERE, "..", "python")
+        for name, text in (("a line in the middle changes", new), ("lines added at the end", old + "NEW_VAR=value\n" * 200)):
+            with open(p, "w") as f:
+                f.write(old)
+            with open(os.path.join(d, "new"), "w") as f:
+                f.write(text)
+            out = self._run_limited(code, {"RMS_FILE": p, "RMS_NEW": os.path.join(d, "new")})
+            if out is None:
+                self.skipTest("file size limits cannot be set here")
+            self.assertEqual(out.strip(), "failed", name)
+            with open(p) as f:
+                self.assertEqual(f.read(), old, name + ": the file holds what it held")
+        # Without a limit, with the rename failing: grown, shortened and edited in the middle, the same file with the new content.
+        os.chmod(p, 0o640)
+        inode = os.stat(p).st_ino
+        with mock.patch.object(os, "replace", side_effect=OSError(errno.EBUSY, "Device or resource busy")):
+            for body in (new, "short\n", old + "more\n", old[:5000] + "X" + old[5001:], ""):
+                cli._eng._cli_replace_file(p, body.encode())
+                with open(p) as f:
+                    self.assertEqual(f.read(), body)
+                self.assertEqual(os.stat(p).st_ino, inode, "the same file")
+                self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o640)
+
+    def test_a_temporary_file_that_cannot_be_created_because_the_name_is_too_long_leaves_the_existing_file_alone(self):
+        d = tempfile.mkdtemp(prefix="rms-cli-")
+        p = os.path.join(d, ".env-" + "x" * 245)
+        try:
+            with open(p, "w") as f:
+                f.write("A=1\nB=2\n")
+        except OSError:
+            self.skipTest("this file system does not take a 250-character name")
+        with self.assertRaises(OSError):
+            cli._eng._cli_replace_file(p, b"A=1\nB=2\nC=3\n")
+        with open(p) as f:
+            self.assertEqual(f.read(), "A=1\nB=2\n", "the file was not touched, in place or otherwise")
+        self.assertEqual(os.listdir(d), [os.path.basename(p)])
+
+    def test_a_temporary_file_that_cannot_be_written_leaves_the_existing_file_alone(self):
+        d = _tmp_project({".env": "A=1\nB=2\n"})
+        p = os.path.join(d, ".env")
+        real_open = os.open
+        cuts = []
+        real_truncate = os.ftruncate
+
+        def fake_open(path, *a, **k):
+            if ".tmp." in str(path):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_open(path, *a, **k)
+
+        with mock.patch.object(os, "open", side_effect=fake_open), mock.patch.object(os, "ftruncate", side_effect=lambda fd, n: (cuts.append(n), real_truncate(fd, n))[1]):
+            with self.assertRaises(OSError):
+                cli.upsert_env_file(p, {"REDME_SHIELD_SEED": "abc"})
+        with open(p) as f:
+            self.assertEqual(f.read(), "A=1\nB=2\n")
+        self.assertEqual(cuts, [], "the file was never cut")
+        self.assertEqual(os.listdir(d), [".env"])
 
     def test_a_link_is_never_followed_and_what_is_not_a_regular_file_is_refused_before_anything_is_issued(self):
         d = _tmp_project({"shared.env": "OTHER=1\n"})

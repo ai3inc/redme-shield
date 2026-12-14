@@ -1,0 +1,214 @@
+# frozen_string_literal: true
+
+# Redme Shield — open-source AI hacking shield (Ruby 3.1+, zero dependencies, MIT License).
+# Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
+#
+# The same engine as the Node.js, Python and Go ones: same decoys, canaries, quarantine, client-address rules and
+# known-crawler table (the shared vectors in tests/ run against all of them).
+#
+#   bundle add redme-shield && bundle exec redme-shield init
+#
+#   use RedmeShield::Middleware                      # Rack, Sinatra (config.ru)
+#   config.middleware.insert_before 0, RedmeShield::Middleware   # Rails (done for you by the Railtie)
+#
+# Connect Redme Shield Pro / Ultra (https://redme.ai/app?tab=shield):
+#
+#   REDME_SHIELD_URL=https://redme.ai
+#   REDME_SHIELD_KEY_ID=sk_...
+#   REDME_SHIELD_SECRET=shs_...
+
+require 'json'
+require 'openssl'
+require 'securerandom'
+require 'monitor'
+require 'time'
+
+require_relative 'redme_shield/version'
+require_relative 'redme_shield/net'
+require_relative 'redme_shield/crawlers'
+
+module RedmeShield
+  DATA_DIR = File.join(__dir__, 'redme_shield', 'data')
+  # Decoy table: the JSON text the other engines embed (one generated source, so they cannot drift). `paths` maps a
+  # request path to a kind, `kinds` holds the content type and one or more bodies for that kind. Placeholders:
+  # {T} canary, {B} base64("ci:" + canary), {H} 40 hex characters, {N} operator notice.
+  DECOY_SPEC = JSON.parse(File.read(File.join(DATA_DIR, 'decoys.json'), encoding: 'UTF-8')).freeze
+  EDGE_DECOYS = DECOY_SPEC['paths'].freeze
+  DECOY_KINDS = DECOY_SPEC['kinds'].freeze
+  LEGACY_KINDS = { 'git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env' }.freeze
+  NOTICE_PREFIX = { 'env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- ' }.freeze
+  # Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.
+  SCANNER_UAS = ['feroxbuster', 'gobuster', 'wpscan', 'whatweb', 'fuzz faster u fool', 'nikto', 'sqlmap', 'nuclei', 'dirbuster', 'wfuzz', 'masscan', 'zgrab', 'nmap scripting engine', '() { :;'].freeze
+  SCANNER_UA_RX = Regexp.new(SCANNER_UAS.map { |x| Regexp.escape(x) }.join('|'), Regexp::IGNORECASE)
+  SENSITIVE_QKEY_RX = /(?:\A(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)\z|token|secret|password|apikey|api_key)/i
+  SUBADDRESS_HOSTS = %w[outlook.com hotmail.com live.com icloud.com me.com proton.me protonmail.com fastmail.com yahoo.com naver.com kakao.com daum.net].freeze
+  FULL_STOP_LOOKALIKES = /[。‧·・܁܂]/
+  JS_SPACE = /[\s   -     　﻿]/
+
+  # Input bounds (identical in every engine).
+  MAX_PATH = 2048
+  MAX_UA = 512
+  MAX_EMAIL = 320
+  MAX_XFF = 1024
+  MAX_RESP_BYTES = 4 * 1024 * 1024
+  CANARY_SCAN_BYTES = 65_536
+  CANARY_MAX_WINDOWS = 32
+  CANARY_MAX_CHECKS = 8
+  CANARY_MAX_HEADERS = 64
+  CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/
+  CDN_MARKER_HEADERS = %w[cf-ray cf-connecting-ip cdn-loop x-amz-cf-id x-vercel-id fastly-client-ip true-client-ip x-azure-fdid x-akamai-edgescape].freeze
+
+  # Server-pushed rules are refused when they are generic enough to match ordinary traffic.
+  BENIGN_UAS = [
+    'mozilla/5.0 (windows nt 10.0; win64; x64) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 safari/537.36 edg/131.0.0.0',
+    'mozilla/5.0 (macintosh; intel mac os x 10_15_7) applewebkit/605.1.15 (khtml, like gecko) version/18.1 safari/605.1.15',
+    'mozilla/5.0 (x11; linux x86_64; rv:133.0) gecko/20100101 firefox/133.0',
+    'mozilla/5.0 (iphone; cpu iphone os 18_1 like mac os x) applewebkit/605.1.15 (khtml, like gecko) version/18.1 mobile/15e148 safari/604.1',
+    'mozilla/5.0 (linux; android 14; sm-s928n) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 mobile safari/537.36 samsungbrowser/27.0',
+    'mozilla/5.0 (compatible; googlebot/2.1; +http://www.google.com/bot.html)',
+    'mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)',
+    'mozilla/5.0 (compatible; yeti/1.1; +https://naver.me/spd)',
+    'stripe/1.0 (+https://stripe.com/docs/webhooks)',
+    'mozilla/5.0+(compatible; uptimerobot/2.0; http://www.uptimerobot.com/)',
+    'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+    'slackbot-linkexpanding 1.0 (+https://api.slack.com/robots)',
+    'kube-probe/1.31', 'elb-healthchecker/2.0', 'googlehc/1.0'
+  ].freeze
+  BENIGN_PATHS = %w[
+    / /index.html /favicon.ico /robots.txt /sitemap.xml /manifest.json /api/ /static/ /assets/
+    /_next/ /public/ /images/ /css/ /js/ /health /healthz /login /logout /signup /auth/
+    /oauth/ /webhook /webhooks/ /graphql /.well-known/ /admin/ /app/ /docs/ /v1/ /v2/
+  ].freeze
+
+  NO_STORE = { 'cache-control' => 'private, no-store' }.freeze
+  PATH_WORD_RX = /\A\.?[a-z][a-z0-9._-]{0,23}\z/
+
+  # What to answer instead of running the application: a decoy (200) or a refusal (403 unless configured otherwise).
+  Decision = Struct.new(:status, :content_type, :body, :headers)
+
+  module_function
+
+  def rule_too_broad?(kind, value)
+    v = value.to_s.downcase
+    case kind.to_s
+    when 'ua' then v.length < 4 || v.length > 128 || BENIGN_UAS.any? { |u| u.include?(v) }
+    when 'prefix' then v.length < 4 || v.length > 256 || !v.start_with?('/') || BENIGN_PATHS.any? { |p| p.start_with?(v) }
+    when 'decoy' then v.length < 2 || v.length > 256 || !v.start_with?('/') || BENIGN_PATHS.include?(v) || BENIGN_PATHS.include?("#{v}/")
+    else true
+    end
+  end
+
+  # A copy that is valid UTF-8 whatever the bytes were (Rack hands over binary strings): invalid bytes become "?".
+  def utf8(str)
+    s = str.to_s
+    return s if s.encoding == Encoding::UTF_8 && s.valid_encoding?
+
+    s.dup.force_encoding(Encoding::UTF_8).scrub('?')
+  end
+
+  # Length as the other engines count it (UTF-16 code units).
+  def utf16_length(str)
+    str.ascii_only? ? str.length : str.each_char.sum { |ch| ch.ord > 0xffff ? 2 : 1 }
+  end
+
+  # What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme are kept;
+  # anything else (tokens, ids, e-mail addresses, file names, non-ASCII text) is replaced with `~<length>`.
+  def shape_path(path, words = true)
+    p = path.to_s
+    p = '/' if p.empty?
+    p = p.dup.force_encoding(Encoding::UTF_8).scrub('?')
+    segs = p[0, 512].split('/', -1)
+    out = []
+    segs.each_with_index do |seg, k|
+      break if k >= 12
+
+      if seg.empty?
+        out << ''
+        next
+      end
+      digits = seg.count('0-9')
+      out << (words && digits <= 3 && PATH_WORD_RX.match?(seg) ? seg : "~#{utf16_length(seg)}")
+    end
+    s = out.join('/')[0, 180]
+    s.empty? ? '/' : s
+  end
+
+  # One spelling per mailbox, so that a blocklist entry matches however the address was typed: Unicode NFKC,
+  # look-alike full stops, no white space, lower case; dots around the host removed; `+tag` dropped where the
+  # provider ignores it; Gmail's dots dropped and googlemail.com read as gmail.com.
+  def canonical_email(address)
+    typed = address.to_s.dup.force_encoding(Encoding::UTF_8).scrub('')[0, MAX_EMAIL * 4]
+    text = begin
+      typed.unicode_normalize(:nfkc)
+    rescue StandardError
+      typed
+    end
+    text = text.sub(/\A#{JS_SPACE.source}+/, '').sub(/#{JS_SPACE.source}+\z/, '')[0, MAX_EMAIL]
+    text = text.gsub(FULL_STOP_LOOKALIKES, '.').gsub(JS_SPACE, '').downcase
+    split = text.rindex('@')
+    return text if split.nil?
+
+    mailbox = text[0, split]
+    host = text[(split + 1)..].sub(/\A\.+/, '').sub(/\.+\z/, '')
+    gmail = %w[gmail.com googlemail.com].include?(host)
+    tag = mailbox.index('+')
+    mailbox = mailbox[0, tag] if tag && (gmail || SUBADDRESS_HOSTS.include?(host))
+    if gmail
+      mailbox = mailbox.delete('.')
+      host = 'gmail.com'
+    end
+    "#{mailbox}@#{host}"
+  end
+
+  # SHA-256 of the canonical spelling, as lower-case hex: the form in which addresses appear in a blocklist.
+  def email_hash(address)
+    OpenSSL::Digest::SHA256.hexdigest(canonical_email(address))
+  end
+
+  def env_flag(value)
+    %w[1 true on yes].include?(value.to_s.strip.downcase)
+  end
+
+  def env_list(value)
+    value.to_s.split(',').map(&:strip).reject(&:empty?)
+  end
+
+  # Reads REDME_SHIELD_* lines (and nothing else) from a .env file into ENV, without replacing what is already set.
+  # Returns the number of values taken. `redme-shield init` writes that file; apps that already use dotenv need not call this.
+  def load_env(path = '.env')
+    st = File.lstat(path)
+    return 0 unless st.file? && st.size <= 1024 * 1024
+    return 0 if File::ALT_SEPARATOR.nil? && (st.mode & 0o002).positive? # a file anyone on the machine can write is not read
+
+    n = 0
+    File.read(path, encoding: 'UTF-8').each_line do |ln|
+      m = /\A\s*(?:export\s+)?(REDME_SHIELD_[A-Z0-9_]+)\s*=\s*(.*?)\s*\z/.match(ln.chomp)
+      next unless m
+
+      v = m[2]
+      v = v[1..-2] if v.length >= 2 && ['"', "'"].include?(v[0]) && v[-1] == v[0]
+      next if v.empty? || !ENV[m[1]].to_s.empty?
+
+      ENV[m[1]] = v
+      n += 1
+    end
+    n
+  rescue StandardError
+    0
+  end
+
+  # The same view of the path as the other engines: /%2eenv is /.env; a malformed escape leaves the path as it came.
+  def decode_path(pathname)
+    return pathname unless pathname.include?('%')
+
+    p = pathname.length > MAX_PATH ? pathname[0, MAX_PATH] : pathname
+    return pathname if /%(?![0-9a-fA-F]{2})/.match?(p)
+
+    d = p.b.gsub(/%([0-9a-fA-F]{2})/) { Regexp.last_match(1).hex.chr }.force_encoding(Encoding::UTF_8)
+    d.valid_encoding? ? d : pathname
+  end
+end
+
+require_relative 'redme_shield/shield'
+require_relative 'redme_shield/middleware'
+require_relative 'redme_shield/railtie' if defined?(Rails::Railtie)

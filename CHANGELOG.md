@@ -1,5 +1,86 @@
 # Changelog
 
+## 6.3.0 — PHP and Ruby
+
+### Added
+
+- **PHP engine** (`composer require ai3inc/redme-shield`, PHP 7.4+, no dependencies): plain PHP, WordPress
+  (`wp-config.php` line or must-use plugin), Laravel (auto-discovered), PSR-15. The decisions are those of the other
+  engines and the shared vectors in `tests/` run against it. See [docs/php.md](docs/php.md).
+- **Ruby engine** (`bundle add redme-shield`, Ruby 3.1+, standard library only): Rack middleware for Rails (Railtie),
+  Sinatra and any Rack app. Thread-safe; optional shared quarantine between forked workers. See
+  [docs/ruby.md](docs/ruby.md).
+- Both come with a command line (`init`, `doctor`, `crawlers`; PHP also `tick` and `wordpress-install`) that speaks
+  the pairing protocol of the other three.
+- **A path the application serves itself is not answered with a decoy** (PHP and Ruby): an existing file, a route
+  (Laravel and Rails routers, any HTTP method), WordPress's own paths. On WordPress, a rule received from a paired
+  rule server that names any other URL is applied only after WordPress has answered 404 for it, so a permalink
+  (`/shop/`, a post) and an address that WordPress or a plugin redirects are never decoys.
+
+### How the PHP engine keeps state and settings
+
+PHP forgets everything between requests, which gives this engine parts the others do not have. They are built so
+that they cannot become a way into the site or a way to take it down:
+
+- **State is kept in files in a private directory** (mode `0700`, owned by the PHP user; values are JSON), or in
+  the memory of one process for long-running servers. There is no store in shared memory: a cache shared by every
+  PHP-FPM pool of one master process can be read, emptied and written to by the other sites on that master, so
+  `REDME_SHIELD_STORE=apcu` is not supported (the engine uses files, with one warning). The name of the default
+  directory is derived from the installation seed.
+- **The settings file is data.** For WordPress and plain PHP, `init` writes `NAME="value"` lines to a file outside
+  the web root and prints the line that names it (`define('REDME_SHIELD_CONFIG', …)`). The engine never searches for
+  a settings file, never executes one, refuses one inside the document root and one that another user could have
+  written, and lets a variable set in the environment win over the file.
+- **Long-running servers** (Laravel Octane, Swoole, RoadRunner): every table the engine keeps in memory has the same
+  upper bound as in the other engines, and nothing is carried from one request to the next.
+- **When the state directory cannot be used**, requests pass, the failure and every other notice of the engine are
+  logged once a day (not per request), the directory is left alone for a minute, and `stats()['storeFault']` and
+  `doctor` say that quarantine is off and how to fix it (`REDME_SHIELD_STATE_DIR`).
+- **The Composer package holds the PHP engine and the Go module's files** (`.gitattributes` keeps tests, tools and the
+  other languages out of the archive; the Go files stay because the Go toolchain reads the same archive). Every PHP
+  file in it is a definition or returns at once when requested directly. The gem lists its files one by one.
+- On a PHP older than 7.4 the entry points do nothing instead of failing the site.
+
+### Command line (PHP and Ruby)
+
+- `init` keeps the owner, group and mode of an existing `.env` or settings file, also when it is run as root (the
+  file is rewritten in place when it cannot be replaced); a new file is created `0600` and given to the owner of the
+  project directory.
+- What the pairing server sends is checked rather than cleaned up: a key that does not have the form of a key, or an
+  authorization address on another site, ends the command and nothing is stored. Control characters never reach the
+  terminal, whatever their source.
+- No file is written through a symbolic link (`wordpress-install`, `crawlers update`, settings).
+- `doctor` sends its signed check to the address that came with the key, not to an address from another source.
+- `doctor` and `tick` look at the state directory and never create it: the web server's first request does, as the
+  user PHP runs as. `doctor` says when the directory does not exist yet, belongs to another user or is open to others,
+  and which account the check ran as. A directory of another user is a warning, not a failure, unless the web server
+  has reported that it cannot use it.
+
+### Command lines of all five engines
+
+- **A full disk does not cost you your `.env`.** If the temporary file cannot be written, the existing file is left as
+  it was and the command says it could not write. A file that has to be rewritten in place is written over, not
+  emptied first, and the old content is put back if the write fails. This applies to `init` and to `crawlers update`
+  (Node.js, Python, Go, PHP, Ruby).
+- `--help` shows the three plans with the names, prices and one-line descriptions of the comparison table in the
+  README, a line that points to https://redme.ai for the latest prices, and the commands. The first line of the help
+  and of the banner reads "open-source AI hacking shield". A test in CI (`bench/plans_check.py`) fails when a command
+  line and the README table differ.
+
+### Packages
+
+- The Node.js, Python and Go packages are version 6.3.0 as well; apart from the command-line changes above their
+  engines are those of 6.2.1.
+
+### Kept in step with 6.2.1
+
+- The PHP and Ruby engines apply the 6.2.1 rules: the per-country-code public-suffix list, the 113 refused
+  reverse-DNS suffixes, the wider update floors (128 entries, a /18, four /48s), no reports about loopback and
+  private clients, and `rules_rejected` as a note instead of a warning.
+- Limits that are constants in the code are compared with the Node.js engine's source by a test in each of the
+  two engines, so they cannot fall behind unnoticed. CI runs both engines (PHP 7.4, 8.1, 8.3, 8.4; Ruby 3.1, 3.2,
+  3.3).
+
 ## 6.2.1 — one line to install, one line to connect, in every language
 
 ### Added

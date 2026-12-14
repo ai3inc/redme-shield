@@ -28,7 +28,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
 
-const VERSION = '6.2.1';
+const VERSION = '6.3.0';
 const DEFAULT_BASE = 'https://redme.ai';
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -550,47 +550,69 @@ export function envIgnored(envPath) {
 // A file is replaced, never written through a link: the content goes to a temporary file in the same folder and is
 // renamed over the old one, so a failure half-way cannot lose what the file held. A new file gets `newMode`; an
 // existing regular file keeps its mode and its owner and group (copied from the old file; a user who may not hand the
-// file to its owner rewrites it in place instead). Where a rename is not possible — a single file mounted into a
-// container, a folder the user cannot write — the file is rewritten in place. A symbolic link is refused.
+// file to its owner rewrites it in place instead). Where a rename is not possible (a single file mounted into a
+// container) or the folder cannot be written by this user, the file is rewritten in place: it is not cut first, the new
+// content is written over the old one and a failure puts the old bytes back. When the temporary file cannot be written
+// for any other reason (no space left, a quota, an I/O error) the existing file is left exactly as it was and the
+// error is thrown. A symbolic link is refused.
 export function replaceFile(dest, data, newMode = 0o600) {
   let st = null;
   try { st = fs.lstatSync(dest); } catch { st = null; }
   if (st && !st.isFile()) throw new Error(`${path.basename(dest)} is not a regular file`);
   const tmp = `${dest}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  const writeAll = (fd, buf) => { let off = 0; while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off, off); };
-  const inPlace = () => {
-    const orig = fs.readFileSync(dest);
-    const fd = fs.openSync(dest, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0));
-    try {
-      try { fs.ftruncateSync(fd, 0); writeAll(fd, data); fs.fsyncSync(fd); } catch (e) {
-        try { fs.ftruncateSync(fd, 0); writeAll(fd, orig); } catch { /* the original could not be put back either */ }
-        throw e;
-      }
-    } finally { fs.closeSync(fd); }
-  };
-  let renamed = false;
+  const writeAll = (fd, buf, from = 0) => { let off = from; while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off, off); };
+  let fd = null;
   try {
-    const fd = fs.openSync(tmp, 'wx', newMode);
-    try { writeAll(fd, data); try { fs.fsyncSync(fd); } catch { /* not supported here */ } } finally { fs.closeSync(fd); }
-    let keptOwner = true;
-    if (st && process.platform !== 'win32') {
-      try { fs.chownSync(tmp, st.uid, st.gid); } catch { try { fs.chownSync(tmp, -1, st.gid); } catch { /* not ours to give */ } }
-      try { fs.chmodSync(tmp, st.mode & 0o777); } catch { /* keep what the temporary file has */ }
-      const now = fs.lstatSync(tmp);
-      keptOwner = now.uid === st.uid && now.gid === st.gid && st.nlink <= 1;
-    } else if (st) {
-      try { fs.chmodSync(tmp, st.mode & 0o777); } catch { /* Windows */ }
-    }
-    if (!keptOwner) {
-      try { fs.accessSync(dest, fs.constants.W_OK); } catch { keptOwner = true; } // not writable in place: replace it
-    }
-    if (keptOwner) { fs.renameSync(tmp, dest); renamed = true; }
+    fd = fs.openSync(tmp, 'wx', newMode);
   } catch (e) {
-    if (!st) throw e;
-  } finally {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* nothing to clean */ }
+    // Only a folder this user may not write to (or a read-only one) is a reason to rewrite the file in place.
+    if (!st || !['EACCES', 'EPERM', 'EROFS'].includes(e && e.code)) throw e;
   }
-  if (!renamed) inPlace();
+  let renamed = false;
+  if (fd !== null) {
+    try {
+      try { writeAll(fd, data); try { fs.fsyncSync(fd); } catch { /* not supported here */ } } finally { fs.closeSync(fd); }
+      let keptOwner = true;
+      if (st && process.platform !== 'win32') {
+        try { fs.chownSync(tmp, st.uid, st.gid); } catch { try { fs.chownSync(tmp, -1, st.gid); } catch { /* not ours to give */ } }
+        try { fs.chmodSync(tmp, st.mode & 0o777); } catch { /* keep what the temporary file has */ }
+        const now = fs.lstatSync(tmp);
+        keptOwner = now.uid === st.uid && now.gid === st.gid && st.nlink <= 1;
+      } else if (st) {
+        try { fs.chmodSync(tmp, st.mode & 0o777); } catch { /* Windows */ }
+      }
+      if (!keptOwner) {
+        try { fs.accessSync(dest, fs.constants.W_OK); } catch { keptOwner = true; } // not writable in place: replace it
+      }
+      if (keptOwner) {
+        try { fs.renameSync(tmp, dest); renamed = true; } catch (e) { if (!st) throw e; }
+      }
+    } finally {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* nothing to clean */ }
+    }
+  }
+  if (!renamed) rewriteInPlace(dest, data);
+}
+
+// Writes `data` over an existing file without cutting it first: the bytes from the first one that differs are written,
+// the length is then set, and a failure puts the old bytes back.
+export function rewriteInPlace(dest, data) {
+  const writeAll = (fd, buf, from = 0) => { let off = from; while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off, off); };
+  const orig = fs.readFileSync(dest);
+  let same = 0;
+  for (const lim = Math.min(orig.length, data.length); same < lim && orig[same] === data[same];) same++;
+  const fd = fs.openSync(dest, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    try {
+      writeAll(fd, data, same);
+      if (data.length < orig.length) fs.ftruncateSync(fd, data.length);
+      try { fs.fsyncSync(fd); } catch (e) { if (e && e.code !== 'EINVAL' && e.code !== 'ENOTSUP') throw e; }
+    } catch (e) {
+      try { writeAll(fd, orig, same); } catch { /* the old bytes could not be put back either */ }
+      try { fs.ftruncateSync(fd, orig.length); } catch { /* as above */ }
+      throw e;
+    }
+  } finally { fs.closeSync(fd); }
 }
 
 // Whether .env can be updated here, asked before anything is issued: 'ok', 'symlink' or a short reason.
@@ -694,10 +716,10 @@ export function installBundledSdk(sdkFile, destPath, root = path.dirname(destPat
 
 function formatCloudTier(rawTier) {
   const t = String(rawTier || '').toLowerCase();
-  if (t.includes('ultra') || t.includes('plus') || t === 'shield_plus') return 'Redme Shield Ultra (Active Counter-Strike & Takedown)';
+  if (t.includes('ultra') || t.includes('plus') || t === 'shield_plus') return 'Redme Shield Ultra (traces attackers and sends takedown reports)';
   if (t.includes('enterprise')) return 'Redme Shield Ultra / Enterprise';
-  if (t.includes('pro') || t.includes('cloud')) return 'Redme Shield Pro (Cloud Threat Brain & Leak Guard)';
-  return 'Redme Shield Pro (free Starter included)';
+  if (t.includes('pro') || t.includes('cloud')) return 'Redme Shield Pro (live rule updates and leak protection)';
+  return 'Redme Shield Pro';
 }
 
 // The line to add, and where. Nothing in the project is edited: the snippet and the place are printed.
@@ -743,12 +765,13 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   const opts = parseArgs(argv);
   const write = io.write || ((t) => process.stdout.write(t));
   if (opts.cmd === 'help') {
-    console.log(`Redme Shield CLI v${VERSION} — Open-Source AI Attack Defense Harness\n`);
-    console.log('3-Tier Product Lineup:');
-    console.log('  1. Redme Shield        Local Edge Decoy (MIT · $0 · 100% offline ready)');
-    console.log('  2. Redme Shield Pro    Cloud Threat Brain, Edge DLP & Runtime SBOM ($49/mo · free Starter included)');
-    console.log('  3. Redme Shield Ultra  Active Counter-Strike & Attacker Takedown ($199/mo · 15 domains)\n');
-    console.log('Commands:');
+    console.log(`Redme Shield CLI v${VERSION} — open-source AI hacking shield\n`);
+    console.log('Plans:');
+    console.log('  Open source   $0, free forever                       Stopping common scans');
+    console.log('  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data');
+    console.log('  Shield Ultra  $199/mo · $1,990/yr (2 months free)    Attacks that keep coming back');
+    console.log('  Latest prices: https://redme.ai');
+    console.log('\nCommands:');
     console.log('  npx redme-shield init                        One line: add redme-shield to this project (asks once) + pair Shield Pro / Ultra');
     console.log('  npx redme-shield init --yes | --no-install   Add without asking | never run the package manager (a copy of the engine file is written)');
     console.log('  npx redme-shield init --offline              Install MIT Open-Source Edge only (100% offline, 0 keys)');
@@ -759,6 +782,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
     console.log('  npx redme-shield crawlers                    List the known-crawler operators built into the engine (offline)');
     console.log('  npx redme-shield crawlers check <ip> [--dns] Which known crawler an address belongs to (--dns: also reverse DNS)');
     console.log('  npx redme-shield crawlers update [--out f]   Download the published ranges now and write a ranges file (opt-in)');
+    console.log('\nCloud connection: see https://redme.ai');
     return 0;
   }
 
@@ -792,8 +816,8 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   let useNpmImport = detected.stack === 'node' && detected.hasNpmPkg && !opts.copySdk;
 
   if (!opts.json) {
-    console.log(`\n${C.red}${C.bold}[Redme] Redme Shield${C.reset} ${C.dim}v${VERSION} — Open-Source AI Attack Defense Harness${C.reset}`);
-    console.log(`${C.dim}   Forged across 748,000+ weekly live AI hacking attempts · MIT Edge → Shield Pro → Shield Ultra${C.reset}\n`);
+    console.log(`\n${C.red}${C.bold}[Redme] Redme Shield${C.reset} ${C.dim}v${VERSION} — open-source AI hacking shield${C.reset}`);
+    console.log(`${C.dim}   Forged across 748,000+ weekly live AI hacking attempts · Open source → Shield Pro → Shield Ultra${C.reset}\n`);
   }
 
   if (opts.cmd === 'status') {
@@ -918,7 +942,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
 
   if (opts.standalone) {
     console.log(`\n${C.green}${C.bold}✓ Redme Shield (MIT Open-Source Edge) is ready — 100% Offline Mode.${C.reset}`);
-    console.log(`${C.dim}  Upgrade to Shield Pro (free Starter included) or Shield Ultra anytime: npx redme-shield init${C.reset}`);
+    console.log(`${C.dim}  Connect to Redme Cloud anytime: npx redme-shield init (plans and prices: https://redme.ai)${C.reset}`);
     printMountGuide(detected, useNpmImport);
     return 0;
   }

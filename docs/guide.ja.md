@@ -127,6 +127,22 @@ Node.js パッケージは **ESM 専用**です(`import`。`require()` は Node.
 
 **Go のモジュールパス。** モジュールは `github.com/ai3inc/redme-shield/go/v6` です。Go は v2 以降、メジャーバージョンをパスに含めることを求めるため、`…/go@v6.x` は取得できません。リリースのタグは `go/v6.x.y` です。単一ファイルのコピーも引き続き使えます。`npx redme-shield init --stack go --offline` が `internal/redmeshield/redme_shield.go` を書き出します。
 
+### PHP と Ruby
+
+ほかの言語と同じ検査です。デコイ、遮断のルール、既知のクローラー一覧はすべて共通です。
+
+```bash
+# PHP 7.4+: 素の PHP、WordPress、Laravel、PSR-15(Slim、Mezzio)
+composer require ai3inc/redme-shield
+vendor/bin/redme-shield init                # または: init --offline
+
+# Ruby 3.1+: Rack(Rails と Sinatra を含む)
+bundle add redme-shield
+bundle exec redme-shield init               # または: init --offline
+```
+
+Laravel と Rails は追加の作業が不要です。パッケージが Shield を先頭に入れます。WordPress と素の PHP では、`init` が `wp-config.php` または `index.php` に追加する 2 行を表示します。Sinatra などの Rack アプリには `use RedmeShield::Middleware` を 1 行追加してください。PHP では、アプリ自身が提供するパス(実在するファイル、ルート、WordPress 固有のパス)にデコイを使いません。PHP はリクエストの間に何も覚えていられないため、Shield は覚えておく必要のある内容を専用のフォルダに保存します。詳細・制限・計測値: [PHP](php.md) · [Ruby](ruby.md)(英語)。
+
 ### 手元のマシンで確かめる
 
 ```bash

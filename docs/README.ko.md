@@ -72,6 +72,27 @@ import redmeshield "github.com/ai3inc/redme-shield/go/v6"
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
 ```
 
+**PHP** (7.4+)
+
+```bash
+composer require ai3inc/redme-shield
+vendor/bin/redme-shield init
+```
+
+Laravel은 더 할 일이 없습니다. WordPress와 일반 PHP는 `init`이 추가할 두 줄을 알려 줍니다. 자세히: [PHP](php.md) (영문).
+
+**Ruby** (3.1+)
+
+```bash
+bundle add redme-shield
+bundle exec redme-shield init
+```
+```ruby
+use RedmeShield::Middleware               # Sinatra 등 모든 Rack 앱 (Rails는 더 할 일이 없습니다)
+```
+
+자세히: [Ruby](ruby.md) (영문).
+
 Flask, Django, Next.js, Fastify, Koa, Gin, Fiber 등은 [프레임워크별 추가 방법](guide.ko.md#프레임워크에-장착하기)에 있습니다.
 
 Shield는 설정을 환경 변수에서 읽습니다. 앱이 `.env` 파일을 스스로 읽지 않는다면 `node --env-file=.env app.js`로 실행하거나 [언어별 방법](guide.ko.md#30초-빠른-시작)을 따르세요.
@@ -83,7 +104,7 @@ npx redme-shield selftest     # 해킹 스캔은 막히고 정상 방문자는 �
 npx redme-shield doctor       # 설정을 점검하고 고칠 점을 알려 줍니다
 ```
 
-Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`입니다.
+Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`, PHP는 `vendor/bin/redme-shield doctor`, Ruby는 `bundle exec redme-shield doctor`입니다.
 
 ## 운영 서버에 켜기 전에
 

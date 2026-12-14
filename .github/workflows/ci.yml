@@ -61,9 +61,64 @@ jobs:
         run: node bench/facts.mjs
       - name: Crawler snapshot guard (the three engines embed the same published-range snapshot)
         run: python3 tools/gen_crawlers.py --check
+      - name: Plans guard (the help of the five command lines shows the plans and prices of the README table)
+        env:
+          PHP_IMAGE: php:8.3-cli@sha256:a59cecda6bd7ba9b117d3f1047963fdd6e04f8a87012401831ef3caf44324f9a
+          RUBY_IMAGE: ruby:3.3-slim@sha256:cda9dadf8f3f78c2e0021dc2932170ddf461ff1269ab96e0f931320a315c7b7c
+        run: python3 bench/plans_check.py
       - name: Publish dry-run guard (file allow-list, no lifecycle scripts, zero dependencies)
         run: node bench/pack_check.mjs
       - name: Python publish dry-run guard (wheel and sdist allow-lists, zero dependencies, twine check)
         run: |
           python3 -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tools/release-requirements.txt
           python3 bench/wheel_check.py --no-isolation
+
+  # PHP and Ruby run in the official images, pinned by digest, started with `docker run` on the runner: no action
+  # besides checkout is involved. The checkout is mounted read-only and the tests run without network access.
+  php:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { php: "7.4", image: "php:7.4-cli@sha256:620a6b9f4d4feef2210026172570465e9d0c1de79766418d3affd09190a7fda5" }
+          - { php: "8.1", image: "php:8.1-cli@sha256:76e563191d1ade120313a8736df24154d21da5155c0756f147c0b01bd19d9087" }
+          - { php: "8.3", image: "php:8.3-cli@sha256:a59cecda6bd7ba9b117d3f1047963fdd6e04f8a87012401831ef3caf44324f9a" }
+          - { php: "8.4", image: "php:8.4-cli@sha256:150f2510d8d74a01a9dffa2fcaf1ec59050b9b8d6cf5c29ffa32b668f4fa0f01" }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: PHP ${{ matrix.php }} engine & CLI unit tests (incl. shared vectors, limits compared with the Node.js engine), as root and as an ordinary user
+        run: |
+          docker run --rm --network none -v "$PWD":/w:ro -w /w "${{ matrix.image }}" sh -c 'php -v | head -1 && php php/tools/sync-spec.php --check && php php/tests/run.php'
+          docker run --rm --network none --user 1000:1000 -v "$PWD":/w:ro -w /w "${{ matrix.image }}" php php/tests/run.php
+      - name: Composer package guard (the archive Packagist serves holds the PHP engine and the Go module's files)
+        if: matrix.php == '8.3'
+        run: |
+          git archive --format=tar HEAD | tar t | grep -v '/$' | sort > /tmp/archive.txt
+          { echo LICENSE; echo README.md; echo composer.json; git ls-files go php | grep -v -e '^php/tests/' -e '^php/tools/'; } | sort > /tmp/want.txt
+          diff /tmp/want.txt /tmp/archive.txt
+          ! grep -E '(^|/)(tests?|tools|bench|node|python|ruby|cli|docs)/' /tmp/archive.txt
+
+  ruby:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ruby: "3.1", image: "ruby:3.1-slim@sha256:2704d8eede6d399b07e5475cae41f7e7077edd9e970753f543ddb445f7f0424f" }
+          - { ruby: "3.2", image: "ruby:3.2-slim@sha256:84184c9e2c368885a1d0c93ad1953c33d81081058d274b87b4aa6f3e209e5d16" }
+          - { ruby: "3.3", image: "ruby:3.3-slim@sha256:cda9dadf8f3f78c2e0021dc2932170ddf461ff1269ab96e0f931320a315c7b7c" }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Ruby ${{ matrix.ruby }} engine & CLI unit tests (incl. shared vectors, limits compared with the Node.js engine), as root and as an ordinary user
+        run: |
+          docker run --rm --network none -v "$PWD":/w:ro -w /w/ruby "${{ matrix.image }}" sh -c 'ruby -v && ruby tools/sync_spec.rb --check && ruby test/test_vectors.rb && ruby test/test_engine.rb && ruby test/test_hardening.rb'
+          docker run --rm --network none --user 1000:1000 -v "$PWD":/w:ro -w /w/ruby "${{ matrix.image }}" sh -c 'ruby test/test_engine.rb && ruby test/test_hardening.rb'
+      - name: Gem guard (the built gem holds the engine only)
+        if: matrix.ruby == '3.3'
+        run: |
+          docker run --rm --network none -v "$PWD":/w:ro "${{ matrix.image }}" sh -c 'cp -r /w/ruby /tmp/g && cd /tmp/g && gem build redme-shield.gemspec >/dev/null && tar -xOf redme-shield-*.gem data.tar.gz | tar -tz | sort | tee /tmp/files.txt && test "$(wc -l < /tmp/files.txt)" = 18 && ! grep -E "^(test|tools)/" /tmp/files.txt'

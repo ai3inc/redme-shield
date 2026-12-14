@@ -1,0 +1,274 @@
+# frozen_string_literal: true
+
+# The shared vectors (tests/vectors.json, tests/crawler_vectors.json, tests/crawler_policy.json): the same files the
+# Node.js, Python and Go suites run. Scenarios go through the Rack middleware.
+
+ENV['REDME_SHIELD_QUIET'] = '1'
+ENV.keys.each { |k| ENV.delete(k) if k.start_with?('REDME_SHIELD_') && k != 'REDME_SHIELD_QUIET' }
+
+require 'minitest/autorun'
+require 'json'
+require 'digest'
+require_relative '../lib/redme_shield'
+
+REPO = File.expand_path('../..', __dir__)
+V = JSON.parse(File.read(File.join(REPO, 'tests/vectors.json'), encoding: 'UTF-8'))
+CV = JSON.parse(File.read(File.join(REPO, 'tests/crawler_vectors.json'), encoding: 'UTF-8'))
+CP = JSON.parse(File.read(File.join(REPO, 'tests/crawler_policy.json'), encoding: 'UTF-8'))
+TOKEN_RX = /[a-z][a-z0-9]{3}_[0-9a-f]{32}/
+
+def mk_shield(cfg = {}, **extra)
+  o = { background: false }.merge(extra)
+  { 'mode' => :mode, 'mirage_mode' => :mirage_mode, 'trust_proxy_hops' => :trust_proxy_hops, 'trusted_proxies' => :trusted_proxies, 'client_ip_header' => :client_ip_header,
+    'allow_paths' => :allow_paths, 'allow_ips' => :allow_ips, 'test_token' => :test_token, 'seed' => :seed, 'decoy_notice' => :decoy_notice, 'scanner_ua' => :scanner_ua,
+    'quarantine_scope' => :quarantine_scope }.each { |from, to| o[to] = cfg[from] if cfg[from] }
+  o[:trust_proxy] = false if cfg['trust_proxy'] == false
+  o[:disabled] = true if cfg['disabled']
+  if cfg['block_status']
+    o[:block_response] = { status: cfg['block_status'] }
+    o[:block_response][:body] = cfg['block_body'] if cfg['block_body']
+  end
+  if cfg['protected_header']
+    name = "HTTP_#{cfg['protected_header'].upcase.tr('-', '_')}"
+    o[:is_protected] = ->(env) { !env[name].to_s.empty? }
+  end
+  RedmeShield::Shield.new(**o)
+end
+
+def call_step(mw, step, bodies)
+  headers = { 'host' => 'app.example.com' }
+  (step['headers'] || {}).each { |k, v| headers[k.downcase] = v }
+  pad = 'x' * (step['canary_pad'] || 0)
+  query = step['query'].to_s
+  path = step['path']
+  if step.key?('canary_from')
+    tok = TOKEN_RX.match(bodies[step['canary_from']])[0]
+    case step['canary_in']
+    when 'basic' then headers['authorization'] = "Basic #{["ci:#{tok}"].pack('m0')}"
+    when 'cookie' then headers['cookie'] = "theme=dark; session=#{tok}; x=1"
+    when 'header' then headers['x-internal-token'] = tok
+    when 'query_encoded' then query = "next=%2Fhome&key=#{tok.sub('_', '%5F')}"
+    when 'referer' then headers['referer'] = "https://forum.example/t?x=#{tok}"
+    when 'plain_header' then headers['x-request-note'] = tok
+    when 'path' then path = "#{path}/#{tok}.png"
+    else headers['authorization'] = "Bearer #{pad} #{tok}"
+    end
+  end
+  query = "q=#{pad}&k=#{TOKEN_RX.match(bodies[step['canary_query_from']])[0]}" if step.key?('canary_query_from')
+  env = { 'REQUEST_METHOD' => 'GET', 'SCRIPT_NAME' => '', 'PATH_INFO' => path, 'QUERY_STRING' => query, 'REMOTE_ADDR' => step['peer'] }
+  headers.each { |k, v| env["HTTP_#{k.upcase.tr('-', '_')}"] = v }
+  status, hdr, body = mw.call(env)
+  return { got: 'pass', body: '', hdr: {} } if hdr['x-app'] == '1'
+
+  { got: status, body: body.join, hdr: hdr }
+end
+
+def lists_transport(lists)
+  lambda do |method, url, _headers, _body, _timeout, _max|
+    if method == 'GET' && url.end_with?('/v1/lists')
+      { status: 200, headers: {}, body: JSON.generate({ 'version' => 'v-test' }.merge(lists)), error: '' }
+    else
+      { status: 200, headers: {}, body: '{}', error: '' }
+    end
+  end
+end
+
+class Resolver
+  class NotFound < StandardError
+    def code
+      'ENOTFOUND'
+    end
+  end
+
+  def initialize(ptr, fwd)
+    @ptr = ptr
+    @fwd = fwd
+  end
+
+  def reverse(ip)
+    @ptr.fetch(ip) { raise NotFound }
+  end
+
+  def resolve(host, _family)
+    @fwd.fetch(host) { raise NotFound }
+  end
+end
+
+class SharedVectorsTest < Minitest::Test
+  APP = ->(_env) { [200, { 'x-app' => '1' }, ['ok']] }
+
+  def test_canonical_email
+    V['canonical_email'].each do |c|
+      assert_equal c['out'], RedmeShield.canonical_email(c['in']), c['in']
+      assert_equal c['sha256'], RedmeShield.email_hash(c['in']), "hash of #{c['in']}"
+    end
+  end
+
+  def test_rules_too_broad
+    V['rules_too_broad'].each { |c| assert_equal c['broad'], RedmeShield.rule_too_broad?(c['kind'], c['value']), "#{c['kind']}:#{c['value']}" }
+  end
+
+  def test_client_address_trust_boundary
+    V['client_ip'].each do |c|
+      ip, scope = mk_shield(c['config']).resolve_client(c['peer'], c['headers'])
+      assert_equal [c['ip'], c['scope']], [ip, scope], c['name']
+    end
+  end
+
+  V['scenarios'].each_with_index do |sc, n|
+    define_method("test_scenario_#{n}_#{sc['name'].gsub(/[^a-z0-9]+/i, '_')[0, 60]}") do
+      extra = {}
+      extra = { url: 'https://cloud.invalid', key_id: 'sk_test_000000000000', secret: 'shs_test', transport: lists_transport(sc['lists']) } if sc['lists']
+      s = mk_shield(sc['config'] || {}, **extra)
+      assert_equal true, s.refresh_now, 'lists fed through the real refresh path' if sc['lists'] && !(sc['config'] || {})['disabled']
+      mw = RedmeShield::Middleware.new(APP, shield: s)
+      bodies = []
+      sc['steps'].each_with_index do |step, i|
+        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        r = call_step(mw, step, bodies)
+        ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000
+        bodies << r[:body]
+        assert_equal step['want'], r[:got], "step #{i} #{step['peer']} #{step['path'].to_s[0, 40]}"
+        if step['want'] == 200
+          assert_match TOKEN_RX, r[:body] unless step['no_token']
+          assert r[:hdr]['etag'] && r[:hdr]['last-modified'], 'a decoy is served like a static file'
+          assert_equal 'private, no-cache', r[:hdr]['cache-control']
+          assert_equal 'noindex, nofollow', r[:hdr]['x-robots-tag']
+          refute r[:body].include?('rms1_') || r[:body].include?('83b4d270'), 'no installation-independent marker'
+        end
+        if step['want'] == 403
+          assert_equal 'Forbidden', r[:body], 'a refusal never explains itself' unless step['custom_403']
+          assert_equal 'private, no-store', r[:hdr]['cache-control']
+        end
+        refute_includes r[:body], step['body_not_contains'] if step['body_not_contains']
+        assert_includes r[:body], step['body_contains'] if step['body_contains']
+        assert_operator ms, :<, sc['max_ms_per_step'], "step #{i} took #{ms.round(1)}ms" if sc['max_ms_per_step']
+      end
+      st = s.stats
+      want = sc['stats'] || {}
+      assert_operator st[:observe][:would_block], :>=, want['would_block_min'] if want['would_block_min']
+      assert_equal want['blocked'], st[:blocked] if want.key?('blocked')
+      assert_operator st[:protected_hits], :>=, want['protected_hits_min'] if want['protected_hits_min']
+      assert_equal want['test_requests'], st[:test_requests] if want.key?('test_requests')
+      assert_operator st[:scanner_ua], :>=, want['scanner_ua_min'] if want['scanner_ua_min']
+      assert_equal want['canary_seen'], st[:canary_seen] if want.key?('canary_seen')
+      s.close
+    end
+  end
+
+  def test_seeded_canaries_and_decoy_bodies_are_byte_identical_in_every_engine
+    sv = V['seeded']
+    s = mk_shield({}, seed: sv['seed'])
+    assert_equal sv['prefix'], s.prefix
+    sv['cases'].each do |c|
+      d = s.decide_request(path: c['path'], client_ip: c['ip'])
+      assert_equal c['body_sha256'], Digest::SHA256.hexdigest(d.body), c['path']
+      assert_equal c['content_type'], d.content_type
+      assert_equal c['etag'], d.headers['etag']
+      assert_equal c['last_modified'], d.headers['last-modified']
+    end
+    assert_equal sv['mint_env_203_0_113_10'], s.mint_canary('203.0.113.10', 'env')
+  end
+
+  def test_one_snapshot_is_the_text_the_other_engines_embed
+    src = File.read(File.join(REPO, 'node/redme-shield.mjs'), encoding: 'UTF-8')
+    literal = lambda do |rx|
+      line = rx.match(src)[0]
+      JSON.parse(line[line.index('"')..line.rindex('"')])
+    end
+    node = literal.call(/^const CRAWLER_SPEC = JSON\.parse\(.*\);$/)
+    assert_equal node, RedmeShield::Crawlers::SPEC_TEXT, 'data/crawlers.json is the snapshot embedded in the Node.js engine'
+    assert_equal CV['spec_sha256'], Digest::SHA256.hexdigest(RedmeShield::Crawlers::SPEC_TEXT)
+    assert_equal CV['date'], RedmeShield::Crawlers::SNAPSHOT
+    assert_equal CV['operators'], RedmeShield::Crawlers.operators.map { |o| o[:id] }
+    RedmeShield::Crawlers.operators.each { |o| assert o[:url].start_with?('https://') if o[:url] }
+    decoys = literal.call(/^const DECOY_SPEC = JSON\.parse\(.*\);$/)
+    assert_equal decoys, File.read(File.join(RedmeShield::DATA_DIR, 'decoys.json'), encoding: 'UTF-8'), 'data/decoys.json is the decoy table embedded in the Node.js engine'
+    assert_equal 33, RedmeShield::EDGE_DECOYS.size
+  end
+
+  def test_which_operator_an_address_belongs_to
+    s = mk_shield
+    CV['lookup'].each { |c| assert_equal c['want'], s.crawler_of(c['ip']), c['ip'] }
+    assert_operator CV['lookup'].count { |c| !c['want'].empty? }, :>, 100
+  end
+
+  def test_every_operator_is_let_through_and_reported
+    CV['sample'].each do |id, ip|
+      events = []
+      s = mk_shield({}, on_event: ->(e) { events << e })
+      hit = lambda do |p, h = {}|
+        d = s.decide_request(path: p, client_ip: ip, headers: { 'host' => 'app.example.com' }.merge(h))
+        d ? d.status : 'pass'
+      end
+      assert_equal 'pass', hit.call('/.env', { 'user-agent' => 'anything' }), id
+      assert_equal 'pass', hit.call('/api/orders'), id
+      assert_equal false, s.blocked(ip: ip)
+      st = s.stats
+      assert_equal 0, st[:quarantine][:ips]
+      assert_equal 0, st[:deceived]
+      assert_equal 1, st[:crawlers][:passed]
+      assert_equal({ id => 1 }, st[:crawlers][:by_crawler])
+      pass = events.select { |e| e[:type] == 'crawler_pass' }
+      assert_equal 1, pass.length
+      assert_equal id, pass[0][:crawler]
+      assert_equal 'decoy', pass[0][:rule]
+      s.close
+    end
+  end
+
+  def test_a_crawler_user_agent_from_another_address_is_an_ordinary_client
+    s = mk_shield
+    ua = { 'user-agent' => 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' }
+    assert_equal 200, s.decide_request(path: '/.env', client_ip: '203.0.113.9', headers: ua).status
+    assert_equal 403, s.decide_request(path: '/', client_ip: '203.0.113.9', headers: ua).status
+  end
+
+  def test_dns_host_name_rules_of_the_built_in_operators
+    ptr = {}
+    fwd = {}
+    CP['hosts'].each_with_index do |c, i|
+      ip = "198.51.100.#{100 + i}"
+      ptr[ip] = ["#{c['host']}."]
+      fwd[c['host']] = [ip]
+    end
+    s = mk_shield({}, crawler_dns: true, crawler_dns_resolver: Resolver.new(ptr, fwd))
+    CP['hosts'].each_with_index do |c, i|
+      s.instance_variable_get(:@crw)[:dns][:tokens] = 20.0
+      assert_equal c['id'], s.verify_crawler("198.51.100.#{100 + i}"), c['host']
+    end
+  end
+
+  def test_dns_allow_crawler_domains_takes_a_name_only_if_it_is_yours_to_vouch_for
+    CP['domains'].each do |c|
+      warnings = []
+      s = mk_shield({}, allow_crawler_domains: [c['in']], on_event: ->(e) { warnings << e if e[:type] == 'log' && e[:code] == 'crawler_domain_refused' })
+      st = s.stats[:crawlers][:dns]
+      if c['ok']
+        assert_equal true, st[:enabled], c['in']
+        assert_includes st[:suffixes], c['suffix'], c['in']
+        assert_equal [], st[:refused], c['in']
+        assert_equal 0, warnings.length, c['in']
+      else
+        assert_equal false, st[:enabled], "#{c['in']}: naming only refused domains does not switch the lookups on"
+        assert_equal 1, warnings.length, c['in']
+        assert_includes warnings[0][:message], c['why'], c['in']
+        assert warnings[0][:message].start_with?('Configuration error in allow_crawler_domains: ignored "')
+        forced = mk_shield({}, crawler_dns: true, allow_crawler_domains: [c['in']]).stats[:crawlers][:dns]
+        assert_equal true, forced[:enabled]
+        assert_equal 1, forced[:refused].length, c['in']
+        assert_includes forced[:refused][0], c['why'], c['in']
+      end
+    end
+    mixed = mk_shield({}, allow_crawler_domains: ['compute-1.amazonaws.com', 'example-bot.com', 'co.uk']).stats[:crawlers][:dns]
+    assert_equal true, mixed[:enabled]
+    assert_equal 2, mixed[:refused].length
+    sfx = mk_shield({}, crawler_dns: true).stats[:crawlers][:dns][:suffixes]
+    assert sfx.include?('google-proxy-*.google.com') && sfx.include?('rate-limited-proxy-*.google.com') && sfx.include?('googlebot.com') && !sfx.include?('google.com') && sfx.include?('web.naver.com')
+  end
+
+  def test_address_spellings_a_zone_identifier_exists_only_on_ipv6
+    s = mk_shield
+    CP['ips'].each { |c| assert_equal c['id'], s.crawler_of(c['ip']), c['ip'] }
+  end
+end

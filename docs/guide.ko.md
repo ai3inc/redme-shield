@@ -127,6 +127,22 @@ Node.js 패키지는 **ESM 전용**입니다(`import`, `require()`는 Node.js 22
 
 **Go 모듈 경로.** 모듈은 `github.com/ai3inc/redme-shield/go/v6`입니다. Go는 v2부터 메이저 버전을 경로에 넣어야 하므로 `…/go@v6.x`는 받을 수 없습니다. 릴리스 태그는 `go/v6.x.y`입니다. 파일 하나만 복사하는 방식도 쓸 수 있습니다. `npx redme-shield init --stack go --offline`이 `internal/redmeshield/redme_shield.go`를 씁니다.
 
+### PHP와 Ruby
+
+다른 언어와 같은 검사입니다. 미끼, 차단 규칙, 알려진 크롤러 목록이 모두 같습니다.
+
+```bash
+# PHP 7.4+: 일반 PHP, WordPress, Laravel, PSR-15(Slim, Mezzio)
+composer require ai3inc/redme-shield
+vendor/bin/redme-shield init                # 또는: init --offline
+
+# Ruby 3.1+: Rack, Rails와 Sinatra 포함
+bundle add redme-shield
+bundle exec redme-shield init               # 또는: init --offline
+```
+
+Laravel과 Rails는 더 할 일이 없습니다. 패키지가 Shield를 맨 앞에 넣습니다. WordPress와 일반 PHP는 `init`이 `wp-config.php`나 `index.php`에 추가할 두 줄을 알려 줍니다. Sinatra 같은 Rack 앱은 `use RedmeShield::Middleware` 한 줄을 추가하세요. PHP에서는 앱이 직접 제공하는 경로(실제 파일, 라우트, WordPress 고유 경로)에 미끼를 쓰지 않습니다. PHP는 요청 사이에 아무것도 기억하지 못하므로, Shield는 기억해야 할 내용을 전용 폴더에 보관합니다. 자세한 내용, 한계, 측정값: [PHP](php.md) · [Ruby](ruby.md) (영문).
+
 ### 내 컴퓨터에서 확인하기
 
 ```bash

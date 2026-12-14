@@ -6,7 +6,7 @@ Thank you for looking at Redme Shield.
 
 - **Bugs, false positives, a crawler that was refused, a framework that does not mount cleanly, unclear
   documentation:** open an issue at https://github.com/ai3inc/redme-shield/issues. Include the engine (Node.js,
-  Python or Go) and version, how the engine is mounted, the proxy / CDN in front of the app, and what
+  Python, Go, PHP or Ruby) and version, how the engine is mounted, the proxy / CDN in front of the app, and what
   `npx redme-shield doctor` prints (it never prints a secret). The documentation is the short
   [README.md](README.md), the [full guide](docs/guide.md) and their translations in `docs/`.
 - **Security vulnerabilities:** do not open a public issue. Follow [SECURITY.md](SECURITY.md).
@@ -26,6 +26,7 @@ npm test                                              # Node.js engine and CLI
 python3 -m unittest discover -s tests -p "test_*.py"  # Python engine
 cd go && go vet ./... && go test -race ./...          # Go engine
 python3 bench/check.py                                # performance gate
+python3 bench/plans_check.py                            # the help of the five command lines shows the plans of the README table
 node bench/pack_check.mjs                             # npm tarball allow-list
 python3 bench/wheel_check.py --no-isolation            # wheel and sdist allow-lists (first: pip install --require-hashes -r tools/release-requirements.txt)
 python3 tools/gen_crawlers.py --check                 # the three engines embed the same crawler snapshot

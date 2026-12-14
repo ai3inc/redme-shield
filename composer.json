@@ -1,0 +1,37 @@
+{
+    "name": "ai3inc/redme-shield",
+    "description": "Open-source AI hacking shield for PHP: zero-dependency middleware that puts decoys on the paths hackers look for and blocks whoever touches one (plain PHP, WordPress, Laravel, PSR-15). The same checks as the Node.js, Python, Go and Ruby packages.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["security", "waf", "honeypot", "decoy", "canary-tokens", "middleware", "psr-15", "laravel", "wordpress", "redme-shield"],
+    "homepage": "https://redme.ai/open-source",
+    "authors": [{ "name": "AI3 Inc.", "email": "support@redme.ai", "homepage": "https://redme.ai" }],
+    "support": {
+        "issues": "https://github.com/ai3inc/redme-shield/issues",
+        "source": "https://github.com/ai3inc/redme-shield",
+        "security": "https://github.com/ai3inc/redme-shield/blob/main/SECURITY.md",
+        "email": "support@redme.ai"
+    },
+    "require": {
+        "php": ">=7.4",
+        "ext-json": "*"
+    },
+    "suggest": {
+        "ext-curl": "Used for the paired rule server (otherwise allow_url_fopen)",
+        "ext-intl": "Full Unicode normalisation of e-mail addresses in blocked()",
+        "ext-posix": "Ownership checks of the state directory and the settings file",
+        "psr/http-server-middleware": "Needed only for RedmeShield\\Psr15Middleware"
+    },
+    "autoload": {
+        "psr-4": { "RedmeShield\\": "php/src/" }
+    },
+    "bin": ["php/bin/redme-shield"],
+    "extra": {
+        "laravel": {
+            "providers": ["RedmeShield\\Laravel\\RedmeShieldServiceProvider"]
+        }
+    },
+    "archive": {
+        "exclude": ["/node", "/python", "/ruby", "/cli", "/bench", "/assets", "/tests", "/tools", "/docs", "/php/tests", "/php/tools", "/.github"]
+    }
+}

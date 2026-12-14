@@ -72,6 +72,27 @@ import redmeshield "github.com/ai3inc/redme-shield/go/v6"
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
 ```
 
+**PHP** (7.4+)
+
+```bash
+composer require ai3inc/redme-shield
+vendor/bin/redme-shield init
+```
+
+Laravel は追加の作業が不要です。WordPress と素の PHP では、`init` が追加する 2 行を表示します。詳しくは [PHP](php.md)(英語)。
+
+**Ruby** (3.1+)
+
+```bash
+bundle add redme-shield
+bundle exec redme-shield init
+```
+```ruby
+use RedmeShield::Middleware               # Sinatra などの Rack アプリ(Rails は追加の作業が不要です)
+```
+
+詳しくは [Ruby](ruby.md)(英語)。
+
 Flask、Django、Next.js、Fastify、Koa、Gin、Fiber などは、[フレームワーク別の追加方法](guide.ja.md#フレームワークに組み込む)を見てください。
 
 Shield は設定を環境変数から読みます。アプリが `.env` ファイルを自分で読まない場合は、`node --env-file=.env app.js` で起動するか、[言語ごとの方法](guide.ja.md#30秒クイックスタート)に従ってください。
@@ -83,7 +104,7 @@ npx redme-shield selftest     # スキャンが遮断され、通常の訪問者
 npx redme-shield doctor       # 設定を点検し、直すところを教えます
 ```
 
-Python は `python -m redme_shield selftest`、Go は `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest` です。
+Python は `python -m redme_shield selftest`、Go は `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`、PHP は `vendor/bin/redme-shield doctor`、Ruby は `bundle exec redme-shield doctor` です。
 
 ## 本番サーバーで有効にする前に
 

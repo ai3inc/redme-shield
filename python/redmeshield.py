@@ -1,4 +1,4 @@
-"""Redme Shield — Open-Source AI Attack Defense Harness (Python 3.9+, zero dependencies, MIT License).
+"""Redme Shield — open-source AI hacking shield (Python 3.9+, zero dependencies, MIT License).
 Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
 
 Zero-Copy 1-Command Setup (Auto-pairs with Redme Shield Pro / Ultra via Browser OAuth):
@@ -53,7 +53,7 @@ __all__ = [
 # VERSION is the wire-compatible family tag sent in payloads since 6.0.0; SDK_VERSION is the exact release,
 # reported in the User-Agent so a paired console can flag outdated installs.
 VERSION = "6-oss"
-SDK_VERSION = "6.2.1"
+SDK_VERSION = "6.3.0"
 
 _MAX_RESP_BYTES = 4 * 1024 * 1024
 # Input bounds (identical in the Node.js, Python and Go engines): every per-request string is cut to these lengths
@@ -756,7 +756,7 @@ _RULES = ("canary", "quarantine", "blocklist", "ua", "decoy")
 
 
 class Shield:
-    """Zero-dependency Open-Core Defense & Deception Client."""
+    """The zero-dependency Redme Shield engine."""
 
     def __init__(
         self,
@@ -2701,7 +2701,11 @@ def _cli_replace_file(dest: str, data: bytes, new_mode: int = 0o600) -> None:
     temporary file in the same folder and is renamed over the old one, so a failure half-way cannot lose what the file
     held. A new file gets `new_mode`; an existing one keeps its mode and its owner and group (copied from the old
     file; a user who may not hand the file to its owner rewrites it in place instead). Where a rename is not possible
-    (a single file mounted into a container, a folder the user cannot write) the file is rewritten in place."""
+    (a single file mounted into a container) or the folder cannot be written by this user, the file is rewritten in
+    place: it is not cut first, the new content is written over the old one and a failure puts the old bytes back.
+    When the temporary file cannot be written for any other reason (no space left, a quota, an I/O error) the existing
+    file is left exactly as it was and the error is raised."""
+    import errno
     import stat
     try:
         st = os.lstat(dest)
@@ -2711,62 +2715,94 @@ def _cli_replace_file(dest: str, data: bytes, new_mode: int = 0o600) -> None:
         raise OSError(f"{os.path.basename(dest)} is not a regular file")
     binary = getattr(os, "O_BINARY", 0)
     tmp = f"{dest}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
-    renamed = False
+    fd = None
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, new_mode)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        kept = True
-        if st is not None:
-            if hasattr(os, "chown"):
-                try:
-                    os.chown(tmp, st.st_uid, st.st_gid)
-                except OSError:
-                    try:
-                        os.chown(tmp, -1, st.st_gid)
-                    except OSError:
-                        pass
-            try:
-                os.chmod(tmp, stat.S_IMODE(st.st_mode) & 0o777)
-            except OSError:
-                pass
-            now = os.lstat(tmp)
-            kept = now.st_uid == st.st_uid and now.st_gid == st.st_gid and st.st_nlink <= 1
-            if not kept and not os.access(dest, os.W_OK):
-                kept = True  # not writable in place: replace it
-        if kept:
-            os.replace(tmp, dest)
-            renamed = True
-    except OSError:
-        if st is None:
+    except OSError as e:
+        # Only a folder this user may not write to (or a read-only one) is a reason to rewrite the file in place.
+        if st is None or e.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
             raise
-    finally:
+    renamed = False
+    if fd is not None:
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            kept = True
+            if st is not None:
+                if hasattr(os, "chown"):
+                    try:
+                        os.chown(tmp, st.st_uid, st.st_gid)
+                    except OSError:
+                        try:
+                            os.chown(tmp, -1, st.st_gid)
+                        except OSError:
+                            pass
+                try:
+                    os.chmod(tmp, stat.S_IMODE(st.st_mode) & 0o777)
+                except OSError:
+                    pass
+                now = os.lstat(tmp)
+                kept = now.st_uid == st.st_uid and now.st_gid == st.st_gid and st.st_nlink <= 1
+                if not kept and not os.access(dest, os.W_OK):
+                    kept = True  # not writable in place: replace it
+            if kept:
+                try:
+                    os.replace(tmp, dest)
+                    renamed = True
+                except OSError:
+                    if st is None:
+                        raise
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     if renamed:
         return
+    _cli_rewrite_in_place(dest, data)
+
+
+def _cli_rewrite_in_place(dest: str, data: bytes) -> None:
+    """Writes `data` over an existing file without cutting it first: the bytes from the first one that differs are
+    written, the length is then set, and a failure puts the old bytes back."""
+    import errno
+    binary = getattr(os, "O_BINARY", 0)
     with open(dest, "rb") as f:
         orig = f.read()
+    same = 0
+    for same in range(min(len(orig), len(data)) + 1):
+        if same == len(orig) or same == len(data) or orig[same] != data[same]:
+            break
     fd = os.open(dest, os.O_WRONLY | binary | getattr(os, "O_NOFOLLOW", 0))
+
+    def put(buf: bytes) -> None:
+        os.lseek(fd, same, 0)
+        view = memoryview(buf)[same:]
+        while view:
+            view = view[os.write(fd, view):]
+
     try:
         try:
-            os.ftruncate(fd, 0)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
+            put(data)
+            if len(data) < len(orig):
+                os.ftruncate(fd, len(data))
+            try:
+                os.fsync(fd)
+            except OSError as e:
+                if e.errno not in (errno.EINVAL, getattr(errno, "ENOTSUP", errno.EINVAL)):
+                    raise
         except OSError:
             try:
-                os.ftruncate(fd, 0)
-                os.lseek(fd, 0, 0)
-                os.write(fd, orig)
+                put(orig)
+            except OSError:
+                pass  # the old bytes could not be put back either
+            try:
+                os.ftruncate(fd, len(orig))
             except OSError:
                 pass
             raise
@@ -2944,7 +2980,7 @@ def _cli_init(argv: list[str], opener=None, sleep=None, clock=None, open_browser
     base_url = re.sub(r"/+$", "", base_url)
     env_path = os.path.join(os.getcwd(), ".env")
 
-    print(f"\n[Redme] Redme Shield v{VERSION} — Autonomous AI Attack Defense Harness (Python)")
+    print(f"\n[Redme] Redme Shield v{VERSION} — open-source AI hacking shield (Python)")
     if not standalone:
         base_url = _cli_check_base_url(base_url)
         # The key that pairing issues has to be stored in .env: that is checked now, before anything is started.

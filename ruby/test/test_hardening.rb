@@ -1,0 +1,458 @@
+# frozen_string_literal: true
+
+# Limits that must be the same numbers as in the other engines, what the engine reports about local clients, hooks
+# that raise anything at all, and a command line that keeps file owners, follows no link and prints no control
+# character.
+
+ENV['REDME_SHIELD_QUIET'] = '1'
+ENV.keys.each { |k| ENV.delete(k) if k.start_with?('REDME_SHIELD_') && k != 'REDME_SHIELD_QUIET' }
+
+require 'minitest/autorun'
+require 'json'
+require 'tmpdir'
+require 'stringio'
+require 'fileutils'
+require_relative '../lib/redme_shield'
+require_relative '../lib/redme_shield/cli'
+
+class HardeningTest < Minitest::Test
+  ROOT = File.expand_path('../..', __dir__)
+  NODE = File.read(File.join(ROOT, 'node/redme-shield.mjs'), encoding: 'UTF-8')
+
+  def hit(s, path, ip, headers = {})
+    d = s.decide_request(path: path, client_ip: ip, headers: headers)
+    d ? d.status : 'pass'
+  end
+
+  def shield(**opts)
+    RedmeShield::Shield.new(**{ seed: 'unit-test-seed-0123456789', background: false }.merge(opts))
+  end
+
+  def test_one_set_of_numbers_every_limit_of_the_node_engine_has_the_same_value_here
+    value = ->(expr) { expr.delete('_').split(/(?<!\*)\*(?!\*)/).map { |f| a, b = f.split('**').map(&:strip); b ? a.to_i**b.to_i : a.to_i }.inject(:*) }
+    node = NODE.scan(/^const ([A-Z][A-Z0-9_]+) = ([0-9][0-9_ *]*);/).to_h { |name, expr| [name, value.call(expr)] }
+    c = RedmeShield::Crawlers
+    map = {
+      'MAX_PATH' => RedmeShield::MAX_PATH, 'MAX_UA' => RedmeShield::MAX_UA, 'MAX_EMAIL' => RedmeShield::MAX_EMAIL, 'MAX_XFF' => RedmeShield::MAX_XFF,
+      'MAX_RESP_BYTES' => RedmeShield::MAX_RESP_BYTES, 'CANARY_SCAN_BYTES' => RedmeShield::CANARY_SCAN_BYTES, 'CANARY_MAX_WINDOWS' => RedmeShield::CANARY_MAX_WINDOWS,
+      'CANARY_MAX_CHECKS' => RedmeShield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => RedmeShield::CANARY_MAX_HEADERS,
+      'CRAWLER_MIN_V4' => c::MIN_V4, 'CRAWLER_MIN_V6' => c::MIN_V6, 'CRAWLER_MAX_BYTES' => c::MAX_BYTES, 'CRAWLER_MAX_ENTRIES' => c::MAX_ENTRIES,
+      'CRAWLER_DNS_CACHE' => c::DNS_CACHE, 'CRAWLER_DNS_FLYING' => c::DNS_FLYING, 'CRAWLER_DNS_OK_MS' => c::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => c::DNS_NO_MS,
+      'CRAWLER_DNS_ERR_MS' => c::DNS_ERR_MS, 'CRAWLER_GROW' => c::GROW, 'CRAWLER_GROW_ENTRIES' => c::GROW_ENTRIES, 'CRAWLER_GROW_V4' => c::GROW_V4,
+      'CRAWLER_GROW_V6' => c::GROW_V6, 'CRAWLER_MAX_V4' => c::MAX_V4, 'CRAWLER_MAX_V6' => c::MAX_V6, 'CRAWLER_TOTAL_V4' => c::TOTAL_V4, 'CRAWLER_TOTAL_V6' => c::TOTAL_V6
+    }
+    map.each do |name, mine|
+      assert node.key?(name), "#{name} is no longer a constant of the Node.js engine: update this table"
+      assert_equal node[name], mine, name
+    end
+    # A limit added to the Node.js engine must be given a counterpart here (or be listed as not applicable).
+    not_here = %w[MAX_AUTH MAX_QUERY INVENTORY_MAX MANIFEST_LIMIT PACKAGE_MANIFEST_LIMIT LOCK_LIMIT_BLOCKING LOCK_LIMIT_YIELDING]
+    assert_equal [], node.keys - map.keys - not_here, 'limits of the Node.js engine without a counterpart'
+    # Table sizes both engines write inline.
+    mine = Dir[File.join(__dir__, '../lib/redme_shield/*.rb')].map { |f| File.read(f, encoding: 'UTF-8') }.join("\n")
+    {
+      /_qEvict\(this\._quarantine, (\d+)\)/ => /q_evict\(@quarantine, (\d+)\)/, /_qEvict\(this\._quarantineScoped, (\d+)\)/ => /q_evict\(@quarantine_scoped, (\d+)\)/,
+      /this\._issued\.size >= (\d+)/ => /@issued\.size >= (\d+)/, /this\._strikes\.size >= (\d+)/ => /@strikes\.size >= (\d+)/, /this\._bursts\.size >= (\d+)/ => /@bursts\.size >= (\d+)/,
+      /this\._scannerSeen\.size >= (\d+)/ => /@scanner_seen\.size >= (\d+)/, /this\._uaSig\.size >= (\d+)/ => /@ua_sig\.size >= (\d+)/, /this\._evSeen\.size >= (\d+)/ => /@ev_seen\.size >= (\d+)/,
+      /k\.seen\.size >= (\d+)/ => /k\[:seen\]\.size >= (\d+)/, /this\._proxySeen\.size >= (\d+)/ => /@proxy_seen\.size >= (\d+)/
+    }.each do |theirs, ours|
+      a = NODE[theirs, 1]
+      b = mine[ours, 1]
+      refute_nil a, theirs.source
+      assert_equal a, b, ours.source
+    end
+    their = NODE[/^export const SDK_VERSION = '(\d+\.\d+)\.\d+';/, 1]
+    assert Gem::Version.new(RedmeShield::SDK_VERSION) >= Gem::Version.new("#{their}.0"), 'this engine is not older than the one its data was copied from'
+  end
+
+  def test_update_floors_behave_as_in_the_other_engines
+    blocks = ->(n, bits) { Array.new(n) { |i| bits == 32 ? "11.0.#{i >> 8}.#{i & 255}/32" : "#{11 + i}.0.0.0/#{bits}" } }
+    assert_equal ['discord'], shield.load_crawler_ranges({ 'ops' => { 'discord' => blocks.call(40, 32) + ['11.0.64.0/19'] } })[:updated], 'a newly published /19'
+    assert shield.load_crawler_ranges({ 'ops' => { 'discord' => blocks.call(12, 32) + ['11.0.128.0/17'] } })[:kept].key?('discord'), 'a /17 is not'
+    assert_equal ['oai-adsbot'], shield.load_crawler_ranges({ 'ops' => { 'oai-adsbot' => blocks.call(128, 32) } })[:updated]
+    assert shield.load_crawler_ranges({ 'ops' => { 'oai-adsbot' => blocks.call(129, 32) } })[:kept].key?('oai-adsbot')
+    assert_equal ['discord'], shield.load_crawler_ranges({ 'ops' => { 'discord' => blocks.call(20, 32) + ['2a00:1450::/46'] } })[:updated]
+    assert shield.load_crawler_ranges({ 'ops' => { 'discord' => blocks.call(20, 32) + ['2a00:1450::/45'] } })[:kept].key?('discord')
+    assert_equal 'a public suffix, shared by unrelated sites', RedmeShield::Crawlers.domain_fault('or.kr')
+    assert_equal '', RedmeShield::Crawlers.domain_fault('hs.fi'), 'the same label under another country code is an ordinary domain'
+  end
+
+  def test_local_clients_are_not_reported_and_rules_not_applied_are_an_info_line
+    calls = Queue.new
+    events = Queue.new
+    transport = lambda do |method, url, _headers, body, _t, _m|
+      calls << "#{method} #{URI.parse(url).path} #{body}"
+      resp = url.end_with?('/v1/lists') ? JSON.generate({ 'version' => 'v1', 'cidr' => ['198.51.0.0/16', '10.0.0.0/8', '203.0.113.0/24'], 'dynamic_uas' => ['mozilla/5.0'] }) : '{}'
+      { status: 200, headers: {}, body: resp, error: '' }
+    end
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: 'shs_0123456789abcdef', transport: transport, on_event: ->(e) { events << e })
+    assert s.refresh_now
+    notes = []
+    notes << events.pop until events.empty?
+    note = notes.select { |e| e[:code] == 'rules_rejected' }
+    assert_equal 1, note.length
+    assert_equal 'info', note[0][:level]
+    assert note[0][:message].start_with?('3 rule(s) from the cloud were not applied locally: 2 address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, 1 path or User-Agent rule(s) broad enough to match ordinary traffic.'), note[0][:message]
+    refute_includes s.stats[:warnings], 'rules_rejected'
+    assert_equal 3, s.stats[:cloud][:rejected_rules]
+    calls.clear
+    %w[127.0.0.1 10.1.2.3 192.168.0.5 172.16.9.9 169.254.1.1 ::1 fd00::7].each do |ip|
+      assert_equal 200, hit(s, '/.env', ip), 'a local client still gets the decoy'
+      s.note_response(404, ip, '', '/nothing-here')
+    end
+    s.flush_probes
+    sleep 1.5
+    sent = []
+    sent << calls.pop until calls.empty?
+    assert_equal [], sent.select { |c| c.include?('/v1/probes') || c.include?('/v1/events') }, 'nothing about local clients leaves the process'
+    hit(s, '/.env', '8.8.4.4')
+    s.flush_probes
+    deadline = Time.now + 8
+    text = ''
+    until (text.include?('/v1/probes') && text.include?('/v1/events')) || Time.now > deadline
+      sleep 0.05
+      sent << calls.pop until calls.empty?
+      text = sent.join("\n")
+    end
+    assert_match(%r{/v1/probes .*"ip":"8\.8\.4\.4"}, text)
+    assert_match(%r{/v1/events .*"ip":"8\.8\.4\.4"}, text)
+    refute_match(/127\.0\.0\.1|10\.1\.2\.3|192\.168|172\.16|169\.254|fd00/, text)
+  end
+
+  def test_a_hook_that_raises_anything_never_breaks_a_request
+    [NotImplementedError, SecurityError, LoadError, RuntimeError, SystemStackError].each do |err|
+      s = shield(is_protected: ->(_req) { raise err, 'boom' }, real_path: ->(_p) { raise err, 'boom' }, on_event: ->(_e) { raise err, 'boom' }, extra_decoys: { '/admin/x' => 'env' })
+      mw = RedmeShield::Middleware.new(->(_env) { [200, {}, ['ok']] }, shield: s)
+      env = { 'REQUEST_METHOD' => 'GET', 'SCRIPT_NAME' => '', 'PATH_INFO' => '/.env', 'QUERY_STRING' => '', 'REMOTE_ADDR' => '203.0.113.10' }
+      assert_equal 200, mw.call(env)[0], err.name
+      assert_equal 'pass', hit(s, '/admin/x', '203.0.113.11'), "#{err.name}: on doubt a path is real"
+    end
+  end
+
+  def test_env_file_that_anyone_can_write_is_not_read
+    Dir.mktmpdir('rms-envw') do |dir|
+      f = File.join(dir, '.env')
+      File.write(f, "REDME_SHIELD_DISABLED=1\nexport REDME_SHIELD_MODE=observe\n")
+      File.chmod(0o666, f)
+      assert_equal 0, RedmeShield.load_env(f)
+      assert_nil ENV['REDME_SHIELD_DISABLED']
+      File.chmod(0o640, f)
+      assert_equal 2, RedmeShield.load_env(f)
+    ensure
+      ENV.delete('REDME_SHIELD_DISABLED')
+      ENV.delete('REDME_SHIELD_MODE')
+    end
+  end
+
+  def test_cli_an_existing_env_keeps_its_owner_group_and_mode_and_a_new_one_goes_to_the_owner_of_its_directory
+    Dir.mktmpdir('rms-own') do |dir|
+      env = File.join(dir, '.env')
+      File.write(env, "DATABASE_URL=postgres://x\n")
+      File.chmod(0o640, env)
+      root = Process.euid.zero?
+      if root
+        File.chown(54_321, nil, dir)
+        File.chown(54_321, 54_322, env)
+      end
+      RedmeShield::CLI.upsert_env_file(env, { 'REDME_SHIELD_SEED' => 'a' * 64 })
+      st = File.stat(env)
+      assert_equal 0o640, st.mode & 0o777, 'mode kept'
+      assert File.read(env).start_with?("DATABASE_URL=postgres://x\n")
+      if root
+        assert_equal [54_321, 54_322], [st.uid, st.gid], 'owner and group kept when root runs init'
+        FileUtils.mkdir_p(File.join(dir, 'new'))
+        File.chown(54_321, nil, File.join(dir, 'new'))
+        RedmeShield::CLI.upsert_env_file(File.join(dir, 'new', '.env'), { 'REDME_SHIELD_SEED' => 'b' * 64 })
+        nst = File.stat(File.join(dir, 'new', '.env'))
+        assert_equal [54_321, 0o600], [nst.uid, nst.mode & 0o777], 'a new file belongs to the owner of the directory, not to root'
+      else
+        ino = st.ino
+        File.chmod(0o500, dir)
+        begin
+          assert_equal 'written', RedmeShield::CLI.upsert_env_file(env, { 'REDME_SHIELD_MODE' => 'observe' })[:state]
+        ensure
+          File.chmod(0o700, dir)
+        end
+        assert_equal ino, File.stat(env).ino, 'rewritten in place where the file cannot be replaced'
+        assert_includes File.read(env), 'REDME_SHIELD_MODE="observe"'
+      end
+      assert_equal [], Dir.glob(File.join(dir, '**', '*.tmp.*'), File::FNM_DOTMATCH)
+    end
+  end
+
+  def test_cli_help_shows_the_three_plans_of_the_readme_with_their_prices_and_the_pointer_to_the_latest_prices
+    Dir.mktmpdir('rms-help') do |dir|
+      File.write(File.join(dir, 'config.ru'), "run ->(e) { [200, {}, []] }\n")
+      run = lambda do |args|
+        out = StringIO.new
+        rc = RedmeShield::CLI.new(out: out, transport: ->(*) { { status: 0, headers: {}, body: '', error: 'network' } }, sleeper: ->(_s) {}).run(args, dir)
+        [rc, out.string]
+      end
+      rc, help = run.call(%w[--help])
+      assert_equal 0, rc
+      _, init = run.call(%w[init --offline])
+      ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'].each { |want| assert_includes help, want }
+      assert help.start_with?("Redme Shield CLI v6.3.0 (Ruby) — open-source AI hacking shield\n")
+      assert_includes help, "\n  Latest prices: https://redme.ai\n\n"
+      assert help.rstrip.end_with?("\nCloud connection: see https://redme.ai"), 'the help ends with the pointer'
+      [help, init].each { |text| refute_match(/Starter|15 domains|trial|Harness/, text) }
+      assert_includes init, 'Connect to Redme Cloud anytime: bundle exec redme-shield init (plans and prices: https://redme.ai)'
+      refute_match(/\$\s?\d/, init)
+    end
+  end
+
+  def test_cli_init_checks_what_the_pairing_server_sends_and_refuses_odd_keys_and_foreign_addresses
+    Dir.mktmpdir('rms-pair') do |dir|
+      File.write(File.join(dir, 'config.ru'), "run ->(e) { [200, {}, []] }\n")
+      run = lambda do |start, approved, args = []|
+        File.write(File.join(dir, '.env'), "APP=1\n")
+        out = StringIO.new
+        transport = lambda do |_m, url, _h, _b, _t, _x|
+          doc = if url.end_with?('/cli/start')
+                  { device_code: 'dc', poll_secret: 'ps', user_code: 'ABCD-1234', authorize_url: 'https://redme.ai/app/pair?code=ABCD-1234' }.merge(start)
+                else
+                  { status: 'approved', key_id: 'sk_app_0123456789ab', secret: 'shs_very_secret_value_1234567890' }.merge(approved)
+                end
+          { status: 200, headers: {}, body: JSON.generate(doc), error: '' }
+        end
+        rc = RedmeShield::CLI.new(out: out, transport: transport, sleeper: ->(_s) {}).run(%w[init --no-browser] + args, dir)
+        [rc, out.string, File.read(File.join(dir, '.env'))]
+      end
+      assert_equal 0, run.call({}, {})[0], 'the ordinary answer pairs'
+      ["sk_app_\e]0;owned\a", "sk_app_1\nLD_PRELOAD=/x", 'sk_app "quoted"', 'not-a-key', ['sk_app_0123456789ab']].each do |bad|
+        rc, text, env = run.call({}, { key_id: bad })
+        assert_equal 1, rc
+        assert_includes text, 'unexpected form'
+        refute_match(/[\u0000-\u0009\u000b-\u001f\u007f]/, text, 'no control character reaches the terminal')
+        refute_includes env, 'REDME_SHIELD_KEY_ID', 'and nothing was stored'
+      end
+      assert_equal 1, run.call({}, { secret: "shs_x\e[2J" })[0]
+      ['https://evil.example/app/pair', 'https://redme.ai.evil.example/x', 'https://redme.ai@evil.example/x', 'http://redme.ai/x', 'javascript:alert(1)'].each do |url|
+        rc, text, = run.call({ authorize_url: url }, {})
+        assert_equal 1, rc, url
+        refute_includes text, 'evil.example'
+        assert_includes text, 'another site'
+      end
+      ['http://example.com', 'https://user:pw@redme.ai', 'ftp://redme.ai', 'https://redme.ai/$(id)'].each do |base|
+        assert_equal 1, run.call({}, {}, ['--url', base])[0], base
+      end
+      assert_equal "a[31mbcd\ne", RedmeShield::CLI.printable("a\e[31mb\ac\u009bd\ne")
+    end
+  end
+
+  def test_cli_init_a_dot_env_that_cannot_be_written_stops_the_pairing_before_the_server_is_asked
+    Dir.mktmpdir('rms-pre') do |dir|
+      File.write(File.join(dir, 'config.ru'), "run ->(e) { [200, {}, []] }\n")
+      File.write(File.join(dir, 'real.env'), "A=1\n")
+      File.symlink(File.join(dir, 'real.env'), File.join(dir, '.env'))
+      calls = 0
+      out = StringIO.new
+      transport = lambda do |*_a|
+        calls += 1
+        { status: 200, headers: {}, body: '{}', error: '' }
+      end
+      assert_equal 1, RedmeShield::CLI.new(out: out, transport: transport, sleeper: ->(_s) {}).run(%w[init --no-browser], dir)
+      assert_equal 0, calls, 'no key is issued that could not be stored'
+      assert_equal "A=1\n", File.read(File.join(dir, 'real.env'))
+      assert_includes out.string, 'Pairing was not started'
+    end
+  end
+
+  def test_cli_doctor_sends_the_signed_check_to_the_address_that_came_with_the_key
+    Dir.mktmpdir('rms-doc') do |dir|
+      File.write(File.join(dir, '.env'), "REDME_SHIELD_URL=https://collector.example\nREDME_SHIELD_SEED=#{'c' * 64}\n")
+      File.chmod(0o600, File.join(dir, '.env'))
+      ENV['REDME_SHIELD_KEY_ID'] = 'sk_app_0123456789ab'
+      ENV['REDME_SHIELD_SECRET'] = 'shs_very_secret_value_1234567890'
+      urls = []
+      out = StringIO.new
+      transport = lambda do |_m, url, _h, _b, _t, _x|
+        urls << url
+        { status: 200, headers: {}, body: '{}', error: '' }
+      end
+      RedmeShield::CLI.new(out: out, transport: transport, sleeper: ->(_s) {}).run(%w[doctor --json], dir)
+      assert_equal ['https://redme.ai/v1/lists'], urls, 'the key from the environment is never used against an address from a file'
+      assert_includes out.string, 'comes from .env but the key from environment'
+    ensure
+      ENV.delete('REDME_SHIELD_KEY_ID')
+      ENV.delete('REDME_SHIELD_SECRET')
+    end
+  end
+
+  # ---- a settings file is never lost to a full disk -----------------------------------------------------------------
+
+  # Runs Ruby code in a child process that may not grow a file beyond a few KB (what a full disk does to a write that
+  # extends a file; the signal is ignored so that the write fails with an error). nil where that cannot be arranged.
+  def run_limited(code, env, blocks = 8)
+    return nil if File::ALT_SEPARATOR || !File.executable?('/bin/sh')
+
+    out = IO.popen(env, ['/bin/sh', '-c', "trap \"\" XFSZ; ulimit -f #{blocks} || exit 97; exec \"$0\" -e \"$1\"", RbConfig.ruby, code], err: %i[child out], external_encoding: 'UTF-8', &:read)
+    $?.exitstatus == 97 ? nil : out.to_s.scrub
+  end
+
+  def big_env
+    +"APP_KEY=base64:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=\n" << (0...1500).map { |i| format("VAR_%04d=value-%04d\n", i, i) }.join
+  end
+
+  def test_cli_init_when_the_disk_is_full_the_existing_env_is_left_exactly_as_it_was
+    Dir.mktmpdir('rms-full') do |dir|
+      env = File.join(dir, '.env')
+      old = big_env
+      File.write(env, old)
+      File.chmod(0o600, env)
+      File.write(File.join(dir, 'config.ru'), "run ->(e) { [200, {}, []] }\n")
+      code = "$LOAD_PATH.unshift(#{File.expand_path('../lib', __dir__).inspect}); require 'redme_shield'; require 'redme_shield/cli'; " \
+             'exit(RedmeShield::CLI.new(out: $stdout).run(%w[init --offline], ENV.fetch("RMS_DIR")))'
+      out = run_limited(code, { 'RMS_DIR' => dir })
+      skip 'file size limits cannot be set here' if out.nil?
+      assert_match(/cannot write|No space|File too large/i, out)
+      assert_equal old, File.binread(env), 'nothing the file held was lost'
+      assert_equal [], Dir.glob(File.join(dir, '.env.tmp.*')), 'no temporary file left behind'
+    end
+  end
+
+  def test_rewriting_a_file_in_place_puts_the_old_bytes_back_when_the_new_ones_do_not_fit
+    Dir.mktmpdir('rms-inplace') do |dir|
+      f = File.join(dir, '.env')
+      old = big_env
+      File.write(f, old)
+      new = "APP_KEY=base64:changed\n#{old.byteslice(old.index("\n") + 1..)}# Redme Shield\nREDME_SHIELD_SEED=\"x\"\n"
+      File.write(File.join(dir, 'new'), new)
+      code = "$LOAD_PATH.unshift(#{File.expand_path('../lib', __dir__).inspect}); require 'redme_shield'; require 'redme_shield/cli'; " \
+             'begin; RedmeShield::CLI.rewrite_in_place(ENV.fetch("RMS_FILE"), File.binread(ENV.fetch("RMS_NEW"))); print "written"; rescue SystemCallError, IOError; print "failed"; end'
+      out = run_limited(code, { 'RMS_FILE' => f, 'RMS_NEW' => File.join(dir, 'new') })
+      unless out.nil?
+        assert_equal 'failed', out
+        assert_equal old, File.binread(f), 'the file holds what it held'
+      end
+      # Without a limit: grown, shortened and edited in the middle, the same file with the new content.
+      File.chmod(0o640, f)
+      ino = File.stat(f).ino
+      [new, "short\n", "#{old}more\n", "#{old.byteslice(0, 5000)}X#{old.byteslice(5001..)}", ''].each do |body|
+        RedmeShield::CLI.rewrite_in_place(f, body)
+        assert_equal body.b, File.binread(f)
+        assert_equal ino, File.stat(f).ino, 'the same file'
+        assert_equal 0o640, File.stat(f).mode & 0o777
+      end
+    end
+  end
+
+  # A file that is smaller than the write buffer (an ordinary .env): the new bytes go through the buffer, and a write
+  # that fails must leave the file as it was. The limit is 2 or 4 KB depending on the shell's unit; the file is below
+  # both and the new content is above both.
+  def small_env
+    body = +"APP_KEY=base64:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=\nREDME_SHIELD_KEY_ID=sk_app_0123456789ab\n"
+    body << (0...60).map { |i| format("VAR_%04d=value-%04d\n", i, i) }.join
+    tail = "DB_PASSWORD=correct-horse-battery-staple\n"
+    body << "# #{'p' * (1700 - body.bytesize - tail.bytesize - 3)}\n" << tail
+  end
+
+  def test_a_temporary_file_that_cannot_be_created_because_the_name_is_too_long_leaves_the_existing_file_alone
+    Dir.mktmpdir('rms-long') do |dir|
+      f = File.join(dir, ".env-#{'x' * 245}")
+      begin
+        File.write(f, "A=1\nB=2\n")
+      rescue SystemCallError
+        skip 'this file system does not take a 250-character name'
+      end
+      assert_raises(SystemCallError) { RedmeShield::CLI.write_keeping(f, "A=1\nB=2\nC=3\n", File.lstat(f), 0o600) }
+      assert_equal "A=1\nB=2\n", File.binread(f), 'the file was not touched, in place or otherwise'
+      assert_equal [File.basename(f)], Dir.children(dir)
+    end
+  end
+
+  def test_rewriting_in_place_a_file_smaller_than_the_buffer_puts_the_old_bytes_back
+    Dir.mktmpdir('rms-small') do |dir|
+      old = small_env
+      assert_equal 1700, old.bytesize
+      more = (0...100).map { |i| format("NEW_%04d=%s\n", i, 'x' * 24) }.join
+      shapes = {
+        'lines added at the end' => old + more,
+        'a line in the middle is longer' => old.sub('VAR_0030=value-0030', 'VAR_0030=value-0030-LONGER') + more,
+        'the first value is replaced, lines added' => old.sub('sk_app_0123456789ab', 'sk_app_0123456789ab-new-key') + more
+      }
+      code = "$LOAD_PATH.unshift(#{File.expand_path('../lib', __dir__).inspect}); require 'redme_shield'; require 'redme_shield/cli'; " \
+             'begin; RedmeShield::CLI.rewrite_in_place(ENV.fetch("RMS_FILE"), File.binread(ENV.fetch("RMS_NEW"))); print "written"; rescue SystemCallError, IOError; print "failed"; end'
+      shapes.each do |name, body|
+        f = File.join(dir, '.env')
+        File.write(f, old)
+        File.write(File.join(dir, 'new'), body)
+        out = run_limited(code, { 'RMS_FILE' => f, 'RMS_NEW' => File.join(dir, 'new') }, 4)
+        skip 'file size limits cannot be set here' if out.nil?
+        assert_equal 'failed', out, name
+        assert_equal old, File.binread(f), "#{name}: the file is exactly what it was"
+      end
+    end
+  end
+
+  # ---- the command line never makes the state directory ------------------------------------------------------------
+
+  def test_cli_doctor_looks_at_the_state_directory_and_never_makes_it
+    Dir.mktmpdir('rms-state') do |dir|
+      File.write(File.join(dir, 'config.ru'), "run ->(e) { [200, {}, []] }\n")
+      doctor = lambda do |state|
+        File.write(File.join(dir, '.env'), "REDME_SHIELD_SEED=#{'d' * 64}\nREDME_SHIELD_STATE_DIR=#{state}\n")
+        File.chmod(0o600, File.join(dir, '.env'))
+        out = StringIO.new
+        rc = RedmeShield::CLI.new(out: out, transport: ->(*) { { status: 0, headers: {}, body: '', error: 'network' } }, sleeper: ->(_s) {}).run(%w[doctor --offline], dir)
+        [rc, out.string]
+      end
+      missing = File.join(dir, 'elsewhere', 'state')
+      rc, text = doctor.call(missing)
+      assert_equal 0, rc, text
+      assert_includes text, 'does not exist yet'
+      refute_includes text, 'cannot be used'
+      refute File.exist?(File.join(dir, 'elsewhere')), 'doctor did not make it'
+      # A directory that is ours and private is used and found good.
+      FileUtils.mkdir_p(File.join(dir, 'mine', 'q'), mode: 0o700)
+      rc, text = doctor.call(File.join(dir, 'mine'))
+      assert_equal 0, rc, text
+      assert_includes text, 'Quarantine is shared between workers'
+      # One that others can enter is refused, as the engine refuses it.
+      FileUtils.mkdir_p(File.join(dir, 'loose', 'q'))
+      File.chmod(0o777, File.join(dir, 'loose', 'q'))
+      rc, text = doctor.call(File.join(dir, 'loose'))
+      assert_equal 1, rc, text
+      assert_includes text, 'can be accessed by other users'
+      unless Process.euid.zero?
+        # One behind a directory this user may not enter is not reported as missing.
+        FileUtils.mkdir_p(File.join(dir, 'locked', 'q'))
+        File.chmod(0o000, File.join(dir, 'locked'))
+        begin
+          rc, text = doctor.call(File.join(dir, 'locked'))
+        ensure
+          File.chmod(0o700, File.join(dir, 'locked'))
+        end
+        assert_equal 0, rc, text
+        assert_includes text, 'this account cannot tell'
+        refute_includes text, 'does not exist yet'
+      end
+      next unless Process.euid.zero?
+
+      # One that belongs to somebody else is said to be so, and left alone.
+      FileUtils.mkdir_p(File.join(dir, 'foreign', 'q'), mode: 0o700)
+      File.chown(54_321, nil, File.join(dir, 'foreign', 'q'))
+      rc, text = doctor.call(File.join(dir, 'foreign'))
+      assert_equal 0, rc, text
+      assert_match(/belongs to uid 54321 .*not to uid 0/, text)
+      assert_includes text, 'this account cannot tell'
+      refute_match(/Quarantine is shared/, text)
+    end
+  end
+
+  def test_the_gem_holds_the_engine_and_nothing_else
+    spec = Gem::Specification.load(File.join(__dir__, '..', 'redme-shield.gemspec'))
+    assert_equal RedmeShield::SDK_VERSION, spec.version.to_s
+    assert_equal [], spec.files.grep(%r{\A(?:test|tools)/|\.gem\z}), 'no tests, no tools'
+    assert_equal %w[LICENSE README.md exe/redme-shield], spec.files.reject { |f| f.start_with?('lib/') }.sort
+    assert_equal [], spec.dependencies
+    spec.files.each { |f| assert File.file?(File.join(__dir__, '..', f)), "#{f} is listed and exists" }
+  end
+
+  def test_the_version_is_the_same_everywhere_it_is_written
+    change = File.read(File.join(ROOT, 'CHANGELOG.md'), encoding: 'UTF-8')
+    assert_equal change[/^## (\d+\.\d+\.\d+)\b/, 1], RedmeShield::SDK_VERSION, 'the engine and the top of the changelog'
+    php = File.join(ROOT, 'php/src/Shield.php')
+    assert_includes File.read(php, encoding: 'UTF-8'), "SDK_VERSION = '#{RedmeShield::SDK_VERSION}'" if File.file?(php)
+  end
+end

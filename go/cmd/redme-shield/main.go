@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	redmeshield "github.com/ai3inc/redme-shield/go/v6"
@@ -237,7 +238,10 @@ func randHex(n int) string {
 // temporary file in the same folder and is renamed over the old one, so a failure half-way cannot lose what the file
 // held. A new file gets newMode; an existing one keeps its mode and its owner and group (copied from the old file; a
 // user who may not hand the file to its owner rewrites it in place instead). Where a rename is not possible (a single
-// file mounted into a container, a folder the user cannot write) the file is rewritten in place.
+// file mounted into a container) or the folder cannot be written by this user, the file is rewritten in place: it is
+// not cut first, the new content is written over the old one and a failure puts the old bytes back. When the
+// temporary file cannot be written for any other reason (no space left, a quota, an I/O error) the existing file is
+// left exactly as it was and the error is returned.
 func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 	st, statErr := os.Lstat(dest)
 	exists := statErr == nil
@@ -245,10 +249,11 @@ func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 		return fmt.Errorf("%s is not a regular file", filepath.Base(dest))
 	}
 	tmp := dest + ".tmp." + strconv.Itoa(os.Getpid()) + "." + randHex(4)
-	renamed, err := func() (bool, error) {
+	renamed, inPlace, err := func() (bool, bool, error) {
 		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, newMode)
 		if err != nil {
-			return false, err
+			// Only a folder this user may not write to (or a read-only one) is a reason to rewrite the file in place.
+			return false, exists && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)), err
 		}
 		defer os.Remove(tmp) // nothing left behind (a no-op once it was renamed)
 		_, err = f.Write(data)
@@ -259,7 +264,7 @@ func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 			err = cerr
 		}
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		kept := true
 		if exists {
@@ -283,37 +288,52 @@ func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 			}
 		}
 		if !kept {
-			return false, nil
+			return false, true, nil
 		}
-		return true, renameFile(tmp, dest)
+		if rerr := renameFile(tmp, dest); rerr != nil {
+			return false, exists, rerr
+		}
+		return true, false, nil
 	}()
-	if renamed && err == nil {
+	if renamed {
 		return nil
 	}
-	if !exists {
+	if !exists || !inPlace {
 		return err
 	}
-	// In place.
-	orig, rerr := os.ReadFile(dest)
-	if rerr != nil {
-		return rerr
+	return rewriteInPlace(dest, data)
+}
+
+// rewriteInPlace writes data over an existing file without cutting it first: the bytes from the first one that
+// differs are written, the length is set, and a failure puts the old bytes back.
+func rewriteInPlace(dest string, data []byte) error {
+	orig, err := os.ReadFile(dest)
+	if err != nil {
+		return err
 	}
-	f, oerr := os.OpenFile(dest, os.O_WRONLY|noFollow, 0)
-	if oerr != nil {
-		return oerr
+	f, err := os.OpenFile(dest, os.O_WRONLY|noFollow, 0)
+	if err != nil {
+		return err
 	}
 	defer f.Close()
-	werr := f.Truncate(0)
-	if werr == nil {
-		_, werr = f.WriteAt(data, 0)
+	same := 0
+	for same < len(orig) && same < len(data) && orig[same] == data[same] {
+		same++
 	}
-	if werr == nil {
-		werr = f.Sync()
-	}
-	if werr != nil {
-		if f.Truncate(0) == nil {
-			_, _ = f.WriteAt(orig, 0)
+	werr := func() error {
+		if _, e := f.WriteAt(data[same:], int64(same)); e != nil {
+			return e
 		}
+		if len(data) < len(orig) {
+			if e := f.Truncate(int64(len(data))); e != nil {
+				return e
+			}
+		}
+		return f.Sync()
+	}()
+	if werr != nil {
+		_, _ = f.WriteAt(orig[same:], int64(same)) // the old bytes (if they cannot be put back either, there is nothing more to do)
+		_ = f.Truncate(int64(len(orig)))
 		return werr
 	}
 	return nil
@@ -412,13 +432,13 @@ func formatCloudTier(raw string) string {
 	t := strings.ToLower(raw)
 	switch {
 	case strings.Contains(t, "ultra"), strings.Contains(t, "plus"):
-		return "Redme Shield Ultra (Active Counter-Strike & Takedown)"
+		return "Redme Shield Ultra (traces attackers and sends takedown reports)"
 	case strings.Contains(t, "enterprise"):
 		return "Redme Shield Ultra / Enterprise"
 	case strings.Contains(t, "pro"), strings.Contains(t, "cloud"):
-		return "Redme Shield Pro (Cloud Threat Brain & Leak Guard)"
+		return "Redme Shield Pro (live rule updates and leak protection)"
 	}
-	return "Redme Shield Pro (free Starter included)"
+	return "Redme Shield Pro"
 }
 
 func readSmall(path string, limit int64) (string, bool) {
@@ -652,8 +672,8 @@ func str(m map[string]any, k string) string {
 }
 
 func banner(e *env) {
-	e.say("\n[Redme] Redme Shield v%s — Open-Source AI Attack Defense Harness", version)
-	e.say("   Forged across 748,000+ weekly live AI hacking attempts · MIT Edge → Shield Pro → Shield Ultra\n")
+	e.say("\n[Redme] Redme Shield v%s — open-source AI hacking shield", version)
+	e.say("   Forged across 748,000+ weekly live AI hacking attempts · Open source → Shield Pro → Shield Ultra\n")
 }
 
 func printMountGuide(e *env, kind string) {
@@ -666,12 +686,13 @@ func printMountGuide(e *env, kind string) {
 }
 
 func cmdHelp(e *env) int {
-	e.say("Redme Shield CLI v%s — Open-Source AI Attack Defense Harness\n", version)
-	e.say("3-Tier Product Lineup:")
-	e.say("  1. Redme Shield        Local Edge Decoy (MIT · $0 · 100%% offline ready)")
-	e.say("  2. Redme Shield Pro    Cloud Threat Brain, Edge DLP & Runtime SBOM ($49/mo · free Starter included)")
-	e.say("  3. Redme Shield Ultra  Active Counter-Strike & Attacker Takedown ($199/mo · 15 domains)\n")
-	e.say("Commands (prefix each with: %s):", self)
+	e.say("Redme Shield CLI v%s — open-source AI hacking shield\n", version)
+	e.say("Plans:")
+	e.say("  Open source   $0, free forever                       Stopping common scans")
+	e.say("  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data")
+	e.say("  Shield Ultra  $199/mo · $1,990/yr (2 months free)    Attacks that keep coming back")
+	e.say("  Latest prices: https://redme.ai")
+	e.say("\nCommands (prefix each with: %s):", self)
 	e.say("  init                        Write a seed to .env + pair Shield Pro / Ultra in the browser")
 	e.say("  init --offline              MIT Open-Source Edge only (100%% offline, 0 keys)")
 	e.say("  status                      Check the engine & .env Shield Pro / Ultra status")
@@ -679,6 +700,7 @@ func cmdHelp(e *env) int {
 	e.say("  selftest                    Show decoy, quarantine and crawler pass-through on the engine, in-process")
 	e.say("  crawlers                    List the known-crawler operators built into the engine (offline)")
 	e.say("  crawlers check <ip> [--dns] Which known crawler an address belongs to (--dns: also reverse DNS)")
+	e.say("\nCloud connection: see https://redme.ai")
 	return 0
 }
 
@@ -736,7 +758,7 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 
 	if o.offline {
 		e.say("\n✓ Redme Shield (MIT Open-Source Edge) is ready — 100%% Offline Mode.")
-		e.say("  Upgrade to Shield Pro (free Starter included) or Shield Ultra anytime: %s init", self)
+		e.say("  Connect to Redme Cloud anytime: %s init (plans and prices: https://redme.ai)", self)
 		printMountGuide(e, p.kind)
 		return 0, nil
 	}

@@ -78,12 +78,12 @@ def lock_paired_url(base: str, paired_url) -> str:
 def format_cloud_tier(raw) -> str:
     t = str(raw or "").lower()
     if "ultra" in t or "plus" in t:
-        return "Redme Shield Ultra (Active Counter-Strike & Takedown)"
+        return "Redme Shield Ultra (traces attackers and sends takedown reports)"
     if "enterprise" in t:
         return "Redme Shield Ultra / Enterprise"
     if "pro" in t or "cloud" in t:
-        return "Redme Shield Pro (Cloud Threat Brain & Leak Guard)"
-    return "Redme Shield Pro (free Starter included)"
+        return "Redme Shield Pro (live rule updates and leak protection)"
+    return "Redme Shield Pro"
 
 
 def _read_small(path: str, limit: int = 512 * 1024):
@@ -181,12 +181,13 @@ def parse_args(argv: list) -> dict:
 # ---- commands ---------------------------------------------------------------------------------------------------------
 
 def _help(out) -> int:
-    out(f"Redme Shield CLI v{VERSION} — Open-Source AI Attack Defense Harness\n")
-    out("3-Tier Product Lineup:")
-    out("  1. Redme Shield        Local Edge Decoy (MIT · $0 · 100% offline ready)")
-    out("  2. Redme Shield Pro    Cloud Threat Brain, Edge DLP & Runtime SBOM ($49/mo · free Starter included)")
-    out("  3. Redme Shield Ultra  Active Counter-Strike & Attacker Takedown ($199/mo · 15 domains)\n")
-    out("Commands:")
+    out(f"Redme Shield CLI v{VERSION} — open-source AI hacking shield\n")
+    out("Plans:")
+    out("  Open source   $0, free forever                       Stopping common scans")
+    out("  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data")
+    out("  Shield Ultra  $199/mo · $1,990/yr (2 months free)    Attacks that keep coming back")
+    out("  Latest prices: https://redme.ai")
+    out("\nCommands:")
     out(f"  {SELF} init                        Write a seed to .env + pair Shield Pro / Ultra in the browser")
     out(f"  {SELF} init --offline              MIT Open-Source Edge only (100% offline, 0 keys)")
     out(f"  {SELF} status                      Check the engine & .env Shield Pro / Ultra status")
@@ -195,12 +196,13 @@ def _help(out) -> int:
     out(f"  {SELF} crawlers                    List the known-crawler operators built into the engine (offline)")
     out(f"  {SELF} crawlers check <ip> [--dns] Which known crawler an address belongs to (--dns: also reverse DNS)")
     out(f"  {SELF} crawlers update [--out f]   Download the published ranges now and write a ranges file (opt-in)")
+    out("\nCloud connection: see https://redme.ai")
     return 0
 
 
 def _banner(out) -> None:
-    out(f"\n[Redme] Redme Shield v{VERSION} — Open-Source AI Attack Defense Harness")
-    out("   Forged across 748,000+ weekly live AI hacking attempts · MIT Edge → Shield Pro → Shield Ultra\n")
+    out(f"\n[Redme] Redme Shield v{VERSION} — open-source AI hacking shield")
+    out("   Forged across 748,000+ weekly live AI hacking attempts · Open source → Shield Pro → Shield Ultra\n")
 
 
 def _init(o: dict, cwd: str, io: dict) -> int:
@@ -239,7 +241,7 @@ def _init(o: dict, cwd: str, io: dict) -> int:
 
     if o["offline"]:
         out("\n✓ Redme Shield (MIT Open-Source Edge) is ready — 100% Offline Mode.")
-        out(f"  Upgrade to Shield Pro (free Starter included) or Shield Ultra anytime: {SELF} init")
+        out(f"  Connect to Redme Cloud anytime: {SELF} init (plans and prices: https://redme.ai)")
         _print_mount_guide(det["kind"], out)
         return 0
 

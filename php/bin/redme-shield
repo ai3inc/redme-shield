@@ -1,0 +1,13 @@
+#!/usr/bin/env php
+<?php
+// Redme Shield CLI (PHP): init · doctor · tick · crawlers · wordpress-install
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    http_response_code(404);
+    exit;
+}
+if (PHP_VERSION_ID < 70400) {
+    fwrite(STDERR, "redme-shield needs PHP 7.4 or newer (this is " . PHP_VERSION . ").\n");
+    exit(1);
+}
+require __DIR__ . '/../autoload.php';
+exit((new \RedmeShield\Cli())->run($argv));

@@ -127,6 +127,22 @@ The Node.js package is **ESM-only** (`import`; `require()` works from Node.js 22
 
 **Go module path.** The module is `github.com/ai3inc/redme-shield/go/v6`. Go requires the major version in the path from v2 on, so `…/go@v6.x` cannot be fetched. Releases are tagged `go/v6.x.y`. A single-file copy is still available: `npx redme-shield init --stack go --offline` writes `internal/redmeshield/redme_shield.go`.
 
+### PHP and Ruby
+
+The same checks as in the other languages: the same decoys, the same blocking rules and the same list of known crawlers.
+
+```bash
+# PHP 7.4+: plain PHP, WordPress, Laravel, PSR-15 (Slim, Mezzio)
+composer require ai3inc/redme-shield
+vendor/bin/redme-shield init                # or: init --offline
+
+# Ruby 3.1+: Rack, including Rails and Sinatra
+bundle add redme-shield
+bundle exec redme-shield init               # or: init --offline
+```
+
+Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `use RedmeShield::Middleware`. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
+
 ### See it work on your machine
 
 ```bash
