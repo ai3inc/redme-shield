@@ -49,6 +49,8 @@ import { redmeShield } from 'redme-shield';
 app.use(redmeShield());
 ```
 
+`init --offline`은 패키지를 설치하지 않고 엔진 복사본 `redme-shield.mjs`를 만듭니다. 그래서 `npm i redme-shield`를 실행하기 전에는(또는 `--yes`를 붙이기 전에는) `import … from 'redme-shield'`가 실패합니다. 복사본을 쓰려면 `init`이 알려 주는 `./redme-shield.mjs` 줄을 쓰세요.
+
 **Python** (3.9+)
 
 ```bash
@@ -63,6 +65,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI, Starlette 등 ASGI 앱
 **Go** (1.21+)
 
 ```bash
+# 빈 폴더라면 먼저 실행: go mod init <모듈 이름>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -84,6 +87,7 @@ Laravel은 더 할 일이 없습니다. WordPress와 일반 PHP는 `init`이 추
 **Ruby** (3.1+)
 
 ```bash
+# Gemfile이 아직 없다면 먼저 실행: bundle init
 bundle add redme-shield
 bundle exec redme-shield init
 ```
@@ -95,7 +99,7 @@ use RedmeShield::Middleware               # Sinatra 등 모든 Rack 앱 (Rails�
 
 Flask, Django, Next.js, Fastify, Koa, Gin, Fiber 등은 [프레임워크별 추가 방법](guide.ko.md#프레임워크에-장착하기)에 있습니다.
 
-Shield는 설정을 환경 변수에서 읽습니다. 앱이 `.env` 파일을 스스로 읽지 않는다면 `node --env-file=.env app.js`로 실행하거나 [언어별 방법](guide.ko.md#30초-빠른-시작)을 따르세요.
+Shield는 설정을 환경 변수에서 읽습니다. 앱이 `.env` 파일을 스스로 읽지 않는다면 `node --env-file=.env app.js`(Node.js 20.6 이상)로 실행하거나 [언어별 방법](guide.ko.md#30초-빠른-시작)을 따르세요.
 
 ## 잘 작동하는지 확인
 

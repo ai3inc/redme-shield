@@ -36,6 +36,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 모든 ASGI �
 **Go** (1.21+)
 
 ```bash
+# 빈 폴더라면 먼저 실행: go mod init <모듈 이름>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -59,6 +60,7 @@ http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/htt
 - 터미널이 없으면(CI, 파이프) 아무것도 실행하지 않습니다. 명령만 알려 주고 엔진 파일 사본을 씁니다.
 - **`node_modules`가 없는 체크아웃에서는 기본 답이 「아니오」입니다.** 패키지 관리자가 프로젝트의 의존성을 전부 설치하고 설치 스크립트를 실행하기 때문입니다. 믿을 수 없는 저장소에서는 `--no-install`을 쓰세요.
 - `--offline`은 세 언어 모두 네트워크 호출을 전혀 하지 않습니다. 예외는 Node.js의 `--offline --yes` 하나입니다. 패키지 관리자를 실행하므로 그 레지스트리에 접속합니다.
+- Node.js: 패키지가 아직 설치되어 있지 않으면 `init --offline`은 설치하지 않습니다. 엔진 복사본 `redme-shield.mjs`를 만들 뿐이어서, `npm i redme-shield`를 실행하기 전에는(또는 `init`에 `--yes`를 붙이기 전에는) `import … from 'redme-shield'`가 실패합니다. 복사본을 쓰려면 `init`이 알려 주는 `./redme-shield.mjs` 줄을 쓰세요.
 
 > **엔진은 `REDME_SHIELD_*`를 `.env` 파일이 아니라 프로세스 환경 변수에서 읽습니다.** 그냥 `node app.js`로 실행하면 `.env`가 읽히지 않습니다. 그러면 앱은 연결되지 않은 채 돌고, 시드가 없다고 한 번 알립니다. 먼저 파일을 읽게 하세요.
 >
@@ -137,6 +139,7 @@ composer require ai3inc/redme-shield
 vendor/bin/redme-shield init                # 또는: init --offline
 
 # Ruby 3.1+: Rack, Rails와 Sinatra 포함
+# Gemfile이 아직 없다면 먼저 실행: bundle init
 bundle add redme-shield
 bundle exec redme-shield init               # 또는: init --offline
 ```

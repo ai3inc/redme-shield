@@ -36,6 +36,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 任何 ASGI �
 **Go** (1.21+)
 
 ```bash
+# 在空文件夹里，请先运行：go mod init <模块名>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -59,6 +60,7 @@ http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/htt
 - 没有终端时(CI、管道)，不会运行任何命令，而是打印该命令，并写出一份引擎文件的副本。
 - **在没有 `node_modules` 的检出目录中，默认答案是 No。** 包管理器会安装项目的全部依赖，并运行这些依赖的安装脚本。对于你不信任的仓库，请使用 `--no-install`。
 - `--offline` 在三种语言中都不会发起任何网络请求。唯一的例外是 Node.js 的 `--offline --yes`：它会运行你的包管理器，而包管理器会访问它自己的 registry。
+- Node.js：如果还没有安装这个包，`init --offline` 不会去安装它，只是生成一份引擎副本 `redme-shield.mjs`。所以在运行 `npm i redme-shield`(或给 `init` 加上 `--yes`)之前，`import … from 'redme-shield'` 会报错。要使用副本，请用 `init` 打印出来的 `./redme-shield.mjs` 那一行。
 
 > **引擎从进程的环境变量中读取 `REDME_SHIELD_*`，而不是从 `.env` 文件中读取。** 直接运行 `node app.js` 不会加载 `.env`。这时应用会以未连接的状态运行，并提示一次没有种子。请先加载该文件：
 >
@@ -137,6 +139,7 @@ composer require ai3inc/redme-shield
 vendor/bin/redme-shield init                # 或:init --offline
 
 # Ruby 3.1+:Rack(含 Rails 和 Sinatra)
+# 还没有 Gemfile？请先运行：bundle init
 bundle add redme-shield
 bundle exec redme-shield init               # 或:init --offline
 ```

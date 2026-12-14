@@ -29,7 +29,7 @@ final class Shield
     /** Wire-compatible family tag sent in payloads. */
     public const VERSION = '6-oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '6.3.0';
+    public const SDK_VERSION = '6.3.1';
 
     public const LEGACY_KINDS = ['git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env'];
     public const NOTICE_PREFIX = ['env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- '];

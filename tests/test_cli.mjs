@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, upsertEnvBytes, ensureSeed, replaceFile, rewriteInPlace, checkEnvWritable, installBundledSdk, detectPackageManager, installCommand, detectProjectStack, mountGuide, sameOriginAddress, validPairedKey, serverSeconds, browserCommand, findOnWindowsPath, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
 
 for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k];
@@ -339,12 +340,12 @@ test('init: asks once, installs this exact version with the project\'s package m
 });
 
 test('help shows the three plans of the README with their prices, the pointer to the latest prices, and the plain one-line description', async () => {
-  const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.3.0"}}' });
+  const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.3.1"}}' });
   try {
     const help = await capture(() => runCli(['node', 'redme-shield', '--help'], dir, { ...IO }));
     const init = await capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], dir, { ...IO, isInteractive: () => false }));
     for (const want of ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back']) assert.ok(help.out.includes(want), want);
-    assert.match(help.out, /^Redme Shield CLI v6\.3\.0 — open-source AI hacking shield\n/);
+    assert.match(help.out, /^Redme Shield CLI v6\.3\.1 — open-source AI hacking shield\n/);
     assert.match(help.out, /\n  Latest prices: https:\/\/redme\.ai\n\nCommands:/);
     assert.match(help.out, /Cloud connection: see https:\/\/redme\.ai\n?$/);
     for (const { out } of [help, init]) assert.doesNotMatch(out, /Starter|15 domains|trial|Harness/);
@@ -658,4 +659,91 @@ test('Windows: the browser and bun are started by absolute path, never by a name
   assert.equal(findOnWindowsPath('bun', 'C:\\proj;C:\\tools;D:\\none', 'C:\\proj', exists), 'C:\\tools\\bun.exe', 'the project folder is skipped');
   assert.equal(findOnWindowsPath('bun', 'C:\\PROJ\;rel;.;;C:\\tools', 'c:\\proj', exists), 'C:\\tools\\bun.exe', 'case, trailing slash and relative entries');
   assert.equal(findOnWindowsPath('bun', '.;rel;C:\\proj', 'C:\\proj', exists), '');
+});
+
+// ---- the first words of the command line: version, help, no command, something that is not a command --------------------
+const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const CLI_FILE = fileURLToPath(new URL('../cli/redme-shield.mjs', import.meta.url));
+
+test('entry: version, help, no command, an unknown command or option: no file, no connection, no package manager, no browser (in process)', async () => {
+  const dir = tmp();
+  const calls = [];
+  const trap = (name) => (...a) => { calls.push(name); throw new Error(`${name} must not be called`); };
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = trap('fetch');
+  try {
+    for (const c of V.entry) {
+      const saved = { log: console.log, error: console.error };
+      const out = [];
+      const err = [];
+      console.log = (...a) => out.push(a.join(' '));
+      console.error = (...a) => err.push(a.join(' '));
+      let code;
+      try {
+        code = await runCli(['node', 'redme-shield', ...c.args], dir, { ...IO, install: trap('install'), ask: trap('ask'), openBrowser: trap('openBrowser'), isInteractive: () => true });
+      } finally { Object.assign(console, saved); }
+      const so = out.join('\n').replace(/\x1b\[[0-9;]*m/g, '');
+      const label = JSON.stringify(c.args);
+      if (c.result === 'version') { assert.equal(code, 0, label); assert.equal(so, PKG.version, label); assert.deepEqual(err, [], label); }
+      else if (c.result === 'help') { assert.equal(code, 0, label); assert.ok(so.startsWith(`Redme Shield CLI v${PKG.version} — open-source AI hacking shield\n`), label); assert.deepEqual(err, [], label); }
+      else { assert.equal(code, 2, label); assert.equal(so, '', label); assert.deepEqual(err, [`${c.msg} Run \`npx redme-shield --help\`.`], label); }
+      assert.deepEqual(fs.readdirSync(dir), [], `${label}: nothing is written`);
+    }
+    assert.deepEqual(calls, []);
+  } finally { globalThis.fetch = savedFetch; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('entry: the same as a real process, with every connection, name lookup and child process recorded: none happens, nothing is written', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rms-entry-'));
+  const work = path.join(root, 'work');
+  fs.mkdirSync(work);
+  const trace = path.join(root, 'trace.log');
+  const preload = path.join(root, 'trace.cjs');
+  fs.writeFileSync(preload, `
+const fs = require('node:fs'), net = require('node:net'), dns = require('node:dns'), cp = require('node:child_process');
+const mark = (w) => fs.appendFileSync(process.env.RMS_TRACE, w + '\\n');
+for (const [o, names] of [[net.Socket.prototype, ['connect']], [dns, ['lookup', 'resolve', 'resolve4', 'resolve6']], [dns.promises, ['lookup', 'resolve']], [cp, ['spawn', 'execFile', 'exec', 'fork', 'spawnSync', 'execFileSync', 'execSync']]]) {
+  for (const n of names) { const f = o[n]; if (typeof f === 'function') o[n] = function (...a) { mark(n); return f.apply(this, a); }; }
+}
+if (globalThis.fetch) globalThis.fetch = () => { mark('fetch'); return Promise.reject(new Error('traced')); };
+`);
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^REDME_SHIELD_|^CI$/.test(k))), RMS_TRACE: trace };
+  try {
+    for (const c of V.entry) {
+      const r = spawnSync(process.execPath, ['--require', preload, CLI_FILE, ...c.args], { cwd: work, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 });
+      const label = JSON.stringify(c.args);
+      const so = r.stdout.replace(/\x1b\[[0-9;]*m/g, '');
+      if (c.result === 'version') { assert.equal(r.status, 0, label); assert.equal(so, `${PKG.version}\n`, label); assert.equal(r.stderr, '', label); }
+      else if (c.result === 'help') { assert.equal(r.status, 0, label); assert.ok(so.startsWith(`Redme Shield CLI v${PKG.version} — open-source AI hacking shield\n`), label); assert.equal(r.stderr, '', label); }
+      else { assert.equal(r.status, 2, label); assert.equal(so, '', label); assert.equal(r.stderr.replace(/\x1b\[[0-9;]*m/g, ''), `${c.msg} Run \`npx redme-shield --help\`.\n`, label); }
+      assert.deepEqual(fs.readdirSync(work), [], `${label}: nothing is written`);
+      assert.equal(fs.existsSync(trace), false, `${label}: no connection, lookup or child process`);
+    }
+    // Control: the recording works (a name lookup for this machine's own name needs no network).
+    const probe = spawnSync(process.execPath, ['--require', preload, '-e', "require('node:dns').lookup('localhost', () => {})"], { cwd: work, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 });
+    assert.equal(probe.status, 0);
+    assert.match(fs.readFileSync(trace, 'utf8'), /^lookup$/m, 'the recording sees a real attempt');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('entry: every option the Node.js command line has is still taken, and those that need a value say so when it is missing', async () => {
+  const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{}}' });
+  try {
+    const r = await capture(() => runCli(['node', 'redme-shield', 'init', '--offline', '--no-install', '--copy-sdk', '-y', '--yes', '--stack', 'node', '--app', 'demo', '--json', '--no-browser', '--dns', '--standalone', '--out', 'x'], dir, { ...IO, isInteractive: () => false, install: async () => { throw new Error('answering --no-install runs nothing'); } }));
+    assert.equal(r.code, 0, r.out);
+    assert.ok(fs.existsSync(path.join(dir, 'redme-shield.mjs')), '--copy-sdk');
+    for (const o of ['--stack', '--app', '--url', '--out']) {
+      const m = await capture(() => runCli(['node', 'redme-shield', 'init', o], dir, IO));
+      assert.deepEqual([m.code, m.out], [2, `Option ${o} needs a value. Run \`npx redme-shield --help\`.`]);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the version is the same in every file of the Node.js package', async () => {
+  const eng = await import('../node/redme-shield.mjs');
+  const edge = await import('../node/redme-shield.edge.mjs');
+  assert.equal(eng.SDK_VERSION, PKG.version);
+  assert.equal(edge.SDK_VERSION, PKG.version);
+  const r = spawnSync(process.execPath, [CLI_FILE, '--version'], { encoding: 'utf8' });
+  assert.equal(r.stdout, `${PKG.version}\n`);
 });

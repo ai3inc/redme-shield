@@ -36,6 +36,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / any ASGI app
 **Go** (1.21+)
 
 ```bash
+# In an empty folder, run this first: go mod init <module name>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -59,6 +60,7 @@ About the install question and `--offline`:
 - When there is no terminal (CI, a pipe), nothing is run. The command is printed and a copy of the engine file is written instead.
 - **In a checkout without `node_modules` the default answer is No.** Your package manager would install all of the project's dependencies and run their install scripts. On a repository you do not trust, use `--no-install`.
 - `--offline` makes no network call in any of the three languages. The one exception is Node.js `--offline --yes`: it runs your package manager, which contacts its registry.
+- Node.js: when the package is not installed yet, `init --offline` does not install it. It writes a copy of the engine, `redme-shield.mjs`, so `import … from 'redme-shield'` fails until you run `npm i redme-shield` (or add `--yes` to `init`). To use the copy, use the `./redme-shield.mjs` line that `init` prints.
 
 > **The engine reads `REDME_SHIELD_*` from the process environment, not from the `.env` file.** A plain `node app.js` does not load `.env`. The app then runs unconnected and says once that it has no seed. Load the file first:
 >
@@ -137,6 +139,7 @@ composer require ai3inc/redme-shield
 vendor/bin/redme-shield init                # or: init --offline
 
 # Ruby 3.1+: Rack, including Rails and Sinatra
+# No Gemfile yet? Run this first: bundle init
 bundle add redme-shield
 bundle exec redme-shield init               # or: init --offline
 ```

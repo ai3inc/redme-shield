@@ -48,12 +48,14 @@ from email.utils import formatdate, parsedate_to_datetime
 
 __all__ = [
     "Shield", "ShieldMiddleware", "ShieldWSGIMiddleware", "canonical_email", "collect_runtime_sbom", "email_hash",
-    "rule_is_too_broad", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
+    "rule_is_too_broad", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION", "__version__",
 ]
 # VERSION is the wire-compatible family tag sent in payloads since 6.0.0; SDK_VERSION is the exact release,
-# reported in the User-Agent so a paired console can flag outdated installs.
+# reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
+# name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "6.3.0"
+SDK_VERSION = "6.3.1"
+__version__ = SDK_VERSION
 
 _MAX_RESP_BYTES = 4 * 1024 * 1024
 # Input bounds (identical in the Node.js, Python and Go engines): every per-request string is cut to these lengths

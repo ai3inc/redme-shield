@@ -36,6 +36,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 任意の ASGI
 **Go** (1.21+)
 
 ```bash
+# 空のフォルダーでは先に実行: go mod init <モジュール名>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -59,6 +60,7 @@ http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/htt
 - 端末がない場合(CI やパイプ)は、何も実行しません。代わりに、コマンドを表示し、エンジンファイルのコピーを書き出します。
 - **`node_modules` のないチェックアウトでは、既定の答えは「いいえ」です。** パッケージマネージャーが、プロジェクトのすべての依存関係をインストールし、そのインストールスクリプトを実行するためです。信頼できないリポジトリでは、`--no-install` を使ってください。
 - `--offline` は、3 言語のどれでも通信を一切行いません。例外は Node.js の `--offline --yes` だけです。パッケージマネージャーを実行するため、そのレジストリに接続します。
+- Node.js: パッケージがまだインストールされていない場合、`init --offline` はインストールしません。エンジンのコピー `redme-shield.mjs` を作るだけなので、`npm i redme-shield` を実行する(または `init` に `--yes` を付ける)までは `import … from 'redme-shield'` が失敗します。コピーを使う場合は、`init` が表示する `./redme-shield.mjs` の行を使ってください。
 
 > **エンジンは `REDME_SHIELD_*` を、`.env` ファイルではなくプロセスの環境変数から読みます。** 単なる `node app.js` は `.env` を読み込みません。その場合、アプリは未接続のまま動き、シードがないことを 1 回だけ知らせます。先にファイルを読み込ませてください。
 >
@@ -137,6 +139,7 @@ composer require ai3inc/redme-shield
 vendor/bin/redme-shield init                # または: init --offline
 
 # Ruby 3.1+: Rack(Rails と Sinatra を含む)
+# Gemfile がまだなければ先に実行: bundle init
 bundle add redme-shield
 bundle exec redme-shield init               # または: init --offline
 ```

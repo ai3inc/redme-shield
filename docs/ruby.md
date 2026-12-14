@@ -12,6 +12,7 @@ canary tokens, 30-minute quarantine, client-address rules and known-crawler tabl
 ## Install
 
 ```bash
+# No Gemfile yet? Run this first: bundle init
 bundle add redme-shield
 bundle exec redme-shield init --offline     # writes an installation seed to .env; no account, no network
 ```

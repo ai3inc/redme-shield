@@ -49,6 +49,8 @@ import { redmeShield } from 'redme-shield';
 app.use(redmeShield());
 ```
 
+`init --offline` 不会安装这个包，而是生成一份引擎副本 `redme-shield.mjs`。所以在运行 `npm i redme-shield`(或加上 `--yes`)之前，`import … from 'redme-shield'` 会报错。要使用副本，请用 `init` 打印出来的 `./redme-shield.mjs` 那一行。
+
 **Python** (3.9+)
 
 ```bash
@@ -63,6 +65,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI、Starlette 等 ASGI 应用
 **Go** (1.21+)
 
 ```bash
+# 在空文件夹里，请先运行：go mod init <模块名>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -84,6 +87,7 @@ Laravel 无需其他操作。WordPress 和原生 PHP 由 `init` 告诉你要添�
 **Ruby** (3.1+)
 
 ```bash
+# 还没有 Gemfile？请先运行：bundle init
 bundle add redme-shield
 bundle exec redme-shield init
 ```
@@ -95,7 +99,7 @@ use RedmeShield::Middleware               # Sinatra 等 Rack 应用(Rails 无需
 
 Flask、Django、Next.js、Fastify、Koa、Gin、Fiber 等框架，请看[各框架的添加方法](guide.zh-CN.md#接入你的框架)。
 
-Shield 从环境变量读取设置。如果你的应用不会自己读取 `.env` 文件，请用 `node --env-file=.env app.js` 启动，或按[各语言的做法](guide.zh-CN.md#30-秒快速开始)操作。
+Shield 从环境变量读取设置。如果你的应用不会自己读取 `.env` 文件，请用 `node --env-file=.env app.js`(Node.js 20.6 及以上)启动，或按[各语言的做法](guide.zh-CN.md#30-秒快速开始)操作。
 
 ## 验证是否正常工作
 

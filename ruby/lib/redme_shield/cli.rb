@@ -12,8 +12,12 @@ module RedmeShield
     DEFAULT_BASE = 'https://redme.ai'
     SYMLINK_NOTE = '.env is a symbolic link and was left untouched. Set the values in the file it points to.'
 
-    def initialize(out: $stdout, transport: nil, sleeper: nil)
+    # The commands this CLI knows. Anything else is refused before a file is written or a connection is made.
+    COMMANDS = %w[init doctor crawlers].freeze
+
+    def initialize(out: $stdout, transport: nil, sleeper: nil, err: $stderr)
       @out = out
+      @err = err
       @transport = transport || Http.method(:request)
       @sleeper = sleeper || ->(s) { sleep(s) }
     end
@@ -51,53 +55,83 @@ module RedmeShield
     end
 
     def self.parse_args(argv)
-      o = { cmd: 'help', url: '', url_explicit: false, offline: false, browser: true, json: false, app: '', out: '', dns: false, rest: [] }
+      o = { cmd: '', argc: argv.length, help: false, version: false, bad: '', url: '', url_explicit: false, offline: false, browser: true,
+            json: false, app: '', out: '', dns: false, rest: [] }
       i = 0
       while i < argv.length
         a = argv[i].to_s
-        if i.zero? && !a.start_with?('-') then o[:cmd] = a
+        if i.zero? && !a.empty? && !a.start_with?('-') then o[:cmd] = a
         elsif %w[--standalone --offline].include?(a) then o[:offline] = true
         elsif a == '--no-browser' then o[:browser] = false
         elsif a == '--json' then o[:json] = true
         elsif a == '--dns' then o[:dns] = true
-        elsif a == '--app' && argv[i + 1] then o[:app] = argv[i += 1].to_s.downcase
-        elsif a == '--url' && argv[i + 1]
-          o[:url] = argv[i += 1].to_s
-          o[:url_explicit] = true
-        elsif a == '--out' && argv[i + 1] then o[:out] = argv[i += 1].to_s
-        elsif %w[-h --help].include?(a) then o[:cmd] = 'help'
-        elsif !a.start_with?('-') then o[:rest] << a
+        elsif %w[--app --url --out].include?(a)
+          v = argv[i += 1].to_s
+          if v.empty? then o[:bad] = o[:bad].empty? ? "Option #{a} needs a value." : o[:bad]
+          elsif a == '--app' then o[:app] = v.downcase
+          elsif a == '--url'
+            o[:url] = v
+            o[:url_explicit] = true
+          else o[:out] = v
+          end
+        elsif %w[-h --help].include?(a) then o[:help] = true
+        elsif %w[-v -V --version].include?(a) then o[:version] = true
+        elsif a.start_with?('-') then o[:bad] = "Unknown option: #{printable(a)[0, 40]}." if o[:bad].empty?
+        elsif !a.empty? then o[:rest] << a
         end
         i += 1
       end
+      o[:help] ||= o[:cmd] == 'help'
+      o[:version] ||= o[:cmd] == 'version'
       o
+    end
+
+    # Why the command line is not run, or an empty string when it is.
+    def self.refusal(o)
+      return o[:bad] unless o[:bad].empty?
+      return(o[:argc].positive? ? 'No command given: the command comes first.' : '') if o[:cmd].empty?
+
+      COMMANDS.include?(o[:cmd]) ? '' : "Unknown command: #{printable(o[:cmd])[0, 40]}."
+    end
+
+    def help
+      say "Redme Shield CLI v#{SDK_VERSION} (Ruby) — open-source AI hacking shield"
+      say
+      say 'Plans:'
+      say '  Open source   $0, free forever                       Stopping common scans'
+      say '  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data'
+      say '  Shield Ultra  $199/mo · $1,990/yr (2 months free)    Attacks that keep coming back'
+      say '  Latest prices: https://redme.ai'
+      say
+      say '  bundle exec redme-shield init             Write an installation seed and pair Shield Pro / Ultra in the browser'
+      say '  bundle exec redme-shield init --offline   Seed only: the open-source engine, no account, no network'
+      say '  bundle exec redme-shield doctor           Check the install, client-address settings and the cloud link'
+      say '  bundle exec redme-shield crawlers list | check <ip> [--dns] | update [--out file]'
+      say
+      say 'Cloud connection: see https://redme.ai'
+      0
     end
 
     def run(argv, cwd = Dir.pwd)
       o = self.class.parse_args(argv)
+      # Help and version answer first, whatever else was typed. Everything that is not a command of this tool is
+      # refused here, before a file is written or a connection is made.
+      if o[:version] && !o[:help]
+        say "redme-shield (ruby) #{SDK_VERSION}"
+        return 0
+      end
+      why = o[:help] ? '' : self.class.refusal(o)
+      unless why.empty?
+        @err.puts(self.class.printable("#{why} Run `bundle exec redme-shield --help`."))
+        return 2
+      end
+      return help if o[:help] || o[:cmd].empty?
+
       case o[:cmd]
       when 'init' then init(o, cwd)
       when 'doctor' then doctor(o, cwd)
       when 'crawlers' then crawlers(o, cwd)
-      when 'version', '--version'
-        say "redme-shield (ruby) #{SDK_VERSION}"
-        0
-      else
-        say "Redme Shield CLI v#{SDK_VERSION} (Ruby) — open-source AI hacking shield"
-        say
-        say 'Plans:'
-        say '  Open source   $0, free forever                       Stopping common scans'
-        say '  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data'
-        say '  Shield Ultra  $199/mo · $1,990/yr (2 months free)    Attacks that keep coming back'
-        say '  Latest prices: https://redme.ai'
-        say
-        say '  bundle exec redme-shield init             Write an installation seed and pair Shield Pro / Ultra in the browser'
-        say '  bundle exec redme-shield init --offline   Seed only: the open-source engine, no account, no network'
-        say '  bundle exec redme-shield doctor           Check the install, client-address settings and the cloud link'
-        say '  bundle exec redme-shield crawlers list | check <ip> [--dns] | update [--out file]'
-        say
-        say 'Cloud connection: see https://redme.ai'
-        o[:cmd] == 'help' ? 0 : 1
+      else help
       end
     rescue StandardError => e
       say "redme-shield: #{e.message}"

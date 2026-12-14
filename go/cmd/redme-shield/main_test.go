@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -49,6 +50,11 @@ type cliVectors struct {
 		BeforeHex string `json:"before_hex"`
 		Present   bool   `json:"present"`
 	} `json:"seed"`
+	Entry []struct {
+		Args   []string `json:"args"`
+		Result string   `json:"result"`
+		Msg    string   `json:"msg"`
+	} `json:"entry"`
 }
 
 func loadCLIVectors(t *testing.T) cliVectors {
@@ -296,7 +302,7 @@ func TestHelpShowsTheThreePlansOfTheReadmeWithTheirPricesAndThePointerToTheLates
 			t.Errorf("the help does not show %q:\n%s", want, help)
 		}
 	}
-	if !strings.HasPrefix(help, "Redme Shield CLI v6.3.0 — open-source AI hacking shield\n") {
+	if !strings.HasPrefix(help, "Redme Shield CLI v6.3.1 — open-source AI hacking shield\n") {
 		t.Errorf("first line:\n%s", help)
 	}
 	if !strings.Contains(help, "\n  Latest prices: https://redme.ai\n\nCommands") || !strings.HasSuffix(strings.TrimRight(help, "\n"), "\nCloud connection: see https://redme.ai") {
@@ -985,5 +991,132 @@ func TestDoctorShowsEnvValuesWithoutControlCharactersAndReadsExportLines(t *test
 	}
 	if !modeSeen {
 		t.Error("mode and mirage are shown without control characters")
+	}
+}
+
+// ---- the first words of the command line: version, help, no command, something that is not a command -------------------
+
+// checkEntry holds one vector of "entry" to what the command printed and returned.
+func checkEntry(t *testing.T, result, msg string, args []string, code int, out, errOut string) {
+	t.Helper()
+	label := strings.Join(args, " ")
+	switch result {
+	case "version":
+		if code != 0 || out != version+"\n" || errOut != "" {
+			t.Errorf("%q: version: code %d, out %q, err %q", label, code, out, errOut)
+		}
+	case "help":
+		if code != 0 || !strings.HasPrefix(out, "Redme Shield CLI v"+version+" — open-source AI hacking shield\n") || errOut != "" {
+			t.Errorf("%q: help: code %d, err %q, out %q", label, code, errOut, out)
+		}
+	default:
+		if want := msg + " Run `" + self + " --help`.\n"; code != 2 || out != "" || errOut != want {
+			t.Errorf("%q: refused: code %d, out %q, err %q, want err %q", label, code, out, errOut, want)
+		}
+	}
+}
+
+func TestVersionHelpNoCommandAndWhatIsNotACommandWriteNothingAndCallNothing(t *testing.T) {
+	clearShieldEnv(t)
+	v := loadCLIVectors(t)
+	if len(v.Entry) == 0 {
+		t.Fatal("no vectors")
+	}
+	dir := t.TempDir()
+	var calls []string
+	for _, c := range v.Entry {
+		var out, errOut bytes.Buffer
+		e := &env{out: &out, errw: &errOut,
+			sleep:       func(time.Duration) { calls = append(calls, "sleep") },
+			now:         time.Now,
+			openBrowser: func(string) bool { calls = append(calls, "browser"); return false },
+			client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls = append(calls, "http")
+				return nil, errors.New("no network expected")
+			})}}
+		code, err := run(e, c.Args, dir)
+		if err != nil {
+			t.Errorf("%q: %v", c.Args, err)
+		}
+		checkEntry(t, c.Result, c.Msg, c.Args, code, out.String(), errOut.String())
+		if left, _ := os.ReadDir(dir); len(left) != 0 {
+			t.Errorf("%q: something was written: %v", c.Args, left)
+		}
+	}
+	if len(calls) != 0 {
+		t.Errorf("called: %v", calls)
+	}
+}
+
+// Helper process of TestTheSameInARealProcess...: runs main() with the arguments it is given and records every HTTP
+// request. Does nothing in an ordinary run.
+func TestHelperEntry(t *testing.T) {
+	if os.Getenv("RMS_HELPER") != "1" {
+		t.Skip("helper process")
+	}
+	var args []string
+	if err := json.Unmarshal([]byte(os.Getenv("RMS_ARGS")), &args); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(os.Getenv("RMS_WORK")); err != nil {
+		t.Fatal(err)
+	}
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_ = os.WriteFile(os.Getenv("RMS_TRACE"), []byte(r.URL.String()), 0o600)
+		return nil, errors.New("recorded")
+	})
+	os.Args = append([]string{"redme-shield"}, args...)
+	main()
+}
+
+func TestTheSameInARealProcessLeavesNoFileAndMakesNoRequest(t *testing.T) {
+	clearShieldEnv(t)
+	v := loadCLIVectors(t)
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	trace := filepath.Join(root, "trace")
+	for _, c := range v.Entry {
+		raw, _ := json.Marshal(c.Args)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperEntry$")
+		cmd.Env = append(os.Environ(), "RMS_HELPER=1", "RMS_ARGS="+string(raw), "RMS_WORK="+work, "RMS_TRACE="+trace)
+		var out, errOut bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errOut
+		code := 0
+		if err := cmd.Run(); err != nil {
+			ee, isExit := err.(*exec.ExitError)
+			if !isExit {
+				t.Fatal(err)
+			}
+			code = ee.ExitCode()
+		}
+		checkEntry(t, c.Result, c.Msg, c.Args, code, out.String(), errOut.String())
+		if left, _ := os.ReadDir(work); len(left) != 0 {
+			t.Errorf("%q: something was written: %v", c.Args, left)
+		}
+		if _, err := os.Stat(trace); err == nil {
+			t.Errorf("%q: an HTTP request was made", c.Args)
+		}
+	}
+	// Control: the recording works. A real `init` reaches for the server (every request is answered with an error).
+	raw, _ := json.Marshal([]string{"init", "--no-browser", "--url", "http://127.0.0.1:8787"})
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperEntry$")
+	cmd.Env = append(os.Environ(), "RMS_HELPER=1", "RMS_ARGS="+string(raw), "RMS_WORK="+work, "RMS_TRACE="+trace)
+	_ = cmd.Run()
+	if got, err := os.ReadFile(trace); err != nil || !strings.HasPrefix(string(got), "http://127.0.0.1:8787/") {
+		t.Errorf("the recording did not see a real attempt: %q %v", got, err)
+	}
+}
+
+func TestTheVersionIsTheOneOfTheOtherPackages(t *testing.T) {
+	raw, err := os.ReadFile("../../../package.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`"version":\s*"([0-9.]+)"`).FindSubmatch(raw)
+	if m == nil || string(m[1]) != version {
+		t.Errorf("the Go command line says %q, package.json says %q", version, m)
 	}
 }

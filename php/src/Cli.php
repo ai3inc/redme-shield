@@ -20,9 +20,17 @@ final class Cli
     private $transport;
     /** @var callable */
     private $sleep;
+    /** @var callable */
+    private $err;
 
-    public function __construct(?callable $out = null, ?callable $transport = null, ?callable $sleep = null)
+    /** The commands this CLI knows. Anything else is refused before a file is written or a connection is made. */
+    private const COMMANDS = ['init', 'doctor', 'tick', 'crawlers', 'wordpress-install'];
+
+    public function __construct(?callable $out = null, ?callable $transport = null, ?callable $sleep = null, ?callable $err = null)
     {
+        $this->err = $err ?: static function (string $line): void {
+            fwrite(STDERR, $line . "\n");
+        };
         $this->out = $out ?: static function (string $line): void {
             fwrite(STDOUT, $line . "\n");
         };
@@ -47,8 +55,8 @@ final class Cli
 
     public static function parseArgs(array $argv): array
     {
-        $o = ['cmd' => 'help', 'url' => '', 'urlExplicit' => false, 'offline' => false, 'browser' => true, 'json' => false, 'app' => '', 'out' => '', 'config' => '', 'dns' => false, 'rest' => []];
         $args = array_slice($argv, 1);
+        $o = ['cmd' => '', 'argc' => count($args), 'help' => false, 'version' => false, 'bad' => '', 'url' => '', 'urlExplicit' => false, 'offline' => false, 'browser' => true, 'json' => false, 'app' => '', 'out' => '', 'config' => '', 'dns' => false, 'rest' => []];
         for ($i = 0; $i < count($args); $i++) {
             $a = (string) $args[$i];
             if ($i === 0 && $a !== '' && $a[0] !== '-') {
@@ -61,28 +69,89 @@ final class Cli
                 $o['json'] = true;
             } elseif ($a === '--dns') {
                 $o['dns'] = true;
-            } elseif ($a === '--app' && isset($args[$i + 1])) {
-                $o['app'] = strtolower((string) $args[++$i]);
-            } elseif ($a === '--url' && isset($args[$i + 1])) {
-                $o['url'] = (string) $args[++$i];
-                $o['urlExplicit'] = true;
-            } elseif ($a === '--out' && isset($args[$i + 1])) {
-                $o['out'] = (string) $args[++$i];
-            } elseif ($a === '--config' && isset($args[$i + 1])) {
-                $o['config'] = (string) $args[++$i];
+            } elseif ($a === '--app' || $a === '--url' || $a === '--out' || $a === '--config') {
+                $v = (string) ($args[$i + 1] ?? '');
+                $i++;
+                if ($v === '') {
+                    $o['bad'] = $o['bad'] ?: 'Option ' . $a . ' needs a value.';
+                } elseif ($a === '--app') {
+                    $o['app'] = strtolower($v);
+                } elseif ($a === '--url') {
+                    $o['url'] = $v;
+                    $o['urlExplicit'] = true;
+                } elseif ($a === '--out') {
+                    $o['out'] = $v;
+                } else {
+                    $o['config'] = $v;
+                }
             } elseif ($a === '-h' || $a === '--help') {
-                $o['cmd'] = 'help';
-            } elseif ($a !== '' && $a[0] !== '-') {
+                $o['help'] = true;
+            } elseif ($a === '-v' || $a === '-V' || $a === '--version') {
+                $o['version'] = true;
+            } elseif ($a !== '' && $a[0] === '-') {
+                $o['bad'] = $o['bad'] ?: 'Unknown option: ' . substr(self::printable($a), 0, 40) . '.';
+            } elseif ($a !== '') {
                 $o['rest'][] = $a;
             }
         }
+        $o['help'] = $o['help'] || $o['cmd'] === 'help';
+        $o['version'] = $o['version'] || $o['cmd'] === 'version';
         return $o;
+    }
+
+    /** Why the command line is not run, or an empty string when it is. */
+    private static function refusal(array $o): string
+    {
+        if ($o['bad'] !== '') {
+            return $o['bad'];
+        }
+        if ($o['cmd'] === '') {
+            return $o['argc'] > 0 ? 'No command given: the command comes first.' : '';
+        }
+        return in_array($o['cmd'], self::COMMANDS, true) ? '' : 'Unknown command: ' . substr(self::printable($o['cmd']), 0, 40) . '.';
+    }
+
+    private function help(): int
+    {
+        $this->say('Redme Shield CLI v' . Shield::SDK_VERSION . ' (PHP) — open-source AI hacking shield');
+        $this->say('');
+        $this->say('Plans:');
+        $this->say('  Open source   $0, free forever                       Stopping common scans');
+        $this->say('  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data');
+        $this->say('  Shield Ultra  $199/mo · $1,990/yr (2 months free)    Attacks that keep coming back');
+        $this->say('  Latest prices: https://redme.ai');
+        $this->say('');
+        $this->say('  vendor/bin/redme-shield init             Write an installation seed and pair Shield Pro / Ultra in the browser');
+        $this->say('  vendor/bin/redme-shield init --offline   Seed only: the open-source engine, no account, no network');
+        $this->say('  vendor/bin/redme-shield doctor           Check the install, the state store, client-address settings and the cloud link');
+        $this->say('  vendor/bin/redme-shield tick             Periodic work for a cron entry (rule refresh, queued reports, clean-up)');
+        $this->say('  vendor/bin/redme-shield crawlers list | check <ip> [--dns] | update [--out file]');
+        $this->say('  vendor/bin/redme-shield wordpress-install [path]   Install the must-use plugin into a WordPress site');
+        $this->say('');
+        $this->say('  --config <file>   the settings file for WordPress / plain PHP (default: one level above this directory)');
+        $this->say('');
+        $this->say('Cloud connection: see https://redme.ai');
+        return 0;
     }
 
     public function run(array $argv, ?string $cwd = null): int
     {
         $cwd = $cwd ?? (string) getcwd();
         $o = self::parseArgs($argv);
+        // Help and version answer first, whatever else was typed. Everything that is not a command of this tool is
+        // refused here, before a file is written or a connection is made.
+        if ($o['version'] && !$o['help']) {
+            $this->say('redme-shield (php) ' . Shield::SDK_VERSION);
+            return 0;
+        }
+        $why = $o['help'] ? '' : self::refusal($o);
+        if ($why !== '') {
+            ($this->err)(self::printable($why . ' Run `vendor/bin/redme-shield --help`.'));
+            return 2;
+        }
+        if ($o['help'] || $o['cmd'] === '') {
+            return $this->help();
+        }
         try {
             switch ($o['cmd']) {
                 case 'init':
@@ -95,30 +164,8 @@ final class Cli
                     return $this->crawlers($o, $cwd);
                 case 'wordpress-install':
                     return $this->wordpressInstall($o, $cwd);
-                case 'version':
-                case '--version':
-                    $this->say('redme-shield (php) ' . Shield::SDK_VERSION);
-                    return 0;
                 default:
-                    $this->say('Redme Shield CLI v' . Shield::SDK_VERSION . ' (PHP) — open-source AI hacking shield');
-                    $this->say('');
-                    $this->say('Plans:');
-                    $this->say('  Open source   $0, free forever                       Stopping common scans');
-                    $this->say('  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data');
-                    $this->say('  Shield Ultra  $199/mo · $1,990/yr (2 months free)    Attacks that keep coming back');
-                    $this->say('  Latest prices: https://redme.ai');
-                    $this->say('');
-                    $this->say('  vendor/bin/redme-shield init             Write an installation seed and pair Shield Pro / Ultra in the browser');
-                    $this->say('  vendor/bin/redme-shield init --offline   Seed only: the open-source engine, no account, no network');
-                    $this->say('  vendor/bin/redme-shield doctor           Check the install, the state store, client-address settings and the cloud link');
-                    $this->say('  vendor/bin/redme-shield tick             Periodic work for a cron entry (rule refresh, queued reports, clean-up)');
-                    $this->say('  vendor/bin/redme-shield crawlers list | check <ip> [--dns] | update [--out file]');
-                    $this->say('  vendor/bin/redme-shield wordpress-install [path]   Install the must-use plugin into a WordPress site');
-                    $this->say('');
-                    $this->say('  --config <file>   the settings file for WordPress / plain PHP (default: one level above this directory)');
-                    $this->say('');
-                    $this->say('Cloud connection: see https://redme.ai');
-                    return $o['cmd'] === 'help' ? 0 : 1;
+                    return $this->help();
             }
         } catch (\Throwable $e) {
             $this->say('redme-shield: ' . $e->getMessage());

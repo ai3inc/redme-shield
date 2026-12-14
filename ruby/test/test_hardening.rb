@@ -192,7 +192,7 @@ class HardeningTest < Minitest::Test
       assert_equal 0, rc
       _, init = run.call(%w[init --offline])
       ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'].each { |want| assert_includes help, want }
-      assert help.start_with?("Redme Shield CLI v6.3.0 (Ruby) — open-source AI hacking shield\n")
+      assert help.start_with?("Redme Shield CLI v6.3.1 (Ruby) — open-source AI hacking shield\n")
       assert_includes help, "\n  Latest prices: https://redme.ai\n\n"
       assert help.rstrip.end_with?("\nCloud connection: see https://redme.ai"), 'the help ends with the pointer'
       [help, init].each { |text| refute_match(/Starter|15 domains|trial|Harness/, text) }
@@ -449,9 +449,83 @@ class HardeningTest < Minitest::Test
     spec.files.each { |f| assert File.file?(File.join(__dir__, '..', f)), "#{f} is listed and exists" }
   end
 
+  # ---- the first words of the command line: version, help, no command, something that is not a command ---------------
+
+  ENTRY = JSON.parse(File.read(File.join(ROOT, 'tests/cli_vectors.json'), encoding: 'UTF-8')).fetch('entry')
+
+  def check_entry(c, rc, out, err)
+    label = c['args'].inspect
+    case c['result']
+    when 'version' then assert_equal [0, "redme-shield (ruby) #{RedmeShield::SDK_VERSION}\n", ''], [rc, out, err], label
+    when 'help'
+      assert_equal 0, rc, label
+      assert out.start_with?("Redme Shield CLI v#{RedmeShield::SDK_VERSION} (Ruby) \u2014 open-source AI hacking shield\n"), label
+      assert_equal '', err, label
+    else assert_equal [2, '', "#{c['msg']} Run `bundle exec redme-shield --help`.\n"], [rc, out, err], label
+    end
+  end
+
+  def test_cli_version_help_no_command_and_what_is_not_a_command_write_nothing_and_call_nothing
+    refute_empty ENTRY
+    Dir.mktmpdir('rms-entry') do |dir|
+      calls = []
+      trap = ->(*) { calls << :call; raise 'must not be called' }
+      ENTRY.each do |c|
+        out = StringIO.new
+        err = StringIO.new
+        rc = RedmeShield::CLI.new(out: out, err: err, transport: trap, sleeper: trap).run(c['args'], dir)
+        check_entry(c, rc, out.string, err.string)
+        assert_equal [], Dir.children(dir), "#{c['args']}: nothing is written"
+      end
+      assert_equal [], calls
+    end
+  end
+
+  TRACE = <<~'RUBY'
+    require 'socket'
+    require 'net/http'
+    module RmsTrace
+      def self.mark(what)
+        File.open(ENV.fetch('RMS_TRACE'), 'a') { |f| f.puts(what) }
+      end
+    end
+    {
+      TCPSocket.singleton_class => %i[new open], Socket.singleton_class => %i[tcp getaddrinfo], Addrinfo.singleton_class => %i[getaddrinfo tcp],
+      Process.singleton_class => %i[spawn], Kernel => %i[system spawn exec `], Net::HTTP => %i[start]
+    }.each do |owner, names|
+      names.each do |name|
+        owner.prepend(Module.new { define_method(name) { |*a, **k, &b| RmsTrace.mark(name.to_s); super(*a, **k, &b) } })
+      end
+    end
+  RUBY
+
+  def test_cli_the_same_in_a_real_process_with_every_connection_lookup_and_child_process_recorded
+    require 'open3'
+    Dir.mktmpdir('rms-entry-real') do |root|
+      work = File.join(root, 'work')
+      Dir.mkdir(work)
+      trace = File.join(root, 'trace.log')
+      hook = File.join(root, 'trace.rb')
+      File.write(hook, TRACE)
+      env = ENV.to_h.reject { |k, _| k.start_with?('REDME_SHIELD_') || k == 'CI' }.merge('RMS_TRACE' => trace)
+      exe = File.join(ROOT, 'ruby/exe/redme-shield')
+      ENTRY.each do |c|
+        out, err, st = Open3.capture3(env, RbConfig.ruby, "-r#{hook}", exe, *c['args'], chdir: work, stdin_data: '')
+        check_entry(c, st.exitstatus, out.dup.force_encoding(Encoding::UTF_8), err.dup.force_encoding(Encoding::UTF_8))
+        assert_equal [], Dir.children(work), "#{c['args']}: nothing is written"
+        refute File.exist?(trace), "#{c['args']}: no connection, lookup or child process"
+      end
+      # Control: the recording works (a name lookup for this machine's own name needs no network).
+      _, e, st = Open3.capture3(env, RbConfig.ruby, "-r#{hook}", '-e', "Addrinfo.getaddrinfo('localhost', nil)", chdir: work)
+      assert st.success?, e
+      assert_includes File.read(trace), 'getaddrinfo'
+    end
+  end
+
   def test_the_version_is_the_same_everywhere_it_is_written
     change = File.read(File.join(ROOT, 'CHANGELOG.md'), encoding: 'UTF-8')
     assert_equal change[/^## (\d+\.\d+\.\d+)\b/, 1], RedmeShield::SDK_VERSION, 'the engine and the top of the changelog'
+    assert_equal JSON.parse(File.read(File.join(ROOT, 'package.json'), encoding: 'UTF-8'))['version'], RedmeShield::SDK_VERSION, 'the engine and package.json'
     php = File.join(ROOT, 'php/src/Shield.php')
     assert_includes File.read(php, encoding: 'UTF-8'), "SDK_VERSION = '#{RedmeShield::SDK_VERSION}'" if File.file?(php)
   end

@@ -49,6 +49,8 @@ import { redmeShield } from 'redme-shield';
 app.use(redmeShield());
 ```
 
+`init --offline` はパッケージをインストールしません。エンジンのコピー `redme-shield.mjs` を作ります。そのため、`npm i redme-shield` を実行する(または `--yes` を付ける)までは `import … from 'redme-shield'` が失敗します。コピーを使う場合は、`init` が表示する `./redme-shield.mjs` の行を使ってください。
+
 **Python** (3.9+)
 
 ```bash
@@ -63,6 +65,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI、Starlette などの ASGI �
 **Go** (1.21+)
 
 ```bash
+# 空のフォルダーでは先に実行: go mod init <モジュール名>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -84,6 +87,7 @@ Laravel は追加の作業が不要です。WordPress と素の PHP では、`in
 **Ruby** (3.1+)
 
 ```bash
+# Gemfile がまだなければ先に実行: bundle init
 bundle add redme-shield
 bundle exec redme-shield init
 ```
@@ -95,7 +99,7 @@ use RedmeShield::Middleware               # Sinatra などの Rack アプリ(Rai
 
 Flask、Django、Next.js、Fastify、Koa、Gin、Fiber などは、[フレームワーク別の追加方法](guide.ja.md#フレームワークに組み込む)を見てください。
 
-Shield は設定を環境変数から読みます。アプリが `.env` ファイルを自分で読まない場合は、`node --env-file=.env app.js` で起動するか、[言語ごとの方法](guide.ja.md#30秒クイックスタート)に従ってください。
+Shield は設定を環境変数から読みます。アプリが `.env` ファイルを自分で読まない場合は、`node --env-file=.env app.js`(Node.js 20.6 以降)で起動するか、[言語ごとの方法](guide.ja.md#30秒クイックスタート)に従ってください。
 
 ## 動作の確認
 

@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -182,7 +183,7 @@ class CliInit(unittest.TestCase):
             _, init_out = run(["init", "--offline"], d)
             for want in ("Open source", "$0, free forever", "Stopping common scans", "Shield Pro", "$49/mo", "$490/yr (2 months free)", "Live services that handle customer data", "Shield Ultra", "$199/mo", "$1,990/yr (2 months free)", "Attacks that keep coming back"):
                 self.assertIn(want, help_out)
-            self.assertTrue(help_out.startswith("Redme Shield CLI v6.3.0 — open-source AI hacking shield\n"))
+            self.assertTrue(help_out.startswith("Redme Shield CLI v6.3.1 — open-source AI hacking shield\n"))
             self.assertIn("\n  Latest prices: https://redme.ai\n\nCommands:", help_out)
             self.assertRegex(help_out, r"Cloud connection: see https://redme\.ai\n?$")
             for out in (help_out, init_out):
@@ -792,6 +793,82 @@ class SingleFileInit(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, ".env")).st_mode), 0o644)
         self.assertIn("(mode 644); its mode was left as it was. Consider chmod 600 .env.", out)
+
+
+ROOT = os.path.join(HERE, "..")
+with open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8") as _f:
+    PKG_VERSION = re.search(r'^version = "([0-9.]+)"$', _f.read(), re.M).group(1)
+
+
+class CliEntry(unittest.TestCase):
+    """The first words of the command line: version, help, no command, something that is not a command. Nothing is
+    written, no connection is made, no program is started, no browser is opened."""
+
+    def check(self, c, code, out, err, label):
+        out = out.replace("\r\n", "\n")
+        if c["result"] == "version":
+            self.assertEqual((code, out, err), (0, PKG_VERSION + "\n", ""), label)
+        elif c["result"] == "help":
+            self.assertEqual(code, 0, label)
+            self.assertTrue(out.startswith(f"Redme Shield CLI v{PKG_VERSION} \u2014 open-source AI hacking shield\n"), label)
+            self.assertEqual(err, "", label)
+        else:
+            self.assertEqual((code, out), (2, ""), label)
+            self.assertEqual(err, f"{c['msg']} Run `python -m redme_shield --help`.\n", label)
+
+    def test_in_process_nothing_is_written_or_called(self):
+        boom = mock.Mock(side_effect=AssertionError("must not be called"))
+        with tempfile.TemporaryDirectory() as d:
+            for c in V["entry"]:
+                out, err = io.StringIO(), io.StringIO()
+                hooks = {"out": lambda line="": out.write(f"{line}\n"), "err": lambda line: err.write(f"{line}\n"), "write": boom, "opener": boom, "open_browser": boom,
+                         "fetch_ranges": boom, "sleep": boom}
+                with mock.patch("socket.socket.connect", boom), mock.patch("socket.getaddrinfo", boom), mock.patch("subprocess.Popen", boom), mock.patch("webbrowser.open", boom):
+                    code = cli.run(c["args"], d, hooks)
+                self.check(c, code, out.getvalue(), err.getvalue(), json.dumps(c["args"]))
+                self.assertEqual(os.listdir(d), [], f"{c['args']}: nothing is written")
+            boom.assert_not_called()
+
+    def test_real_process_with_every_connection_lookup_and_child_process_recorded(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = os.path.join(root, "work")
+            os.mkdir(work)
+            trace = os.path.join(root, "trace.log")
+            hook = os.path.join(root, "hook")
+            os.mkdir(hook)
+            with open(os.path.join(hook, "sitecustomize.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import os, socket, subprocess, webbrowser\n"
+                    "def _wrap(owner, name):\n"
+                    "    real = getattr(owner, name)\n"
+                    "    def hooked(*a, **k):\n"
+                    "        with open(os.environ['RMS_TRACE'], 'a') as t:\n"
+                    "            t.write(name + '\\n')\n"
+                    "        return real(*a, **k)\n"
+                    "    setattr(owner, name, hooked)\n"
+                    "_wrap(socket.socket, 'connect'); _wrap(socket, 'getaddrinfo'); _wrap(subprocess, 'Popen'); _wrap(webbrowser, 'open')\n"
+                )
+            env = {k: v for k, v in os.environ.items() if not k.startswith("REDME_SHIELD_") and k != "CI"}
+            env.update({"RMS_TRACE": trace, "PYTHONPATH": os.pathsep.join([hook, os.path.join(ROOT, "python")])})
+            for c in V["entry"]:
+                r = subprocess.run([sys.executable, "-B", "-m", "redme_shield"] + c["args"], cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
+                self.check(c, r.returncode, r.stdout, r.stderr, json.dumps(c["args"]))
+                self.assertEqual(os.listdir(work), [], f"{c['args']}: nothing is written")
+                self.assertFalse(os.path.exists(trace), f"{c['args']}: no connection, lookup or child process")
+            # Control: the recording works (a name lookup for this machine's own name needs no network).
+            r = subprocess.run([sys.executable, "-B", "-c", "import socket; socket.getaddrinfo('localhost', None)"], cwd=work, env=env, capture_output=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(trace, encoding="utf-8") as f:
+                self.assertIn("getaddrinfo", f.read())
+
+    def test_the_version_is_the_same_everywhere(self):
+        import redme_shield
+        import redmeshield
+        self.assertEqual(redmeshield.__version__, PKG_VERSION)
+        self.assertEqual(redmeshield.SDK_VERSION, PKG_VERSION)
+        self.assertEqual(redme_shield.__version__, PKG_VERSION)
+        self.assertEqual(cli.VERSION, PKG_VERSION)
+        self.assertEqual(redmeshield.VERSION, "6-oss", "the family tag in the payloads does not change")
 
 
 if __name__ == "__main__":

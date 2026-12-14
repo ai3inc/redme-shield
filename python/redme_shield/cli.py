@@ -140,9 +140,18 @@ _open_browser = _eng._cli_open_browser
 
 # ---- arguments --------------------------------------------------------------------------------------------------------
 
+# The commands this CLI knows. Anything else is refused before a file is written or a connection is made.
+COMMANDS = ("init", "status", "doctor", "selfcheck", "selftest", "crawlers")
+
+
 def parse_args(argv: list) -> dict:
-    o = {"cmd": "init", "app": "", "url": os.environ.get("REDME_SHIELD_URL") or DEFAULT_BASE, "url_explicit": False, "offline": False,
-         "open_browser": True, "json": False, "rest": [], "out": "", "dns": False}
+    o = {"cmd": "", "argc": len(argv), "help": False, "version": False, "bad": "", "app": "", "url": os.environ.get("REDME_SHIELD_URL") or DEFAULT_BASE,
+         "url_explicit": False, "offline": False, "open_browser": True, "json": False, "rest": [], "out": "", "dns": False}
+
+    def bad(msg: str) -> None:
+        if not o["bad"]:
+            o["bad"] = msg
+
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -155,25 +164,32 @@ def parse_args(argv: list) -> dict:
             o["open_browser"] = False
         elif a == "--json":
             o["json"] = True
-        elif a == "--app" and nxt:
-            o["app"] = nxt.lower()
-            i += 1
-        elif a == "--url" and nxt:
-            o["url"] = nxt
-            o["url_explicit"] = True
-            i += 1
-        elif a == "--out" and nxt:
-            o["out"] = nxt
+        elif a in ("--app", "--url", "--out"):
+            if not nxt:
+                bad(f"Option {a} needs a value.")
+            elif a == "--app":
+                o["app"] = nxt.lower()
+            elif a == "--url":
+                o["url"] = nxt
+                o["url_explicit"] = True
+            else:
+                o["out"] = nxt
             i += 1
         elif a == "--dns":
             o["dns"] = True
         elif a in ("-h", "--help"):
-            o["cmd"] = "help"
-        elif a in ("-V", "--version"):
-            o["cmd"] = "version"
-        elif not a.startswith("-"):
+            o["help"] = True
+        elif a in ("-v", "-V", "--version"):
+            o["version"] = True
+        elif a.startswith("-"):
+            bad(f"Unknown option: {printable(a, 40)}.")
+        else:
             o["rest"].append(a)
         i += 1
+    if o["cmd"] == "help":
+        o["help"] = True
+    if o["cmd"] == "version":
+        o["version"] = True
     o["url"] = re.sub(r"/+$", "", str(o["url"] or DEFAULT_BASE))
     return o
 
@@ -732,6 +748,17 @@ def _crawlers(o: dict, cwd: str, io: dict) -> int:
     return 2
 
 
+def _refusal(o: dict) -> str:
+    """Why the command line is not run, or an empty string when it is."""
+    if o["bad"]:
+        return o["bad"]
+    if not o["cmd"]:
+        return "No command given: the command comes first." if o["argc"] else ""
+    if o["cmd"] not in COMMANDS:
+        return f"Unknown command: {printable(o['cmd'], 40)}."
+    return ""
+
+
 def run(argv=None, cwd=None, io=None) -> int:
     """Runs one command and returns the exit code. `io` lets tests replace the network, the clock and the output; it
     is not a public interface."""
@@ -748,11 +775,17 @@ def run(argv=None, cwd=None, io=None) -> int:
     full = {"out": _out, "err": lambda line: print(line, file=sys.stderr), "write": _write, "opener": _eng._OPENER, "sleep": time.sleep,
             "clock": time.monotonic, "open_browser": _open_browser, "fetch_ranges": _eng.fetch_crawler_ranges}
     full.update(io or {})
-    if o["cmd"] == "help":
-        return _help(full["out"])
-    if o["cmd"] == "version":
+    # Help and version answer first, whatever else was typed. Everything that is not a command of this tool is refused
+    # here, before a file is written or a connection is made.
+    if o["version"] and not o["help"]:
         full["out"](VERSION)
         return 0
+    refusal = "" if o["help"] else _refusal(o)
+    if refusal:
+        full["err"](f"{refusal} Run `{SELF} --help`.")
+        return 2
+    if o["help"] or not o["cmd"]:
+        return _help(full["out"])
     if o["cmd"] == "crawlers":
         return _crawlers(o, cwd, full)
     if o["cmd"] in ("doctor", "selfcheck"):

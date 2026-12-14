@@ -49,6 +49,8 @@ import { redmeShield } from 'redme-shield';
 app.use(redmeShield());
 ```
 
+`init --offline` does not install the package. It writes a copy of the engine, `redme-shield.mjs`, so `import … from 'redme-shield'` fails until you run `npm i redme-shield` (or add `--yes`). To use the copy, use the `./redme-shield.mjs` line that `init` prints.
+
 **Python** (3.9+)
 
 ```bash
@@ -63,6 +65,7 @@ app.add_middleware(ShieldMiddleware)      # FastAPI, Starlette, any ASGI app
 **Go** (1.21+)
 
 ```bash
+# In an empty folder, run this first: go mod init <module name>
 go get github.com/ai3inc/redme-shield/go/v6@latest
 go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
 ```
@@ -84,6 +87,7 @@ Laravel needs nothing more. For WordPress and plain PHP, `init` prints the two l
 **Ruby** (3.1+)
 
 ```bash
+# No Gemfile yet? Run this first: bundle init
 bundle add redme-shield
 bundle exec redme-shield init
 ```
@@ -95,7 +99,7 @@ More: [Ruby](docs/ruby.md).
 
 Flask, Django, Next.js, Fastify, Koa, Gin, Fiber and others: see [Adding it to your framework](docs/guide.md#add-it-to-your-framework).
 
-The engine reads its settings from environment variables, not from the `.env` file itself. If your app does not load `.env`, start it with `node --env-file=.env app.js` or [the equivalent for your stack](docs/guide.md#30-second-quickstart).
+The engine reads its settings from environment variables, not from the `.env` file itself. If your app does not load `.env`, start it with `node --env-file=.env app.js` (Node.js 20.6+) or [the equivalent for your stack](docs/guide.md#30-second-quickstart).
 
 ## Check that it works
 

@@ -1,5 +1,5 @@
 {
- "_comment": "Shared by the Node.js, Python and Go command-line tests: every CLI must give exactly these results. env: the content of .env before (null = no file), the keys written, the content after. env_bytes: the same on bytes (hex), so that a line in any encoding is kept as it was. seed: whether the line counts as an existing REDME_SHIELD_SEED.",
+ "_comment": "Shared by the Node.js, Python and Go command-line tests: every CLI must give exactly these results. env: the content of .env before (null = no file), the keys written, the content after. env_bytes: the same on bytes (hex), so that a line in any encoding is kept as it was. seed: whether the line counts as an existing REDME_SHIELD_SEED. entry (also run by the PHP and Ruby tests): what the first words of the command line do, in every CLI. help and version print and exit 0. refused exits with code 2 and prints one line on stderr: the msg, then \"Run `<command> --help`.\". In all of them no file is written and nothing is called: no connection, no package manager, no browser.",
  "slug": [
   {
    "in": "my-app",
@@ -444,6 +444,233 @@
   {
    "before_hex": "a05245444d455f534849454c445f534545443d6162630a",
    "present": false
+  }
+ ],
+ "entry": [
+  {
+   "args": [],
+   "result": "help"
+  },
+  {
+   "args": [
+    "--help"
+   ],
+   "result": "help"
+  },
+  {
+   "args": [
+    "-h"
+   ],
+   "result": "help"
+  },
+  {
+   "args": [
+    "help"
+   ],
+   "result": "help"
+  },
+  {
+   "args": [
+    "init",
+    "--help"
+   ],
+   "result": "help"
+  },
+  {
+   "args": [
+    "foo",
+    "--help"
+   ],
+   "result": "help"
+  },
+  {
+   "args": [
+    "--bogus",
+    "--help"
+   ],
+   "result": "help"
+  },
+  {
+   "args": [
+    "--help",
+    "--version"
+   ],
+   "result": "help"
+  },
+  {
+   "args": [
+    "--version"
+   ],
+   "result": "version"
+  },
+  {
+   "args": [
+    "-v"
+   ],
+   "result": "version"
+  },
+  {
+   "args": [
+    "-V"
+   ],
+   "result": "version"
+  },
+  {
+   "args": [
+    "version"
+   ],
+   "result": "version"
+  },
+  {
+   "args": [
+    "init",
+    "--version"
+   ],
+   "result": "version"
+  },
+  {
+   "args": [
+    "foo",
+    "--version"
+   ],
+   "result": "version"
+  },
+  {
+   "args": [
+    "--bogus",
+    "--version"
+   ],
+   "result": "version"
+  },
+  {
+   "args": [
+    "foo"
+   ],
+   "result": "refused",
+   "msg": "Unknown command: foo."
+  },
+  {
+   "args": [
+    "Init"
+   ],
+   "result": "refused",
+   "msg": "Unknown command: Init."
+  },
+  {
+   "args": [
+    "init-now"
+   ],
+   "result": "refused",
+   "msg": "Unknown command: init-now."
+  },
+  {
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ],
+   "result": "refused",
+   "msg": "Unknown command: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa."
+  },
+  {
+   "args": [
+    "x\u001b[2Jy"
+   ],
+   "result": "refused",
+   "msg": "Unknown command: x[2Jy."
+  },
+  {
+   "args": [
+    "--bogus"
+   ],
+   "result": "refused",
+   "msg": "Unknown option: --bogus."
+  },
+  {
+   "args": [
+    "init",
+    "--bogus"
+   ],
+   "result": "refused",
+   "msg": "Unknown option: --bogus."
+  },
+  {
+   "args": [
+    "init",
+    "--offline",
+    "--bogus"
+   ],
+   "result": "refused",
+   "msg": "Unknown option: --bogus."
+  },
+  {
+   "args": [
+    "status",
+    "--bogus"
+   ],
+   "result": "refused",
+   "msg": "Unknown option: --bogus."
+  },
+  {
+   "args": [
+    "doctor",
+    "-x"
+   ],
+   "result": "refused",
+   "msg": "Unknown option: -x."
+  },
+  {
+   "args": [
+    "init",
+    "--app=demo"
+   ],
+   "result": "refused",
+   "msg": "Unknown option: --app=demo."
+  },
+  {
+   "args": [
+    "--offline"
+   ],
+   "result": "refused",
+   "msg": "No command given: the command comes first."
+  },
+  {
+   "args": [
+    "--no-browser",
+    "init"
+   ],
+   "result": "refused",
+   "msg": "No command given: the command comes first."
+  },
+  {
+   "args": [
+    ""
+   ],
+   "result": "refused",
+   "msg": "No command given: the command comes first."
+  },
+  {
+   "args": [
+    "init",
+    "--url"
+   ],
+   "result": "refused",
+   "msg": "Option --url needs a value."
+  },
+  {
+   "args": [
+    "init",
+    "--app"
+   ],
+   "result": "refused",
+   "msg": "Option --app needs a value."
+  },
+  {
+   "args": [
+    "crawlers",
+    "update",
+    "--out"
+   ],
+   "result": "refused",
+   "msg": "Option --out needs a value."
   }
  ]
 }

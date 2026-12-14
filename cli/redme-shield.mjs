@@ -10,6 +10,8 @@
 //   npx redme-shield doctor | selftest           # Checks the installation | shows decoy, quarantine and crawler pass-through in-process
 //   npx redme-shield crawlers [list|check <ip>]  # Known-crawler ranges built into the engine (offline)
 //   npx redme-shield crawlers update [--out f]   # Opt-in: download the ranges the operators publish, write a file
+//   npx redme-shield --version | --help         # The version | the help: no file is written, no connection is made
+//   With no arguments the help is printed. An unknown command or option ends with exit code 2 and does nothing.
 //
 // Security Guarantees:
 //   - Zero third-party npm dependencies (pure Node 18+ stdlib).
@@ -28,7 +30,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
 
-const VERSION = '6.3.0';
+const VERSION = '6.3.1';
 const DEFAULT_BASE = 'https://redme.ai';
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -48,9 +50,17 @@ const C = {
   yellow: '\x1b[38;5;221m',
 };
 
+// The commands this CLI knows. Anything else is refused before a file is written or a connection is made.
+const COMMANDS = Object.freeze(['init', 'status', 'scan', 'sbom', 'check', 'doctor', 'selfcheck', 'selftest', 'crawlers']);
+const SELF = 'npx redme-shield';
+
 function parseArgs(argv) {
   const out = {
-    cmd: 'init',
+    cmd: '',
+    argc: 0,
+    help: false,
+    version: false,
+    bad: '',
     stack: '',
     app: '',
     url: process.env.REDME_SHIELD_URL || DEFAULT_BASE,
@@ -65,6 +75,12 @@ function parseArgs(argv) {
     noInstall: false,
   };
   const args = argv.slice(2);
+  out.argc = args.length;
+  const bad = (m) => { if (!out.bad) out.bad = m; };
+  const value = (name, i) => {
+    if (!args[i + 1]) { bad(`Option ${name} needs a value.`); return ''; }
+    return args[i + 1];
+  };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (!a.startsWith('-') && i === 0) out.cmd = a;
@@ -72,16 +88,20 @@ function parseArgs(argv) {
     else if (a === '--no-browser') out.openBrowser = false;
     else if (a === '--copy-sdk') out.copySdk = true;
     else if (a === '--json') out.json = true;
-    else if (a === '--stack' && args[i + 1]) out.stack = args[++i].toLowerCase();
-    else if (a === '--app' && args[i + 1]) out.app = args[++i].toLowerCase();
-    else if (a === '--url' && args[i + 1]) { out.url = args[++i]; out.urlExplicit = true; }
-    else if (a === '--out' && args[i + 1]) out.out = args[++i];
+    else if (a === '--stack') { const v = value(a, i); i++; out.stack = v.toLowerCase(); }
+    else if (a === '--app') { const v = value(a, i); i++; out.app = v.toLowerCase(); }
+    else if (a === '--url') { const v = value(a, i); i++; out.url = v; out.urlExplicit = true; }
+    else if (a === '--out') { const v = value(a, i); i++; out.out = v; }
     else if (a === '--dns') out.dns = true;
     else if (a === '--yes' || a === '-y') out.yes = true;
     else if (a === '--no-install') out.noInstall = true;
-    else if (a === '-h' || a === '--help') out.cmd = 'help';
-    else if (!a.startsWith('-')) out.rest.push(a);
+    else if (a === '-h' || a === '--help') out.help = true;
+    else if (a === '-v' || a === '-V' || a === '--version') out.version = true;
+    else if (a.startsWith('-')) bad(`Unknown option: ${printable(a, 40)}.`);
+    else out.rest.push(a);
   }
+  if (out.cmd === 'help') out.help = true;
+  if (out.cmd === 'version') out.version = true;
   out.url = String(out.url || DEFAULT_BASE).replace(/\/+$/, '');
   return out;
 }
@@ -764,7 +784,19 @@ function printMountGuide(detected, useNpmImport = false) {
 export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) {
   const opts = parseArgs(argv);
   const write = io.write || ((t) => process.stdout.write(t));
-  if (opts.cmd === 'help') {
+  // Help and version answer first, whatever else was typed. Everything that is not a command of this tool is refused
+  // here, before a file is written, a package manager is started or a connection is made.
+  if (opts.version && !opts.help) {
+    console.log(VERSION);
+    return 0;
+  }
+  const refuse = (msg) => { console.error(`${msg} Run \`${SELF} --help\`.`); return 2; };
+  if (!opts.help) {
+    if (opts.bad) return refuse(opts.bad);
+    if (!opts.cmd && opts.argc > 0) return refuse('No command given: the command comes first.');
+    if (opts.cmd && !COMMANDS.includes(opts.cmd)) return refuse(`Unknown command: ${printable(opts.cmd, 40)}.`);
+  }
+  if (opts.help || !opts.cmd) {
     console.log(`Redme Shield CLI v${VERSION} — open-source AI hacking shield\n`);
     console.log('Plans:');
     console.log('  Open source   $0, free forever                       Stopping common scans');

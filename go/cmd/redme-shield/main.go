@@ -504,13 +504,24 @@ type options struct {
 	cmd, app, url, out         string
 	urlExplicit, offline, json bool
 	openBrowser, dns           bool
+	help, version              bool
+	bad                        string
+	argc                       int
 	rest                       []string
 }
 
+// commands are the commands this CLI knows. Anything else is refused before a file is written or a connection is made.
+var commands = map[string]bool{"init": true, "status": true, "doctor": true, "selfcheck": true, "selftest": true, "crawlers": true}
+
 func parseArgs(args []string) options {
-	o := options{cmd: "init", url: os.Getenv("REDME_SHIELD_URL"), openBrowser: true}
+	o := options{url: os.Getenv("REDME_SHIELD_URL"), openBrowser: true, argc: len(args)}
 	if o.url == "" {
 		o.url = defaultBase
+	}
+	bad := func(msg string) {
+		if o.bad == "" {
+			o.bad = msg
+		}
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -529,25 +540,44 @@ func parseArgs(args []string) options {
 			o.json = true
 		case a == "--dns":
 			o.dns = true
-		case a == "--app" && next != "":
-			o.app = strings.ToLower(next)
-			i++
-		case a == "--url" && next != "":
-			o.url, o.urlExplicit = next, true
-			i++
-		case a == "--out" && next != "":
-			o.out = next
+		case a == "--app" || a == "--url" || a == "--out":
+			if next == "" {
+				bad("Option " + a + " needs a value.")
+			} else if a == "--app" {
+				o.app = strings.ToLower(next)
+			} else if a == "--url" {
+				o.url, o.urlExplicit = next, true
+			} else {
+				o.out = next
+			}
 			i++
 		case a == "-h" || a == "--help":
-			o.cmd = "help"
-		case a == "-V" || a == "--version":
-			o.cmd = "version"
-		case !strings.HasPrefix(a, "-"):
+			o.help = true
+		case a == "-v" || a == "-V" || a == "--version":
+			o.version = true
+		case strings.HasPrefix(a, "-"):
+			bad("Unknown option: " + printable(a, 40) + ".")
+		default:
 			o.rest = append(o.rest, a)
 		}
 	}
+	o.help = o.help || o.cmd == "help"
+	o.version = o.version || o.cmd == "version"
 	o.url = strings.TrimRight(o.url, "/")
 	return o
+}
+
+// refusal says why the command line is not run, or returns "" when it is.
+func (o options) refusal() string {
+	switch {
+	case o.bad != "":
+		return o.bad
+	case o.cmd == "" && o.argc > 0:
+		return "No command given: the command comes first."
+	case o.cmd != "" && !commands[o.cmd]:
+		return "Unknown command: " + printable(o.cmd, 40) + "."
+	}
+	return ""
 }
 
 // env is what a command touches outside the file system; tests replace it.
@@ -1561,12 +1591,20 @@ func cmdCrawlers(e *env, o options) int {
 
 func run(e *env, args []string, cwd string) (int, error) {
 	o := parseArgs(args)
-	switch o.cmd {
-	case "help":
-		return cmdHelp(e), nil
-	case "version":
+	// Help and version answer first, whatever else was typed. Everything that is not a command of this tool is refused
+	// here, before a file is written or a connection is made.
+	if o.version && !o.help {
 		e.say("%s", version)
 		return 0, nil
+	}
+	if why := o.refusal(); why != "" && !o.help {
+		fmt.Fprintf(e.errw, "%s Run `%s --help`.\n", why, self)
+		return 2, nil
+	}
+	if o.help || o.cmd == "" {
+		return cmdHelp(e), nil
+	}
+	switch o.cmd {
 	case "init":
 		return cmdInit(e, o, cwd)
 	case "status":

@@ -1,5 +1,31 @@
 # Changelog
 
+## 6.3.1 — the command line does only what you ask
+
+### Changed
+
+- **`--version`, `-v`, `-V` and `version`** print the version on one line and exit with code 0. **`--help`, `-h` and
+  `help`** print the help and exit with code 0. This is the same in all five command lines (Node.js, Python, Go, PHP,
+  Ruby), and neither writes a file nor contacts a server.
+- **With no command, the help is printed** (exit code 0). `init` runs only when you type `init`.
+- **An unknown command, an unknown option, or an option without its value** prints one line —
+  `Unknown command: foo.`, `Unknown option: --foo.` or `Option --url needs a value.` — followed by
+  ``Run `<command> --help`.``, and exits with code 2. Nothing is written and no server is contacted. Options come after
+  the command (`init --offline`, not `--offline init`).
+- Python: `redmeshield.__version__` and `redme_shield.__version__` are the version of the package. `VERSION` is
+  unchanged (`"6-oss"`).
+
+### Documentation
+
+- Node.js: `init --offline` does not install the package, it writes a copy of the engine (`redme-shield.mjs`). The
+  README and the guide say how to use the package (`npm i redme-shield`) and how to use the copy.
+- `node --env-file=.env` needs Node.js 20.6 or later; the README says so as well.
+- Go: in an empty folder, run `go mod init` first. Ruby: without a Gemfile, run `bundle init` first.
+
+### Packages
+
+- All five packages are version 6.3.1. The engines are those of 6.3.0.
+
 ## 6.3.0 — PHP and Ruby
 
 ### Added

@@ -24,7 +24,7 @@ import path from 'node:path';
 // `VERSION` is the wire-compatible family tag sent in payloads since 6.0.0 (kept so 6.0.x servers keep parsing it).
 // `SDK_VERSION` is the exact release, reported in the User-Agent so a paired console can flag outdated installs.
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.3.0';
+export const SDK_VERSION = '6.3.1';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 

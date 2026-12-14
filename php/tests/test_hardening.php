@@ -627,7 +627,7 @@ test('CLI: help shows the three plans of the README with their prices and the po
         foreach (['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'] as $want) {
             T::ok(strpos($h, $want) !== false, $want);
         }
-        T::eq(strpos($h, 'Redme Shield CLI v6.3.0 (PHP) — open-source AI hacking shield'), 0);
+        T::eq(strpos($h, 'Redme Shield CLI v6.3.1 (PHP) — open-source AI hacking shield'), 0);
         T::ok(strpos($h, "\n  Latest prices: https://redme.ai\n\n") !== false);
         $end = "\n\nCloud connection: see https://redme.ai";
         T::eq(substr_compare(rtrim($h), $end, -strlen($end)), 0, 'the help ends with the pointer');
@@ -1148,6 +1148,97 @@ test('the test runner fails when the run ends early', static function () {
         T::ok(strpos($out, 'ended before') !== false, $out);
     } finally {
         rm_rf($dir);
+    }
+});
+
+// ---- the first words of the command line: version, help, no command, something that is not a command -------------------
+
+function entry_vectors(): array
+{
+    $v = json_decode((string) file_get_contents(repo_file('tests/cli_vectors.json')), true);
+    T::ok(is_array($v) && count($v['entry']) > 20, 'the shared vectors');
+    return $v['entry'];
+}
+
+function check_entry(array $c, int $rc, string $out, string $err): void
+{
+    $label = json_encode($c['args']);
+    if ($c['result'] === 'version') {
+        T::eq([$rc, $out, $err], [0, 'redme-shield (php) ' . Shield::SDK_VERSION, ''], $label);
+    } elseif ($c['result'] === 'help') {
+        T::eq($rc, 0, $label);
+        T::eq(strpos($out, 'Redme Shield CLI v' . Shield::SDK_VERSION . ' (PHP) — open-source AI hacking shield' . "\n"), 0, $label);
+        T::eq($err, '', $label);
+    } else {
+        T::eq([$rc, $out, $err], [2, '', $c['msg'] . ' Run `vendor/bin/redme-shield --help`.'], $label);
+    }
+}
+
+test('CLI: version, help, no command, an unknown command or option: nothing is written and nothing is called', static function () {
+    $dir = tmp_dir('entry');
+    try {
+        $calls = [];
+        $trap = static function () use (&$calls) {
+            $calls[] = 'called';
+            throw new RuntimeException('must not be called');
+        };
+        foreach (entry_vectors() as $c) {
+            $out = [];
+            $err = [];
+            $cli = new Cli(static function ($l) use (&$out) {
+                $out[] = $l;
+            }, $trap, $trap, static function ($l) use (&$err) {
+                $err[] = $l;
+            });
+            $rc = $cli->run(array_merge(['redme-shield'], $c['args']), $dir);
+            check_entry($c, $rc, implode("\n", $out), implode("\n", $err));
+            T::eq(array_values(array_diff((array) scandir($dir), ['.', '..'])), [], json_encode($c['args']) . ': nothing is written');
+        }
+        T::eq($calls, []);
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('CLI: the same in a real process in which every network function, name lookup and child process is switched off and recorded: none is reached', static function () {
+    if (!function_exists('proc_open')) {
+        return;
+    }
+    $root = tmp_dir('entry-real');
+    $work = $root . '/work';
+    mkdir($work);
+    $trace = $root . '/trace.log';
+    $hook = $root . '/hook.php';
+    // PHP 7: a call to a function that is switched off raises a warning, and the hook writes down every such warning. PHP 8: it is a fatal error.
+    file_put_contents($hook, '<?php set_error_handler(static function ($n, $s) { if (strpos($s, "disabled") !== false) { file_put_contents(getenv("RMS_TRACE"), $s . "\n", FILE_APPEND); } return false; });');
+    $off = 'curl_init,curl_exec,curl_multi_exec,fsockopen,pfsockopen,stream_socket_client,proc_open,popen,shell_exec,exec,passthru,system,mail,dns_get_record,gethostbyname,gethostbynamel';
+    $run = static function (array $args) use ($work, $trace, $hook, $off): array {
+        $cmd = array_merge([PHP_BINARY, '-d', 'disable_functions=' . $off, '-d', 'allow_url_fopen=0', '-d', 'auto_prepend_file=' . $hook, '-d', 'display_errors=0'], $args);
+        $p = proc_open($cmd, [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, $work, ['PATH' => getenv('PATH') ?: '/usr/bin:/bin', 'RMS_TRACE' => $trace]);
+        if (!is_resource($p)) {
+            throw new RuntimeException('cannot start php');
+        }
+        fclose($pipes[0]);
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        return [proc_close($p), rtrim($out, "\n"), rtrim($err, "\n")];
+    };
+    try {
+        foreach (entry_vectors() as $c) {
+            [$rc, $out, $err] = $run(array_merge([repo_file('php/bin/redme-shield')], $c['args']));
+            check_entry($c, $rc, $out, $err);
+            T::eq(array_values(array_diff((array) scandir($work), ['.', '..'])), [], json_encode($c['args']) . ': nothing is written');
+            T::ok(!file_exists($trace), json_encode($c['args']) . ': no network function, lookup or child process was reached');
+        }
+        // Control: the switch works. PHP 7 warns about a call to a function that is switched off (written down by the
+        // hook); PHP 8 ends with a fatal error (exit code 255).
+        file_put_contents($root . '/control.php', '<?php exec("true");');
+        [$rc] = $run([$root . '/control.php']);
+        T::ok($rc === 255 || (file_exists($trace) && strpos((string) file_get_contents($trace), 'exec') !== false), 'a call to a function that is switched off is seen');
+    } finally {
+        rm_rf($root);
     }
 });
 
