@@ -46,12 +46,12 @@ def run(c, parts):
         t[0] += c["clock_step_us"] / 1e6
         return t[0]
 
-    # The largest time budget a policy may name, so that a slow machine does not end a check early (the case that
-    # tests the budget brings its own clock).
+    # A clock that stands still unless the case brings its own (the one that tests the time budget does): a slow
+    # machine never ends a check early.
     pol = dict(V["policy"], budget_us=50000)
     pol.update(c.get("policy") or {})
     return LOCAL._dlp_try(pol, parts, mode=c.get("mode", "swap"), ip=V["ip"], env=V["env"] if c.get("env") else None,
-                          clock=clock if c.get("clock_step_us") else None, release_after=c.get("release_after", ()))
+                          clock=clock if c.get("clock_step_us") else (lambda: 0.0), release_after=c.get("release_after", ()))
 
 
 def totals(hits):
@@ -89,6 +89,13 @@ class TestVectors(unittest.TestCase):
     def test_broad_prefixes(self):
         for anchor, broad in V["broad"]:
             self.assertEqual(dlp_anchor_is_too_broad(anchor), broad, anchor)
+
+    def test_the_table_of_broad_words_is_the_shared_one(self):
+        self.assertEqual(sorted(rs._DLP_BROAD), V["broad_words"])
+        self.assertGreaterEqual(len(V["broad_words"]), 180)
+        # A prefix shaped like a field name, a path or markup is refused whatever the word in it.
+        for a in ('"zzMadeUpField":"', "'zzfield':'", "/zz/made/up/", "zzfield=", "zz:made:", "<zzmade>", "{zzmade", "zzmade&x", "zz@made", "zz,made"):
+            self.assertTrue(dlp_anchor_is_too_broad(a), a)
 
     def test_any_cutting_gives_the_bytes_of_the_uncut_response(self):
         seed = [7]
@@ -325,6 +332,7 @@ class Paired(unittest.TestCase):
     def paired(self, over=None, **kw):
         kw.setdefault("dlp", "swap")
         kw.setdefault("seed", V["seed"])
+        kw.setdefault("dlp_limits", {"budget_us": 10000})   # room for a slow machine; the tests about limits name their own
         h = RuleServer(**kw)
         self.addCleanup(h.restore)
         h.doc = dlp_doc(**(over or {}))
@@ -385,10 +393,11 @@ class TestSwitches(Paired):
         self.assertIsNone(h.s._dlp)
         self.assertEqual(wsgi(h.s)["body"], BODY)
         h.sign = True
-        h.doc = dlp_doc(rules=[{"id": "y", "kind": "prefix_token", "anchor": "the ", "charset": "b64url", "min": 16, "max": 200, "act": "swap"}])
+        h.doc = dlp_doc(rules=[{"id": "x", "kind": "prefix_token", "anchor": '"key":"z', "charset": "b64url", "min": 16, "max": 200, "act": "swap"},
+                               {"id": "y", "kind": "prefix_token", "anchor": "the ", "charset": "b64url", "min": 16, "max": 200, "act": "swap"}])
         h.s.refresh_now()
         self.assertIsNone(h.s._dlp)
-        self.assertEqual(h.s.stats()["cloud"]["policy"]["rejected"]["dlp"], "bad_anchor")
+        self.assertEqual(h.s.stats()["cloud"]["policy"]["rejected"]["dlp"], "broad_anchor")
         text = b"the quick brown fox jumps over the lazy dog 0123456789"
         self.assertEqual(wsgi(h.s, body=text, ctype="text/plain")["body"], text)
 
@@ -640,6 +649,46 @@ class TestResponses(Paired):
 
 
 class TestReports(Paired):
+    def test_a_policy_cannot_raise_what_one_response_may_cost(self):
+        big = {"budget_us": 50000, "max_scan": 16777216,
+               "ct": ["text/", "application/json", "application/octet-stream", "application/javascript", "application/zz-made-up"]}
+
+        def have(h):
+            return (round(h.s._dlp.budget_s * 1e6), h.s._dlp.max_scan, h.s._dlp.ct)
+
+        # Nothing named locally: 2 ms and 1 MiB, and only kinds of content that carry text.
+        h = self.paired(big, dlp_limits=None)
+        self.assertEqual(have(h), (2000, 1048576, ("text/", "application/json")))
+        # The value is past the first mebibyte of the response: it leaves as the application wrote it. (The clock
+        # stands still, so that it is the size and not the time that ends the check.)
+        far = b"x" * 1048576 + b" " + KEY.encode() + b" "
+        real = rs._DlpEngine.begin
+        try:
+            rs._DlpEngine.begin = lambda self, ip, _clock=None: real(self, ip, lambda: 0.0)
+            self.assertEqual(wsgi(h.s, path="/big", ctype="text/plain", body=far)["body"], far)
+        finally:
+            rs._DlpEngine.begin = real
+        self.assertEqual(h.s.stats()["dlp"]["skipped"]["size"], 1)
+        # An octet-stream is not looked at although the policy names it.
+        self.assertEqual(wsgi(h.s, path="/bin", ctype="application/octet-stream")["body"], BODY)
+        self.assertNotEqual(wsgi(h.s)["body"], BODY)
+        # A policy that asks for less is followed.
+        self.assertEqual(have(self.paired({"budget_us": 500, "max_scan": 4096, "ct": ["application/json"]}, dlp_limits=None)), (500, 4096, ("application/json",)))
+        # Raised locally: the lower of the local value and the policy, each cut to its fixed maximum.
+        h = self.paired(big, dlp_limits={"budget_us": 5000, "max_scan": 2097152}, dlp_content_types=["application/zz-made-up", "image/png", 7])
+        self.assertEqual(have(h), (5000, 2097152, ("text/", "application/json", "application/zz-made-up")))
+        self.assertEqual(have(self.paired(big, dlp_limits={"budget_us": 10 ** 9, "max_scan": 10 ** 12}))[:2], (10000, 4194304))
+        self.assertEqual(have(self.paired({"budget_us": 1000, "max_scan": 1048576}, dlp_limits={"budget_us": 3000, "max_scan": 8192}))[:2], (1000, 8192))
+        # Not a whole number, or below the lowest value: the default stays.
+        self.assertEqual(have(self.paired(big, dlp_limits={"budget_us": 1.5, "max_scan": "many"}))[:2], (2000, 1048576))
+        env = {"REDME_SHIELD_DLP_BUDGET_US": "7000", "REDME_SHIELD_DLP_MAX_SCAN": "3000000", "REDME_SHIELD_DLP_CONTENT_TYPES": "application/zz-made-up, not a type"}
+        os.environ.update(env)
+        try:
+            self.assertEqual(have(self.paired(big, dlp_limits=None)), (7000, 3000000, ("text/", "application/json", "application/zz-made-up")))
+        finally:
+            for k in env:
+                del os.environ[k]
+
     def test_what_is_reported(self):
         h = self.paired()
         body = ('{"key":"%s","card":"4111 1111 1111 1111","db":"zzdb://app:S3cretPassw0rd!x@db.internal/x"}' % KEY).encode()

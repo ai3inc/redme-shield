@@ -126,6 +126,39 @@ test('capabilities: sent with rule updates only, and they follow the local switc
   }
 });
 
+// How a rule server reads the capability header (the rule is written out in caps_vectors.json).
+function readCaps(bytes) {
+  if (bytes.length === 0 || bytes.length > 200 || bytes.some((b) => b < 0x20 || b > 0x7e)) return { v2: false, zones: [] };
+  const seen = new Map();
+  for (const part of Buffer.from(bytes).toString('latin1').toLowerCase().split(';')) {
+    const m = /^([a-z]{1,12})([0-9]{1,3})$/.exec(part.replace(/^ +| +$/g, ''));
+    if (m) seen.set(m[1], Math.max(seen.get(m[1]) || 0, Number(m[2])));
+  }
+  if ((seen.get('p') || 0) < 2) return { v2: false, zones: [] };
+  return { v2: true, zones: ['dlp', 'maze', 'chain', 'fleet'].filter((z) => (seen.get(z) || 0) >= 1) };
+}
+
+test('capabilities: every header this engine can build is one a rule server reads as intended', () => {
+  const C = JSON.parse(fs.readFileSync(new URL('./caps_vectors.json', import.meta.url), 'utf8')).cases;
+  assert.ok(C.length >= 70);
+  for (const c of C) assert.deepEqual(readCaps([...Buffer.from(c.hex, 'hex')]), { v2: c.v2, zones: c.zones }, c.text);
+  const seenHeaders = new Set();
+  // Every combination of the local switches (2 x 2 x 3 x 3 x 2 x 2 x 2 = 288).
+  for (const policy of ['', 'off']) for (const fleet of ['', 'off']) for (const dlp of ['off', 'detect', 'swap']) for (const maze of ['off', 'observe', 'on'])
+    for (const chain of ['', 'off']) for (const usage of [true, false]) for (const quarantineScope of ['', 'ip+ua']) {
+      const h = ruleServer({ policy, fleet, dlp, maze, chain, usage, quarantineScope });
+      h.restore();
+      const caps = h.s._caps;
+      seenHeaders.add(caps);
+      assert.match(caps, /^(?:[a-z]{1,12}[0-9]{1,3}(?:;[a-z]{1,12}[0-9]{1,3})*)?$/, caps);
+      assert.ok(caps.length <= 200);
+      const want = policy === 'off' ? [] : [dlp !== 'off' && 'dlp', maze !== 'off' && !quarantineScope && 'maze', chain !== 'off' && 'chain', fleet !== 'off' && !quarantineScope && 'fleet'].filter(Boolean);
+      assert.deepEqual(readCaps([...Buffer.from(caps, 'latin1')]), { v2: policy !== 'off', zones: want }, caps);
+      assert.equal(caps.split(';').includes('usage1'), usage);
+    }
+  assert.ok(seenHeaders.has('p2;fleet1;dlp1;maze1;chain1;usage1') && seenHeaders.has(''));
+});
+
 test('shared quarantine: an address another server quarantined is refused like a local quarantine', async () => {
   const h = ruleServer();
   try {
@@ -273,6 +306,20 @@ test('not modified: confirms the policy in force', async () => {
     h.s._cloud.nextRefresh = Infinity;
     h.s._tick();
     assert.equal(get(h.s, '45.1.2.3').status, 403);
+  } finally { h.restore(); }
+});
+
+test('a rules document with a field in a form this engine does not use is still applied; that field alone is left out', async () => {
+  const h = ruleServer();
+  try {
+    h.doc = { version: 'forms-1', seq: 700, ip: ['45.7.7.9'], cidr: 'none', dynamic_prefixes: { '/zz-made-up/': 'env' }, dynamic_decoys: { '/zz-made-up.txt': 'env', '/zz-other.txt': 7 }, dynamic_uas: ['zzmadeupscanner', 7], server_notice: 5, zz_later_addition: { a: [1, 2] }, ent: { plan: 'pro' }, policy: { rev: 3 } };
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.s.stats().cloud.state, 'ok');
+    assert.equal(get(h.s, '45.7.7.9').status, 403, 'the address list of that document is in force');
+    assert.equal(h.s.stats().cloud.policy.plan, 'pro');
+    assert.equal(get(h.s, '45.7.7.10', { path: '/zz-made-up/x' }), null, 'a prefix list sent as an object is not read');
+    assert.equal(get(h.s, '45.7.7.11', { path: '/zz-made-up.txt' }).status, 200, 'the decoy with a text value is in force');
+    assert.equal(get(h.s, '45.7.7.12', { path: '/zz-other.txt' }).status, 200, 'a value that is not text: the usual kind of decoy');
   } finally { h.restore(); }
 });
 

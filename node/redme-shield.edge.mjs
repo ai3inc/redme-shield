@@ -10,6 +10,7 @@ export const SDK_VERSION = '6.3.1';
 export const CRAWLER_SNAPSHOT = '';
 export const UNSUPPORTED_RUNTIME = true;
 export const POLICY_CAPS = '';
+export const DLP_BROAD_WORDS = Object.freeze([]);
 
 const MSG = '[redme-shield] NOT ACTIVE: this is an edge/worker runtime without Node.js built-ins, so the engine cannot load and every request passes through unprotected. Run it in a Node.js runtime (Next.js: proxy.js or a Node.js-runtime route handler).';
 let said = false;

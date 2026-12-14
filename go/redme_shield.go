@@ -1394,6 +1394,50 @@ type listsDoc struct {
 	Seq             any               `json:"seq"`
 }
 
+// UnmarshalJSON reads a rules document leniently, the way the other engines do: a field that arrives in a form this
+// engine does not use (an object where a list is expected, a number where text is expected) is read as empty. One
+// such field must not cost the whole update.
+func (d *listsDoc) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	text := func(k string) string {
+		var s string
+		_ = json.Unmarshal(raw[k], &s)
+		return s
+	}
+	list := func(k string) []string {
+		var a []any
+		if len(raw[k]) == 0 || json.Unmarshal(raw[k], &a) != nil {
+			return nil
+		}
+		out := make([]string, 0, len(a))
+		for _, x := range a {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	*d = listsDoc{Version: text("version"), IP: list("ip"), CIDR: list("cidr"), DynamicPrefixes: list("dynamic_prefixes"), DynamicUAs: list("dynamic_uas"), ServerNotice: text("server_notice")}
+	var m map[string]any
+	if len(raw["dynamic_decoys"]) > 0 && json.Unmarshal(raw["dynamic_decoys"], &m) == nil && m != nil {
+		d.DynamicDecoys = make(map[string]string, len(m))
+		for k, v := range m {
+			s, _ := v.(string) // a value that is not text: the usual kind of decoy, as in the other engines
+			d.DynamicDecoys[k] = s
+		}
+	}
+	if len(raw["seq"]) > 0 {
+		var x any
+		if json.Unmarshal(raw["seq"], &x) == nil {
+			d.Seq = x
+		}
+	}
+	return nil
+}
+
 // ipSet answers "is this address listed" in O(1) per prefix length: exact addresses in a map, IPv4 CIDRs bucketed by
 // prefix length (at most 33 map lookups however many ranges are loaded), IPv6 CIDRs in a short list.
 type ipSet struct {
@@ -1562,6 +1606,14 @@ type Options struct {
 	DLPAllowPaths []string
 	// DLPEnv also looks for the secrets found in this process's environment (also REDME_SHIELD_DLP_ENV=1).
 	DLPEnv bool
+	// DLPLimits lowers or raises what looking at one response may cost, each cut to a fixed maximum: "budget_us" 10000
+	// (processor time, microseconds), "max_scan" 4194304 (bytes looked at). Defaults: 2000, 1048576 (also
+	// REDME_SHIELD_DLP_BUDGET_US and REDME_SHIELD_DLP_MAX_SCAN). The rule server can lower these, never raise them;
+	// past a limit the rest of the response is passed on as it is.
+	DLPLimits map[string]int
+	// DLPContentTypes are more kinds of content that the rule server may ask to have looked at, as Content-Type
+	// prefixes (also REDME_SHIELD_DLP_CONTENT_TYPES). Without it only text, JSON, XML and YAML kinds are.
+	DLPContentTypes []string
 	// DLPKeepCaching: do not add "Cache-Control: private, no-store" to a response in which a value was replaced.
 	DLPKeepCaching bool
 	// Maze switches the follow-up pages on: with "on", a decoy carries a signed link, and a quarantined address that
@@ -1770,6 +1822,8 @@ type Shield struct {
 	dlpOn          bool
 	dlpLocal       string // the local setting: "off", "detect" or "swap"
 	dlpAllow       []string
+	dlpLimitsLocal map[string]int64
+	dlpCTMay       []string
 	dlpKeepCaching bool
 	dlpVault       *dlpVault
 	dlpKeyOnce     sync.Once
@@ -1845,6 +1899,17 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.DLP = os.Getenv("REDME_SHIELD_DLP")
 	o.DLPAllowPaths = envList("REDME_SHIELD_DLP_ALLOW_PATHS")
 	o.DLPEnv = envFlag("REDME_SHIELD_DLP_ENV")
+	for name, env := range map[string]string{"budget_us": "REDME_SHIELD_DLP_BUDGET_US", "max_scan": "REDME_SHIELD_DLP_MAX_SCAN"} {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" && len(v) <= 12 {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				if o.DLPLimits == nil {
+					o.DLPLimits = map[string]int{}
+				}
+				o.DLPLimits[name] = n
+			}
+		}
+	}
+	o.DLPContentTypes = envList("REDME_SHIELD_DLP_CONTENT_TYPES")
 	o.Maze = os.Getenv("REDME_SHIELD_MAZE")
 	o.Chain = os.Getenv("REDME_SHIELD_CHAIN")
 	o.TestToken = os.Getenv("REDME_SHIELD_TEST_TOKEN")
@@ -3344,11 +3409,11 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				}
 				if orig != "" {
 					tie["orig"] = orig
-					tie["ckind"] = "decoy"
+					tie["kind"] = "decoy"
 					if tag == "d" || tag == "p" {
-						tie["ckind"] = "dlp"
+						tie["kind"] = "dlp"
 					} else if tag == "z" {
-						tie["ckind"] = "maze"
+						tie["kind"] = "maze"
 					}
 				}
 				if cb := s.callback(pl, r.URL.RawQuery); cb != nil {
@@ -5697,7 +5762,22 @@ var (
 	dlpAlso = map[string]string{"b64": "=", "hex": "ABCDEF"}
 	// Prefixes that ordinary text starts with. A rule anchored on one of them (or on a word of them with punctuation
 	// around it) is refused together with its whole section.
-	dlpBroad        = dlpWordSet("http https ftp ws wss file data mailto tel javascript about blob urn bearer basic token tokens secret secrets password passwd " + "apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class " + "const import export select insert update delete from where error errors message content application text json html xml doctype script style " + "width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid " + "href src link meta body head div span form input button label table image img video audio font the and for with this that")
+	dlpBroad = dlpWordSet("http https ftp ws wss file data mailto tel javascript about blob urn bearer basic token tokens secret secrets password passwd " + "apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class " + "const import export select insert update delete from where error errors message content application text json html xml doctype script style " + "width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid " + "href src link meta body head div span form input button label table image img video audio font the and for with this that " +
+		// names of fields and path parts that the answers of a login or an API carry
+		"access_token refresh_token id_token token_type expires_in expires_at csrf csrftoken csrf_token xsrf xsrf_token sessionid session_id sid jwt " +
+		"nonce state code scope email username login logout account accounts profile phone address client_id client_secret redirect_uri grant_type " +
+		"api_secret secret_key access_key private_key public_key signature hash result results status success item items list page next cursor total " +
+		"count created_at updated_at timestamp description url uri path version api api/v1 api/v2 api/v3 v1 v2 v3 rest graphql oauth oauth2 callback " +
+		"redirect")
+	// What one response may cost at most, whatever a policy says: name -> lowest, fixed maximum, value in force
+	// when the operator names none (Options.DLPLimits). A policy can lower a limit, never raise it.
+	dlpLimits = map[string][3]int64{
+		"budget_us": {100, 10000, 2000},       // processor time spent on one response, in microseconds
+		"max_scan":  {1024, 4194304, 1048576}, // bytes of one response that are looked at
+	}
+	// The kinds of content a policy may name. An entry of a policy outside them is left out; the operator can add
+	// kinds locally (Options.DLPContentTypes).
+	dlpCTMay        = []string{"text/", "application/json", "application/xml", "application/x-ndjson", "application/ld+json", "application/problem+json", "application/yaml", "application/x-yaml", "application/xhtml+xml"}
 	dlpBroadSchemes = dlpWordSet("http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh")
 	dlpSets         = map[string]*[256]uint8{}
 	dlpAlnum        = dlpTable(dlpB62)
@@ -5776,6 +5856,11 @@ func DLPAnchorIsTooBroad(anchor string) bool {
 	lowerDigits, alnum, same, digits := true, 0, true, true
 	for i := 0; i < len(a); i++ {
 		c := a[i]
+		// A quote, a colon, a slash, a bracket, an equals sign: the prefix is shaped like a field name, a path or
+		// markup, not like the start of a value.
+		if !(dlpAlnum[c] == 1 || c == '_' || c == '.' || c == '+' || c == '-') {
+			return true
+		}
 		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
 			lowerDigits = false
 		}
@@ -6141,7 +6226,24 @@ func (s *Shield) dlpBuild(v *DLPSection, mode string, vault *dlpVault) *dlpEngin
 		mac.Write([]byte("redme-shield/v1/dlp-fill"))
 		s.dlpKey = mac.Sum(nil)
 	})
-	e := &dlpEngine{mode: mode, swap: mode == "swap", ct: v.CT, maxScan: v.MaxScan, budget: time.Duration(v.BudgetUS) * time.Microsecond,
+	// The lower of what the policy says and what is allowed here; a kind of content outside the allowed ones is left out.
+	maxScan, budgetUS := int64(v.MaxScan), int64(v.BudgetUS)
+	if lim := s.dlpLimitsLocal["max_scan"]; lim > 0 && maxScan > lim {
+		maxScan = lim
+	}
+	if lim := s.dlpLimitsLocal["budget_us"]; lim > 0 && budgetUS > lim {
+		budgetUS = lim
+	}
+	ct := []string{}
+	for _, x := range v.CT {
+		for _, m := range s.dlpCTMay {
+			if strings.HasPrefix(x, m) {
+				ct = append(ct, x)
+				break
+			}
+		}
+	}
+	e := &dlpEngine{mode: mode, swap: mode == "swap", ct: ct, maxScan: int(maxScan), budget: time.Duration(budgetUS) * time.Microsecond,
 		rules: len(v.Rules), salt: v.Salt, key: s.dlpKey, pfxU: []byte(s.pfxU), sh: s, fill: map[string][]byte{}}
 	seenSkip := map[string]bool{}
 	for _, p := range append(append([]string{}, v.Skip...), s.dlpAllow...) {
@@ -7440,6 +7542,23 @@ func (s *Shield) policyInit(o Options) {
 		s.dlpLocal = v
 	}
 	s.dlpOn = p.on && s.dlpLocal != "off"
+	s.dlpLimitsLocal = map[string]int64{}
+	for k, rng := range dlpLimits {
+		n := rng[2]
+		if v, ok := o.DLPLimits[k]; ok && int64(v) >= rng[0] {
+			n = int64(v)
+			if n > rng[1] {
+				n = rng[1]
+			}
+		}
+		s.dlpLimitsLocal[k] = n
+	}
+	s.dlpCTMay = append([]string{}, dlpCTMay...)
+	for _, x := range o.DLPContentTypes {
+		if dlpCTRx.MatchString(x) && len(s.dlpCTMay) < len(dlpCTMay)+16 {
+			s.dlpCTMay = append(s.dlpCTMay, x)
+		}
+	}
 	s.dlpAllow = nil
 	for _, ap := range o.DLPAllowPaths {
 		if strings.HasPrefix(ap, "/") && len(s.dlpAllow) < 64 {

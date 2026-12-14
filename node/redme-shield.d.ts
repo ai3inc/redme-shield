@@ -144,6 +144,18 @@ export interface ShieldOptions {
   /** `false`: do not add `Cache-Control: private, no-store` to a response in which a value was replaced. */
   dlpNoStore?: boolean;
   /**
+   * What looking at one response may cost at most. Each is cut to a fixed maximum: `budget_us` 10000 (processor time,
+   * microseconds), `max_scan` 4194304 (bytes looked at). Defaults: 2000, 1048576. Also `REDME_SHIELD_DLP_BUDGET_US`
+   * and `REDME_SHIELD_DLP_MAX_SCAN`. The rule server can lower these, never raise them; past a limit the rest of the
+   * response is passed on as it is.
+   */
+  dlpLimits?: Partial<Record<'budget_us' | 'max_scan', number>>;
+  /**
+   * More kinds of content that the rule server may ask to have looked at, as Content-Type prefixes (also
+   * `REDME_SHIELD_DLP_CONTENT_TYPES`, comma-separated). Without it only text, JSON, XML and YAML kinds are.
+   */
+  dlpContentTypes?: string[];
+  /**
    * Follow-up pages, off by default (also `REDME_SHIELD_MAZE`). With `'on'`, a decoy carries a signed link, and a
    * quarantined address that follows it is answered with further made-up pages instead of the plain refusal, so a
    * client that keeps following them spends more requests and time. `'observe'` only counts the requests that would
@@ -374,6 +386,8 @@ export function ruleIsTooBroad(kind: 'ua' | 'prefix' | 'decoy', value: string): 
 
 /** True when a literal prefix is too common in ordinary text to anchor a response rule on (such a section is refused). */
 export function dlpAnchorIsTooBroad(anchor: string): boolean;
+/** The words no response rule may be anchored on, sorted. The Node.js, Python and Go engines hold the same ones. */
+export const DLP_BROAD_WORDS: readonly string[];
 /**
  * The call-back host named in the path or query of an attack request, or null. Three fixed forms only: a
  * `${jndi:<scheme>://host` lookup, a host under one of `suffixes`, and `curl` / `wget` with a host after a shell

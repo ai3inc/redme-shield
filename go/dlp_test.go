@@ -56,6 +56,7 @@ type dlpVectors struct {
 	Env    map[string]string `json:"env"`
 	Policy map[string]any    `json:"policy"`
 	Broad  [][]any           `json:"broad"`
+	Words  []string          `json:"broad_words"`
 	Scan   []dlpScanCase     `json:"scan"`
 }
 
@@ -93,8 +94,8 @@ func dlpTry(sh *Shield, section map[string]any, pieces [][]byte, mode, ip string
 	raw, _ := json.Marshal(section)
 	var sec any
 	_ = json.Unmarshal(raw, &sec)
-	// The largest time budget a policy may name, so that a slow machine does not end a check early (the case that
-	// tests the budget brings its own clock).
+	// The clock stands still unless the case brings its own step (the one that tests the time budget does): a slow
+	// machine never ends a check early.
 	if m, ok := sec.(map[string]any); ok && m["budget_us"] == nil {
 		m["budget_us"] = float64(50000)
 	}
@@ -125,7 +126,7 @@ func dlpTry(sh *Shield, section map[string]any, pieces [][]byte, mode, ip string
 		vault = newDLPVault(dlpEnviron(env))
 	}
 	eng := sh.dlpBuild(val, eff, vault)
-	var clock func() time.Duration
+	clock := func() time.Duration { return 0 }
 	if clockStepUS > 0 {
 		var t time.Duration
 		clock = func() time.Duration { t += time.Duration(clockStepUS) * time.Microsecond; return t }
@@ -241,6 +242,24 @@ func TestDLPScanVectors(t *testing.T) {
 		}
 		if r3 := run(one); !bytes.Equal(r3.out, want) {
 			t.Errorf("%s: one byte at a time differs", c.Name)
+		}
+	}
+}
+
+func TestDLPBroadWordsAreTheSharedTable(t *testing.T) {
+	v := loadDLPVectors(t)
+	have := make([]string, 0, len(dlpBroad))
+	for w := range dlpBroad {
+		have = append(have, w)
+	}
+	sort.Strings(have)
+	if len(v.Words) < 180 || !reflect.DeepEqual(have, v.Words) {
+		t.Fatalf("the table has %d words, the shared one %d", len(have), len(v.Words))
+	}
+	// A prefix shaped like a field name, a path or markup is refused whatever the word in it.
+	for _, a := range []string{`"zzMadeUpField":"`, `'zzfield':'`, "/zz/made/up/", "zzfield=", "zz:made:", "<zzmade>", "{zzmade", "zzmade&x", "zz@made", "zz,made"} {
+		if !DLPAnchorIsTooBroad(a) {
+			t.Errorf("%q passed", a)
 		}
 	}
 }
@@ -479,6 +498,9 @@ func dlpPaired(t *testing.T, v dlpVectors, o Options, over map[string]any) *rule
 		o.DLP = "swap"
 	}
 	o.Seed = v.Seed
+	if o.DLPLimits == nil {
+		o.DLPLimits = map[string]int{"budget_us": 10000} // room for a slow machine; the test about limits names its own
+	}
 	h := newRuleServer(o)
 	h.sh.events = make(chan eventItem, 64)
 	h.doc = dlpDoc(v, over)
@@ -636,10 +658,10 @@ func TestDLPAnUnsignedOrRefusedPolicyNeverReachesAResponse(t *testing.T) {
 		t.Fatal("a policy without a signature was used")
 	}
 	h.sign = true
-	h.doc = dlpDoc(v, map[string]any{"rules": []any{map[string]any{"id": "y", "kind": "prefix_token", "anchor": "the ", "charset": "b64url", "min": 16, "max": 200, "act": "swap"}}})
+	h.doc = dlpDoc(v, map[string]any{"rules": []any{map[string]any{"id": "x", "kind": "prefix_token", "anchor": `"key":"z`, "charset": "b64url", "min": 16, "max": 200, "act": "swap"}, map[string]any{"id": "y", "kind": "prefix_token", "anchor": "the ", "charset": "b64url", "min": 16, "max": 200, "act": "swap"}}})
 	h.sh.RefreshNow()
 	text := []byte("the quick brown fox jumps over the lazy dog 0123456789")
-	if h.sh.dlp.Load() != nil || h.sh.Stats().Cloud.Policy.Rejected["dlp"] != "bad_anchor" || !bytes.Equal(dlpServe(h.sh, dlpReq{ctype: "text/plain", body: [][]byte{text}}).body(), text) {
+	if h.sh.dlp.Load() != nil || h.sh.Stats().Cloud.Policy.Rejected["dlp"] != "broad_anchor" || !bytes.Equal(dlpServe(h.sh, dlpReq{ctype: "text/plain", body: [][]byte{text}}).body(), text) {
 		t.Fatalf("%+v", h.sh.Stats().Cloud.Policy)
 	}
 	// Withdrawn: the check goes with the policy.
@@ -916,6 +938,54 @@ func dlpDrainEvents(h *ruleServer) []map[string]any {
 			return out
 		}
 	}
+}
+
+func TestDLPAPolicyCannotRaiseWhatOneResponseMayCost(t *testing.T) {
+	v := loadDLPVectors(t)
+	big := map[string]any{"budget_us": 50000, "max_scan": 16777216,
+		"ct": []any{"text/", "application/json", "application/octet-stream", "application/javascript", "application/zz-made-up"}}
+	have := func(o Options, over map[string]any) string {
+		e := dlpPaired(t, v, o, over).sh.dlp.Load()
+		return fmt.Sprintf("%d %d %s", e.budget.Microseconds(), e.maxScan, strings.Join(e.ct, ","))
+	}
+	want := func(got, exp string) {
+		t.Helper()
+		if got != exp {
+			t.Errorf("got %q, want %q", got, exp)
+		}
+	}
+	// Nothing named locally: 2 ms and 1 MiB, and only kinds of content that carry text.
+	none := map[string]int{}
+	h := dlpPaired(t, v, Options{DLPLimits: none}, big)
+	e := h.sh.dlp.Load()
+	e.clock = func() time.Duration { return 0 } // it is the size and not the time that ends the check below
+	want(fmt.Sprintf("%d %d %s", e.budget.Microseconds(), e.maxScan, strings.Join(e.ct, ",")), "2000 1048576 text/,application/json")
+	// The value is past the first mebibyte of the response: it leaves as the application wrote it.
+	far := append(bytes.Repeat([]byte("x"), 1048576), []byte(" "+dlpKeyT+" ")...)
+	if got := dlpServe(h.sh, dlpReq{path: "/big", ctype: "text/plain", body: [][]byte{far}}).body(); !bytes.Equal(got, far) || h.sh.Stats().DLP.Skipped["size"] != 1 {
+		t.Errorf("a value past the limit was touched, or the cut was not counted: %v", h.sh.Stats().DLP.Skipped)
+	}
+	// An octet-stream is not looked at although the policy names it.
+	if !bytes.Equal(dlpServe(h.sh, dlpReq{path: "/bin", ctype: "application/octet-stream"}).body(), dlpBodyT) || bytes.Equal(dlpServe(h.sh, dlpReq{}).body(), dlpBodyT) {
+		t.Error("the kinds of content looked at are not the allowed ones")
+	}
+	// A policy that asks for less is followed.
+	want(have(Options{DLPLimits: none}, map[string]any{"budget_us": 500, "max_scan": 4096, "ct": []any{"application/json"}}), "500 4096 application/json")
+	// Raised locally: the lower of the local value and the policy, each cut to its fixed maximum.
+	want(have(Options{DLPLimits: map[string]int{"budget_us": 5000, "max_scan": 2097152}, DLPContentTypes: []string{"application/zz-made-up", "image/png"}}, big),
+		"5000 2097152 text/,application/json,application/zz-made-up")
+	want(have(Options{DLPLimits: map[string]int{"budget_us": 1000000000, "max_scan": 1000000000000}}, big), "10000 4194304 text/,application/json")
+	want(have(Options{DLPLimits: map[string]int{"budget_us": 3000, "max_scan": 8192}}, map[string]any{"budget_us": 1000, "max_scan": 1048576}), "1000 8192 text/,application/json,application/xml,application/x-ndjson")
+	// Below the lowest value: the default stays.
+	want(have(Options{DLPLimits: map[string]int{"budget_us": 5, "max_scan": -1}}, big), "2000 1048576 text/,application/json")
+	t.Setenv("REDME_SHIELD_DLP_BUDGET_US", "7000")
+	t.Setenv("REDME_SHIELD_DLP_MAX_SCAN", "3000000")
+	t.Setenv("REDME_SHIELD_DLP_CONTENT_TYPES", "application/zz-made-up, not a type")
+	o := optionsFromEnv("", "", "")
+	if o.DLPLimits["budget_us"] != 7000 || o.DLPLimits["max_scan"] != 3000000 {
+		t.Fatalf("the environment was not read: %v", o.DLPLimits)
+	}
+	want(have(Options{DLPLimits: o.DLPLimits, DLPContentTypes: o.DLPContentTypes}, big), "7000 3000000 text/,application/json,application/zz-made-up")
 }
 
 func TestDLPWhatIsReported(t *testing.T) {

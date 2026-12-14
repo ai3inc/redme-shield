@@ -956,7 +956,23 @@ _DLP_BROAD = frozenset((
     "apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class "
     "const import export select insert update delete from where error errors message content application text json html xml doctype script style "
     "width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid "
-    "href src link meta body head div span form input button label table image img video audio font the and for with this that").split(" "))
+    "href src link meta body head div span form input button label table image img video audio font the and for with this that "
+    # names of fields and path parts that the answers of a login or an API carry
+    "access_token refresh_token id_token token_type expires_in expires_at csrf csrftoken csrf_token xsrf xsrf_token sessionid session_id sid jwt "
+    "nonce state code scope email username login logout account accounts profile phone address client_id client_secret redirect_uri grant_type "
+    "api_secret secret_key access_key private_key public_key signature hash result results status success item items list page next cursor total "
+    "count created_at updated_at timestamp description url uri path version api api/v1 api/v2 api/v3 v1 v2 v3 rest graphql oauth oauth2 callback "
+    "redirect").split(" "))
+# What one response may cost at most, whatever a policy says: name -> lowest, fixed maximum, value in force when the
+# operator names none (`dlp_limits`). A policy can lower a limit, never raise it.
+_DLP_LIMITS = {
+    "budget_us": (100, 10000, 2000),        # processor time spent on one response, in microseconds
+    "max_scan": (1024, 4194304, 1048576),   # bytes of one response that are looked at
+}
+# The kinds of content a policy may name. An entry of a policy outside them is left out; the operator can add kinds
+# locally (`dlp_content_types`).
+_DLP_CT_MAY = ("text/", "application/json", "application/xml", "application/x-ndjson", "application/ld+json", "application/problem+json",
+               "application/yaml", "application/x-yaml", "application/xhtml+xml")
 _DLP_BROAD_SCHEMES = frozenset("http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh".split(" "))
 
 
@@ -995,6 +1011,10 @@ def dlp_anchor_is_too_broad(anchor: str) -> bool:
     """True when a literal prefix is too common in ordinary text to anchor a response rule on."""
     a = str(anchor)
     if len(a) < 4 or len(a) > 32 or not _DLP_PRINT_RX.fullmatch(a):
+        return True
+    # A quote, a colon, a slash, a bracket, an equals sign: the prefix is shaped like a field name, a path or markup,
+    # not like the start of a value.
+    if not re.fullmatch(r"[A-Za-z0-9_.+-]+", a):
         return True
     if re.fullmatch(r"[a-z0-9]+", a) and len(a) < 6:
         return True
@@ -1199,12 +1219,14 @@ class _DlpEngine:
     __slots__ = ("mode", "swap", "ct", "max_scan", "budget_s", "skip", "rules", "_salt", "_key", "_pfx_u", "_canary_in", "_mint", "_by_first",
                  "_pairs", "_luhn", "_literals", "_first_rx", "_maxlen", "_fill")
 
-    def __init__(self, value: dict, mode: str, key: bytes, pfx_u: str, canary_in, mint, vault=None, allow=()):
+    def __init__(self, value: dict, mode: str, key: bytes, pfx_u: str, canary_in, mint, vault=None, allow=(), limits=None, ct_may=_DLP_CT_MAY):
         self.mode = mode
         self.swap = mode == "swap"
-        self.ct = tuple(value["ct"])
-        self.max_scan = value["max_scan"]
-        self.budget_s = value["budget_us"] / 1e6
+        # The lower of what the policy says and what is allowed here; a kind of content outside the allowed ones is left out.
+        lim = limits or {k: v[2] for k, v in _DLP_LIMITS.items()}
+        self.ct = tuple(x for x in value["ct"] if x.startswith(tuple(ct_may)))
+        self.max_scan = min(value["max_scan"], lim["max_scan"])
+        self.budget_s = min(value["budget_us"], lim["budget_us"]) / 1e6
         self.skip = tuple(dict.fromkeys(list(value["skip"]) + list(allow)))
         self.rules = len(value["rules"])
         self._salt = value["salt"]
@@ -2460,6 +2482,8 @@ class Shield:
         dlp_allow_paths: list[str] | None = None,
         dlp_env: bool | None = None,
         dlp_no_store: bool = True,
+        dlp_limits: dict | None = None,
+        dlp_content_types: list[str] | None = None,
         maze: str | None = None,
         maze_limits: dict | None = None,
         chain: str | None = None,
@@ -2622,6 +2646,19 @@ class Shield:
         self._dlp_on = policy_on and self._dlp_cap != "off"
         self._dlp_allow = [p.lower() for p in (dlp_allow_paths if dlp_allow_paths is not None else _env_list("REDME_SHIELD_DLP_ALLOW_PATHS")) if isinstance(p, str) and p.startswith("/")][:64]
         self._dlp_no_store = dlp_no_store is not False
+        # `dlp_limits` lowers or raises what one response may cost, each within its fixed maximum (_DLP_LIMITS);
+        # `dlp_content_types` adds kinds of content that a policy may name.
+        given = dlp_limits if isinstance(dlp_limits, dict) else {}
+        self._dlp_local: dict = {}
+        for _k, (_lo, _hi, _dflt) in _DLP_LIMITS.items():
+            _raw = given.get(_k)
+            if _raw is None:
+                _e = (os.environ.get("REDME_SHIELD_" + ("DLP_BUDGET_US" if _k == "budget_us" else "DLP_MAX_SCAN")) or "").strip()
+                _raw = int(_e) if re.fullmatch(r"[0-9]{1,12}", _e) else None
+            _v = _policy_int(_raw, _lo, _POLICY_MAX_INT)
+            self._dlp_local[_k] = min(_v, _hi) if _v is not None else _dflt
+        _more = dlp_content_types if dlp_content_types is not None else _env_list("REDME_SHIELD_DLP_CONTENT_TYPES")
+        self._dlp_ct_may = _DLP_CT_MAY + tuple([x for x in _more if isinstance(x, str) and _DLP_CT_RX.fullmatch(x)][:16])
         use_env = _env_flag("REDME_SHIELD_DLP_ENV") if dlp_env is None else dlp_env is True
         self._dlp_vault = _DlpVault(os.environ, (self._sec, seed_v)) if (self._dlp_on and use_env) else None
         self._dlp: _DlpEngine | None = None
@@ -3814,7 +3851,7 @@ class Shield:
                 tie = None
                 if self._chain is not None:
                     orig = canary[0][:8] if tag in ("o", "p", "z") else (self._orig(issued) if issued else "")
-                    tie = {"orig": orig, "ckind": "dlp" if tag in ("d", "p") else "maze" if tag == "z" else "decoy"} if orig else {}
+                    tie = {"orig": orig, "kind": "dlp" if tag in ("d", "p") else "maze" if tag == "z" else "decoy"} if orig else {}
                     cb = self._callback(pl, q)
                     if cb:
                         tie["cb"] = cb
@@ -4310,7 +4347,7 @@ class Shield:
     def _dlp_build(self, value: dict, mode: str, vault) -> _DlpEngine:
         if self._dlp_key is None:
             self._dlp_key = hmac.new(self._ck, b"redme-shield/v1/dlp-fill", hashlib.sha256).digest()
-        return _DlpEngine(value, mode, self._dlp_key, self._pfx_u, self._canary_in, lambda ip: self.mint_canary(ip, "dlp"), vault, self._dlp_allow)
+        return _DlpEngine(value, mode, self._dlp_key, self._pfx_u, self._canary_in, lambda ip: self.mint_canary(ip, "dlp"), vault, self._dlp_allow, self._dlp_local, self._dlp_ct_may)
 
     def _dlp_apply(self, value: dict) -> None:
         """A validated `dlp` section comes into force at the lower of the local setting and the mode it names."""

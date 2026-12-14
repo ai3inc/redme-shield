@@ -747,7 +747,25 @@ const DLP_BROAD = new Set(('http https ftp ws wss file data mailto tel javascrip
   + 'apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class '
   + 'const import export select insert update delete from where error errors message content application text json html xml doctype script style '
   + 'width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid '
-  + 'href src link meta body head div span form input button label table image img video audio font the and for with this that').split(' '));
+  + 'href src link meta body head div span form input button label table image img video audio font the and for with this that '
+  // names of fields and path parts that the answers of a login or an API carry
+  + 'access_token refresh_token id_token token_type expires_in expires_at csrf csrftoken csrf_token xsrf xsrf_token sessionid session_id sid jwt '
+  + 'nonce state code scope email username login logout account accounts profile phone address client_id client_secret redirect_uri grant_type '
+  + 'api_secret secret_key access_key private_key public_key signature hash result results status success item items list page next cursor total '
+  + 'count created_at updated_at timestamp description url uri path version api api/v1 api/v2 api/v3 v1 v2 v3 rest graphql oauth oauth2 callback '
+  + 'redirect').split(' '));
+/** The words of that table, sorted: the three engines and a paired rule server hold the same ones. */
+export const DLP_BROAD_WORDS = Object.freeze([...DLP_BROAD].sort());
+// What one response may cost at most, whatever a policy says: name -> lowest, fixed maximum, value in force when
+// the operator names none (`dlpLimits`). A policy can lower a limit, never raise it.
+const DLP_LIMITS = {
+  budget_us: [100, 10000, 2000],        // processor time spent on one response, in microseconds
+  max_scan: [1024, 4194304, 1048576],   // bytes of one response that are looked at
+};
+// The kinds of content a policy may name. An entry of a policy outside them is left out; the operator can add
+// kinds locally (`dlpContentTypes`).
+const DLP_CT_MAY = ['text/', 'application/json', 'application/xml', 'application/x-ndjson', 'application/ld+json', 'application/problem+json', 'application/yaml', 'application/x-yaml', 'application/xhtml+xml'];
+const DLP_CT_RX = /^(?:text|application)\/[a-z0-9.+*-]{0,60}$/;
 const DLP_BROAD_SCHEMES = new Set('http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh'.split(' '));
 
 const dlpTable = (chars) => { const t = new Uint8Array(256); for (let i = 0; i < chars.length; i++) t[chars.charCodeAt(i)] = 1; return t; };
@@ -767,6 +785,9 @@ const DLP_BINARY = (() => { const t = new Uint8Array(256); for (let c = 0; c < 3
 export function dlpAnchorIsTooBroad(anchor) {
   const a = String(anchor);
   if (a.length < 4 || a.length > 32 || !/^[\x21-\x7e]+$/.test(a)) return true;
+  // A quote, a colon, a slash, a bracket, an equals sign: the prefix is shaped like a field name, a path or markup,
+  // not like the start of a value.
+  if (!/^[A-Za-z0-9_.+-]+$/.test(a)) return true;
   if (/^[a-z0-9]+$/.test(a) && a.length < 6) return true;
   if ((a.match(/[A-Za-z0-9]/g) || []).length < 3) return true;
   if (/^(.)\1*$/.test(a) || /^[0-9]+$/.test(a)) return true;
@@ -786,7 +807,7 @@ function validateDlp(sec) {
   const out = { mode: sec.mode, ct: DLP_CT_DEFAULT.slice(), maxScan: 1048576, budgetUs: 2000, skip: [], salt: '', rules: [], dropped: 0 };
   if (sec.ct !== undefined) {
     if (!Array.isArray(sec.ct) || sec.ct.length > 16) return { reason: 'bad_ct' };
-    for (const x of sec.ct) if (typeof x !== 'string' || !/^(?:text|application)\/[a-z0-9.+*-]{0,60}$/.test(x)) return { reason: 'bad_ct' };
+    for (const x of sec.ct) if (typeof x !== 'string' || !DLP_CT_RX.test(x)) return { reason: 'bad_ct' };
     out.ct = sec.ct.slice();
   }
   if (sec.max_scan !== undefined) { if (!policyInt(sec.max_scan, 1024, 16777216)) return { reason: 'bad_limit' }; out.maxScan = sec.max_scan; }
@@ -917,12 +938,14 @@ class DlpEngine {
   #salt;
   #luhn = null;
   #m = { s: 0, e: 0, next: 0 };
-  constructor(value, mode, { key, pfxU, canaryIn, mint, vault = null, allow = [] }) {
+  constructor(value, mode, { key, pfxU, canaryIn, mint, vault = null, allow = [], limits = null, ctMay = DLP_CT_MAY }) {
     this.mode = mode;
     this.swap = mode === 'swap';
-    this.ct = value.ct;
-    this.maxScan = value.maxScan;
-    this.budgetMs = value.budgetUs / 1000;
+    // The lower of what the policy says and what is allowed here; a kind of content outside the allowed ones is left out.
+    const lim = limits || { budget_us: DLP_LIMITS.budget_us[2], max_scan: DLP_LIMITS.max_scan[2] };
+    this.ct = value.ct.filter((x) => ctMay.some((m) => x.startsWith(m)));
+    this.maxScan = Math.min(value.maxScan, lim.max_scan);
+    this.budgetMs = Math.min(value.budgetUs, lim.budget_us) / 1000;
     this.skip = [...new Set([...value.skip, ...allow])];
     this.rules = value.rules.length;
     this.#salt = value.salt;
@@ -1891,6 +1914,17 @@ export class Shield {
       this._dlpOn = policyOn && this._dlpCap !== 'off';
       this._dlpAllow = (opts.dlpAllowPaths ?? envList(process.env.REDME_SHIELD_DLP_ALLOW_PATHS)).filter((p) => typeof p === 'string' && p.startsWith('/')).map((p) => p.toLowerCase()).slice(0, 64);
       this._dlpNoStore = opts.dlpNoStore !== false;
+      // `dlpLimits` lowers or raises what one response may cost, each within its fixed maximum (DLP_LIMITS);
+      // `dlpContentTypes` adds kinds of content that a policy may name.
+      const given = isRecordObject(opts.dlpLimits) ? opts.dlpLimits : {};
+      const fromEnv = { budget_us: process.env.REDME_SHIELD_DLP_BUDGET_US, max_scan: process.env.REDME_SHIELD_DLP_MAX_SCAN };
+      this._dlpLocal = {};
+      for (const k of Object.keys(DLP_LIMITS)) {
+        const [lo, hi, dflt] = DLP_LIMITS[k];
+        const v = given[k] !== undefined ? given[k] : /^[0-9]{1,12}$/.test(String(fromEnv[k] ?? '').trim()) ? Number(String(fromEnv[k]).trim()) : undefined;
+        this._dlpLocal[k] = policyInt(v, lo, POLICY_MAX_INT) ? Math.min(v, hi) : dflt;
+      }
+      this._dlpCtMay = DLP_CT_MAY.concat((opts.dlpContentTypes ?? envList(process.env.REDME_SHIELD_DLP_CONTENT_TYPES)).filter((x) => typeof x === 'string' && DLP_CT_RX.test(x)).slice(0, 16));
       const useEnv = opts.dlpEnv === undefined ? envFlag(process.env.REDME_SHIELD_DLP_ENV) : opts.dlpEnv === true;
       this._dlpVault = this._dlpOn && useEnv ? new DlpVault(process.env, [this._sec, seed]) : null;
       this._dlp = null;
@@ -2911,7 +2945,7 @@ export class Shield {
         let tie = null;
         if (this._chain !== null) {
           const orig = tag === 'o' || tag === 'p' || tag === 'z' ? canary.nonce.slice(0, 8) : issued ? this._orig(issued) : '';
-          tie = orig ? { orig, ckind: tag === 'd' || tag === 'p' ? 'dlp' : tag === 'z' ? 'maze' : 'decoy' } : {};
+          tie = orig ? { orig, kind: tag === 'd' || tag === 'p' ? 'dlp' : tag === 'z' ? 'maze' : 'decoy' } : {};
           const cb = this._callback(pl, q);
           if (cb) tie.cb = cb;
         }
@@ -3298,7 +3332,7 @@ export class Shield {
 
   _dlpBuild(value, mode, vault) {
     if (!this._dlpKey) Object.defineProperty(this, '_dlpKey', { value: crypto.createHmac('sha256', this._ck).update('redme-shield/v1/dlp-fill').digest(), enumerable: false });
-    return new DlpEngine(value, mode, { key: this._dlpKey, pfxU: this._pfxU, canaryIn: (t) => this._canaryIn(t), mint: (ip) => this.mintCanary(ip, 'dlp'), vault, allow: this._dlpAllow });
+    return new DlpEngine(value, mode, { key: this._dlpKey, pfxU: this._pfxU, canaryIn: (t) => this._canaryIn(t), mint: (ip) => this.mintCanary(ip, 'dlp'), vault, allow: this._dlpAllow, limits: this._dlpLocal, ctMay: this._dlpCtMay });
   }
 
   // Runs the response check over `pieces` (strings or Buffers) the way the middleware does, without a server: for

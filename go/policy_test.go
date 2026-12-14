@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -351,6 +352,103 @@ func policyGet(sh *Shield, peer string, headers map[string]string) int {
 	return w.Code
 }
 
+var capsPartRx = regexp.MustCompile(`^([a-z]{1,12})([0-9]{1,3})$`)
+
+// readCaps is how a rule server reads the capability header (the rule is written out in caps_vectors.json).
+func readCaps(raw []byte) (bool, []string) {
+	zones := []string{}
+	if len(raw) == 0 || len(raw) > 200 {
+		return false, zones
+	}
+	for _, b := range raw {
+		if b < 0x20 || b > 0x7e {
+			return false, zones
+		}
+	}
+	seen := map[string]int{}
+	for _, part := range strings.Split(strings.ToLower(string(raw)), ";") {
+		if m := capsPartRx.FindStringSubmatch(strings.Trim(part, " ")); m != nil {
+			if n, _ := strconv.Atoi(m[2]); n > seen[m[1]] {
+				seen[m[1]] = n
+			}
+		}
+	}
+	if seen["p"] < 2 {
+		return false, zones
+	}
+	for _, z := range []string{"dlp", "maze", "chain", "fleet"} {
+		if seen[z] >= 1 {
+			zones = append(zones, z)
+		}
+	}
+	return true, zones
+}
+
+func TestPolicyEveryCapabilityHeaderThisEngineCanBuildIsReadAsIntended(t *testing.T) {
+	raw, err := os.ReadFile("../tests/caps_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Cases []struct {
+			Hex   string   `json:"hex"`
+			Text  string   `json:"text"`
+			V2    bool     `json:"v2"`
+			Zones []string `json:"zones"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil || len(file.Cases) < 70 {
+		t.Fatalf("caps vectors: %v, %d cases", err, len(file.Cases))
+	}
+	for _, c := range file.Cases {
+		b, _ := hex.DecodeString(c.Hex)
+		if v2, zones := readCaps(b); v2 != c.V2 || !reflect.DeepEqual(zones, c.Zones) {
+			t.Errorf("%q: read as %v %v, want %v %v", c.Text, v2, zones, c.V2, c.Zones)
+		}
+	}
+	headerRx := regexp.MustCompile(`^(?:[a-z]{1,12}[0-9]{1,3}(?:;[a-z]{1,12}[0-9]{1,3})*)?$`)
+	built := map[string]bool{}
+	// Every combination of the local switches (288).
+	for _, policy := range []string{"", "off"} {
+		for _, fleet := range []string{"", "off"} {
+			for _, dlp := range []string{"off", "detect", "swap"} {
+				for _, maze := range []string{"off", "observe", "on"} {
+					for _, chain := range []string{"", "off"} {
+						for _, usage := range []string{"", "off"} {
+							for _, scope := range []string{"", "ip+ua"} {
+								caps := newRuleServer(Options{Policy: policy, Fleet: fleet, DLP: dlp, Maze: maze, Chain: chain, Usage: usage, QuarantineScope: scope}).sh.caps
+								built[caps] = true
+								want := []string{}
+								if policy != "off" {
+									for _, z := range []struct {
+										name string
+										on   bool
+									}{{"dlp", dlp != "off"}, {"maze", maze != "off" && scope == ""}, {"chain", chain != "off"}, {"fleet", fleet != "off" && scope == ""}} {
+										if z.on {
+											want = append(want, z.name)
+										}
+									}
+								}
+								v2, zones := readCaps([]byte(caps))
+								hasUsage := false
+								for _, p := range strings.Split(caps, ";") {
+									hasUsage = hasUsage || p == "usage1"
+								}
+								if !headerRx.MatchString(caps) || len(caps) > 200 || v2 != (policy != "off") || !reflect.DeepEqual(zones, want) || hasUsage != (usage == "") {
+									t.Errorf("%q: read as %v %v, want %v %v", caps, v2, zones, policy != "off", want)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if !built["p2;fleet1;dlp1;maze1;chain1;usage1"] || !built[""] {
+		t.Errorf("the full and the empty header were not among the %d built", len(built))
+	}
+}
+
 func TestPolicyCapabilitiesFollowTheLocalSwitches(t *testing.T) {
 	h := newRuleServer(Options{})
 	h.sh.RefreshNow()
@@ -564,6 +662,36 @@ func TestPolicyNotModifiedConfirmsThePolicyInForce(t *testing.T) {
 	h.sh.expireListsIfStale()
 	if policyGet(h.sh, "45.1.2.3", nil) != 403 {
 		t.Fatal("a confirmed policy was dropped")
+	}
+}
+
+func TestRulesDocumentWithAFieldInAnotherFormIsStillApplied(t *testing.T) {
+	h := newRuleServer(Options{})
+	h.doc = map[string]any{"version": "forms-1", "seq": 700, "ip": []any{"45.7.7.9"}, "cidr": "none", "dynamic_prefixes": map[string]any{"/zz-made-up/": "env"},
+		"dynamic_decoys": map[string]any{"/zz-made-up.txt": "env", "/zz-other.txt": 7}, "dynamic_uas": []any{"zzmadeupscanner", 7}, "server_notice": 5,
+		"zz_later_addition": map[string]any{"a": []any{1, 2}}, "ent": map[string]any{"plan": "pro"}, "policy": map[string]any{"rev": 3}}
+	if !h.sh.RefreshNow() {
+		t.Fatalf("the document was refused: %+v", h.sh.Stats().Cloud)
+	}
+	if st := h.sh.Stats().Cloud; st.State != "ok" || st.Policy.Plan != "pro" {
+		t.Fatalf("state %q, plan %q", st.State, st.Policy.Plan)
+	}
+	if policyGet(h.sh, "45.7.7.9", nil) != 403 {
+		t.Fatal("the address list of that document is not in force")
+	}
+	get := func(ip, path string) int {
+		rec := httptest.NewRecorder()
+		h.sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(299) })).ServeHTTP(rec, mkReq(ip, path, "", nil))
+		return rec.Code
+	}
+	if got := get("45.7.7.10", "/zz-made-up/x"); got != 299 {
+		t.Fatalf("a prefix list sent as an object was read: %d", got)
+	}
+	if got := get("45.7.7.11", "/zz-made-up.txt"); got != 200 {
+		t.Fatalf("the decoy with a text value is not in force: %d", got)
+	}
+	if got := get("45.7.7.12", "/zz-other.txt"); got != 200 {
+		t.Fatalf("a value that is not text should give the usual kind of decoy: %d", got)
 	}
 }
 

@@ -8,7 +8,7 @@ import http from 'node:http';
 import util from 'node:util';
 import { Duplex } from 'node:stream';
 import { test } from 'node:test';
-import { Shield, dlpAnchorIsTooBroad } from '../node/redme-shield.mjs';
+import { Shield, dlpAnchorIsTooBroad, DLP_BROAD_WORDS } from '../node/redme-shield.mjs';
 
 process.env.REDME_SHIELD_QUIET = '1';
 const V = JSON.parse(fs.readFileSync(new URL('./dlp_vectors.json', import.meta.url), 'utf8'));
@@ -25,9 +25,9 @@ function pieces(c) {
 }
 function run(c, parts) {
   let t = 0;
-  const clock = c.clock_step_us ? () => { t += c.clock_step_us / 1000; return t; } : undefined;
-  // The largest time budget a policy may name, so that a slow machine does not end a check early (the case that
-  // tests the budget brings its own clock).
+  // A clock that stands still unless the case brings its own (the one that tests the time budget does): a slow
+  // machine never ends a check early.
+  const clock = c.clock_step_us ? () => { t += c.clock_step_us / 1000; return t; } : () => 0;
   return local._dlpTry({ ...V.policy, budget_us: 50000, ...(c.policy || {}) }, parts, { mode: c.mode || 'swap', ip: V.ip, env: c.env ? V.env : null, clock, releaseAfter: c.release_after || [] });
 }
 const hitTotals = (hits) => { const m = {}; for (const h of hits) { const k = `${h.rule}|${h.act}`; m[k] = (m[k] || 0) + h.n; } return m; };
@@ -58,6 +58,13 @@ for (const c of V.scan) {
 
 test('prefixes that ordinary text starts with are recognised', () => {
   for (const [anchor, broad] of V.broad) assert.equal(dlpAnchorIsTooBroad(anchor), broad, JSON.stringify(anchor));
+});
+
+test('the table of words no rule may be anchored on is the shared one, word for word', () => {
+  assert.deepEqual([...DLP_BROAD_WORDS], V.broad_words);
+  assert.ok(V.broad_words.length >= 180);
+  // A prefix shaped like a field name, a path or markup is refused whatever the word in it.
+  for (const a of ['"zzMadeUpField":"', "'zzfield':'", '/zz/made/up/', 'zzfield=', 'zz:made:', '<zzmade>', '{zzmade', 'zzmade&x', 'zz@made', 'zz,made']) assert.equal(dlpAnchorIsTooBroad(a), true, a);
 });
 
 test('any cutting of a response gives the bytes of the uncut response', () => {
@@ -209,7 +216,7 @@ function ruleServer(opts = {}) {
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   const events = [];
-  const s = new Shield({ url: 'https://rules.invalid', keyId: 'sk_test_000000000000', secret: SECRET, seed: V.seed, onEvent: (e) => events.push(e), ...opts });
+  const s = new Shield({ url: 'https://rules.invalid', keyId: 'sk_test_000000000000', secret: SECRET, seed: V.seed, onEvent: (e) => events.push(e), dlpLimits: { budget_us: 10000 }, ...opts });
   s.close();
   srv.s = s;
   srv.events_ = events;
@@ -321,12 +328,12 @@ test('a policy in an answer without a valid signature never reaches a response',
     await h.s.refreshNow();
     assert.equal(h.s._dlp, null);
     assert.equal(respond(h.s, { url: '/me', body: BODY }).body, BODY);
-    // A refused section (a prefix that ordinary text starts with) leaves the feature off, too.
+    // A refused section (a prefix shaped like a field name) leaves the feature off, too.
     h.sign = true;
     h.doc = dlpDoc({ rules: [{ id: 'x', kind: 'prefix_token', anchor: '"key":"z', charset: 'b64url', min: 16, max: 200, act: 'swap' }, { id: 'y', kind: 'prefix_token', anchor: 'the ', charset: 'b64url', min: 16, max: 200, act: 'swap' }] });
     await h.s.refreshNow();
     assert.equal(h.s._dlp, null);
-    assert.equal(h.s.stats().cloud.policy.rejected.dlp, 'bad_anchor');
+    assert.equal(h.s.stats().cloud.policy.rejected.dlp, 'broad_anchor');
     assert.equal(respond(h.s, { url: '/me', body: 'the quick brown fox jumps over the lazy dog 0123456789' }).body, 'the quick brown fox jumps over the lazy dog 0123456789');
   } finally { h.restore(); }
 });
@@ -534,6 +541,46 @@ test('fail-open: an error inside the check, or a check that takes too long, pass
     x.res.end('!');
     assert.equal(x.read().body, `a=${KEY.slice(0, 20)}!`);
   } finally { h.restore(); }
+});
+
+test('a policy cannot raise what one response may cost: time, bytes and kinds of content have a ceiling set here', async () => {
+  const big = { budget_us: 50000, max_scan: 16777216, ct: ['text/', 'application/json', 'application/octet-stream', 'application/javascript', 'application/zz-made-up'] };
+  // Nothing named locally: 2 ms and 1 MiB, and only kinds of content that carry text.
+  let h = await paired({ dlpLimits: undefined }, big);
+  try {
+    assert.deepEqual([h.s._dlp.budgetMs, h.s._dlp.maxScan, h.s._dlp.ct], [2, 1048576, ['text/', 'application/json']]);
+    // The value is past the first mebibyte of the response: it leaves as the application wrote it. (The clock
+    // stands still, so that it is the size and not the time that ends the check.)
+    const realBegin = h.s._dlp.begin;
+    h.s._dlp.begin = function begin(ip) { return realBegin.call(this, ip, () => 0); };
+    const far = `${'x'.repeat(1048576)} ${KEY} `;
+    const r = respond(h.s, { url: '/big', type: 'text/plain', body: [far] });
+    assert.equal(r.body, far);
+    assert.equal(h.s.stats().dlp.skipped.size, 1);
+    // An octet-stream is not looked at although the policy names it.
+    assert.equal(respond(h.s, { url: '/bin', type: 'application/octet-stream', body: BODY }).body, BODY);
+    assert.notEqual(respond(h.s, { url: '/me', body: BODY }).body, BODY);
+  } finally { h.restore(); }
+  // A policy that asks for less is followed.
+  h = await paired({ dlpLimits: undefined }, { budget_us: 500, max_scan: 4096, ct: ['application/json'] });
+  try { assert.deepEqual([h.s._dlp.budgetMs, h.s._dlp.maxScan, h.s._dlp.ct], [0.5, 4096, ['application/json']]); } finally { h.restore(); }
+  // Raised locally: the lower of the local value and the policy, each cut to its fixed maximum.
+  h = await paired({ dlpLimits: { budget_us: 5000, max_scan: 2097152 }, dlpContentTypes: ['application/zz-made-up', 'image/png', 7] }, big);
+  try { assert.deepEqual([h.s._dlp.budgetMs, h.s._dlp.maxScan, h.s._dlp.ct], [5, 2097152, ['text/', 'application/json', 'application/zz-made-up']]); } finally { h.restore(); }
+  h = await paired({ dlpLimits: { budget_us: 10 ** 9, max_scan: 10 ** 12 } }, big);
+  try { assert.deepEqual([h.s._dlp.budgetMs, h.s._dlp.maxScan], [10, 4194304]); } finally { h.restore(); }
+  h = await paired({ dlpLimits: { budget_us: 3000, max_scan: 8192 } }, { budget_us: 1000, max_scan: 1048576 });
+  try { assert.deepEqual([h.s._dlp.budgetMs, h.s._dlp.maxScan], [1, 8192]); } finally { h.restore(); }
+  // Not a whole number, or below the lowest value: the default stays.
+  h = await paired({ dlpLimits: { budget_us: 1.5, max_scan: 'many' } }, big);
+  try { assert.deepEqual([h.s._dlp.budgetMs, h.s._dlp.maxScan], [2, 1048576]); } finally { h.restore(); }
+  process.env.REDME_SHIELD_DLP_BUDGET_US = '7000';
+  process.env.REDME_SHIELD_DLP_MAX_SCAN = '3000000';
+  process.env.REDME_SHIELD_DLP_CONTENT_TYPES = 'application/zz-made-up, not a type';
+  try {
+    h = await paired({ dlpLimits: undefined }, big);
+    try { assert.deepEqual([h.s._dlp.budgetMs, h.s._dlp.maxScan, h.s._dlp.ct], [7, 3000000, ['text/', 'application/json', 'application/zz-made-up']]); } finally { h.restore(); }
+  } finally { delete process.env.REDME_SHIELD_DLP_BUDGET_US; delete process.env.REDME_SHIELD_DLP_MAX_SCAN; delete process.env.REDME_SHIELD_DLP_CONTENT_TYPES; }
 });
 
 test('what is reported: kind, rule, action, count, status and the shape of the path; never a value, a path or an address', async () => {

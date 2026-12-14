@@ -1,5 +1,5 @@
 {
- "note": "Shared vectors for the response check, read by the Node.js, Python and Go tests. Every prefix, scheme, key and number here is made up for the tests. \"split\": \"all\" means the body is also fed in two pieces at every position and must give the same bytes.",
+ "note": "Shared vectors for the response check, read by the Node.js, Python and Go tests. Every prefix, scheme, key and number here is made up for the tests. \"split\": \"all\" means the body is also fed in two pieces at every position and must give the same bytes. \"broad_words\" is the whole table of words no rule may be anchored on, sorted: every engine holds exactly these.",
  "seed": "zz-test-seed-0123456789abcdef",
  "ip": "45.9.9.9",
  "env": {
@@ -197,12 +197,268 @@
   ],
   [
    "/api/",
-   false
+   true
   ],
   [
    "a.b.c",
    false
+  ],
+  [
+   "\"access_token\":\"",
+   true
+  ],
+  [
+   "\"token\":\"",
+   true
+  ],
+  [
+   "\"email\":\"",
+   true
+  ],
+  [
+   "\"id\":\"",
+   true
+  ],
+  [
+   "/api/v1/",
+   true
+  ],
+  [
+   "\"csrfToken\":\"",
+   true
+  ],
+  [
+   "zzSessionKey=",
+   true
+  ],
+  [
+   "zz:test:",
+   true
+  ],
+  [
+   "<zz-test>",
+   true
+  ],
+  [
+   "zz/test/",
+   true
+  ],
+  [
+   "zz,test",
+   true
+  ],
+  [
+   "access_token",
+   true
+  ],
+  [
+   "-refresh_token-",
+   true
+  ],
+  [
+   "Client_Secret",
+   true
+  ],
+  [
+   ".api.v1.",
+   false
+  ],
+  [
+   "zz_test_",
+   false
+  ],
+  [
+   "zz.test+",
+   false
+  ],
+  [
+   "zzAccessTok-",
+   false
   ]
+ ],
+ "broad_words": [
+  "about",
+  "access_key",
+  "access_token",
+  "account",
+  "accounts",
+  "address",
+  "admin",
+  "and",
+  "api",
+  "api-key",
+  "api/v1",
+  "api/v2",
+  "api/v3",
+  "api_key",
+  "api_secret",
+  "apikey",
+  "application",
+  "assets",
+  "audio",
+  "auth",
+  "authorization",
+  "basic",
+  "bearer",
+  "blob",
+  "body",
+  "button",
+  "callback",
+  "charset",
+  "class",
+  "client_id",
+  "client_secret",
+  "code",
+  "color",
+  "com",
+  "const",
+  "content",
+  "cookie",
+  "count",
+  "created_at",
+  "csrf",
+  "csrf_token",
+  "csrftoken",
+  "cursor",
+  "data",
+  "data:",
+  "default",
+  "delete",
+  "description",
+  "div",
+  "doctype",
+  "email",
+  "error",
+  "errors",
+  "expires_at",
+  "expires_in",
+  "export",
+  "false",
+  "file",
+  "font",
+  "for",
+  "form",
+  "from",
+  "ftp",
+  "function",
+  "grant_type",
+  "graphql",
+  "hash",
+  "head",
+  "height",
+  "href",
+  "html",
+  "http",
+  "http:",
+  "https",
+  "https:",
+  "id",
+  "id_token",
+  "image",
+  "img",
+  "import",
+  "index",
+  "input",
+  "insert",
+  "item",
+  "items",
+  "javascript",
+  "json",
+  "jwt",
+  "key",
+  "keys",
+  "label",
+  "link",
+  "list",
+  "login",
+  "logout",
+  "mailto",
+  "message",
+  "meta",
+  "name",
+  "next",
+  "nonce",
+  "null",
+  "oauth",
+  "oauth2",
+  "page",
+  "passwd",
+  "password",
+  "path",
+  "phone",
+  "private",
+  "private_key",
+  "profile",
+  "public",
+  "public_key",
+  "redirect",
+  "redirect_uri",
+  "refresh_token",
+  "rest",
+  "result",
+  "results",
+  "return",
+  "scope",
+  "script",
+  "secret",
+  "secret_key",
+  "secrets",
+  "select",
+  "session",
+  "session_id",
+  "sessionid",
+  "sid",
+  "signature",
+  "span",
+  "src",
+  "state",
+  "static",
+  "status",
+  "style",
+  "success",
+  "table",
+  "tel",
+  "test",
+  "tests",
+  "text",
+  "text/",
+  "that",
+  "the",
+  "this",
+  "timestamp",
+  "title",
+  "token",
+  "token_type",
+  "tokens",
+  "total",
+  "true",
+  "type",
+  "undefined",
+  "update",
+  "updated_at",
+  "uri",
+  "url",
+  "urn",
+  "user",
+  "username",
+  "users",
+  "utf-8",
+  "uuid",
+  "v1",
+  "v2",
+  "v3",
+  "value",
+  "version",
+  "video",
+  "where",
+  "width",
+  "with",
+  "ws",
+  "wss",
+  "www",
+  "xml",
+  "xsrf",
+  "xsrf_token"
  ],
  "scan": [
   {
@@ -1028,7 +1284,7 @@
   },
   {
    "name": "text in another alphabet is still text",
-   "body": "안녕하세요 éè 你好 key=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd 😀",
+   "body": "\uc548\ub155\ud558\uc138\uc694 \u00e9\u00e8 \u4f60\u597d key=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd \ud83d\ude00",
    "split": "all",
    "expect": {
     "hits": [
@@ -1040,7 +1296,7 @@
     ],
     "why": "",
     "partial": 0,
-    "out": "안녕하세요 éè 你好 key=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w 😀"
+    "out": "\uc548\ub155\ud558\uc138\uc694 \u00e9\u00e8 \u4f60\u597d key=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w \ud83d\ude00"
    }
   },
   {

@@ -7,6 +7,7 @@ import hmac
 import io
 import json
 import os
+import re
 import sys
 import time
 import unittest
@@ -200,7 +201,49 @@ class PolicyCase(unittest.TestCase):
         return h
 
 
+def read_caps(raw: bytes):
+    """How a rule server reads the capability header (the rule is written out in caps_vectors.json)."""
+    if not raw or len(raw) > 200 or any(b < 0x20 or b > 0x7E for b in raw):
+        return False, []
+    seen: dict = {}
+    for part in raw.decode("latin-1").lower().split(";"):
+        m = re.fullmatch(r"([a-z]{1,12})([0-9]{1,3})", part.strip(" "))
+        if m:
+            seen[m.group(1)] = max(seen.get(m.group(1), 0), int(m.group(2)))
+    if seen.get("p", 0) < 2:
+        return False, []
+    return True, [z for z in ("dlp", "maze", "chain", "fleet") if seen.get(z, 0) >= 1]
+
+
 class TestCapabilities(PolicyCase):
+    def test_every_header_this_engine_can_build_is_read_as_intended(self):
+        with open(os.path.join(os.path.dirname(__file__), "caps_vectors.json"), encoding="utf-8") as fh:
+            cases = json.load(fh)["cases"]
+        self.assertGreaterEqual(len(cases), 70)
+        for c in cases:
+            self.assertEqual(read_caps(bytes.fromhex(c["hex"])), (c["v2"], c["zones"]), c["text"])
+        built = set()
+        # Every combination of the local switches (288).
+        for policy in ("", "off"):
+            for fleet in ("", "off"):
+                for dlp in ("off", "detect", "swap"):
+                    for maze in ("off", "observe", "on"):
+                        for chain in ("", "off"):
+                            for usage in (True, False):
+                                for scope in ("", "ip+ua"):
+                                    h = self.server(policy=policy, fleet=fleet, dlp=dlp, maze=maze, chain=chain, usage=usage, quarantine_scope=scope)
+                                    h.restore()
+                                    caps = h.s._caps
+                                    built.add(caps)
+                                    self.assertRegex(caps, r"\A(?:[a-z]{1,12}[0-9]{1,3}(?:;[a-z]{1,12}[0-9]{1,3})*)?\Z")
+                                    self.assertLessEqual(len(caps), 200)
+                                    want = [] if policy == "off" else [z for z, on in (("dlp", dlp != "off"), ("maze", maze != "off" and not scope),
+                                                                                         ("chain", chain != "off"), ("fleet", fleet != "off" and not scope)) if on]
+                                    self.assertEqual(read_caps(caps.encode("latin-1")), (policy != "off", want), caps)
+                                    self.assertEqual("usage1" in caps.split(";"), usage)
+        self.assertIn("p2;fleet1;dlp1;maze1;chain1;usage1", built)
+        self.assertIn("", built)
+
     def test_sent_with_rule_updates_only_and_follow_the_local_switches(self):
         h = self.server()
         h.s.refresh_now()
@@ -354,6 +397,19 @@ class TestExpiryAndRollback(PolicyCase):
         h.s._pol["ok_at"] -= 50.0
         h.s._expire_lists_if_stale()
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
+
+    def test_a_field_in_a_form_this_engine_does_not_use_is_left_out_alone(self):
+        h = self.server()
+        h.doc = {"version": "forms-1", "seq": 700, "ip": ["45.7.7.9"], "cidr": "none", "dynamic_prefixes": {"/zz-made-up/": "env"},
+                 "dynamic_decoys": {"/zz-made-up.txt": "env", "/zz-other.txt": 7}, "dynamic_uas": ["zzmadeupscanner", 7], "server_notice": 5,
+                 "zz_later_addition": {"a": [1, 2]}, "ent": {"plan": "pro"}, "policy": {"rev": 3}}
+        self.assertTrue(h.s.refresh_now())
+        self.assertEqual(h.s.stats()["cloud"]["state"], "ok")
+        self.assertEqual(status(get(h.s, "45.7.7.9")), 403, "the address list of that document is in force")
+        self.assertEqual(h.s.stats()["cloud"]["policy"]["plan"], "pro")
+        self.assertIsNone(get(h.s, "45.7.7.10", path="/zz-made-up/x"), "a prefix list sent as an object is not read")
+        self.assertEqual(status(get(h.s, "45.7.7.11", path="/zz-made-up.txt")), 200, "the decoy with a text value is in force")
+        self.assertEqual(status(get(h.s, "45.7.7.12", path="/zz-other.txt")), 200, "a value that is not text: the usual kind of decoy")
 
     def test_a_rules_document_older_than_the_one_in_use_is_refused_as_a_whole(self):
         h = self.server()

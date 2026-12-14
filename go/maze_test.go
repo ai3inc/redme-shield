@@ -567,6 +567,58 @@ func TestMazeAValidLinkFromAnAddressThatIsNotQuarantined(t *testing.T) {
 	}
 }
 
+func TestMazeAWorkerWithoutTheQuarantineNeedsSignatureAddressAndAgeTogether(t *testing.T) {
+	v := loadMazeVectors(t)
+	b, cb := mazeEngine(t, Options{}, nil, "on", "go", nil)
+	prefix := mazePrefix(b)
+	good := prefix + b.mazeToken(v.Wall, b.orig(v.IP), "ab12cd34", 1, 0)
+	flip := "0"
+	if strings.HasSuffix(good, "0") {
+		flip = "1"
+	}
+	other := NewWithOptions(Options{Seed: "another-seed-0123456789abcdef"})
+	for name, link := range map[string]string{
+		"one character of the signature differs": good[:len(good)-1] + flip,
+		"signed by an engine with another seed":  prefix + other.mazeToken(v.Wall, other.orig(v.IP), "ab12cd34", 1, 0),
+		"signed for another address":             prefix + b.mazeToken(v.Wall, b.orig(v.OtherIP), "ab12cd34", 1, 0),
+		"older than a quarantine lasts":          prefix + b.mazeToken(v.Wall-1800, b.orig(v.IP), "ab12cd34", 1, 0),
+	} {
+		if d := mazeGet(b, link, mazeReq{}); d.code != 0 {
+			t.Errorf("%s: answered with %d", name, d.code)
+		}
+	}
+	if st := b.Stats(); st.Maze.Served != 0 || st.Quarantine.IPs != 0 || st.Blocked != 0 {
+		t.Fatalf("something was answered, quarantined or refused: %+v", st.Maze)
+	}
+	// All three fit: a page. The links in it carry the time of the first one, so following them renews nothing.
+	page := mazeGet(b, good, mazeReq{})
+	if page.code != 200 {
+		t.Fatalf("the good link: %d", page.code)
+	}
+	var inner []string
+	for _, l := range mazeLinks(page.body, prefix) {
+		if l != good {
+			inner = append(inner, l)
+		}
+	}
+	if len(inner) == 0 {
+		t.Fatal("no links in the page")
+	}
+	cb.now += 2100 * time.Millisecond
+	if d := mazeGet(b, inner[0], mazeReq{}); d.code != 200 {
+		t.Fatalf("a link of the page: %d", d.code)
+	}
+	cb.wall = v.Wall + 1800
+	for _, l := range inner {
+		if d := mazeGet(b, l, mazeReq{}); d.code != 0 {
+			t.Errorf("a link of the page after the quarantine ended: %d", d.code)
+		}
+	}
+	if d := mazeGet(b, "/account", mazeReq{}); d.code != 0 || b.Stats().Quarantine.IPs != 0 {
+		t.Fatal("something else changed for this address")
+	}
+}
+
 func TestMazeAnotherWorkerWithTheSameSeed(t *testing.T) {
 	v := loadMazeVectors(t)
 	a, _ := mazeEngine(t, Options{}, nil, "on", "go", nil)
@@ -1405,21 +1457,21 @@ func TestMazeWithTheChainSectionAReturnedCanarySaysWhomItWasGivenTo(t *testing.T
 		return got[len(got)-1]
 	}
 	mazeGet(sh, "/api/x", mazeReq{ip: v.OtherIP, headers: map[string]string{"Authorization": "Bearer " + c2}})
-	if trip := last("canary_trip"); trip.ip != v.OtherIP || trip.extra["orig"] != v.Expect.Orig || trip.extra["ckind"] != "decoy" {
+	if trip := last("canary_trip"); trip.ip != v.OtherIP || trip.extra["orig"] != v.Expect.Orig || trip.extra["kind"] != "decoy" {
 		t.Fatalf("%+v", trip)
 	}
 	// First form, handed out by another worker: no table, no mark — and no guess.
 	mazeGet(sh, "/api/x", mazeReq{ip: "45.9.0.1", headers: map[string]string{"Authorization": "Bearer " + worker.MintCanary(v.IP, "/.env")}})
-	if trip := last("canary_trip"); trip.ip != "45.9.0.1" || trip.extra["orig"] != nil || trip.extra["ckind"] != nil {
+	if trip := last("canary_trip"); trip.ip != "45.9.0.1" || trip.extra["orig"] != nil || trip.extra["kind"] != nil {
 		t.Fatalf("%+v", trip)
 	}
 	// A canary that replaced a value in a response, and one from a follow-up page.
 	mazeGet(sh, "/api/x", mazeReq{ip: "45.9.0.2", headers: map[string]string{"X-Api-Key": sh.MintCanary(v.IP, "dlp")}})
-	if trip := last("canary_trip"); trip.extra["orig"] != v.Expect.Orig || trip.extra["ckind"] != "dlp" || trip.trap != "dlp" {
+	if trip := last("canary_trip"); trip.extra["orig"] != v.Expect.Orig || trip.extra["kind"] != "dlp" || trip.trap != "dlp" {
 		t.Fatalf("%+v", trip)
 	}
 	mazeGet(sh, "/api/x", mazeReq{ip: "45.9.0.3", headers: map[string]string{"Authorization": "Bearer " + v.Expect.Canary.Second["maze"]}})
-	if trip := last("canary_trip"); trip.extra["orig"] != v.Expect.Orig || trip.extra["ckind"] != "maze" {
+	if trip := last("canary_trip"); trip.extra["orig"] != v.Expect.Orig || trip.extra["kind"] != "maze" {
 		t.Fatalf("%+v", trip)
 	}
 	// In a URL, sent by a tool: reported, nobody quarantined. Sent by a browser, or in a cookie: not reported.
@@ -1428,7 +1480,7 @@ func TestMazeWithTheChainSectionAReturnedCanarySaysWhomItWasGivenTo(t *testing.T
 	mazeGet(sh, "/api/x", mazeReq{ip: "45.9.0.5", query: "k=" + c2, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}})
 	mazeGet(sh, "/api/x", mazeReq{ip: "45.9.0.6", headers: map[string]string{"Cookie": "k=" + c2}})
 	seen := mazeSent(h, "canary_seen")
-	if len(seen) != 1 || seen[0].ip != "45.9.0.4" || seen[0].extra["orig"] != v.Expect.Orig || seen[0].extra["ckind"] != "decoy" || seen[0].extra["where"] != "url" || sh.Stats().Quarantine.IPs != before {
+	if len(seen) != 1 || seen[0].ip != "45.9.0.4" || seen[0].extra["orig"] != v.Expect.Orig || seen[0].extra["kind"] != "decoy" || seen[0].extra["where"] != "url" || sh.Stats().Quarantine.IPs != before {
 		t.Fatalf("%+v", seen)
 	}
 	// The call-back host of an attack request, only where a rule acted.
