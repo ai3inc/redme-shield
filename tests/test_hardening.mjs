@@ -129,6 +129,10 @@ function cloudShield(handler, opts = {}) {
   return { s, calls, events, restore: () => { globalThis.fetch = realFetch; } };
 }
 const tickAsync = () => new Promise((r) => setTimeout(r, 15));
+// A Shield started with a cloud key sends two requests on its own: /v1/lists, and then the dependency inventory, /v1/sbom. The
+// inventory is read from disk first, so it goes out 1-20 ms later depending on the machine, and it says nothing about any client.
+// A test that counts requests waits for it first, so that a late one is not mistaken for something the test provoked.
+const startupSent = async (h) => { for (let i = 0; i < 200 && !h.calls.some((c) => c.url.endsWith('/v1/sbom')); i++) await tickAsync(); assert.ok(h.calls.some((c) => c.url.endsWith('/v1/sbom')), 'the start-up inventory was sent'); };
 
 test('rate limiting (429) is not an outage: no failure is counted, rules stay, calls pause for Retry-After', async () => {
   let mode = 'ok';
@@ -184,6 +188,7 @@ test('probe flood cannot turn the SDK into a request cannon (events are coalesce
   const h = cloudShield(() => new Response('{}', { status: 200 }));
   try {
     await tickAsync();
+    await startupSent(h);
     const n0 = h.calls.length;
     for (let i = 0; i < 5000; i++) h.s.decideRequest({ path: '/.env', clientIp: `11.${(i >> 8) & 255}.${i & 255}.7` });
     for (let i = 0; i < 5000; i++) h.s.decideRequest({ path: '/.env', clientIp: '203.0.113.10' });
@@ -710,6 +715,7 @@ test('loopback and private clients are not reported to the cloud; rules the engi
     assert.match(note[0].message, /^3 rule\(s\) from the cloud were not applied locally: 2 address range\(s\) broader than \/20 \(IPv4\) or \/48 \(IPv6\) or covering private addresses, 1 path or User-Agent rule\(s\) broad enough to match ordinary traffic\./);
     assert.ok(!h.s.stats().warnings.includes('rules_rejected'), 'not listed as a warning');
     assert.equal(h.s.stats().cloud.rejectedRules, 3);
+    await startupSent(h);
     const before = h.calls.length;
     for (const ip of ['127.0.0.1', '10.1.2.3', '192.168.0.5', '172.16.9.9', '169.254.1.1', '::1', 'fd00::7']) {
       assert.equal(h.s.decideRequest({ path: '/.env', clientIp: ip })?.status, 200, 'a local client still gets the decoy');
