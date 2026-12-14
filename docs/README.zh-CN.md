@@ -49,7 +49,7 @@ app.use(redmeShield());          // Express / Connect — CLI 会给出适合所
 
 ```bash
 pip install redme-shield
-python -m redme_shield init      # 同一个命令也会安装为 `redme-shield`
+redme-shield init                # 随包安装;`python -m redme_shield init` 效果相同,但会先在当前文件夹中查找
 ```
 ```python
 from redmeshield import ShieldMiddleware
@@ -68,10 +68,10 @@ import redmeshield "github.com/ai3inc/redme-shield/go/v6"
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
 ```
 
-`init` 在三种语言中做的事情相同:检测框架并给出要添加的代码行及位置(不会修改你的代码),向 `.env` 写入 `REDME_SHIELD_SEED`,并且在没有 `--offline` 时打开一次浏览器完成配对,再把密钥写入 `.env`。`.env` 最终只有所有者可读(权限 600),原有内容保持不变,密钥不会显示在终端,`.gitignore` 不会被修改(如果其中没有 `.env` 会提示你)。
+`init` 在三种语言中做的事情相同:检测框架并给出要添加的代码行及位置(不会修改你的代码),向 `.env` 写入 `REDME_SHIELD_SEED`,并且在没有 `--offline` 时打开一次浏览器完成配对,再把密钥写入 `.env`。新建的 `.env` 只有所有者可读(权限 600);已有的 `.env` 保持原有的权限和所有者(其他用户可读时会提示你),原有内容也保持不变。开始浏览器配对之前会先确认能写入 `.env`,因此已签发的密钥不会因写入错误而丢失。此外,密钥不会显示在终端,`.gitignore` 不会被修改(如果其中没有 `.env` 会提示你)。
 
-- `npx redme-shield init` 会询问一次 **“是否把 redme-shield 添加到此项目? (Y/n)”**,然后用项目自己的包管理器(npm、pnpm、yarn 或 bun — 根据 lockfile 判断)安装与当前运行的 CLI 完全相同的版本。`--yes` 跳过询问,`--no-install` 不运行包管理器。不在终端中(CI、管道)时不会运行任何命令:只打印该命令,并像以前的版本一样写出一份引擎文件副本。
-- `--offline` 在三种语言中都不发起任何网络请求。
+- `npx redme-shield init` 会询问一次 **“是否把 redme-shield 添加到此项目? (Y/n)”**,然后用项目自己的包管理器(npm、pnpm、yarn 或 bun — 根据 lockfile 判断)安装与当前运行的 CLI 完全相同的版本。`--yes` 跳过询问,`--no-install` 不运行包管理器。不在终端中(CI、管道)时不会运行任何命令:只打印该命令,并像以前的版本一样写出一份引擎文件副本。**在没有 `node_modules` 的检出中,默认答案是「否」**:包管理器会安装项目的全部依赖并运行它们的安装脚本。对不信任的仓库请使用 `--no-install`。
+- `--offline` 在三种语言中都不发起任何网络请求(唯一的例外是 Node.js 的 `--offline --yes`:它会运行包管理器,而包管理器会连接其仓库)。
 
 > **引擎从进程环境变量读取 `REDME_SHIELD_*`,而不是从 `.env` 读取。** 直接 `node app.js` 不会加载 `.env`:应用会以未配对状态运行,并提示一次没有种子。请加载该文件 — Node.js:`node --env-file=.env app.js`(20.6 及以上)或 `import 'dotenv/config'`;Next.js 和 NestJS 的 `ConfigModule` 会自行读取 `.env`。Python:`uvicorn --env-file .env …` 或 `load_dotenv()`(两者都需要 python-dotenv),或在 gunicorn 之前执行 `set -a; . ./.env; set +a`。Go:`set -a; . ./.env; set +a`、systemd 的 `EnvironmentFile=`,或 `github.com/joho/godotenv`。当这些值只在 `.env` 中而不在环境变量中时,`doctor` 会提示。
 
@@ -130,7 +130,7 @@ http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
 app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
 ```
 
-Node.js 包**仅支持 ESM**(`import`;`require()` 自 Node.js 22 起可用)。边缘运行时(Edge 运行时上的 Next.js `middleware.js`、Cloudflare Workers、基于 Deno 的边缘函数)没有 Node.js 内置模块,引擎无法在其中运行。在这类运行时导入本包会加载一个替身模块:它输出一行(`[redme-shield] NOT ACTIVE …`)并放行所有请求,而不是报错 — 在迁移到 Node.js 运行时之前不会有任何保护(此时导出的 `UNSUPPORTED_RUNTIME` 为 `true`)。
+Node.js 包**仅支持 ESM**(`import`;`require()` 自 Node.js 22 起可用)。边缘运行时(Edge 运行时上的 Next.js `middleware.js`、Cloudflare Workers、基于 Deno 的边缘函数)均不受支持:引擎是为 Node.js 服务器编写并测试的。在选择 `edge-light` 或 `workerd` 导出条件的运行时中导入本包,会加载一个替身模块:它输出一行(`[redme-shield] NOT ACTIVE …`)并放行所有请求,而不是报错 — 在迁移到 Node.js 运行时之前不会有任何保护(此时导出的 `UNSUPPORTED_RUNTIME` 为 `true`)。
 
 **Go 模块路径。** 模块是 `github.com/ai3inc/redme-shield/go/v6`(Go 从 v2 起要求路径中带主版本号,`…/go@v6.x` 无法解析)。发布标签为 `go/v6.x.y`。单文件副本仍然可用:`npx redme-shield init --stack go --offline` 会写出 `internal/redmeshield/redme_shield.go`。
 
@@ -163,8 +163,8 @@ curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googl
 | **systemd** | 在 unit 中写 `EnvironmentFile=/etc/myapp/redme-shield.env`(root 所有、权限 600);带引号也可以。 |
 | **Kubernetes** | 创建 `Secret`,用 `envFrom.secretRef` 注入。同时声明代理拓扑(下面第 2 步)。 |
 | **Vercel** | Project → Settings → Environment Variables。引擎运行在 Node.js 运行时的函数和路由处理器(Next.js `proxy.js`)中,不能运行在 Edge Middleware 中。每个函数实例各自保存隔离记录;配对后它们共享封禁列表。 |
-| **Netlify** | Site configuration → Environment variables。仅支持 Functions(Node.js);Edge Functions 运行在 Deno 上,不受支持。 |
-| **Cloudflare Workers / Pages Functions** | **不支持**:没有 Node.js 内置模块。包会加载一个放行所有请求的替身模块并给出提示。请在 Cloudflare 后面的源站上运行引擎,并把 Cloudflare 声明为代理(下面第 2 步)。 |
+| **Netlify** | Project configuration → Environment variables。仅支持 Functions(Node.js);Edge Functions 运行在 Deno 上,不受支持。 |
+| **Cloudflare Workers / Pages Functions** | **不支持。** Workers 可通过 `nodejs_compat` 标志提供 Node.js 模块(兼容日期 2026-08-04 起默认开启),但本引擎面向 Node.js 服务器:在 Workers 上,包会加载一个放行所有请求的替身模块并给出提示。请在 Cloudflare 后面的源站上运行引擎,并把 Cloudflare 声明为代理(下面第 2 步)。 |
 | **CI** | 使用仓库或组织的 secrets,并作为环境变量提供给任务。`npx redme-shield scan` 和 `doctor --json` 从环境变量读取;CI 中不需要 `init`。 |
 
 ```bash
@@ -440,7 +440,11 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # 性能门禁(三个引擎)
 node bench/pack_check.mjs     # npm 包文件白名单
+python3 bench/wheel_check.py  # Python wheel 与 sdist 白名单(需要:pip install build twine)
+bash tests/e2e/run.sh         # 三种语言的安装往返 — 仅限一次性容器(会启动本地服务)
 ```
+
+发布说明与迁移说明:[CHANGELOG.md](../CHANGELOG.md)。
 
 发布说明与迁移说明:[CHANGELOG.md](../CHANGELOG.md)。
 

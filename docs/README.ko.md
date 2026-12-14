@@ -49,7 +49,7 @@ app.use(redmeShield());          // Express / Connect — CLI 가 감지한 프�
 
 ```bash
 pip install redme-shield
-python -m redme_shield init      # 같은 명령이 `redme-shield` 로도 설치됩니다
+redme-shield init                # 패키지와 함께 설치됩니다. `python -m redme_shield init` 도 같지만 현재 폴더를 먼저 찾습니다
 ```
 ```python
 from redmeshield import ShieldMiddleware
@@ -68,10 +68,10 @@ import redmeshield "github.com/ai3inc/redme-shield/go/v6"
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
 ```
 
-`init` 이 하는 일은 세 언어 모두 같습니다. 프레임워크를 감지해 넣을 줄과 위치를 알려 주고(코드를 고치지 않습니다), `.env` 에 `REDME_SHIELD_SEED` 를 쓰고, `--offline` 이 아니면 브라우저를 한 번 열어 페어링한 뒤 키를 `.env` 에 씁니다. `.env` 는 소유자만 읽을 수 있게(권한 600) 되고, 원래 있던 내용은 그대로 두며, 비밀 값은 화면에 찍지 않고, `.gitignore` 는 고치지 않습니다(`.env` 가 거기 없으면 알려 줍니다).
+`init` 이 하는 일은 세 언어 모두 같습니다. 프레임워크를 감지해 넣을 줄과 위치를 알려 주고(코드를 고치지 않습니다), `.env` 에 `REDME_SHIELD_SEED` 를 쓰고, `--offline` 이 아니면 브라우저를 한 번 열어 페어링한 뒤 키를 `.env` 에 씁니다. 새로 만드는 `.env` 는 소유자만 읽을 수 있게(권한 600) 하고, 이미 있는 `.env` 는 권한과 소유자를 그대로 두며(다른 사용자가 읽을 수 있으면 알려 줍니다) 원래 있던 내용도 그대로 둡니다. 브라우저 페어링을 시작하기 전에 `.env` 에 쓸 수 있는지 먼저 확인하므로, 발급된 키가 쓰기 오류로 사라지지 않습니다. 또한 비밀 값은 화면에 찍지 않고, `.gitignore` 는 고치지 않습니다(`.env` 가 거기 없으면 알려 줍니다).
 
-- `npx redme-shield init` 은 **「redme-shield 를 이 프로젝트에 추가할까요? (Y/n)」** 를 한 번 묻고, 프로젝트가 쓰는 패키지 관리자(npm·pnpm·yarn·bun — lockfile 로 판별)로 지금 실행 중인 CLI 와 정확히 같은 버전을 설치합니다. `--yes` 는 묻지 않고 설치하고, `--no-install` 은 패키지 관리자를 실행하지 않습니다. 터미널이 아니면(CI·파이프) 아무것도 실행하지 않고 명령만 알려 주며, 이전 버전처럼 엔진 파일 사본을 씁니다.
-- `--offline` 은 세 언어 모두 네트워크 호출을 전혀 하지 않습니다.
+- `npx redme-shield init` 은 **「redme-shield 를 이 프로젝트에 추가할까요? (Y/n)」** 를 한 번 묻고, 프로젝트가 쓰는 패키지 관리자(npm·pnpm·yarn·bun — lockfile 로 판별)로 지금 실행 중인 CLI 와 정확히 같은 버전을 설치합니다. `--yes` 는 묻지 않고 설치하고, `--no-install` 은 패키지 관리자를 실행하지 않습니다. 터미널이 아니면(CI·파이프) 아무것도 실행하지 않고 명령만 알려 주며, 이전 버전처럼 엔진 파일 사본을 씁니다. **`node_modules` 가 없는 체크아웃에서는 기본 답이 「아니오」입니다.** 패키지 관리자가 프로젝트의 의존성을 전부 설치하고 설치 스크립트를 실행하기 때문입니다. 믿을 수 없는 저장소에서는 `--no-install` 을 쓰세요.
+- `--offline` 은 세 언어 모두 네트워크 호출을 전혀 하지 않습니다. (예외는 Node.js 의 `--offline --yes` 하나입니다. 패키지 관리자를 실행하므로 그 레지스트리에 접속합니다.)
 
 > **엔진은 `REDME_SHIELD_*` 를 `.env` 가 아니라 프로세스 환경 변수에서 읽습니다.** 그냥 `node app.js` 로 띄우면 `.env` 가 읽히지 않아 앱은 페어링되지 않은 채 돌고, 시드가 없다고 한 번 알립니다. 파일을 읽게 하세요 — Node.js: `node --env-file=.env app.js`(20.6 이상) 또는 `import 'dotenv/config'`. Next.js 와 NestJS `ConfigModule` 은 `.env` 를 스스로 읽습니다. Python: `uvicorn --env-file .env …` 또는 `load_dotenv()`(둘 다 python-dotenv 필요), 또는 gunicorn 앞에 `set -a; . ./.env; set +a`. Go: `set -a; . ./.env; set +a`, systemd `EnvironmentFile=`, `github.com/joho/godotenv`. 값이 `.env` 에만 있고 환경에는 없으면 `doctor` 가 알려 줍니다.
 
@@ -130,7 +130,7 @@ http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
 app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
 ```
 
-Node.js 패키지는 **ESM 전용**입니다(`import`; `require()` 는 Node.js 22 부터). 엣지 런타임(Edge 런타임의 Next.js `middleware.js`, Cloudflare Workers, Deno 기반 엣지 함수)에는 Node.js 내장 모듈이 없어 엔진이 돌지 않습니다. 그런 런타임에서 패키지를 가져오면 대역 모듈이 로드되어 한 줄(`[redme-shield] NOT ACTIVE …`)을 남기고 모든 요청을 통과시킵니다. 실패하지는 않지만 Node.js 런타임으로 옮기기 전에는 아무것도 보호되지 않습니다(그때 `UNSUPPORTED_RUNTIME` 이 `true`).
+Node.js 패키지는 **ESM 전용**입니다(`import`; `require()` 는 Node.js 22 부터). 엣지 런타임(Edge 런타임의 Next.js `middleware.js`, Cloudflare Workers, Deno 기반 엣지 함수)은 지원하지 않습니다. 엔진은 Node.js 서버용으로 만들고 시험했습니다. `edge-light` 또는 `workerd` export 조건을 고르는 런타임에서 패키지를 가져오면 대역 모듈이 로드되어 한 줄(`[redme-shield] NOT ACTIVE …`)을 남기고 모든 요청을 통과시킵니다. 실패하지는 않지만 Node.js 런타임으로 옮기기 전에는 아무것도 보호되지 않습니다(그때 `UNSUPPORTED_RUNTIME` 이 `true`).
 
 **Go 모듈 경로.** 모듈은 `github.com/ai3inc/redme-shield/go/v6` 입니다(Go 는 v2 부터 메이저 버전을 경로에 넣어야 하므로 `…/go@v6.x` 는 받을 수 없습니다). 릴리스 태그는 `go/v6.x.y` 입니다. 파일 하나만 복사하는 방식도 그대로 됩니다: `npx redme-shield init --stack go --offline` 이 `internal/redmeshield/redme_shield.go` 를 씁니다.
 
@@ -163,8 +163,8 @@ curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googl
 | **systemd** | 유닛에 `EnvironmentFile=/etc/myapp/redme-shield.env`(root 소유·권한 600). 따옴표가 있어도 됩니다. |
 | **Kubernetes** | `Secret` 을 만들어 `envFrom.secretRef` 로 넣습니다. 프록시 구성도 선언하세요(아래 2단계). |
 | **Vercel** | Project → Settings → Environment Variables. 엔진은 Node.js 런타임 함수와 라우트 핸들러(Next.js `proxy.js`)에서 돌고, Edge Middleware 에서는 돌지 않습니다. 격리 기억은 함수 인스턴스마다 따로이며, 페어링하면 차단 목록을 서로 공유합니다. |
-| **Netlify** | Site configuration → Environment variables. Functions(Node.js)만 지원합니다. Edge Functions 는 Deno 라서 지원하지 않습니다. |
-| **Cloudflare Workers / Pages Functions** | **지원하지 않습니다**(Node.js 내장 모듈 없음). 패키지는 모든 요청을 통과시키는 대역 모듈을 로드하고 그 사실을 알립니다. Cloudflare 뒤의 원본 서버에서 엔진을 돌리고 Cloudflare 를 프록시로 선언하세요(아래 2단계). |
+| **Netlify** | Project configuration → Environment variables. Functions(Node.js)만 지원합니다. Edge Functions 는 Deno 라서 지원하지 않습니다. |
+| **Cloudflare Workers / Pages Functions** | **지원하지 않습니다.** Workers 는 `nodejs_compat` 플래그로 Node.js 모듈을 제공할 수 있지만(호환 날짜 2026-08-04 부터 기본으로 켜짐) 이 엔진은 Node.js 서버용입니다. Workers 에서는 패키지가 모든 요청을 통과시키는 대역 모듈을 로드하고 그 사실을 알립니다. Cloudflare 뒤의 원본 서버에서 엔진을 돌리고 Cloudflare 를 프록시로 선언하세요(아래 2단계). |
 | **CI** | 저장소·조직 시크릿을 작업의 환경 변수로 노출합니다. `npx redme-shield scan` 과 `doctor --json` 은 환경 변수에서 읽습니다. CI 에서 `init` 은 필요 없습니다. |
 
 ```bash
@@ -436,7 +436,13 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 npm test
 python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
+python3 bench/check.py        # 성능 게이트(세 엔진)
+node bench/pack_check.mjs     # npm tarball 허용 목록
+python3 bench/wheel_check.py  # Python wheel·sdist 허용 목록(필요: pip install build twine)
+bash tests/e2e/run.sh         # 세 언어의 설치 왕복 — 일회용 컨테이너에서만(로컬 서버를 띄웁니다)
 ```
+
+릴리스 노트와 이전 안내: [CHANGELOG.md](../CHANGELOG.md).
 
 - **아키텍처 소개서:** [doc4.ai/v/BTcqW6](https://doc4.ai/v/BTcqW6) · **오픈소스 허브:** [redme.ai/open-source](https://redme.ai/open-source) · **자율 AI 모의해킹(Redme Spear):** [redme.ai/attack](https://redme.ai/attack)
 - **라이선스 및 보안 제보:** MIT ([LICENSE](../LICENSE), AI3 Inc.) · 취약점 책임 제보: [support@redme.ai](mailto:support@redme.ai) ([SECURITY.md](../SECURITY.md))

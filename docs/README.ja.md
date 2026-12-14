@@ -49,7 +49,7 @@ app.use(redmeShield());          // Express / Connect — 検出したフレー�
 
 ```bash
 pip install redme-shield
-python -m redme_shield init      # 同じコマンドが `redme-shield` としてもインストールされます
+redme-shield init                # パッケージと一緒にインストールされます。`python -m redme_shield init` も同じですが、現在のフォルダーを先に探します
 ```
 ```python
 from redmeshield import ShieldMiddleware
@@ -68,10 +68,10 @@ import redmeshield "github.com/ai3inc/redme-shield/go/v6"
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
 ```
 
-`init` が行うことは 3 言語で同じです。フレームワークを検出して追加する行と場所を表示し(コードは書き換えません)、`.env` に `REDME_SHIELD_SEED` を書き込み、`--offline` でなければブラウザーを 1 回開いてペアリングし、鍵を `.env` に書き込みます。`.env` は所有者だけが読める状態(モード 600)になり、もとの内容は保持され、シークレットは表示されず、`.gitignore` は編集されません(`.env` が載っていなければ知らせます)。
+`init` が行うことは 3 言語で同じです。フレームワークを検出して追加する行と場所を表示し(コードは書き換えません)、`.env` に `REDME_SHIELD_SEED` を書き込み、`--offline` でなければブラウザーを 1 回開いてペアリングし、鍵を `.env` に書き込みます。新しく作る `.env` は所有者だけが読める状態(モード 600)にし、既存の `.env` はモードと所有者をそのまま保ち(他のユーザーが読める場合は知らせます)、もとの内容も保持します。ブラウザーでのペアリングを始める前に `.env` に書き込めるかを確認するため、発行された鍵が書き込みエラーで失われることはありません。また、シークレットは表示されず、`.gitignore` は編集されません(`.env` が載っていなければ知らせます)。
 
-- `npx redme-shield init` は **「redme-shield をこのプロジェクトに追加しますか? (Y/n)」** を 1 回尋ね、プロジェクトのパッケージマネージャー(npm・pnpm・yarn・bun — ロックファイルで判定)で、実行中の CLI とまったく同じバージョンをインストールします。`--yes` は確認を省き、`--no-install` はパッケージマネージャーを実行しません。端末でない場合(CI・パイプ)は何も実行せず、コマンドを表示して、従来どおりエンジンファイルのコピーを書き出します。
-- `--offline` は 3 言語とも通信を一切行いません。
+- `npx redme-shield init` は **「redme-shield をこのプロジェクトに追加しますか? (Y/n)」** を 1 回尋ね、プロジェクトのパッケージマネージャー(npm・pnpm・yarn・bun — ロックファイルで判定)で、実行中の CLI とまったく同じバージョンをインストールします。`--yes` は確認を省き、`--no-install` はパッケージマネージャーを実行しません。端末でない場合(CI・パイプ)は何も実行せず、コマンドを表示して、従来どおりエンジンファイルのコピーを書き出します。**`node_modules` がないチェックアウトでは、既定の答えは「いいえ」です。** パッケージマネージャーがプロジェクトの依存関係をすべてインストールし、インストールスクリプトを実行するためです。信頼できないリポジトリでは `--no-install` を使ってください。
+- `--offline` は 3 言語とも通信を一切行いません(例外は Node.js の `--offline --yes` だけです。パッケージマネージャーを実行するため、そのレジストリに接続します)。
 
 > **エンジンは `REDME_SHIELD_*` を `.env` からではなくプロセスの環境変数から読みます。** 単なる `node app.js` では `.env` は読み込まれず、アプリは未ペアリングのまま動き、シードがないことを 1 回だけ知らせます。ファイルを読み込ませてください — Node.js: `node --env-file=.env app.js`(20.6 以降)または `import 'dotenv/config'`。Next.js と NestJS の `ConfigModule` は `.env` を自分で読みます。Python: `uvicorn --env-file .env …` または `load_dotenv()`(どちらも python-dotenv が必要)、あるいは gunicorn の前に `set -a; . ./.env; set +a`。Go: `set -a; . ./.env; set +a`、systemd の `EnvironmentFile=`、`github.com/joho/godotenv`。値が `.env` にだけあって環境にない場合は `doctor` が知らせます。
 
@@ -130,7 +130,7 @@ http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
 app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
 ```
 
-Node.js パッケージは **ESM 専用**です(`import`。`require()` は Node.js 22 以降)。エッジランタイム(Edge ランタイムの Next.js `middleware.js`、Cloudflare Workers、Deno ベースのエッジ関数)には Node.js の組み込みモジュールがないため、エンジンは動きません。そうしたランタイムでパッケージを読み込むと代替モジュールがロードされ、1 行(`[redme-shield] NOT ACTIVE …`)を出力してすべてのリクエストを通します。失敗はしませんが、Node.js ランタイムへ移すまで何も保護されません(そのとき `UNSUPPORTED_RUNTIME` は `true`)。
+Node.js パッケージは **ESM 専用**です(`import`。`require()` は Node.js 22 以降)。エッジランタイム(Edge ランタイムの Next.js `middleware.js`、Cloudflare Workers、Deno ベースのエッジ関数)は非対応です。エンジンは Node.js サーバー向けに作り、検証しています。`edge-light` または `workerd` の export 条件を選ぶランタイムでパッケージを読み込むと代替モジュールがロードされ、1 行(`[redme-shield] NOT ACTIVE …`)を出力してすべてのリクエストを通します。失敗はしませんが、Node.js ランタイムへ移すまで何も保護されません(そのとき `UNSUPPORTED_RUNTIME` は `true`)。
 
 **Go モジュールパス。** モジュールは `github.com/ai3inc/redme-shield/go/v6` です(Go は v2 以降メジャーバージョンをパスに含める必要があり、`…/go@v6.x` は解決できません)。リリースのタグは `go/v6.x.y` です。単一ファイルのコピーも引き続き使えます: `npx redme-shield init --stack go --offline` が `internal/redmeshield/redme_shield.go` を書き出します。
 
@@ -163,8 +163,8 @@ curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googl
 | **systemd** | ユニットに `EnvironmentFile=/etc/myapp/redme-shield.env`(root 所有・モード 600)。引用符付きでも読めます。 |
 | **Kubernetes** | `Secret` を作り `envFrom.secretRef` で渡します。プロキシ構成も宣言してください(下のステップ 2)。 |
 | **Vercel** | Project → Settings → Environment Variables。エンジンは Node.js ランタイムの関数とルートハンドラー(Next.js の `proxy.js`)で動き、Edge Middleware では動きません。隔離の記憶は関数インスタンスごとで、ペアリングするとブロックリストが共有されます。 |
-| **Netlify** | Site configuration → Environment variables。Functions(Node.js)のみ。Edge Functions は Deno のため非対応です。 |
-| **Cloudflare Workers / Pages Functions** | **非対応**(Node.js の組み込みモジュールがありません)。パッケージはすべてのリクエストを通す代替モジュールを読み込み、その旨を出力します。Cloudflare の背後のオリジンでエンジンを動かし、Cloudflare をプロキシとして宣言してください(下のステップ 2)。 |
+| **Netlify** | Project configuration → Environment variables。Functions(Node.js)のみ。Edge Functions は Deno のため非対応です。 |
+| **Cloudflare Workers / Pages Functions** | **非対応です。** Workers は `nodejs_compat` フラグで Node.js のモジュールを提供できます(互換性日付 2026-08-04 以降は既定で有効)が、このエンジンは Node.js サーバー向けです。Workers ではパッケージがすべてのリクエストを通す代替モジュールを読み込み、その旨を出力します。Cloudflare の背後のオリジンでエンジンを動かし、Cloudflare をプロキシとして宣言してください(下のステップ 2)。 |
 | **CI** | リポジトリまたは組織のシークレットを、ジョブの環境変数として渡します。`npx redme-shield scan` と `doctor --json` は環境変数から読みます。CI で `init` は不要です。 |
 
 ```bash
@@ -440,7 +440,11 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # 性能ゲート(3 エンジン)
 node bench/pack_check.mjs     # npm tarball の許可リスト
+python3 bench/wheel_check.py  # Python wheel と sdist の許可リスト(必要: pip install build twine)
+bash tests/e2e/run.sh         # 3 言語のインストール往復 — 使い捨てコンテナ内のみ(ローカルサーバーを起動します)
 ```
+
+リリースノートと移行の注意: [CHANGELOG.md](../CHANGELOG.md)。
 
 リリースノートと移行ノート: [CHANGELOG.md](../CHANGELOG.md)。
 

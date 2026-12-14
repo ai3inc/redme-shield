@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end install round trip, before anything is published. Run it only inside a disposable Linux container with
-# node, python3 (venv; `build` and `twine` for E2E_BUILD_PYTHON), go, git, curl, pnpm, yarn and bun: it starts servers on 127.0.0.1 and writes a global git
-# setting. Nothing here talks to the real pairing service.
+# node, python3 (venv; `build` and `twine` for E2E_BUILD_PYTHON), go, git, curl, pnpm, yarn, bun and setpriv (util-linux): it starts
+# servers on 127.0.0.1. The one git setting it needs goes into a file of its own (GIT_CONFIG_GLOBAL), not into the user's
+# configuration. Nothing here talks to the real pairing service.
 #
 #   bash tests/e2e/run.sh build     # npm tarball, wheel, a local git remote carrying the Go tags; starts the test double
 #   bash tests/e2e/run.sh node      # empty projects (npm, pnpm, yarn, bun): one line -> paired -> app -> probes
@@ -12,6 +13,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 W="${E2E_WORK:-/tmp/redme-shield-e2e}"
 PORT=8787
 BASE="http://127.0.0.1:$PORT"
+# git settings made here stay in a file of their own, so that running this on a developer machine changes nothing there.
+export GIT_CONFIG_GLOBAL="$W.gitconfig"; : > "$GIT_CONFIG_GLOBAL"
 VERSION="$(node -p "require('$ROOT/package.json').version")"
 for k in $(env | grep -o '^REDME_SHIELD_[A-Z_]*' || true); do unset "$k"; done
 unset CI
@@ -38,7 +41,11 @@ probes() {
 }
 env_checks() {
   local name="$1" dir="$2" out="$3"
-  want "$name: .env mode" "$(stat -c %a "$dir/.env")" 600
+  # The .env of every case existed before (mode 640, group 10001 = the account the application runs as): init keeps both,
+  # so that account can still read it afterwards.
+  want "$name: .env mode (an existing file keeps its mode)" "$(stat -c %a "$dir/.env")" 640
+  want "$name: .env group (an existing file keeps its group)" "$(stat -c %g "$dir/.env")" 10001
+  want "$name: another account (uid 10001) still reads .env" "$(setpriv --reuid=10001 --regid=10001 --groups=10001 grep -c '^KEEP_ME=1$' "$dir/.env" 2>&1)" 1
   for k in REDME_SHIELD_SEED REDME_SHIELD_URL REDME_SHIELD_KEY_ID REDME_SHIELD_SECRET; do
     grep -q "^$k=\"..*\"$" "$dir/.env" && ok "$name: $k written" || bad "$name: $k missing"
   done
@@ -63,7 +70,7 @@ build() {
   # A git remote that looks like the public repository after release: one commit, tags v$VERSION and go/v$VERSION.
   cp -R "$ROOT" "$W/git/redme-shield" && cd "$W/git/redme-shield" && rm -rf .git node_modules && git init -q -b main . && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -q -m "redme-shield $VERSION" && git tag "v$VERSION" && git tag "go/v$VERSION"
-  git config --global url."file://$W/git/redme-shield".insteadOf "https://github.com/ai3inc/redme-shield"
+  git config --global url."file://$W/git/redme-shield".insteadOf "https://github.com/ai3inc/redme-shield"   # into $GIT_CONFIG_GLOBAL (see the top)
   ok "local git remote with tags: $(git tag | tr '\n' ' ')"
   pkill -f fake_cloud.mjs 2>/dev/null; : > "$W/cloud.log"
   nohup node "$ROOT/tests/e2e/fake_cloud.mjs" "$PORT" "$W/dist/redme-shield-$VERSION.tgz" "$W/cloud.log" > "$W/cloud.out" 2>&1 &
@@ -74,7 +81,7 @@ node_case() { # <package manager> <framework> <how init is confirmed: yes | tty-
   local pm="$1" fw="$2" how="$3" dir="$W/node-$1-$2" port="$4" name="node/$1/$2"
   rm -rf "$dir"; mkdir -p "$dir"; cd "$dir"
   export npm_config_registry="$BASE" BUN_CONFIG_REGISTRY="$BASE" YARN_REGISTRY="$BASE" npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
-  printf 'KEEP_ME=1\n' > .env; printf '.env\nnode_modules\n' > .gitignore
+  printf 'KEEP_ME=1\n' > .env; chgrp 10001 .env; chmod 640 .env; printf '.env\nnode_modules\n' > .gitignore
   local dep='' app=''
   case "$fw" in
     express) dep='"express":"^4.21.0"'; app='import express from "express"; import { redmeShield } from "redme-shield"; const app = express(); app.use(redmeShield()); app.get("/", (q, s) => s.send("home")); app.listen(PORT, "127.0.0.1");' ;;
@@ -135,7 +142,7 @@ node_all() {
 py_case() { # <framework> <port>
   local fw="$1" port="$2" dir="$W/py-$1" name="python/$1"
   rm -rf "$dir"; mkdir -p "$dir"; cd "$dir"; python3 -m venv .venv; . .venv/bin/activate
-  printf 'KEEP_ME=1\n' > .env; printf '.env\n.venv\n' > .gitignore
+  printf 'KEEP_ME=1\n' > .env; chgrp 10001 .env; chmod 640 .env; printf '.env\n.venv\n' > .gitignore
   # The first line: pip install redme-shield (here from the locally built wheel, without an index).
   pip install -q --no-index --find-links "$W/dist" redme-shield && ok "$name: pip install redme-shield ($(pip show redme-shield | sed -n 's/^Version: //p'))" || bad "$name: pip install"
   want "$name: no dependency installed with it" "$(pip list --format=freeze 2>/dev/null | grep -vc -E '^(pip|setuptools|wheel|redme-shield)=')" 0
@@ -172,7 +179,7 @@ go_case() { # <framework> <port>
   local fw="$1" port="$2" dir="$W/go-$1" name="go/$1"
   export GOPRIVATE=github.com/ai3inc GOFLAGS=-mod=mod PATH="$PATH:/usr/local/go/bin"
   rm -rf "$dir"; mkdir -p "$dir"; cd "$dir"; go mod init "example.com/e2e-shop-$fw" >/dev/null 2>&1
-  printf 'KEEP_ME=1\n' > .env; printf '.env\n' > .gitignore
+  printf 'KEEP_ME=1\n' > .env; chgrp 10001 .env; chmod 640 .env; printf '.env\n' > .gitignore
   # The first line.
   go get "github.com/ai3inc/redme-shield/go/v6@v$VERSION" > get.out 2>&1 && ok "$name: go get …/go/v6@v$VERSION ($(grep redme-shield go.mod | tr -s ' \t' ' '))" || bad "$name: go get: $(tail -2 get.out)"
   local body=''

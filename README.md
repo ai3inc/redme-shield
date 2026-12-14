@@ -49,7 +49,7 @@ app.use(redmeShield());          // Express / Connect — the CLI prints the lin
 
 ```bash
 pip install redme-shield
-python -m redme_shield init      # the same command is installed as `redme-shield`
+redme-shield init                # installed with the package; `python -m redme_shield init` does the same, but looks in the current folder first
 ```
 ```python
 from redmeshield import ShieldMiddleware
@@ -68,10 +68,10 @@ import redmeshield "github.com/ai3inc/redme-shield/go/v6"
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
 ```
 
-What `init` does, in every language: detects the framework and prints the line to add and where (it never edits your code), writes `REDME_SHIELD_SEED` to `.env`, and — unless `--offline` — opens the browser once to pair, then writes the key to `.env`. `.env` ends up readable by its owner only (mode 600); what it already held is kept; secrets are never printed; `.gitignore` is not edited (you are told when `.env` is not listed there).
+What `init` does, in every language: detects the framework and prints the line to add and where (it never edits your code), writes `REDME_SHIELD_SEED` to `.env`, and — unless `--offline` — opens the browser once to pair, then writes the key to `.env`. A new `.env` is readable by its owner only (mode 600); an existing `.env` keeps its mode and owner (`init` says when other users can read it) and what it already held; `.env` is checked before the browser pairing starts, so an issued key is never lost to a write error; secrets are never printed; `.gitignore` is not edited (you are told when `.env` is not listed there).
 
-- `npx redme-shield init` asks **“Add redme-shield to this project? (Y/n)”** once and then runs your project's own package manager (npm, pnpm, yarn or bun — chosen by the lockfile) for exactly the version of the CLI that is running. `--yes` skips the question, `--no-install` never runs the package manager. When there is no terminal (CI, a pipe) nothing is run: the command is printed and a copy of the engine file is written instead, as in earlier releases.
-- `--offline` makes no network call at all, in any of the three.
+- `npx redme-shield init` asks **“Add redme-shield to this project? (Y/n)”** once and then runs your project's own package manager (npm, pnpm, yarn or bun — chosen by the lockfile) for exactly the version of the CLI that is running. `--yes` skips the question, `--no-install` never runs the package manager. When there is no terminal (CI, a pipe) nothing is run: the command is printed and a copy of the engine file is written instead, as in earlier releases. **In a checkout without `node_modules` the question defaults to No**: your package manager would install all of the project's dependencies and run their install scripts. On a repository you do not trust, use `--no-install`.
+- `--offline` makes no network call at all, in any of the three. (The one exception is in Node.js: `--offline --yes` runs your package manager, which contacts its registry.)
 
 > **The engine reads `REDME_SHIELD_*` from the process environment, not from `.env`.** A plain `node app.js` does not load `.env`: the app then runs unpaired and says once that it has no seed. Load the file — Node.js: `node --env-file=.env app.js` (20.6+) or `import 'dotenv/config'`; Next.js and NestJS's `ConfigModule` read `.env` themselves. Python: `uvicorn --env-file .env …` or `load_dotenv()` (both need python-dotenv), or `set -a; . ./.env; set +a` before gunicorn. Go: `set -a; . ./.env; set +a`, systemd `EnvironmentFile=`, or `github.com/joho/godotenv`. `doctor` tells you when the values are in `.env` but not in the environment.
 
@@ -130,7 +130,7 @@ http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
 app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
 ```
 
-The Node.js package is **ESM-only** (`import`; `require()` works from Node.js 22). Edge runtimes (Next.js `middleware.js` on the Edge runtime, Cloudflare Workers, Deno-based edge functions) have no Node.js built-ins, so the engine cannot run there. Importing the package on such a runtime loads a stand-in that logs one line (`[redme-shield] NOT ACTIVE …`) and lets every request through instead of failing — nothing is protected until you move it to a Node.js runtime (the exported `UNSUPPORTED_RUNTIME` is `true` there).
+The Node.js package is **ESM-only** (`import`; `require()` works from Node.js 22). Edge runtimes (Next.js `middleware.js` on the Edge runtime, Cloudflare Workers, Deno-based edge functions) are not supported: the engine is written and tested for Node.js servers. On runtimes that select the `edge-light` or `workerd` export condition, importing the package loads a stand-in that logs one line (`[redme-shield] NOT ACTIVE …`) and lets every request through instead of failing — nothing is protected until you move it to a Node.js runtime (the exported `UNSUPPORTED_RUNTIME` is `true` there).
 
 **Go module path.** The module is `github.com/ai3inc/redme-shield/go/v6` (Go requires the major version in the path from v2 on; `…/go@v6.x` cannot resolve). Releases are tagged `go/v6.x.y`. A single-file copy is still available: `npx redme-shield init --stack go --offline` writes `internal/redmeshield/redme_shield.go`.
 
@@ -163,8 +163,8 @@ Browser pairing needs a person once. Everywhere else, copy the three values `ini
 | **systemd** | `EnvironmentFile=/etc/myapp/redme-shield.env` (root-owned, mode 600) in the unit; quotes are accepted. |
 | **Kubernetes** | A `Secret`, mounted with `envFrom.secretRef`. Declare the proxy topology too (step 2 below). |
 | **Vercel** | Project → Settings → Environment Variables. The engine runs in Node.js-runtime functions and route handlers (Next.js `proxy.js`), not in Edge Middleware. Each function instance keeps its own quarantine memory; pairing shares the blocklist between them. |
-| **Netlify** | Site configuration → Environment variables. Functions (Node.js) only; Edge Functions run on Deno and are not supported. |
-| **Cloudflare Workers / Pages Functions** | **Not supported**: no Node.js built-ins. The package loads a stand-in that passes every request and says so. Run the engine on the origin behind Cloudflare instead and declare Cloudflare as the proxy (step 2 below). |
+| **Netlify** | Project configuration → Environment variables. Functions (Node.js) only; Edge Functions run on Deno and are not supported. |
+| **Cloudflare Workers / Pages Functions** | **Not supported.** Workers can provide Node.js modules through the `nodejs_compat` flag (on by default from compatibility date 2026-08-04), but this engine is written for Node.js servers: on Workers the package loads a stand-in that passes every request and says so. Run the engine on the origin behind Cloudflare instead and declare Cloudflare as the proxy (step 2 below). |
 | **CI** | Repository or organization secrets, exposed to the job as environment variables. `npx redme-shield scan` and `doctor --json` read them from the environment; `init` is not needed in CI. |
 
 ```bash

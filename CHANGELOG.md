@@ -40,9 +40,39 @@
 - **Go module path: `github.com/ai3inc/redme-shield/go/v6`.** Go requires the major version in the module path from
   v2 on, so the previous path (`…/go`) could never be fetched at a v6 version. Change the import to
   `redmeshield "github.com/ai3inc/redme-shield/go/v6"`; the package name and the API are unchanged. Releases are
-  tagged `go/v6.x.y`. A project that vendored the single file is not affected.
-- **`.env` ends up owner-only.** When `init` writes into an existing `.env` that group or others could read, it now
-  removes that access (it holds secrets) and says so. 6.2.0 left the mode as it was and only reported it.
+  tagged `go/v6.x.y` (the folder of the module is part of the tag name); a tag cannot be moved or removed once the Go
+  module proxy has seen it, so a fix is always a new patch release. A project that vendored the single file is not
+  affected.
+- **`.env`: `init` leaves what it finds as it is.** A new `.env` is created owner-only (mode 600). An existing `.env`
+  keeps its mode — as in 6.2.0 — and now also its owner and group, even when `init` runs as root: an application that
+  runs as another account can still read it. When group or others can read it, `init` says so and `doctor` shows a
+  warning (never a failure); changing the mode is left to you (`chmod 600 .env`, or `chmod 640` and the application's
+  group). Where a rename is not possible (a single file mounted into a container, a file with more than one name) the
+  file is rewritten in place. The file is read and written as bytes in all three command lines, so a line in another
+  encoding is kept exactly as it was, and a line `export REDME_SHIELD_SEED=…` counts as an existing seed.
+- **`.env` is checked before the pairing starts.** If it cannot be updated (a symbolic link, a folder, no permission),
+  `init` says so and stops before it asks the server for anything, so a key that was issued is never lost to a write
+  error. A symbolic link is never written through: not by `.env`, not by the engine copy that `npx redme-shield init`
+  writes (a link at the file, or in a folder on the way to it, is refused and nothing is copied), not by
+  `crawlers update --out`.
+- **What the server sends is checked before it is used.** A key is written to `.env` only in the shape the service
+  issues (letters, digits, `_` and `-`, within sensible lengths); the approval address is opened in the browser only when
+  it is on the same origin as the pairing server (otherwise it is shown and left to you); the times the server gives
+  (`expires_in`, `interval`) are bounded; text from the server and values read from `.env` are shown without control
+  characters (including what `scan` prints).
+- **`doctor` sends a key only to an address set in the same place as the key** — the environment or `.env` — and
+  refuses an address that is not `https` (or `localhost`) before anything is sent. `--url` is still your own choice.
+- **Python: the command line runs the engine that was installed with the package.** `python -m` looks in the current
+  folder first, so a file named `redmeshield.py` there (an older copy made by hand) used to be run in place of the
+  installed engine. It no longer is, and `doctor` says when such a copy is in the folder (an application started there
+  imports it instead of the package: delete it). The same rules now apply to the single copied file:
+  `python3 redmeshield.py init` requires `https`, prints no control characters from the server, checks `.env` first and
+  leaves an existing one as it is.
+- **Node.js: the install question defaults to No when there is no `node_modules`**, and says what the package manager
+  will do (install all of the project's dependencies and run their install scripts). With `node_modules` the default is
+  Yes, as before; `--yes` and `--no-install` are unchanged.
+- **Windows:** the browser is started as `%SystemRoot%\System32\rundll32.exe`, and `bun` is found on `PATH` without the
+  current folder, so a file of that name in a repository is never run.
 - **Nothing of the secret is printed.** 6.2.0 showed the first eight characters of a new pairing secret; `init` now
   prints “written to .env (not shown)”. Text received from the pairing server is printed without control characters.
 - **The pairing server must be `https`** (`http` is accepted for `localhost` only): `--url` and `REDME_SHIELD_URL` are
@@ -67,8 +97,34 @@
   /19 without the update being refused. The other limits (three times the list in use, 2,097,152 IPv4 addresses for
   one operator, 4,194,304 for all) are unchanged.
 - **Python, crawler DNS:** a lookup that has run past the time allowed no longer counts towards the eight slots, its
-  /24 or /48 gets no new lookup for five minutes, and at most 24 such lookups are left waiting on the resolver. Slow
-  reverse zones spread over many blocks no longer stop other crawlers from being confirmed.
+  /24 or /48 gets no new lookup for five minutes, and at most 24 such lookups are left waiting on the resolver. As long
+  as no more than 24 are waiting, slow reverse zones spread over many blocks no longer stop other crawlers from being
+  confirmed; with more than that the behaviour is the one of 6.2.0.
+- **Documentation corrected:** Netlify's menu is “Project configuration → Environment variables”; Cloudflare Workers
+  can provide Node.js modules (`nodejs_compat`) but this engine is written for Node.js servers and is not supported
+  there; `--offline` makes no network call, except that Node.js `--offline --yes` runs your package manager.
+
+### Upgrading from 6.2.0
+
+What behaves differently, in one list:
+
+- **Go:** the import path is `github.com/ai3inc/redme-shield/go/v6` (the old `…/go` path cannot be fetched at v6).
+- **Node.js `init`** asks once whether to add the package with your package manager (default Yes; default No without
+  `node_modules`); without a terminal it runs nothing and prints the command. `--no-install` and `--offline` run no
+  package manager.
+- **Python:** `pip install redme-shield` now carries a command line (`redme-shield`, `python -m redme_shield`). If an old
+  copy `redmeshield.py` sits in a project folder, delete it: an application started there imports the copy, not the
+  package.
+- **`.env`:** as in 6.2.0 a new file is mode 600 and an existing one keeps its mode; it now keeps its owner and group
+  too. `doctor` reports a readable `.env` as a warning. `init` no longer prints the first characters of a new secret.
+- **The pairing server must be `https`**, a key is written only in the shape the service issues, and the browser is
+  opened only on the pairing server's own origin.
+- **A paired engine** no longer reports loopback, private or link-local clients, and `rules_rejected` is not part of
+  `stats().warnings`.
+- **`allowCrawlerDomains`** refuses more names and takes registered domains under country codes it used to refuse;
+  an updated crawler list may be larger (128 entries, 16,384 IPv4 addresses).
+- **`doctor`** counts one more warning in a project that keeps its settings only in `.env` (the engine reads the
+  environment, not the file); the exit code does not change for that.
 
 ### Unchanged
 
