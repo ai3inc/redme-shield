@@ -1,5 +1,80 @@
 # Changelog
 
+## 6.2.1 — one line to install, one line to connect, in every language
+
+### Added
+
+- **Node.js: `npx redme-shield init` is the whole installation.** In a project that does not have the engine yet it
+  asks once — “Add redme-shield to this project? (Y/n)” — and runs the project's own package manager (npm, pnpm, yarn
+  or bun, chosen by the lockfile, then the `packageManager` field) for exactly the version of the CLI that is running,
+  saved as an exact version. The package manager is started with an argument array, never through a shell. `--yes`
+  skips the question; `--no-install` never runs it. Without a terminal (CI, a pipe) nothing is run: the command is
+  printed and, as before, a copy of the engine file is written. `--offline` does not run the package manager unless
+  `--yes` is given, so it still makes no network call.
+- **Python: `pip install redme-shield`, then `python -m redme_shield init`** (also installed as the `redme-shield`
+  command). The Python distribution now carries its own command line — `init`, `status`, `doctor`, `selftest`,
+  `crawlers [list | check | update]` — written with the standard library only, so no Node.js is needed. The engine is
+  still the single module `redmeshield`; `import redme_shield` re-exports it.
+- **Go: `go get github.com/ai3inc/redme-shield/go/v6@latest`, then
+  `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init`.** The Go command line has `init`,
+  `status`, `doctor`, `selftest` and `crawlers [list | check]`, standard library only.
+- The three command lines speak the same pairing protocol, write `.env` the same way and print the same messages
+  (`tests/cli_vectors.json` and `tests/test_cli_parity.py` hold them to it).
+- **The line to add, and where.** `init` detects Express, Fastify, Koa, Hono, NestJS, Next.js; FastAPI, Starlette,
+  Flask, Django; net/http, Chi, Gin, Echo, Fiber — and prints the snippet for that framework and the file it most
+  likely belongs in. It never edits your code.
+- **`selftest`** (all three): shows on the engine, in-process, that a prober gets a decoy and is then refused, an
+  ordinary client passes, a known crawler is never given a decoy and a local client is never refused — and prints the
+  `curl` lines that show the same against a running app.
+- `doctor` (all three; Python and Go measure their own engine) now says when the key or the seed is in `.env` but not
+  in the environment — the engine reads the process environment only — and how to load the file. `init` ends with the
+  same advice.
+- README (four languages): a quick start per language, “See it work on your machine”, “When you set the keys
+  yourself” (`.env`, Docker, systemd, Kubernetes, Vercel, Netlify, Cloudflare Workers — not supported —, CI), a
+  standard `http` module example, and what `REDME_SHIELD_REQUIRE_SIGNED_LISTS` does today.
+- `bench/wheel_check.py` (wheel and sdist allow-lists, zero dependencies, `twine check`) and `tests/e2e/` (an install
+  round trip for the three languages against a local test double, for disposable containers).
+
+### Changed
+
+- **Go module path: `github.com/ai3inc/redme-shield/go/v6`.** Go requires the major version in the module path from
+  v2 on, so the previous path (`…/go`) could never be fetched at a v6 version. Change the import to
+  `redmeshield "github.com/ai3inc/redme-shield/go/v6"`; the package name and the API are unchanged. Releases are
+  tagged `go/v6.x.y`. A project that vendored the single file is not affected.
+- **`.env` ends up owner-only.** When `init` writes into an existing `.env` that group or others could read, it now
+  removes that access (it holds secrets) and says so. 6.2.0 left the mode as it was and only reported it.
+- **Nothing of the secret is printed.** 6.2.0 showed the first eight characters of a new pairing secret; `init` now
+  prints “written to .env (not shown)”. Text received from the pairing server is printed without control characters.
+- **The pairing server must be `https`** (`http` is accepted for `localhost` only): `--url` and `REDME_SHIELD_URL` are
+  checked before anything is sent.
+- **A paired engine reports nothing about loopback, private and link-local clients.** Decoy hits from `127.0.0.1` or a
+  private address (local tests, health checks) no longer appear in the console. The local behaviour is unchanged.
+- `rules_rejected` is an informational line, not a warning, and says why: how many address ranges were broader than
+  /20 (IPv4) or /48 (IPv6) or private, and how many path or User-Agent rules were broad enough to match ordinary
+  traffic. It is no longer listed in `stats().warnings`; the count stays in `stats().cloud`.
+- `doctor` no longer says that the server “does not sign rule updates yet”. It says what this release can check (the
+  HMAC response signature, `x-shield-resp-sig`), names any other signature header the server sent, and that this
+  release does not verify that one.
+- **`allowCrawlerDomains`: fewer wrong refusals, more names refused.** A two-label domain under a country code is
+  refused as a public suffix only when its first label is `co`, `com`, `net`, `org`, `gov`, `edu`, `ac` or `mil`, or a
+  second-level label of that country's registry (`or.kr`, `ne.jp`, `me.uk`, `gob.mx` …). Registered domains such as
+  `hs.fi`, `ad.nl`, `go.co`, `int.pl`, `ms.dk` are now taken. Newly refused: more server hosts
+  (`secureserver.net`, `hetzner.com`, `leaseweb.net`, `kimsufi.com`, `colocrossing.com`, `scaleway.com` …), the reverse
+  names of home and mobile connections (`comcast.net`, `t-ipconnect.de`, `kornet.net` …), more dynamic-DNS services,
+  and registries that sell third-level names under a generic domain (`uk.com`, `eu.org`, `co.com` …).
+- **Range updates: a small list may grow.** An updated list may always hold 128 entries (was 64) and cover 16,384
+  IPv4 addresses (was 4,096) and 262,144 IPv6 /64s (was 65,536), so an operator with a few addresses can publish a new
+  /19 without the update being refused. The other limits (three times the list in use, 2,097,152 IPv4 addresses for
+  one operator, 4,194,304 for all) are unchanged.
+- **Python, crawler DNS:** a lookup that has run past the time allowed no longer counts towards the eight slots, its
+  /24 or /48 gets no new lookup for five minutes, and at most 24 such lookups are left waiting on the resolver. Slow
+  reverse zones spread over many blocks no longer stop other crawlers from being confirmed.
+
+### Unchanged
+
+- Rules, decoys, canaries, the crawler snapshot (2026-12-14) and every default. Ordinary requests cost what they did
+  in 6.2.0; no network call is made unless you pair or ask for one; zero runtime dependencies in all three engines.
+
 ## 6.2.0 — known crawlers are let through
 
 ### Added

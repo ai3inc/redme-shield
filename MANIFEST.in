@@ -1,0 +1,5 @@
+# The source distribution holds what is needed to build the wheel, and nothing else.
+include LICENSE README.md pyproject.toml setup.py
+include python/redmeshield.py
+recursive-include python/redme_shield *.py
+prune tests

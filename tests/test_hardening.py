@@ -353,6 +353,28 @@ class TestCloudResilience(unittest.TestCase):
         self.assertEqual(item["query_keys"], ["page"])
         self.assertNotIn("eyJ", json.dumps(item))
 
+    def test_local_clients_are_not_reported_and_unapplied_rules_are_an_info_line(self):
+        def handler(req):
+            if req.full_url.endswith("/v1/lists"):
+                return 200, json.dumps({"version": "v1", "cidr": ["198.51.0.0/16", "10.0.0.0/8", "203.0.113.0/24"], "dynamic_uas": ["mozilla/5.0"]}), {}
+            return 200, "{}", {}
+
+        s, op, events = cloud_shield(handler)
+        self.assertTrue(s.refresh_now())
+        note = [e for e in events if e.get("type") == "log" and e.get("code") == "rules_rejected"]
+        self.assertEqual(len(note), 1)
+        self.assertEqual(note[0]["level"], "info")
+        self.assertRegex(note[0]["message"], r"^3 rule\(s\) from the cloud were not applied locally: 2 address range\(s\) broader than /20 \(IPv4\) or /48 \(IPv6\) or covering private addresses, 1 path or User-Agent rule\(s\) broad enough to match ordinary traffic\.")
+        self.assertNotIn("rules_rejected", s.stats()["warnings"])
+        self.assertEqual(s.stats()["cloud"]["rejected_rules"], 3)
+        for ip in ("127.0.0.1", "10.1.2.3", "192.168.0.5", "172.16.9.9", "169.254.1.1", "::1", "fd00::7"):
+            self.assertEqual(s.decide_request("GET", "/.env", client_ip=ip)[0], 200)
+        self.assertEqual(len(s._pending_probes), 0)
+        self.assertTrue(s._q.empty())
+        s.decide_request("GET", "/.env", client_ip="8.8.4.4")
+        self.assertEqual([it["ip"] for it in s._pending_probes.values()], ["8.8.4.4"])
+        self.assertFalse(s._q.empty())
+
     def test_only_shapes_leave_the_process(self):
         sent = []
 

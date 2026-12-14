@@ -3,10 +3,11 @@
 // Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
 //
 // Usage:
-//   npm i redme-shield && npx redme-shield init  # Node.js: installs middleware + pairs Shield Pro / Ultra
-//   npx redme-shield init                        # Auto-detects Node/Python/Go, installs SDK, pairs Shield Pro / Ultra
+//   npx redme-shield init                        # One line: adds redme-shield to package.json (asks once), pairs Shield Pro / Ultra
+//   npx redme-shield init --yes | --no-install   # Add without asking | never run the package manager
 //   npx redme-shield init --offline              # Installs 100% offline MIT Open-Source Edge Engine (0 network calls)
 //   npx redme-shield status                      # Verifies local Edge SDK + .env Shield Pro / Ultra connection
+//   npx redme-shield doctor | selftest           # Checks the installation | shows decoy, quarantine and crawler pass-through in-process
 //   npx redme-shield crawlers [list|check <ip>]  # Known-crawler ranges built into the engine (offline)
 //   npx redme-shield crawlers update [--out f]   # Opt-in: download the ranges the operators publish, write a file
 //
@@ -14,16 +15,18 @@
 //   - Zero third-party npm dependencies (pure Node 18+ stdlib).
 //   - Engine files are copied from this npm package only; nothing is downloaded.
 //   - Strict URL scheme allowlist + execFile (zero shell interpolation) when opening browser.
-//   - Secret keys are written to .env (temporary file + rename; a new .env is 0600, an existing one keeps its mode;
-//     a symbolic link is left untouched) and masked in terminal output. .gitignore is never edited.
+//   - The package manager is started with an argument array (no shell), for this exact version of redme-shield only.
+//   - Secret keys are written to .env (temporary file + rename; mode 0600, an existing file loses group/other access;
+//     a symbolic link is left untouched) and are never printed. .gitignore is never edited.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import readline from 'node:readline';
 
-const VERSION = '6.2.0';
+const VERSION = '6.2.1';
 const DEFAULT_BASE = 'https://redme.ai';
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,6 +59,8 @@ function parseArgs(argv) {
     rest: [],
     out: '',
     dns: false,
+    yes: false,
+    noInstall: false,
   };
   const args = argv.slice(2);
   for (let i = 0; i < args.length; i++) {
@@ -70,6 +75,8 @@ function parseArgs(argv) {
     else if (a === '--url' && args[i + 1]) { out.url = args[++i]; out.urlExplicit = true; }
     else if (a === '--out' && args[i + 1]) out.out = args[++i];
     else if (a === '--dns') out.dns = true;
+    else if (a === '--yes' || a === '-y') out.yes = true;
+    else if (a === '--no-install') out.noInstall = true;
     else if (a === '-h' || a === '--help') out.cmd = 'help';
     else if (!a.startsWith('-')) out.rest.push(a);
   }
@@ -305,30 +312,146 @@ export function detectProjectStack(cwd = process.cwd()) {
     const mod = readSafe('go.mod');
     const m = /^module\s+([^\s]+)/m.exec(mod);
     const slug = m ? path.basename(m[1]) : path.basename(cwd);
-    return { stack: 'go', framework: 'Go (net/http)', slug, sdkFile: 'redme_shield.go', targetRel: 'internal/redmeshield/redme_shield.go', hasNpmPkg: false };
+    const module = m && /^[A-Za-z0-9._~/-]{1,200}$/.test(m[1]) ? m[1] : '';
+    let fw = 'Go (net/http)';
+    let kind = 'nethttp';
+    if (mod.includes('github.com/gin-gonic/gin')) { fw = 'Go (Gin)'; kind = 'gin'; }
+    else if (mod.includes('github.com/labstack/echo')) { fw = 'Go (Echo)'; kind = 'echo'; }
+    else if (mod.includes('github.com/gofiber/fiber')) { fw = 'Go (Fiber)'; kind = 'fiber'; }
+    else if (mod.includes('github.com/go-chi/chi')) { fw = 'Go (Chi)'; kind = 'nethttp'; }
+    return { stack: 'go', framework: fw, kind, slug, module, sdkFile: 'redme_shield.go', targetRel: 'internal/redmeshield/redme_shield.go', hasNpmPkg: false };
   }
   if (has('pyproject.toml') || has('requirements.txt') || has('manage.py') || has('app.py') || has('main.py')) {
     let fw = 'Python (ASGI / FastAPI)';
     const txt = ['pyproject.toml', 'requirements.txt'].filter(has).map(readSafe).join('\n').toLowerCase();
-    if (txt.includes('fastapi')) fw = 'Python (FastAPI)';
-    else if (txt.includes('django')) fw = 'Python (Django ASGI/WSGI)';
-    else if (txt.includes('flask')) fw = 'Python (Flask WSGI)';
-    else if (txt.includes('starlette')) fw = 'Python (Starlette)';
-    return { stack: 'python', framework: fw, slug: path.basename(cwd), sdkFile: 'redmeshield.py', targetRel: 'redmeshield.py', hasNpmPkg: false };
+    let kind = 'asgi';
+    if (txt.includes('fastapi')) { fw = 'Python (FastAPI)'; kind = 'fastapi'; }
+    else if (txt.includes('django') || has('manage.py')) { fw = 'Python (Django ASGI/WSGI)'; kind = 'django'; }
+    else if (txt.includes('flask')) { fw = 'Python (Flask WSGI)'; kind = 'flask'; }
+    else if (txt.includes('starlette')) { fw = 'Python (Starlette)'; kind = 'starlette'; }
+    return { stack: 'python', framework: fw, kind, slug: path.basename(cwd), sdkFile: 'redmeshield.py', targetRel: 'redmeshield.py', hasNpmPkg: false };
   }
   if (has('package.json')) {
     let pkg = {};
     try { pkg = JSON.parse(readSafe('package.json') || '{}'); } catch { pkg = {}; }
     const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
     let fw = 'Node.js (HTTP / Express)';
-    if (deps.next) fw = 'Node.js (Next.js)';
-    else if (deps.fastify) fw = 'Node.js (Fastify)';
-    else if (deps.express) fw = 'Node.js (Express)';
-    else if (deps['@nestjs/core']) fw = 'Node.js (NestJS)';
+    let kind = 'http';
+    if (deps.next) { fw = 'Node.js (Next.js)'; kind = 'next'; }
+    else if (deps['@nestjs/core']) { fw = 'Node.js (NestJS)'; kind = 'nest'; }
+    else if (deps.fastify) { fw = 'Node.js (Fastify)'; kind = 'fastify'; }
+    else if (deps.koa) { fw = 'Node.js (Koa)'; kind = 'koa'; }
+    else if (deps.hono) { fw = 'Node.js (Hono)'; kind = 'hono'; }
+    else if (deps.express) { fw = 'Node.js (Express)'; kind = 'express'; }
     const hasNpmPkg = Boolean(deps['redme-shield'] || has('node_modules/redme-shield/node/redme-shield.mjs'));
-    return { stack: 'node', framework: fw, slug: pkg.name || path.basename(cwd), sdkFile: 'redme-shield.mjs', targetRel: 'redme-shield.mjs', hasNpmPkg };
+    return { stack: 'node', framework: fw, kind, slug: pkg.name || path.basename(cwd), sdkFile: 'redme-shield.mjs', targetRel: 'redme-shield.mjs', hasNpmPkg, hasPackageJson: true, entry: guessEntry(cwd, kind, pkg) };
   }
   return { stack: 'node', framework: 'Node.js', slug: path.basename(cwd), sdkFile: 'redme-shield.mjs', targetRel: 'redme-shield.mjs', hasNpmPkg: false };
+}
+
+// The file the mount line most likely belongs in: the first that exists of the usual entry points of the framework.
+function guessEntry(cwd, kind, pkg) {
+  const has = (f) => { try { return fs.statSync(path.join(cwd, f)).isFile(); } catch { return false; } };
+  const exts = ['ts', 'mts', 'js', 'mjs', 'cjs'];
+  const names = [];
+  if (kind === 'next') for (const d of ['', 'src/']) for (const e of ['ts', 'js', 'mjs']) names.push(`${d}proxy.${e}`);
+  else {
+    if (kind === 'nest') for (const e of exts) names.push(`src/main.${e}`);
+    if (typeof pkg?.main === 'string' && /^[\w./-]{1,120}$/.test(pkg.main) && !pkg.main.includes('..')) names.push(pkg.main.replace(/^\.\//, ''));
+    for (const d of ['', 'src/']) for (const n of ['server', 'app', 'index', 'main']) for (const e of exts) names.push(`${d}${n}.${e}`);
+  }
+  return names.find(has) || '';
+}
+
+// Which package manager this project uses: its lockfile, then the `packageManager` field, then a lockfile further up
+// (a workspace), then the tool that started this command. npm when nothing says otherwise.
+export function detectPackageManager(cwd = process.cwd(), env = process.env) {
+  const LOCKS = [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['bun.lock', 'bun'], ['bun.lockb', 'bun'], ['package-lock.json', 'npm'], ['npm-shrinkwrap.json', 'npm']];
+  const inDir = (dir) => { for (const [f, pm] of LOCKS) { try { if (fs.statSync(path.join(dir, f)).isFile()) return pm; } catch { /* next */ } } return ''; };
+  const here = inDir(cwd);
+  if (here) return here;
+  try {
+    const m = /^(npm|pnpm|yarn|bun)@/.exec(String(JSON.parse(readProjectFileSafe(cwd, 'package.json', 512 * 1024) || '{}').packageManager || ''));
+    if (m) return m[1];
+  } catch { /* no usable field */ }
+  let dir = path.resolve(cwd);
+  for (let i = 0; i < 6; i++) {
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+    const found = inDir(dir);
+    if (found) return found;
+  }
+  const ua = /^(npm|pnpm|yarn|bun)\//.exec(String(env.npm_config_user_agent || ''));
+  return ua ? ua[1] : 'npm';
+}
+
+// The command that adds exactly this release to the project. Always an argument array: nothing here goes through a shell.
+export function installCommand(pm, version = VERSION) {
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('not a release version');
+  const spec = `redme-shield@${version}`;
+  if (pm === 'pnpm') return { cmd: 'pnpm', args: ['add', '--save-exact', spec] };
+  if (pm === 'yarn') return { cmd: 'yarn', args: ['add', '--exact', spec] };
+  if (pm === 'bun') return { cmd: 'bun', args: ['add', '--exact', spec] };
+  return { cmd: 'npm', args: ['install', '--save-exact', spec] };
+}
+
+function runInstall({ cmd, args }, cwd) {
+  return new Promise((resolve) => {
+    let bin = cmd;
+    let argv = args;
+    if (process.platform === 'win32') {
+      // npm, pnpm and yarn are .cmd launchers on Windows, which cannot be started without a shell. When this command was
+      // itself started by the same package manager, its JavaScript entry point is known and is run with node instead.
+      const ep = String(process.env.npm_execpath || '');
+      if (/\.c?js$/i.test(ep) && path.basename(ep).toLowerCase().startsWith(cmd)) { bin = process.execPath; argv = [ep, ...args]; }
+      else if (cmd !== 'bun') { resolve({ ok: false, why: 'cannot start the package manager without a shell on Windows' }); return; }
+    }
+    let child;
+    try {
+      child = spawn(bin, argv, { cwd, shell: false, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+    } catch (e) { resolve({ ok: false, why: String(e?.code || e?.message || e).slice(0, 80) }); return; }
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, 300000);
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, why: e?.code === 'ENOENT' ? `${cmd} was not found on PATH` : String(e?.code || e?.message || e).slice(0, 80) }); });
+    child.on('exit', (code, signal) => { clearTimeout(timer); resolve(code === 0 ? { ok: true } : { ok: false, why: signal ? `stopped (${signal})` : `exit code ${code}` }); });
+  });
+}
+
+function askYesNo(question) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; rl.close(); resolve(v); } };
+    rl.on('close', () => finish(false));
+    rl.question(question, (ans) => finish(!/^\s*n/i.test(ans)));
+  });
+}
+
+function isInteractive() {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY) && !process.env.CI;
+}
+
+// Text that came from the network is printed without control characters.
+export function printable(v, max = 300) {
+  return String(v ?? '').replace(/[^\x20-\x7e]/g, '').slice(0, max);
+}
+
+// The pairing server: https, or http on this machine only (used by tests).
+export function checkBaseUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch { throw new Error('The server URL is not a URL.'); }
+  const local = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) throw new Error('The server URL must start with https:// (http:// is accepted for localhost only).');
+  if (u.username || u.password) throw new Error('The server URL must not contain credentials.');
+  return u.origin;
+}
+
+// The URL written to .env stays on the origin the pairing was started with.
+export function lockPairedUrl(base, pairedUrl) {
+  if (pairedUrl) {
+    try { if (checkBaseUrl(String(pairedUrl)) === checkBaseUrl(base)) return checkBaseUrl(base); } catch { /* keep base */ }
+  }
+  return base;
 }
 
 export function sanitizeSlug(raw) {
@@ -378,11 +501,11 @@ export function envIgnored(envPath) {
 }
 
 // Writes keys into .env. Returns { state, notes }:
-//   state 'written' — a new file is created with mode 0600; an existing file keeps the mode it had;
+//   state 'written' — a new file is created with mode 0600; an existing file loses any access for group and others;
 //   state 'symlink' — .env is a symbolic link and was left untouched (the caller tells the operator).
 // The content goes to a temporary file next to .env and is renamed over it, so a failure half-way cannot lose what
-// .env already held. .gitignore is never edited: `notes` says when .env is not listed there, and when an existing
-// .env can be read by group or others.
+// .env already held. .gitignore is never edited: `notes` says when .env is not listed there, and when the mode of an
+// existing .env was tightened.
 export function upsertEnvFile(envPath, kvMap) {
   const notes = [];
   let st = null;
@@ -409,15 +532,16 @@ export function upsertEnvFile(envPath, kvMap) {
     }
   }
   const mode = st ? st.mode & 0o777 : 0o600;
+  const tight = (mode & 0o700) | 0o600; // .env holds secrets: group and others get no access
   const tmp = `${envPath}.tmp.${process.pid}`;
   try {
     fs.writeFileSync(tmp, updated.join('\n').replace(/\n*$/, '\n'), { mode: 0o600, flag: 'wx' });
-    try { fs.chmodSync(tmp, mode); } catch { /* Windows */ }
+    try { fs.chmodSync(tmp, tight); } catch { /* Windows */ }
     fs.renameSync(tmp, envPath);
   } finally {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* nothing to clean */ }
   }
-  if (st && (mode & 0o044) && process.platform !== 'win32') notes.push(`.env can be read by other users on this machine (mode ${mode.toString(8)}); its mode was left as it was. Consider chmod 600 .env.`);
+  if (st && (mode & 0o077) && process.platform !== 'win32') notes.push(`.env could be read by other users on this machine (mode ${mode.toString(8)}); it holds secrets, so its mode is now ${tight.toString(8)}.`);
   if (!envIgnored(envPath)) notes.push('.env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).');
   return { state: 'written', notes };
 }
@@ -459,24 +583,48 @@ function formatCloudTier(rawTier) {
   return 'Redme Shield Pro (free Starter included)';
 }
 
-function printMountGuide(stack, relPath, useNpmImport = false) {
-  console.log(`\n${C.bold}Add 1 line to your application entry point:${C.reset}`);
-  if (stack === 'python') {
-    console.log(`${C.cyan}  from redmeshield import ShieldMiddleware`);
-    console.log(`  app.add_middleware(ShieldMiddleware)  # Or ShieldWSGIMiddleware for Flask/Django WSGI${C.reset}\n`);
-  } else if (stack === 'go') {
-    console.log(`${C.cyan}  http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))${C.reset}\n`);
-  } else if (useNpmImport) {
-    console.log(`${C.cyan}  import { redmeShield } from 'redme-shield';`);
-    console.log(`  app.use(redmeShield());${C.reset}\n`);
-  } else {
-    console.log(`${C.cyan}  import { redmeShield } from './${relPath}';`);
-    console.log(`  app.use(redmeShield());${C.reset}\n`);
+// The line to add, and where. Nothing in the project is edited: the snippet and the place are printed.
+export function mountGuide(detected, useNpmImport = false) {
+  const kind = detected.kind || '';
+  const from = useNpmImport ? "'redme-shield'" : `'./${detected.targetRel}'`;
+  const at = detected.entry ? `in ${detected.entry}` : '';
+  if (detected.stack === 'python') {
+    if (kind === 'django') return { where: 'Django: in wsgi.py (or asgi.py), around the application object', lines: ['from redmeshield import ShieldWSGIMiddleware   # asgi.py: ShieldMiddleware', 'application = ShieldWSGIMiddleware(get_wsgi_application())'] };
+    if (kind === 'flask') return { where: 'Flask: where the app object is created', lines: ['from redmeshield import ShieldWSGIMiddleware', 'app.wsgi_app = ShieldWSGIMiddleware(app.wsgi_app)'] };
+    return { where: `${kind === 'fastapi' ? 'FastAPI' : kind === 'starlette' ? 'Starlette' : 'ASGI (FastAPI, Starlette)'}: where the app object is created`, lines: ['from redmeshield import ShieldMiddleware', 'app.add_middleware(ShieldMiddleware)'] };
   }
+  if (detected.stack === 'go') {
+    const imp = detected.viaModule ? 'redmeshield "github.com/ai3inc/redme-shield/go/v6"' : `"${detected.module || '<your module>'}/internal/redmeshield"`;
+    if (kind === 'gin' || kind === 'echo') return { where: `${kind === 'gin' ? 'Gin' : 'Echo'}: where the server is started (the router is an http.Handler)`, lines: [`import ${imp}`, `http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(${kind === 'gin' ? 'router' : 'e'}))`] };
+    if (kind === 'fiber') return { where: 'Fiber: before your routes (through the net/http adaptor that ships with Fiber)', lines: [`import ${imp}`, 'app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))   // "github.com/gofiber/fiber/v2/middleware/adaptor"'] };
+    return { where: 'net/http, Chi: around the handler you pass to the server', lines: [`import ${imp}`, 'http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))'] };
+  }
+  const imp = `import { redmeShield } from ${from};`;
+  if (kind === 'next') return { where: `Next.js (Node.js runtime only): ${detected.entry ? `in ${detected.entry}` : 'create proxy.js next to app/'} — the engine does not run on the Edge runtime`, lines: [`import { Shield } from ${from};`, 'const shield = Shield.fromEnv();', 'export function proxy(request) {', "  const headers = Object.fromEntries(request.headers);", "  const who = shield.resolveClient('', headers);", "  const dec = shield.decideRequest({ method: request.method, path: request.nextUrl.pathname, query: request.nextUrl.search.slice(1), host: headers.host || '', clientIp: who.ip, clientScope: who.scope, headers });", "  if (dec) return new Response(dec.body, { status: dec.status, headers: { 'content-type': dec.contentType, 'cache-control': 'private, no-store' } });", '}'] };
+  if (kind === 'fastify') return { where: `Fastify: ${at || 'where the server is created'}, before your routes (Connect adapter: @fastify/middie)`, lines: [imp, "await app.register(import('@fastify/middie'));", 'app.use(redmeShield());'] };
+  if (kind === 'koa') return { where: `Koa: ${at || 'where the app is created'}, before your routes (Connect adapter: koa-connect)`, lines: [imp, "import c2k from 'koa-connect';", 'app.use(c2k(redmeShield()));'] };
+  if (kind === 'hono') return { where: `Hono on Node.js (@hono/node-server): ${at || 'where the app is created'}, before your routes — the engine does not run on Workers or other edge runtimes`, lines: [imp, 'const shield = redmeShield().shield;', "app.use(async (c, next) => {", "  const headers = Object.fromEntries(c.req.raw.headers);", "  const who = shield.resolveClient(c.env?.incoming?.socket?.remoteAddress || '', headers);", "  const url = new URL(c.req.url);", "  const dec = shield.decideRequest({ method: c.req.method, path: url.pathname, query: url.search.slice(1), host: headers.host || '', clientIp: who.ip, clientScope: who.scope, headers });", "  if (dec) return c.body(dec.body, dec.status, { 'content-type': dec.contentType, 'cache-control': 'private, no-store' });", '  await next();', '});'] };
+  if (kind === 'nest') return { where: `NestJS: ${at || 'in src/main.ts'}, right after NestFactory.create(...)`, lines: [imp, 'app.use(redmeShield());'] };
+  return { where: `${kind === 'express' ? 'Express' : 'Express, Connect or node:http'}: ${at || 'where the app is created'}, before your routes`, lines: [imp, 'app.use(redmeShield());'] };
 }
 
-export async function runCli(argv = process.argv, cwd = process.cwd()) {
+export const ENV_LOAD_NOTE = {
+  node: "The engine reads REDME_SHIELD_* from the process environment, not from .env: start with `node --env-file=.env app.js` (Node.js 20.6+), or load it first (`import 'dotenv/config'`, your framework's .env support), or set the same names on your platform.",
+  python: "The engine reads REDME_SHIELD_* from the process environment, not from .env: load the file before the app starts (`uvicorn --env-file .env \u2026` or `load_dotenv()`, both from python-dotenv, `set -a; . ./.env; set +a`), or set the same names on your platform.",
+  go: "The engine reads REDME_SHIELD_* from the process environment, not from .env: load the file before starting (`set -a; . ./.env; set +a`, systemd EnvironmentFile=, github.com/joho/godotenv), or set the same names on your platform.",
+};
+
+function printMountGuide(detected, useNpmImport = false) {
+  const g = mountGuide(detected, useNpmImport);
+  console.log(`\n${C.bold}Add this to your application — ${g.where}:${C.reset}`);
+  for (const ln of g.lines) console.log(`${C.cyan}  ${ln}${C.reset}`);
+  console.log(`${C.dim}  ${ENV_LOAD_NOTE[detected.stack] || ENV_LOAD_NOTE.node}${C.reset}\n`);
+}
+
+// `io` lets tests replace the prompt, the package-manager run and the terminal check; it is not a public interface.
+export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) {
   const opts = parseArgs(argv);
+  const write = io.write || ((t) => process.stdout.write(t));
   if (opts.cmd === 'help') {
     console.log(`Redme Shield CLI v${VERSION} — Open-Source AI Attack Defense Harness\n`);
     console.log('3-Tier Product Lineup:');
@@ -484,12 +632,13 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
     console.log('  2. Redme Shield Pro    Cloud Threat Brain, Edge DLP & Runtime SBOM ($49/mo · free Starter included)');
     console.log('  3. Redme Shield Ultra  Active Counter-Strike & Attacker Takedown ($199/mo · 15 domains)\n');
     console.log('Commands:');
-    console.log('  npm i redme-shield && npx redme-shield init  Install Node middleware + pair Shield Pro / Ultra');
-    console.log('  npx redme-shield init                        Auto-detect Node/Python/Go & pair Shield Pro / Ultra');
+    console.log('  npx redme-shield init                        One line: add redme-shield to this project (asks once) + pair Shield Pro / Ultra');
+    console.log('  npx redme-shield init --yes | --no-install   Add without asking | never run the package manager (a copy of the engine file is written)');
     console.log('  npx redme-shield init --offline              Install MIT Open-Source Edge only (100% offline, 0 keys)');
     console.log('  npx redme-shield scan [--app <slug>]         Scan lockfiles + Dockerfile root chains & sync to Shield');
     console.log('  npx redme-shield status                      Check local Edge SDK & .env Shield Pro / Ultra status');
     console.log('  npx redme-shield doctor [--json] [--offline] Check install, client-IP trust, secrets, clock, rule server & overhead');
+    console.log('  npx redme-shield selftest                    Show decoy, quarantine and crawler pass-through on the engine, in-process');
     console.log('  npx redme-shield crawlers                    List the known-crawler operators built into the engine (offline)');
     console.log('  npx redme-shield crawlers check <ip> [--dns] Which known crawler an address belongs to (--dns: also reverse DNS)');
     console.log('  npx redme-shield crawlers update [--out f]   Download the published ranges now and write a ranges file (opt-in)');
@@ -505,7 +654,12 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
     } catch {
       throw new Error('`doctor` ships with the npm package. Run: npx redme-shield@latest doctor');
     }
-    return mod.runDoctor({ cwd, url: opts.urlExplicit ? opts.url : '', json: opts.json, offline: opts.standalone, cliVersion: VERSION, detected: detectProjectStack(cwd) });
+    return mod.runDoctor({ cwd, url: opts.urlExplicit ? opts.url : '', json: opts.json, offline: opts.standalone, cliVersion: VERSION, detected: detectProjectStack(cwd), envLoadNote: ENV_LOAD_NOTE });
+  }
+
+  if (opts.cmd === 'selftest') {
+    const mod = await import(new URL('./doctor.mjs', import.meta.url).href);
+    return mod.runSelftest();
   }
 
   const detected = detectProjectStack(cwd);
@@ -518,7 +672,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
   const appSlug = sanitizeSlug(opts.app || detected.slug);
   const sdkDest = path.join(cwd, detected.targetRel);
   const envPath = path.join(cwd, '.env');
-  const useNpmImport = detected.stack === 'node' && detected.hasNpmPkg && !opts.copySdk;
+  let useNpmImport = detected.stack === 'node' && detected.hasNpmPkg && !opts.copySdk;
 
   if (!opts.json) {
     console.log(`\n${C.red}${C.bold}[Redme] Redme Shield${C.reset} ${C.dim}v${VERSION} — Open-Source AI Attack Defense Harness${C.reset}`);
@@ -551,6 +705,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
       console.log(`  Root Chain   : ${sbom.running_as_root ? `${C.yellow}⚠ Dockerfile runs as root (UID 0)${C.reset}` : `${C.green}✓ Non-root or no root Dockerfile${C.reset}`}`);
     }
     if (!opts.standalone && creds.keyId && creds.secret) {
+      checkBaseUrl(targetUrl);
       const bodyStr = JSON.stringify(sbom);
       const ts = `${Math.trunc(Date.now() / 1000)}`;
       const nonce = crypto.randomBytes(16).toString('hex');
@@ -588,7 +743,30 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
     return 0;
   }
 
+  if (!opts.standalone) opts.url = checkBaseUrl(opts.url);
   console.log(`  ${C.green}✓${C.reset} Detected stack : ${C.bold}${detected.framework}${C.reset} (${C.dim}app: ${appSlug}${C.reset})`);
+  // A Node.js project that does not have the engine yet: add it as a dependency, with the project's own package
+  // manager, after asking once. Not a terminal (CI, a pipe): nothing is run, and the command is printed instead.
+  if (detected.stack === 'node' && detected.hasPackageJson && !detected.hasNpmPkg && !opts.copySdk) {
+    const inst = installCommand(detectPackageManager(cwd));
+    const line = `${inst.cmd} ${inst.args.join(' ')}`;
+    if (opts.noInstall || (opts.standalone && !opts.yes)) {
+      console.log(`  ${C.dim}- Not adding redme-shield to package.json (${opts.noInstall ? '--no-install' : '--offline: the package manager is not run'}). To add it later: ${line}${C.reset}`);
+    } else {
+      const interactive = io.isInteractive ? io.isInteractive() : isInteractive();
+      let go = opts.yes;
+      if (!go && interactive) go = await (io.ask || askYesNo)(`  ? Add redme-shield to this project? Runs: ${line}  (Y/n) `);
+      else if (!go) console.log(`  ${C.yellow}!${C.reset} Not a terminal: redme-shield was not added to package.json. Run: ${C.bold}${line}${C.reset}  (or pass --yes)`);
+      if (go) {
+        console.log(`  ${C.dim}$ ${line}${C.reset}`);
+        const r = await (io.install || runInstall)(inst, cwd);
+        if (r.ok) {
+          useNpmImport = true;
+          detected.hasNpmPkg = true;
+        } else console.log(`  ${C.yellow}!${C.reset} Could not add redme-shield (${r.why}). Run it yourself: ${C.bold}${line}${C.reset}`);
+      }
+    }
+  }
   if (useNpmImport) {
     console.log(`  ${C.green}✓${C.reset} Installed Edge : ${C.bold}redme-shield${C.reset} (${C.dim}npm package ready, 0 dependencies${C.reset})`);
   } else {
@@ -606,7 +784,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
   if (opts.standalone) {
     console.log(`\n${C.green}${C.bold}✓ Redme Shield (MIT Open-Source Edge) is ready — 100% Offline Mode.${C.reset}`);
     console.log(`${C.dim}  Upgrade to Shield Pro (free Starter included) or Shield Ultra anytime: npx redme-shield init${C.reset}`);
-    printMountGuide(detected.stack, detected.targetRel, useNpmImport);
+    printMountGuide(detected, useNpmImport);
     return 0;
   }
 
@@ -624,8 +802,11 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
   const sess = await startRes.json();
 
   console.log(`\n  ${C.yellow}-> Pair with Redme Shield Pro / Ultra (Zero Copy-Paste Browser OAuth)${C.reset}`);
-  console.log(`     Verification Code : ${C.bold}${C.cyan}${sess.user_code}${C.reset}`);
-  console.log(`     Authorization URL : ${C.dim}${sess.authorize_url}${C.reset}`);
+  if (!sess || typeof sess.device_code !== 'string' || typeof sess.poll_secret !== 'string' || typeof sess.authorize_url !== 'string') {
+    throw new Error('Could not start CLI pairing (unexpected answer from the server).');
+  }
+  console.log(`     Verification Code : ${C.bold}${C.cyan}${printable(sess.user_code, 40)}${C.reset}`);
+  console.log(`     Authorization URL : ${C.dim}${printable(sess.authorize_url, 600)}${C.reset}`);
 
   if (opts.openBrowser) {
     const opened = safeOpenBrowser(sess.authorize_url);
@@ -634,7 +815,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
 
   const deadline = Date.now() + (Number(sess.expires_in || 600) * 1000);
   const intervalMs = Math.max(1500, Number(sess.interval || 2) * 1000);
-  process.stdout.write(`     Waiting for browser approval `);
+  write(`     Waiting for browser approval `);
 
   let paired = null;
   while (Date.now() < deadline) {
@@ -649,25 +830,17 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
     if (pollRes.status === 404 || pollRes.status === 410) {
       throw new Error('CLI pairing session expired.');
     }
-    const body = await pollRes.json();
-    if (body.status === 'approved' && body.key_id && body.secret) {
+    const body = await pollRes.json().catch(() => ({}));
+    if (body && body.status === 'approved' && typeof body.key_id === 'string' && typeof body.secret === 'string' && body.key_id && body.secret) {
       paired = body;
       break;
     }
-    process.stdout.write('.');
+    write('.');
   }
-  process.stdout.write('\n');
+  write('\n');
   if (!paired) throw new Error('Timed out waiting for browser authorization.');
 
-  // Lock paired URL to the requested base origin to prevent cross-origin redirect hijacking
-  let safePairedUrl = opts.url;
-  if (paired.url) {
-    try {
-      const u1 = new URL(opts.url);
-      const u2 = new URL(paired.url);
-      if (u1.origin === u2.origin) safePairedUrl = u2.origin;
-    } catch { /* keep opts.url */ }
-  }
+  const safePairedUrl = lockPairedUrl(opts.url, paired.url);
 
   const finalUseNpmImport = useNpmImport;
   const written = upsertEnvFile(envPath, {
@@ -677,18 +850,17 @@ export async function runCli(argv = process.argv, cwd = process.cwd()) {
   });
   if (written.state === 'symlink') {
     console.log(`\n  ${C.yellow}!${C.reset} ${SYMLINK_NOTE}`);
-    console.log(`    REDME_SHIELD_URL=${safePairedUrl}  REDME_SHIELD_KEY_ID=${paired.key_id}  REDME_SHIELD_SECRET=<create a new key in the console; this one was not stored>`);
+    console.log(`    REDME_SHIELD_URL=${safePairedUrl}  REDME_SHIELD_KEY_ID=${printable(paired.key_id, 80)}  REDME_SHIELD_SECRET=<create a new key in the console; this one was not stored>`);
     return 1;
   }
   for (const n of written.notes.filter((x) => !envNotes.includes(x))) console.log(`  ${C.yellow}!${C.reset} ${n}`);
 
-  const maskedSecret = `${paired.secret.slice(0, 8)}••••••••••••••••`;
   console.log(`\n${C.green}${C.bold}[Redme] Paired with Redme Shield Pro / Ultra — Zero Copy-Paste${C.reset}`);
-  console.log(`  • Active Plan : ${C.bold}${formatCloudTier(paired.brain_tier)}${C.reset}`);
-  console.log(`  • Key ID     : ${C.cyan}${paired.key_id}${C.reset}`);
-  console.log(`  • Secret     : ${C.dim}${maskedSecret} (written to .env)${C.reset}`);
+  console.log(`  • Active Plan : ${C.bold}${formatCloudTier(printable(paired.brain_tier, 40))}${C.reset}`);
+  console.log(`  • Key ID     : ${C.cyan}${printable(paired.key_id, 80)}${C.reset}`);
+  console.log(`  • Secret     : ${C.dim}written to .env (not shown)${C.reset}`);
   console.log(`  • Live SOC   : ${C.cyan}${safePairedUrl}/app?tab=shield${C.reset}`);
-  printMountGuide(detected.stack, detected.targetRel, finalUseNpmImport);
+  printMountGuide(detected, finalUseNpmImport);
   return 0;
 }
 

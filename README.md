@@ -33,39 +33,60 @@
 
 **Redme Shield** is an MIT-licensed, zero-dependency in-app edge defense harness forged across **50+ live production endpoints** defending against **748,000+ autonomous AI hacking attempts every week**. Works **100% offline**, adds about one microsecond per request in Node.js and Go and, in Python, about 8 µs in-process (on a real uvicorn or gunicorn server the whole middleware costs roughly +25–45 µs per request, measured before the final Python optimisation) ([measured](#measured-overhead)), and fails open.
 
+Pick your language: one line installs, one line connects. Both lines work without an account; the second one offers to pair with Redme Cloud in the browser and can be run with `--offline` to skip that.
+
+**Node.js** (18+, ESM)
+
 ```bash
-# Install the MIT open-source middleware
-npm i redme-shield
-
-# Optional: auto-detect stack (Node.js / Python / Go) in offline mode
-npx redme-shield init --offline
-
-# Local Runtime SBOM & root-chain inspection for workers / containers / CI
-npx redme-shield scan --app my-service
+npx redme-shield init            # adds redme-shield to package.json (asks once), writes a seed to .env, pairs in the browser
+```
+```javascript
+import { redmeShield } from 'redme-shield';
+app.use(redmeShield());          // Express / Connect — the CLI prints the line for the framework it finds
 ```
 
-### Mount in 1 Line
+**Python** (3.9+)
+
+```bash
+pip install redme-shield
+python -m redme_shield init      # the same command is installed as `redme-shield`
+```
+```python
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / any ASGI app
+```
+
+**Go** (1.21+)
+
+```bash
+go get github.com/ai3inc/redme-shield/go/v6@latest
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+```
+```go
+import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
+```
+
+What `init` does, in every language: detects the framework and prints the line to add and where (it never edits your code), writes `REDME_SHIELD_SEED` to `.env`, and — unless `--offline` — opens the browser once to pair, then writes the key to `.env`. `.env` ends up readable by its owner only (mode 600); what it already held is kept; secrets are never printed; `.gitignore` is not edited (you are told when `.env` is not listed there).
+
+- `npx redme-shield init` asks **“Add redme-shield to this project? (Y/n)”** once and then runs your project's own package manager (npm, pnpm, yarn or bun — chosen by the lockfile) for exactly the version of the CLI that is running. `--yes` skips the question, `--no-install` never runs the package manager. When there is no terminal (CI, a pipe) nothing is run: the command is printed and a copy of the engine file is written instead, as in earlier releases.
+- `--offline` makes no network call at all, in any of the three.
+
+> **The engine reads `REDME_SHIELD_*` from the process environment, not from `.env`.** A plain `node app.js` does not load `.env`: the app then runs unpaired and says once that it has no seed. Load the file — Node.js: `node --env-file=.env app.js` (20.6+) or `import 'dotenv/config'`; Next.js and NestJS's `ConfigModule` read `.env` themselves. Python: `uvicorn --env-file .env …` or `load_dotenv()` (both need python-dotenv), or `set -a; . ./.env; set +a` before gunicorn. Go: `set -a; . ./.env; set +a`, systemd `EnvironmentFile=`, or `github.com/joho/godotenv`. `doctor` tells you when the values are in `.env` but not in the environment.
+
+### Mount it in your framework
 
 ```javascript
-// Node.js — Express / Connect (any `(req, res, next)` stack)
+// Express / Connect / NestJS (after NestFactory.create) — any `(req, res, next)` stack
 import { redmeShield } from 'redme-shield';
 app.use(redmeShield());
-```
 
-```python
-# Python — FastAPI / Starlette / ASGI (or ShieldWSGIMiddleware for Flask / Django WSGI)
-from redmeshield import ShieldMiddleware
-app.add_middleware(ShieldMiddleware)
-```
+// No framework: the standard http module
+import http from 'node:http';
+const shield = redmeShield();
+http.createServer((req, res) => shield(req, res, () => handle(req, res))).listen(3000);
 
-```go
-// Go — net/http / Chi / Gin
-http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
-```
-
-**Other Node.js frameworks** — the middleware is Connect-style `(req, res, next)`:
-
-```javascript
 // Fastify: register a Connect adapter first
 await app.register(import('@fastify/middie'));
 app.use(redmeShield());
@@ -74,7 +95,8 @@ app.use(redmeShield());
 import c2k from 'koa-connect';
 app.use(c2k(redmeShield()));
 
-// Next.js: Node.js runtime only — `proxy.js` (Next 16) or a route handler; call the engine directly
+// Next.js on the Node.js runtime (`proxy.js` in Next 16, or a route handler): call the engine directly.
+// Hono on Node.js (@hono/node-server) works the same way; `npx redme-shield init` prints that snippet.
 import { Shield } from 'redme-shield';
 const shield = Shield.fromEnv();
 export function proxy(request) {
@@ -86,9 +108,68 @@ export function proxy(request) {
 }
 ```
 
-Edge runtimes (Next.js `middleware.js` on the Edge runtime, Workers) have no Node.js built-ins, so the engine cannot run there. Importing the package on such a runtime loads a stand-in that logs one line (`[redme-shield] NOT ACTIVE …`) and lets every request through instead of failing — nothing is protected until you move it to a Node.js runtime (the exported `UNSUPPORTED_RUNTIME` is `true` there). The package is ESM-only (`import`; `require()` works from Node.js 22).
+```python
+# FastAPI / Starlette / ASGI
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)
 
-**Go:** copy the engine into your project with `npx redme-shield init --stack go --offline` (writes `internal/redmeshield/redme_shield.go`). Versioned Go module tags are not published; the single file has no dependencies beyond the standard library.
+# Flask
+from redmeshield import ShieldWSGIMiddleware
+app.wsgi_app = ShieldWSGIMiddleware(app.wsgi_app)
+
+# Django — wsgi.py (asgi.py: ShieldMiddleware(get_asgi_application()))
+from redmeshield import ShieldWSGIMiddleware
+application = ShieldWSGIMiddleware(get_wsgi_application())
+```
+
+```go
+// net/http, Chi, Gin, Echo — anything that is an http.Handler
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
+
+// Fiber — through the net/http adaptor that ships with Fiber
+app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
+```
+
+The Node.js package is **ESM-only** (`import`; `require()` works from Node.js 22). Edge runtimes (Next.js `middleware.js` on the Edge runtime, Cloudflare Workers, Deno-based edge functions) have no Node.js built-ins, so the engine cannot run there. Importing the package on such a runtime loads a stand-in that logs one line (`[redme-shield] NOT ACTIVE …`) and lets every request through instead of failing — nothing is protected until you move it to a Node.js runtime (the exported `UNSUPPORTED_RUNTIME` is `true` there).
+
+**Go module path.** The module is `github.com/ai3inc/redme-shield/go/v6` (Go requires the major version in the path from v2 on; `…/go@v6.x` cannot resolve). Releases are tagged `go/v6.x.y`. A single-file copy is still available: `npx redme-shield init --stack go --offline` writes `internal/redmeshield/redme_shield.go`.
+
+### See it work on your machine
+
+```bash
+npx redme-shield selftest        # or: python -m redme_shield selftest · go run …/cmd/redme-shield@latest selftest
+```
+
+It shows, on the engine in-process (no socket, no network, your app is not touched): a prober gets a decoy, the same address is then refused, an ordinary client passes, a known crawler is never given a decoy, and a local client is never refused.
+
+That last point is why `curl http://localhost:3000/.env` looks odd: you get the decoy every time and never a 403. **Loopback and private addresses are never quarantined**, by design (health checks, your own proxy, your own machine). To see the real sequence against your running app, name a documentation address in the header a local proxy would add:
+
+```bash
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/.env    # 200, a decoy carrying a canary
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 403 for the next 30 minutes
+curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # a Googlebot address: reaches your app (404)
+```
+
+This works because the request comes from a private address (your machine), which the engine treats as a proxy that appended the header; a client on the internet cannot do the same unless your topology lets it (step 2 below). A paired engine reports nothing about loopback and private clients, so a plain local `curl` does not show up in the console (the documentation address above is reported like any other prober).
+
+### When you set the keys yourself (servers, CI, platforms)
+
+Browser pairing needs a person once. Everywhere else, copy the three values `init` wrote — `REDME_SHIELD_URL`, `REDME_SHIELD_KEY_ID`, `REDME_SHIELD_SECRET` — plus `REDME_SHIELD_SEED` into the place your platform keeps secrets (or create a key in the console at [redme.ai/app?tab=shield](https://redme.ai/app?tab=shield)). The names are the same in Node.js, Python and Go. Without the key the engine runs as the offline open-source engine; without the seed, canaries do not survive a restart.
+
+| Where | Put them |
+| :--- | :--- |
+| **`.env` on a server** | The file `init` wrote, mode 600, loaded as shown above. Never commit it. |
+| **Docker** | `docker run --env-file`: this flag does **not** strip quotes — write `KEY=value` without the quotes `init` uses, or pass `-e KEY`. Compose `env_file:` accepts the quoted form. Do not `COPY .env` into an image. |
+| **systemd** | `EnvironmentFile=/etc/myapp/redme-shield.env` (root-owned, mode 600) in the unit; quotes are accepted. |
+| **Kubernetes** | A `Secret`, mounted with `envFrom.secretRef`. Declare the proxy topology too (step 2 below). |
+| **Vercel** | Project → Settings → Environment Variables. The engine runs in Node.js-runtime functions and route handlers (Next.js `proxy.js`), not in Edge Middleware. Each function instance keeps its own quarantine memory; pairing shares the blocklist between them. |
+| **Netlify** | Site configuration → Environment variables. Functions (Node.js) only; Edge Functions run on Deno and are not supported. |
+| **Cloudflare Workers / Pages Functions** | **Not supported**: no Node.js built-ins. The package loads a stand-in that passes every request and says so. Run the engine on the origin behind Cloudflare instead and declare Cloudflare as the proxy (step 2 below). |
+| **CI** | Repository or organization secrets, exposed to the job as environment variables. `npx redme-shield scan` and `doctor --json` read them from the environment; `init` is not needed in CI. |
+
+```bash
+npx redme-shield scan --app my-service     # local runtime SBOM & Dockerfile root-chain inspection for workers / containers / CI
+```
 
 ---
 
@@ -256,7 +337,7 @@ snapshot, run `npx redme-shield crawlers update` (from a scheduled job, for inst
 engine with `REDME_SHIELD_CRAWLERS_FILE=<that file>`. In code: `await shield.refreshCrawlerRanges()`
 (`refresh_crawler_ranges()`, `RefreshCrawlerRanges(ctx)`). A list that cannot be fetched, holds anything other than
 public prefixes, or is less than half or more than three times as long as the one in use is not taken. Nor is one that
-covers more than three times the address space of the list in use (beyond a small allowance), more than 2,097,152 IPv4
+covers more than three times the address space of the list in use (a list may always hold 128 entries and cover 16,384 IPv4 addresses, so a small operator can publish a new /19), more than 2,097,152 IPv4
 addresses (about 0.05% of the address space) for one operator, or, with all operators together, more than 4,194,304: a
 source that starts publishing thousands of /12 blocks cannot turn most of the internet into "crawlers". Entries are
 counted as written, so overlapping entries count higher, never lower. The ranges in use stay as they were and the reason
@@ -300,10 +381,10 @@ switch the lookups on by itself.
 
 | Refused | Why | Examples |
 | :--- | :--- | :--- |
-| Names a cloud or server host gives to every customer | the provider creates the reverse name and the forward record that confirms it | `amazonaws.com` (EC2: `ec2-….compute-1.amazonaws.com`), `googleusercontent.com` (also `bc.` and `gae.`), `azure.com`, `cloudapp.net`, `linode.com`, `linodeusercontent.com`, `vultr.com`, `vultrusercontent.com`, `ovh.net`, `your-server.de` (Hetzner), `oraclecloud.com`, `hwclouds-dns.com`, `contaboserver.net`, `scw.cloud`, `1e100.net`, `compute.internal` … |
+| Names a cloud or server host gives to every customer | the provider creates the reverse name and the forward record that confirms it | `amazonaws.com` (EC2: `ec2-….compute-1.amazonaws.com`), `googleusercontent.com` (also `bc.` and `gae.`), `azure.com`, `cloudapp.net`, `linode.com`, `linodeusercontent.com`, `vultr.com`, `vultrusercontent.com`, `ovh.net`, `your-server.de` (Hetzner), `oraclecloud.com`, `hwclouds-dns.com`, `contaboserver.net`, `scw.cloud`, `secureserver.net`, `hetzner.com`, `leaseweb.net`, `1e100.net`, `compute.internal`, and the reverse names of home and mobile connections (`comcast.net`, `t-ipconnect.de`, `kornet.net`) … |
 | CDN edges | the edge fetches from your origin on behalf of any customer | `cloudfront.net`, `akamaitechnologies.com`, `fastly.net`, `cloudflare.com` … |
 | Dynamic DNS and wildcard-address services | anyone can register a name and point it at any address | `duckdns.org`, `no-ip.com`, `ddns.net`, `nip.io`, `sslip.io` … |
-| Public suffixes | shared by unrelated sites | a single label (`com`), `co.uk`, `com.au`, `or.kr` … (the Public Suffix List itself is not shipped: a two-label domain under a country code whose first label is `co`, `com`, `or`, `ne`, `ac` … is refused) |
+| Public suffixes | shared by unrelated sites | a single label (`com`), `co.uk`, `com.au`, `or.kr`, `uk.com` … (the Public Suffix List itself is not shipped: a two-label domain under a country code is refused when its first label is `co`, `com`, `net`, `org`, `gov`, `edu`, `ac` or `mil`, or a second-level label of that country's registry — `or.kr`, `ne.jp`, `me.uk`, `gob.mx` …; the same letters under another country code — `hs.fi`, `ad.nl`, `go.co` — are an ordinary domain and are taken) |
 | Names derived from an IP address | a name per address identifies a server, not a crawler | `ec2-13-124-0-10.…`, `ip-51-77-1.eu`, `static.1.1.216.95.…` |
 | `google.com` and below | only the two host-name forms above are Google's crawlers | `google.com`, `mail.google.com` |
 
@@ -320,6 +401,9 @@ verified is simply not a crawler: the ordinary rules apply, nothing stricter. No
 deadline. Python's system resolver cannot be interrupted, so it applies the time limit to the answer (a late answer counts
 as a failed lookup) and a lookup holds its slot until the resolver gives up, typically after 5 seconds; so that a reverse
 zone that answers slowly cannot hold all eight slots, at most two lookups run for one /24 (IPv4) or /48 (IPv6) at a time.
+A lookup that has run past the time allowed (its answer will be discarded anyway) stops counting towards the eight, its
+/24 or /48 gets no new lookup for five minutes, and at most 24 such lookups are left waiting on the resolver — so slow
+zones spread over many blocks do not stop other crawlers from being confirmed.
 
 What this does not do:
 
@@ -359,8 +443,17 @@ What this does not do:
 npx redme-shield doctor          # add --json for CI, --offline to skip the one read-only network check
 ```
 
-It reports the installed engine version and integrity, `.env` permissions, proxy settings with the exact line to
+The same command exists in Python (`python -m redme_shield doctor`) and Go (`go run …/cmd/redme-shield@latest doctor`);
+each measures its own engine. It reports the installed engine version and integrity, `.env` permissions, whether the
+keys are only in `.env` and not in the environment (with how to load the file), proxy settings with the exact line to
 add, clock skew, rule-server reachability, a functional self-test, and the measured overhead on that machine.
+
+**Signed rule updates.** The engine checks one kind of response signature: an HMAC over the response, keyed with your
+pairing secret, in the `x-shield-resp-sig` header. When a rule update arrives without that header, `doctor` says so
+(and names any other signature header it saw, which this release does not verify); integrity then rests on TLS and
+on the signed request. `REDME_SHIELD_REQUIRE_SIGNED_LISTS=1` refuses every update that lacks the header — against a
+server that does not send it, that means no rule update is ever applied (local rules stay enforced and the engine
+logs `unsigned_lists`). Leave it off unless `doctor` reports a valid response signature.
 It never prints a secret, opens no port, and sends no telemetry. For QA traffic, set `REDME_SHIELD_TEST_TOKEN` and send
 `x-redme-shield-test: <token>`: rules respond normally, but nothing is quarantined, counted or reported.
 
@@ -396,7 +489,9 @@ Telemetry keeps path segments that read like a URL word (`wp-login.php`, `api`) 
 The open-source middleware works indefinitely offline. When your team needs real-time cloud threat intelligence, live wire-speed secret leak protection, or active attacker takedown across a multi-server fleet, you can pair the exact same middleware with **Redme Cloud** in 1 click (zero API key copy-paste):
 
 ```bash
-npx redme-shield init
+npx redme-shield init                                                       # Node.js
+python -m redme_shield init                                                 # Python
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
@@ -430,6 +525,8 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # performance gate (3 engines)
 node bench/pack_check.mjs     # npm tarball allow-list
+python3 bench/wheel_check.py  # Python wheel and sdist allow-lists (needs: pip install build twine)
+bash tests/e2e/run.sh         # install round trip for the three languages — in a disposable container only (it starts local servers)
 ```
 
 Release notes and migration notes: [CHANGELOG.md](CHANGELOG.md).

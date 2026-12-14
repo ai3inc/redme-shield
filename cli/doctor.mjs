@@ -144,10 +144,10 @@ async function probeCloud(url, keyId, secret) {
     }
     try { doc = JSON.parse(txt); } catch { doc = null; }
   }
-  return { status: r.status, ms, skewS, doc, signed, retryAfter: r.headers.get('retry-after') };
+  return { status: r.status, ms, skewS, doc, signed, otherSig: r.ok && Boolean(r.headers.get('x-shield-sig')), retryAfter: r.headers.get('retry-after') };
 }
 
-export async function runDoctor({ cwd = process.cwd(), url = '', json = false, offline = false, cliVersion = '', detected = null } = {}) {
+export async function runDoctor({ cwd = process.cwd(), url = '', json = false, offline = false, cliVersion = '', detected = null, envLoadNote = {} } = {}) {
   const rows = [];
   const add = (level, area, msg, fix = '') => rows.push({ level, area, msg, fix });
   const { settings, envFile } = readSettings(cwd);
@@ -194,6 +194,10 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
   if (get('REDME_SHIELD_KEY_ID') && !/^sk_[a-z0-9-]{2,40}_[0-9a-f]{12}$/.test(get('REDME_SHIELD_KEY_ID'))) {
     add('warn', 'pairing', 'REDME_SHIELD_KEY_ID does not look like a key id (sk_<app>_<12 hex>).', 'Re-run `npx redme-shield init`.');
   }
+  const onlyFile = ['REDME_SHIELD_KEY_ID', 'REDME_SHIELD_SECRET', 'REDME_SHIELD_SEED'].filter((k) => settings[k]?.from === '.env');
+  if (onlyFile.length) {
+    add('warn', 'env-load', `${onlyFile.join(', ')}: set in .env but not in the environment this command runs in. The engine reads the process environment only — an application started the same way runs without these values (not paired, no seed).`, envLoadNote[detected?.stack || 'node'] || envLoadNote.node || '');
+  }
 
   const seedLen = get('REDME_SHIELD_SEED').length;
   if (seedLen >= 16) add('ok', 'seed', `Installation seed present (from ${settings.REDME_SHIELD_SEED.from}; not shown): canaries survive restarts and are shared by every worker that has the same value.`);
@@ -236,7 +240,7 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
         const d = c.doc || {};
         const cnt = (k) => (Array.isArray(d[k]) ? d[k].length : d[k] && typeof d[k] === 'object' ? Object.keys(d[k]).length : 0);
         add('ok', 'cloud', `Rule server reachable in ${c.ms} ms (HTTP 200): ${cnt('ip')} addresses, ${cnt('cidr')} ranges, ${cnt('dynamic_decoys') + cnt('dynamic_prefixes')} decoy rules, ${cnt('dynamic_uas')} agent signatures.`);
-        add(c.signed === true ? 'ok' : c.signed === false ? 'fail' : 'info', 'rule-signature', c.signed === true ? 'Rule update carries a valid response signature.' : c.signed === false ? 'Rule update carries an INVALID response signature.' : 'This server does not sign rule updates yet; integrity rests on TLS + request signing. (REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse them.)');
+        add(c.signed === true ? 'ok' : c.signed === false ? 'fail' : 'info', 'rule-signature', c.signed === true ? 'Rule update carries a valid response signature.' : c.signed === false ? 'Rule update carries an INVALID response signature.' : `The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing.${c.otherSig ? ' The server did send an x-shield-sig header; this release does not verify that format.' : ''} REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates.`);
       } else if (c.status === 429) {
         add('warn', 'cloud', `Rule server answered 429 (rate limited${c.retryAfter ? `, retry after ${c.retryAfter}s` : ''}). This is not an outage: local rules stay enforced and the engine waits.`);
       } else if (c.status === 401 || c.status === 403) {
@@ -284,4 +288,39 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
     console.log(`\n${fails} failed, ${warns} warning(s). ${fails ? 'Fix the failed checks above.' : 'No blocking problem found.'}`);
   }
   return fails === 0 ? 0 : 1;
+}
+
+// `npx redme-shield selftest`: what the engine does to a prober, an ordinary client, a known crawler and a local
+// client, shown on the bundled engine in-process. No socket, no network, and the application is not touched.
+export async function runSelftest({ port = 3000 } = {}) {
+  const saved = {};
+  for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) { saved[k] = process.env[k]; delete process.env[k]; }
+  process.env.REDME_SHIELD_QUIET = '1';
+  let fails = 0;
+  try {
+    const { Shield, SDK_VERSION } = await import(pathToFileURL(BUNDLED.node).href);
+    const s = new Shield({});
+    const hit = (p, ip) => { const d = s.decideRequest({ path: p, clientIp: ip, host: 'app.example.com' }); return d ? { status: d.status, body: String(d.body) } : { status: 0, body: '' }; };
+    console.log(`Redme Shield selftest (Node.js engine ${SDK_VERSION}, in-process: no socket, no network, your application is not touched)\n`);
+    const row = (n, what, want, ok) => { if (!ok) fails++; console.log(`  ${ok ? '[ ok ]' : '[FAIL]'} ${n}. ${what.padEnd(44)} -> ${want}`); };
+    let a = hit('/.env', '203.0.113.10');
+    row(1, 'GET /.env   from 203.0.113.10', '200, a decoy carrying a canary', a.status === 200 && /[a-z][a-z0-9]{3}_[0-9a-f]{32}/.test(a.body));
+    row(2, 'GET /       from 203.0.113.10', '403, refused: the address is quarantined', hit('/', '203.0.113.10').status === 403);
+    row(3, 'GET /       from 198.51.100.7', 'reaches the application', hit('/', '198.51.100.7').status === 0);
+    a = hit('/.env', '66.249.66.1');
+    row(4, 'GET /.env   from 66.249.66.1 (Googlebot range)', 'reaches the application: known crawlers are never given a decoy', a.status === 0 && hit('/', '66.249.66.1').status === 0);
+    a = hit('/.env', '127.0.0.1');
+    row(5, 'GET /.env   from 127.0.0.1, then GET /', 'decoy, then the application: loopback and private addresses are never refused', a.status === 200 && hit('/', '127.0.0.1').status === 0);
+    s.close();
+  } finally {
+    delete process.env.REDME_SHIELD_QUIET;
+    Object.assign(process.env, saved);
+  }
+  if (fails) { console.log(`\n${fails} step(s) failed.`); return 1; }
+  console.log('\nAll steps behaved as designed.');
+  console.log('Against your running application, curl from the same machine shows step 5 (a decoy every time, no 403). To see steps 1 and 2,');
+  console.log('name a documentation address in the header a local proxy would add:');
+  console.log(`  curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:${port}/.env    # 200 decoy`);
+  console.log(`  curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:${port}/        # 403`);
+  return 0;
 }

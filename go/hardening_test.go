@@ -950,3 +950,44 @@ func TestC2SummaryCountsWhatItNames(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalClientsAreNotReportedAndUnappliedRulesAreAnInfoLine(t *testing.T) {
+	sh, _, events := cloudShield(Options{}, func(r *http.Request) (int, string, map[string]string, error) {
+		if strings.HasSuffix(r.URL.Path, "/v1/lists") {
+			return 200, `{"version":"v1","cidr":["198.51.0.0/16","10.0.0.0/8","203.0.113.0/24"],"dynamic_uas":["mozilla/5.0"]}`, nil, nil
+		}
+		return 200, `{}`, nil, nil
+	})
+	if !sh.RefreshNow() {
+		t.Fatal("refresh failed")
+	}
+	var note []Event
+	for _, e := range *events {
+		if e.Type == "log" && e.Code == "rules_rejected" {
+			note = append(note, e)
+		}
+	}
+	if len(note) != 1 || note[0].Level != "info" || !strings.HasPrefix(note[0].Message, "3 rule(s) from the cloud were not applied locally: 2 address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, 1 path or User-Agent rule(s) broad enough to match ordinary traffic.") {
+		t.Fatalf("%+v", note)
+	}
+	st := sh.Stats()
+	for _, w := range st.Warnings {
+		if w == "rules_rejected" {
+			t.Fatal("listed as a warning")
+		}
+	}
+	if st.Cloud.RejectedRules != 3 {
+		t.Fatalf("rejected rules: %d", st.Cloud.RejectedRules)
+	}
+	for _, ip := range []string{"127.0.0.1", "10.1.2.3", "192.168.0.5", "172.16.9.9", "169.254.1.1"} {
+		if code := serve(sh, ip, "/.env", ""); code != 200 {
+			t.Fatalf("%s: a local client still gets the decoy, got %d", ip, code)
+		}
+	}
+	if n := len(sh.events); n != 0 {
+		t.Fatalf("%d event(s) queued about local clients", n)
+	}
+	if code := serve(sh, "8.8.4.4", "/.env", ""); code != 200 || len(sh.events) != 1 {
+		t.Fatalf("public prober: %d, %d queued", code, len(sh.events))
+	}
+}

@@ -699,3 +699,30 @@ test('C2: the summary line counts what it names, and observe mode says "would ha
   assert.match(lines[0], /1 address\(es\) would have been quarantined/);
   assert.match(lines[0], /observe mode: nothing was refused/);
 });
+
+test('loopback and private clients are not reported to the cloud; rules the engine does not apply are an info line, not a warning', async () => {
+  const h = cloudShield((url) => new Response(url.endsWith('/v1/lists') ? JSON.stringify({ version: 'v1', cidr: ['198.51.0.0/16', '10.0.0.0/8', '203.0.113.0/24'], dynamic_uas: ['mozilla/5.0'] }) : '{}', { status: 200 }));
+  try {
+    await tickAsync();
+    const note = h.events.filter((e) => e.type === 'log' && e.code === 'rules_rejected');
+    assert.equal(note.length, 1);
+    assert.equal(note[0].level, 'info');
+    assert.match(note[0].message, /^3 rule\(s\) from the cloud were not applied locally: 2 address range\(s\) broader than \/20 \(IPv4\) or \/48 \(IPv6\) or covering private addresses, 1 path or User-Agent rule\(s\) broad enough to match ordinary traffic\./);
+    assert.ok(!h.s.stats().warnings.includes('rules_rejected'), 'not listed as a warning');
+    assert.equal(h.s.stats().cloud.rejectedRules, 3);
+    const before = h.calls.length;
+    for (const ip of ['127.0.0.1', '10.1.2.3', '192.168.0.5', '172.16.9.9', '169.254.1.1', '::1', 'fd00::7']) {
+      assert.equal(h.s.decideRequest({ path: '/.env', clientIp: ip })?.status, 200, 'a local client still gets the decoy');
+    }
+    await h.s.flushProbes();
+    await tickAsync();
+    assert.equal(h.calls.length, before, 'nothing about local clients leaves the process');
+    h.s.decideRequest({ path: '/.env', clientIp: '8.8.4.4' });
+    await h.s.flushProbes();
+    await tickAsync();
+    const sent = h.calls.slice(before).map((c) => `${c.url} ${c.init.body}`).join('\n');
+    assert.match(sent, /\/v1\/probes .*"ip":"8\.8\.4\.4"/);
+    assert.match(sent, /\/v1\/events .*"ip":"8\.8\.4\.4"/);
+    assert.ok(!/127\.0\.0\.1|10\.1\.2\.3|192\.168|172\.16|169\.254|fd00/.test(sent));
+  } finally { h.restore(); }
+});

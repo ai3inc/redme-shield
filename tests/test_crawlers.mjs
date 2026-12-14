@@ -526,12 +526,12 @@ test('update: a list that suddenly covers a large part of the address space is n
   for (const ip of ['185.220.101.5', '1.1.1.1', '11.16.0.1']) assert.equal(s.crawlerOf(ip), '', ip);
   assert.equal(s.crawlerOf(V.sample.discord), 'discord');
   assert.equal(s.stats().crawlers.source, before.source);
-  // Few entries, many addresses: 60 /12 blocks, ten /16 blocks, one /20.
+  // Few entries, many addresses: 60 /12 blocks, ten /16 blocks, one /17.
   assert.match(s.loadCrawlerRanges({ ops: { discord: blocks(60, 12) } }).kept.discord, /^covers 62914560 IPv4 addresses, more than the 2097152 allowed for one operator$/);
   assert.match(s.loadCrawlerRanges({ ops: { discord: blocks(10, 16) } }).kept.discord, /^covers 655360 IPv4 addresses, more than 3 times the 20 in use$/);
-  assert.match(s.loadCrawlerRanges({ ops: { discord: [...blocks(12, 32), '11.0.0.0/20'] } }).kept.discord, /more than 3 times the 20 in use$/);
-  // Ordinary growth is taken: more addresses, a /21 more.
-  const ok = s.loadCrawlerRanges({ ops: { discord: [...blocks(40, 32), '11.0.8.0/21'] } });
+  assert.match(s.loadCrawlerRanges({ ops: { discord: [...blocks(12, 32), '11.0.0.0/17'] } }).kept.discord, /more than 3 times the 20 in use$/);
+  // Ordinary growth is taken: more addresses, a newly published /19.
+  const ok = s.loadCrawlerRanges({ ops: { discord: [...blocks(40, 32), '11.0.0.0/19'] } });
   assert.deepEqual(ok.updated, ['discord']);
   assert.equal(s.crawlerOf('11.0.8.77'), 'discord');
   // An operator with big ranges of its own may grow to three times that, not beyond one operator's cap.

@@ -33,51 +33,74 @@
 
 **Redme Shield**는 **50곳 이상의 실제 운영 엔드포인트**에서 매주 **748,000건 이상의 자율형 AI 해킹 시도**를 실전 방어하며 단련한 MIT 오픈소스 인앱 엣지 방어 하네스입니다. 외부 의존성 0개, 요청당 추가 지연은 Node.js·Go 약 1µs, Python 은 프로세스 안 약 8µs(실제 uvicorn/gunicorn 서버에서는 미들웨어 전체 비용이 요청당 약 +25~45µs — 마지막 Python 최적화 이전 측정값)([실측](#실측-오버헤드)), 엄격한 Fail-Open 원칙으로 **100% 오프라인 단독 실행**이 가능합니다.
 
+언어를 고르세요. 한 줄로 설치하고, 한 줄로 연결합니다. 두 줄 모두 계정 없이 동작합니다. 둘째 줄은 브라우저에서 Redme 클라우드와 페어링할지 묻는데, `--offline` 을 붙이면 건너뜁니다.
+
+**Node.js** (18+, ESM)
+
 ```bash
-# MIT 오픈소스 미들웨어 설치
-npm i redme-shield
-
-# 선택: 오프라인 모드로 스택(Node.js / Python / Go) 자동 감지 설치
-npx redme-shield init --offline
-
-# 로컬 런타임 SBOM 및 Dockerfile root 권한 사슬 점검
-npx redme-shield scan --app my-service
+npx redme-shield init            # package.json 에 redme-shield 추가(한 번 물어봄) · .env 에 시드 기록 · 브라우저 페어링
+```
+```javascript
+import { redmeShield } from 'redme-shield';
+app.use(redmeShield());          // Express / Connect — CLI 가 감지한 프레임워크에 맞는 줄을 알려 줍니다
 ```
 
-### 1줄 미들웨어 장착
+**Python** (3.9+)
+
+```bash
+pip install redme-shield
+python -m redme_shield init      # 같은 명령이 `redme-shield` 로도 설치됩니다
+```
+```python
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 모든 ASGI 앱
+```
+
+**Go** (1.21+)
+
+```bash
+go get github.com/ai3inc/redme-shield/go/v6@latest
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+```
+```go
+import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
+```
+
+`init` 이 하는 일은 세 언어 모두 같습니다. 프레임워크를 감지해 넣을 줄과 위치를 알려 주고(코드를 고치지 않습니다), `.env` 에 `REDME_SHIELD_SEED` 를 쓰고, `--offline` 이 아니면 브라우저를 한 번 열어 페어링한 뒤 키를 `.env` 에 씁니다. `.env` 는 소유자만 읽을 수 있게(권한 600) 되고, 원래 있던 내용은 그대로 두며, 비밀 값은 화면에 찍지 않고, `.gitignore` 는 고치지 않습니다(`.env` 가 거기 없으면 알려 줍니다).
+
+- `npx redme-shield init` 은 **「redme-shield 를 이 프로젝트에 추가할까요? (Y/n)」** 를 한 번 묻고, 프로젝트가 쓰는 패키지 관리자(npm·pnpm·yarn·bun — lockfile 로 판별)로 지금 실행 중인 CLI 와 정확히 같은 버전을 설치합니다. `--yes` 는 묻지 않고 설치하고, `--no-install` 은 패키지 관리자를 실행하지 않습니다. 터미널이 아니면(CI·파이프) 아무것도 실행하지 않고 명령만 알려 주며, 이전 버전처럼 엔진 파일 사본을 씁니다.
+- `--offline` 은 세 언어 모두 네트워크 호출을 전혀 하지 않습니다.
+
+> **엔진은 `REDME_SHIELD_*` 를 `.env` 가 아니라 프로세스 환경 변수에서 읽습니다.** 그냥 `node app.js` 로 띄우면 `.env` 가 읽히지 않아 앱은 페어링되지 않은 채 돌고, 시드가 없다고 한 번 알립니다. 파일을 읽게 하세요 — Node.js: `node --env-file=.env app.js`(20.6 이상) 또는 `import 'dotenv/config'`. Next.js 와 NestJS `ConfigModule` 은 `.env` 를 스스로 읽습니다. Python: `uvicorn --env-file .env …` 또는 `load_dotenv()`(둘 다 python-dotenv 필요), 또는 gunicorn 앞에 `set -a; . ./.env; set +a`. Go: `set -a; . ./.env; set +a`, systemd `EnvironmentFile=`, `github.com/joho/godotenv`. 값이 `.env` 에만 있고 환경에는 없으면 `doctor` 가 알려 줍니다.
+
+### 프레임워크에 장착하기
 
 ```javascript
-// Node.js — Express / Connect (`(req, res, next)` 방식)
+// Express / Connect / NestJS(NestFactory.create 뒤) — `(req, res, next)` 방식이면 모두
 import { redmeShield } from 'redme-shield';
 app.use(redmeShield());
-```
 
-```python
-# Python — FastAPI / Starlette / ASGI (Flask / Django WSGI는 ShieldWSGIMiddleware)
-from redmeshield import ShieldMiddleware
-app.add_middleware(ShieldMiddleware)
-```
+// 프레임워크 없이: 표준 http 모듈
+import http from 'node:http';
+const shield = redmeShield();
+http.createServer((req, res) => shield(req, res, () => handle(req, res))).listen(3000);
 
-```go
-// Go — net/http / Chi / Gin
-http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
-```
-
-**다른 Node.js 프레임워크** — 미들웨어는 Connect 방식 `(req, res, next)` 입니다. Fastify 는 Connect 어댑터를 먼저 등록하고, Koa 는 감싸서 쓰며, Next.js 는 Node.js 런타임에서 엔진을 직접 호출합니다.
-
-```javascript
-// Fastify
+// Fastify: Connect 어댑터를 먼저 등록
 await app.register(import('@fastify/middie'));
 app.use(redmeShield());
 
-// Koa
+// Koa: 감싸서 사용
 import c2k from 'koa-connect';
 app.use(c2k(redmeShield()));
 
-// Next.js (Node.js runtime: proxy.js in Next 16, or a route handler)
+// Next.js(Node.js 런타임: Next 16 의 `proxy.js` 또는 라우트 핸들러): 엔진을 직접 호출합니다.
+// Node.js 위의 Hono(@hono/node-server)도 같은 방식이며, `npx redme-shield init` 이 그 코드를 알려 줍니다.
 import { Shield } from 'redme-shield';
 const shield = Shield.fromEnv();
 export function proxy(request) {
+  // 여기서는 소켓 주소를 알 수 없어, 호스팅이 넣어 주는 전달 헤더를 씁니다(아래 2단계에서 구성을 선언하세요)
   const who = shield.resolveClient('', Object.fromEntries(request.headers));
   const dec = shield.decideRequest({ method: request.method, path: request.nextUrl.pathname, query: request.nextUrl.search.slice(1),
     host: request.headers.get('host') || '', clientIp: who.ip, clientScope: who.scope, headers: Object.fromEntries(request.headers) });
@@ -85,9 +108,68 @@ export function proxy(request) {
 }
 ```
 
-Edge 런타임(Next.js Edge `middleware.js`, Workers)에는 Node.js 내장 모듈이 없어 엔진이 동작하지 않습니다. 그런 런타임에서 패키지를 불러오면 오류로 죽는 대신 `[redme-shield] NOT ACTIVE …` 한 줄을 남기고 모든 요청을 통과시키는 대체 모듈이 로드됩니다. Node.js 런타임으로 옮기기 전까지는 아무것도 보호되지 않습니다(`UNSUPPORTED_RUNTIME` 으로 확인 가능). 패키지는 ESM 전용입니다(`import`; `require()` 는 Node.js 22 부터).
+```python
+# FastAPI / Starlette / ASGI
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)
 
-**Go:** `npx redme-shield init --stack go --offline` 으로 엔진 파일을 프로젝트에 복사해 쓰세요(`internal/redmeshield/redme_shield.go`). 버전이 붙은 Go 모듈 태그는 게시하지 않습니다. 파일 하나이며 표준 라이브러리 외 의존성이 없습니다.
+# Flask
+from redmeshield import ShieldWSGIMiddleware
+app.wsgi_app = ShieldWSGIMiddleware(app.wsgi_app)
+
+# Django — wsgi.py (asgi.py 는 ShieldMiddleware(get_asgi_application()))
+from redmeshield import ShieldWSGIMiddleware
+application = ShieldWSGIMiddleware(get_wsgi_application())
+```
+
+```go
+// net/http, Chi, Gin, Echo — http.Handler 이면 모두
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
+
+// Fiber — Fiber 에 들어 있는 net/http 어댑터로
+app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
+```
+
+Node.js 패키지는 **ESM 전용**입니다(`import`; `require()` 는 Node.js 22 부터). 엣지 런타임(Edge 런타임의 Next.js `middleware.js`, Cloudflare Workers, Deno 기반 엣지 함수)에는 Node.js 내장 모듈이 없어 엔진이 돌지 않습니다. 그런 런타임에서 패키지를 가져오면 대역 모듈이 로드되어 한 줄(`[redme-shield] NOT ACTIVE …`)을 남기고 모든 요청을 통과시킵니다. 실패하지는 않지만 Node.js 런타임으로 옮기기 전에는 아무것도 보호되지 않습니다(그때 `UNSUPPORTED_RUNTIME` 이 `true`).
+
+**Go 모듈 경로.** 모듈은 `github.com/ai3inc/redme-shield/go/v6` 입니다(Go 는 v2 부터 메이저 버전을 경로에 넣어야 하므로 `…/go@v6.x` 는 받을 수 없습니다). 릴리스 태그는 `go/v6.x.y` 입니다. 파일 하나만 복사하는 방식도 그대로 됩니다: `npx redme-shield init --stack go --offline` 이 `internal/redmeshield/redme_shield.go` 를 씁니다.
+
+### 내 컴퓨터에서 확인하기
+
+```bash
+npx redme-shield selftest        # 또는: python -m redme_shield selftest · go run …/cmd/redme-shield@latest selftest
+```
+
+엔진 위에서 프로세스 안으로(소켓·네트워크 없음, 앱은 건드리지 않음) 다섯 가지를 보여 줍니다. 탐침은 미끼를 받고, 같은 주소는 그 뒤 거절되고, 일반 클라이언트는 통과하고, 알려진 크롤러에게는 미끼를 주지 않고, 로컬 클라이언트는 결코 거절하지 않습니다.
+
+마지막 항목 때문에 `curl http://localhost:3000/.env` 가 이상해 보입니다. 미끼가 매번 오고 403 은 나오지 않습니다. **루프백·사설 주소는 격리하지 않습니다**(헬스 체크, 내 프록시, 내 컴퓨터를 막지 않으려는 설계). 실행 중인 앱에서 실제 순서를 보려면, 로컬 프록시가 붙였을 헤더에 문서용 주소를 넣어 보내세요.
+
+```bash
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/.env    # 200, 카나리가 든 미끼
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 이후 30분 동안 403
+curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googlebot 주소: 앱까지 도달(404)
+```
+
+요청이 사설 주소(내 컴퓨터)에서 오고, 엔진은 그 주소를 헤더를 덧붙인 프록시로 보기 때문에 가능합니다. 인터넷의 클라이언트는 구성상 허용되지 않는 한 같은 일을 할 수 없습니다(아래 2단계). 페어링된 엔진은 루프백·사설 클라이언트에 대해 아무것도 보고하지 않으므로, 그냥 로컬에서 `curl` 한 것은 콘솔에 나타나지 않습니다(위의 문서용 주소는 다른 탐침과 똑같이 보고됩니다).
+
+### 키를 직접 넣어야 할 때 (서버 · CI · 플랫폼)
+
+브라우저 페어링은 사람이 한 번 해야 합니다. 그 밖의 곳에서는 `init` 이 쓴 세 값(`REDME_SHIELD_URL`·`REDME_SHIELD_KEY_ID`·`REDME_SHIELD_SECRET`)과 `REDME_SHIELD_SEED` 를 플랫폼의 비밀 저장소에 넣으세요(또는 콘솔 [redme.ai/app?tab=shield](https://redme.ai/app?tab=shield) 에서 키를 만듭니다). 이름은 Node.js·Python·Go 가 같습니다. 키가 없으면 오프라인 오픈소스 엔진으로 돌고, 시드가 없으면 카나리가 재시작 뒤에 이어지지 않습니다.
+
+| 어디에 | 어떻게 |
+| :--- | :--- |
+| **서버의 `.env`** | `init` 이 쓴 파일(권한 600)을 위 방법으로 읽게 합니다. 커밋하지 마세요. |
+| **Docker** | `docker run --env-file` 은 따옴표를 **벗기지 않습니다** — `init` 이 쓰는 따옴표 없이 `KEY=value` 로 적거나 `-e KEY` 로 넘기세요. Compose 의 `env_file:` 은 따옴표가 있어도 됩니다. 이미지에 `.env` 를 `COPY` 하지 마세요. |
+| **systemd** | 유닛에 `EnvironmentFile=/etc/myapp/redme-shield.env`(root 소유·권한 600). 따옴표가 있어도 됩니다. |
+| **Kubernetes** | `Secret` 을 만들어 `envFrom.secretRef` 로 넣습니다. 프록시 구성도 선언하세요(아래 2단계). |
+| **Vercel** | Project → Settings → Environment Variables. 엔진은 Node.js 런타임 함수와 라우트 핸들러(Next.js `proxy.js`)에서 돌고, Edge Middleware 에서는 돌지 않습니다. 격리 기억은 함수 인스턴스마다 따로이며, 페어링하면 차단 목록을 서로 공유합니다. |
+| **Netlify** | Site configuration → Environment variables. Functions(Node.js)만 지원합니다. Edge Functions 는 Deno 라서 지원하지 않습니다. |
+| **Cloudflare Workers / Pages Functions** | **지원하지 않습니다**(Node.js 내장 모듈 없음). 패키지는 모든 요청을 통과시키는 대역 모듈을 로드하고 그 사실을 알립니다. Cloudflare 뒤의 원본 서버에서 엔진을 돌리고 Cloudflare 를 프록시로 선언하세요(아래 2단계). |
+| **CI** | 저장소·조직 시크릿을 작업의 환경 변수로 노출합니다. `npx redme-shield scan` 과 `doctor --json` 은 환경 변수에서 읽습니다. CI 에서 `init` 은 필요 없습니다. |
+
+```bash
+npx redme-shield scan --app my-service     # 워커·컨테이너·CI 용 로컬 런타임 SBOM 및 Dockerfile root 권한 사슬 점검
+```
 
 ---
 
@@ -235,7 +317,7 @@ app.use(redmeShield({
 
 Python: `exclude_crawlers`, `allow_crawler_cidrs`, `known_crawlers="off"`. Go: `ExcludeCrawlers`, `AllowCrawlerCIDRs`, `KnownCrawlers: "off"`. 환경 변수: `REDME_SHIELD_CRAWLERS_EXCLUDE`, `REDME_SHIELD_CRAWLER_CIDRS`, `REDME_SHIELD_CRAWLERS=off`.
 
-**최신 대역 받기는 옵트인입니다.** 엔진은 스스로 어디에도 접속하지 않습니다. 스냅샷보다 새 대역이 필요하면 `npx redme-shield crawlers update` 를 실행하세요(예: 예약 작업). 위 목록을 내려받아(고정된 `https` 주소, 리다이렉트 없음, 목록당 1 MB·5초) `redme-shield-crawlers.json` 을 쓰고, 엔진을 `REDME_SHIELD_CRAWLERS_FILE=<그 파일>` 로 시작하면 됩니다. 코드에서는 `await shield.refreshCrawlerRanges()`(`refresh_crawler_ranges()`, `RefreshCrawlerRanges(ctx)`). 받지 못했거나, 공인 대역이 아닌 항목이 섞였거나, 사용 중인 목록의 절반보다 짧거나 3배보다 긴 목록은 받아들이지 않습니다. 사용 중인 목록이 덮는 주소 공간의 3배를 넘는 목록(작은 여유분 제외), 한 운영사가 2,097,152개를 넘는 IPv4 주소(전체 주소 공간의 약 0.05%)를 덮는 목록, 모든 운영사를 합쳐 4,194,304개를 넘는 목록도 마찬가지입니다. 출처가 갑자기 /12 블록 수천 개를 공개하더라도 인터넷 대부분이 「크롤러」가 되지는 않습니다. 항목은 적힌 그대로 세므로 겹치는 항목은 더 크게 계산될 뿐 작게 계산되지 않습니다. 사용 중인 대역은 그대로 두고 사유를 돌려주며(`crawlers_update_kept` 로 한 번 기록도 남깁니다), `crawlers update` 도 같은 검사를 거쳐 엔진이 받아들일 목록만 파일에 씁니다. 받아들였지만 절반 넘게 늘어난 목록은 기록됩니다(`crawlers_list_grew`). 운영사가 정말 이 한도를 넘겨 커졌다면 `allowCrawlerCidrs` 로 새 대역을 직접 추가하세요.
+**최신 대역 받기는 옵트인입니다.** 엔진은 스스로 어디에도 접속하지 않습니다. 스냅샷보다 새 대역이 필요하면 `npx redme-shield crawlers update` 를 실행하세요(예: 예약 작업). 위 목록을 내려받아(고정된 `https` 주소, 리다이렉트 없음, 목록당 1 MB·5초) `redme-shield-crawlers.json` 을 쓰고, 엔진을 `REDME_SHIELD_CRAWLERS_FILE=<그 파일>` 로 시작하면 됩니다. 코드에서는 `await shield.refreshCrawlerRanges()`(`refresh_crawler_ranges()`, `RefreshCrawlerRanges(ctx)`). 받지 못했거나, 공인 대역이 아닌 항목이 섞였거나, 사용 중인 목록의 절반보다 짧거나 3배보다 긴 목록은 받아들이지 않습니다. 사용 중인 목록이 덮는 주소 공간의 3배를 넘는 목록(단, 목록은 언제나 128항목·IPv4 16,384개까지는 받아들이므로 작은 운영사가 새 /19 를 공개해도 됩니다), 한 운영사가 2,097,152개를 넘는 IPv4 주소(전체 주소 공간의 약 0.05%)를 덮는 목록, 모든 운영사를 합쳐 4,194,304개를 넘는 목록도 마찬가지입니다. 출처가 갑자기 /12 블록 수천 개를 공개하더라도 인터넷 대부분이 「크롤러」가 되지는 않습니다. 항목은 적힌 그대로 세므로 겹치는 항목은 더 크게 계산될 뿐 작게 계산되지 않습니다. 사용 중인 대역은 그대로 두고 사유를 돌려주며(`crawlers_update_kept` 로 한 번 기록도 남깁니다), `crawlers update` 도 같은 검사를 거쳐 엔진이 받아들일 목록만 파일에 씁니다. 받아들였지만 절반 넘게 늘어난 목록은 기록됩니다(`crawlers_list_grew`). 운영사가 정말 이 한도를 넘겨 커졌다면 `allowCrawlerCidrs` 로 새 대역을 직접 추가하세요.
 
 **도메인으로 크롤러 허용하기(옵트인).** 대역을 공개하지 않고 DNS 확인을 안내하는 운영사가 있습니다. 주소의 이름을 조회하고(역방향 DNS), 그 이름이 운영사 도메인 아래일 때만 인정한 뒤, 그 이름을 다시 조회해 같은 주소로 돌아올 때만 받아들이는 방식입니다. `crawlerDns: true`(`REDME_SHIELD_CRAWLER_DNS=on`)를 켜면 엔진이 아래 접미사와 직접 추가한 도메인에 대해 이 확인을 수행합니다.
 
@@ -262,13 +344,13 @@ app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com']
 | 클라우드·서버 호스트가 모든 고객에게 주는 이름 | 사업자가 역방향 이름과 그것을 확인해 주는 정방향 레코드를 함께 만들어 줍니다 | `amazonaws.com`(EC2: `ec2-….compute-1.amazonaws.com`), `googleusercontent.com`(`bc.`·`gae.` 포함), `azure.com`, `cloudapp.net`, `linode.com`, `linodeusercontent.com`, `vultr.com`, `vultrusercontent.com`, `ovh.net`, `your-server.de`(Hetzner), `oraclecloud.com`, `hwclouds-dns.com`, `contaboserver.net`, `scw.cloud`, `1e100.net`, `compute.internal` … |
 | CDN 엣지 | 엣지가 어느 고객을 위해서든 오리진에서 가져옵니다 | `cloudfront.net`, `akamaitechnologies.com`, `fastly.net`, `cloudflare.com` … |
 | 동적 DNS·와일드카드 주소 서비스 | 누구나 이름을 등록해 아무 주소로나 연결할 수 있습니다 | `duckdns.org`, `no-ip.com`, `ddns.net`, `nip.io`, `sslip.io` … |
-| 공개 접미사 | 서로 무관한 사이트들이 공유합니다 | 라벨 하나(`com`), `co.uk`, `com.au`, `or.kr` …(Public Suffix List 자체는 싣지 않습니다. 국가 코드 아래에서 첫 라벨이 `co`·`com`·`or`·`ne`·`ac` … 인 두 라벨 도메인을 거부합니다) |
+| 공개 접미사 | 서로 무관한 사이트들이 공유합니다 | 라벨 하나(`com`), `co.uk`, `com.au`, `or.kr`, `uk.com` …(Public Suffix List 자체는 싣지 않습니다. 국가 코드 아래의 두 라벨 도메인은 첫 라벨이 `co`·`com`·`net`·`org`·`gov`·`edu`·`ac`·`mil` 이거나 그 국가 레지스트리의 2단계 라벨(`or.kr`·`ne.jp`·`me.uk`·`gob.mx` …)일 때 거부합니다. 같은 글자라도 다른 국가 코드 아래(`hs.fi`·`ad.nl`·`go.co`)에서는 일반 도메인이므로 받아들입니다) |
 | IP 주소에서 만든 이름 | 주소마다 하나씩인 이름은 크롤러가 아니라 서버를 가리킵니다 | `ec2-13-124-0-10.…`, `ip-51-77-1.eu`, `static.1.1.216.95.…` |
 | `google.com` 과 그 아래 | 위의 두 호스트 이름 형태만 Google 의 크롤러입니다 | `google.com`, `mail.google.com` |
 
 전체 목록은 [tools/gen_crawlers.py](../tools/gen_crawlers.py) 의 `RENTED_PTR` 이며 세 엔진이 한 목록을 씁니다. 모든 사업자를 담은 것은 아니므로, 목록에 없는 유효한 도메인은 적은 그대로 받아들입니다. 사업자의 도메인이나, 소유하지 않은 도메인의 역방향 조회 이름이 아니라 직접 소유한 도메인을 적으세요.
 
-조회가 요청을 지연시키는 일은 없습니다. 공개 대역에 없는 주소에 규칙이 처음 적용되려는 순간 백그라운드에서 시작되며, 그 첫 요청은 평소 규칙대로 처리됩니다. 답이 오면 그 주소는 통과하고 그 사이 받은 격리는 해제됩니다(`crawler_verified`). 결과는 캐시되고(확인되면 하루, 아니면 1시간, 시간 초과·리졸버 오류는 5분), 확인 한 건의 시한은 300 ms(`crawlerDnsTimeoutMs`), 동시에 최대 8건, 초당 약 10건까지만 시작합니다. 확인되지 않은 주소는 그냥 크롤러가 아닐 뿐이며 평소 규칙이 적용됩니다(더 엄격해지지 않습니다). Node.js 와 Go 는 시한에 조회를 취소합니다. Python 의 시스템 리졸버는 중단할 수 없어 시한을 답에 적용하고(늦게 온 답은 실패로 처리), 조회는 리졸버가 포기할 때까지(보통 5초) 자리를 잡고 있습니다. 응답이 느린 역방향 영역 하나가 여덟 자리를 모두 차지하지 못하도록, 한 /24(IPv4) 또는 /48(IPv6)에는 동시에 최대 두 건만 조회합니다.
+조회가 요청을 지연시키는 일은 없습니다. 공개 대역에 없는 주소에 규칙이 처음 적용되려는 순간 백그라운드에서 시작되며, 그 첫 요청은 평소 규칙대로 처리됩니다. 답이 오면 그 주소는 통과하고 그 사이 받은 격리는 해제됩니다(`crawler_verified`). 결과는 캐시되고(확인되면 하루, 아니면 1시간, 시간 초과·리졸버 오류는 5분), 확인 한 건의 시한은 300 ms(`crawlerDnsTimeoutMs`), 동시에 최대 8건, 초당 약 10건까지만 시작합니다. 확인되지 않은 주소는 그냥 크롤러가 아닐 뿐이며 평소 규칙이 적용됩니다(더 엄격해지지 않습니다). Node.js 와 Go 는 시한에 조회를 취소합니다. Python 의 시스템 리졸버는 중단할 수 없어 시한을 답에 적용하고(늦게 온 답은 실패로 처리), 조회는 리졸버가 포기할 때까지(보통 5초) 자리를 잡고 있습니다. 응답이 느린 역방향 영역 하나가 여덟 자리를 모두 차지하지 못하도록, 한 /24(IPv4) 또는 /48(IPv6)에는 동시에 최대 두 건만 조회합니다. 허용 시간을 넘긴 조회(어차피 답을 버립니다)는 여덟 자리에서 빼고, 그 /24·/48 은 5분 동안 새로 조회하지 않으며, 그렇게 리졸버를 기다리는 조회는 최대 24건으로 제한합니다 — 느린 영역이 여러 블록에 흩어져 있어도 다른 크롤러의 확인이 멈추지 않습니다.
 
 이 기능이 하지 않는 것:
 
@@ -283,6 +365,10 @@ app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com']
 ```bash
 npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워크 확인을 건너뛰려면 --offline
 ```
+
+같은 명령이 Python(`python -m redme_shield doctor`)과 Go(`go run …/cmd/redme-shield@latest doctor`)에도 있고, 각자 자기 엔진을 잽니다. 키가 `.env` 에만 있고 환경 변수에는 없는 경우도 알려 줍니다(파일을 읽게 하는 방법과 함께).
+
+**서명된 규칙 갱신.** 엔진이 확인하는 응답 서명은 한 가지입니다: 페어링 비밀로 만든 응답 HMAC(`x-shield-resp-sig` 헤더). 규칙 갱신이 이 헤더 없이 오면 `doctor` 가 그렇게 알려 주고(다른 서명 헤더가 보이면 그 이름도 알려 주지만, 이번 릴리스는 그것을 검증하지 않습니다), 이때 무결성은 TLS 와 서명된 요청에 기대게 됩니다. `REDME_SHIELD_REQUIRE_SIGNED_LISTS=1` 은 이 헤더가 없는 갱신을 모두 거부합니다 — 헤더를 보내지 않는 서버라면 규칙 갱신이 하나도 적용되지 않습니다(로컬 규칙은 계속 집행되고 엔진은 `unsigned_lists` 를 남깁니다). `doctor` 가 유효한 응답 서명을 보고할 때만 켜세요.
 
 설치된 엔진 버전과 무결성, `.env` 권한, 프록시 설정(추가할 줄 포함), 시계 오차, 규칙 서버 도달 여부, 동작 자가 시험, 해당 장비에서 잰 오버헤드를 텍스트로 보여 줍니다. 비밀 값은 출력하지 않고, 포트를 열지 않으며, 텔레메트리를 보내지 않습니다. QA 트래픽은 `REDME_SHIELD_TEST_TOKEN` 을 설정한 뒤 `x-redme-shield-test: <토큰>` 헤더를 붙이면, 규칙은 평소대로 응답하되 격리·통계·보고에서 빠집니다.
 
@@ -316,7 +402,9 @@ npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워�
 오픈소스 미들웨어만으로도 오프라인에서 영구히 동작합니다. 여기에 실시간 글로벌 위협 두뇌, 응답 기밀유출 실시간 치환, 멀티 서버 동시 면역, 또는 공격자 인프라 역추적·폐쇄가 필요해지면 **동일한 미들웨어 그대로** Redme 클라우드 두뇌를 1클릭 OAuth로 연결할 수 있습니다.
 
 ```bash
-npx redme-shield init
+npx redme-shield init                                                       # Node.js
+python -m redme_shield init                                                 # Python
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
