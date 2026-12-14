@@ -462,7 +462,10 @@ export function printable(v, max = 300) {
 export function checkBaseUrl(raw) {
   let u;
   try { u = new URL(raw); } catch { throw new Error('The server URL is not a URL.'); }
-  const local = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+  // `local` is judged on the host as it was typed: URL parsing turns `127.1` or `2130706433` into 127.0.0.1, and the
+  // other two command lines do not accept those spellings.
+  const typed = (/^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#@]*@)?(\[[^\]]*\]|[^/?#:]*)/i.exec(String(raw)) || [])[1]?.toLowerCase() || '';
+  const local = (typed === '127.0.0.1' || typed === 'localhost' || typed === '[::1]') && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]');
   if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) throw new Error('The server URL must start with https:// (http:// is accepted for localhost only).');
   if (u.username || u.password) throw new Error('The server URL must not contain credentials.');
   return u.origin;
