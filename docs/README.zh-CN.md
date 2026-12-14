@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://redme.ai/zh/open-source">
-    <img src="../assets/hero-banner.png" alt="Redme Shield，全球首款 AI 黑客防御工具" width="100%" />
+    <img src="../assets/hero-banner.png" alt="Redme Shield，全球首款开源 AI 黑客防护盾" width="100%" />
   </a>
 </p>
 
@@ -19,7 +19,7 @@
 
 # Redme Shield
 
-**全球首款 AI 黑客防御工具。** 免费开源。
+**全球首款开源 AI 黑客防护盾。** 采用 MIT 许可证，免费使用。
 
 AI 黑客工具整天都在扫描服务器，寻找暴露在外的密钥、配置文件和备份。把 Redme Shield 加到你的服务器上，它会在这些工具常找的路径上放置诱饵，并拦截触碰诱饵的访问者。
 

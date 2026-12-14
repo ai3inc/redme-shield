@@ -1,7 +1,7 @@
 {
   "name": "redme-shield",
   "version": "6.2.1",
-  "description": "The world's first AI hacking defense tool. Free middleware for Node.js, Python and Go that puts decoys on the paths hackers look for and blocks whoever touches one.",
+  "description": "The world's first open-source AI hacking shield. Free middleware for Node.js, Python and Go that puts decoys on the paths hackers look for and blocks whoever touches one.",
   "license": "MIT",
   "type": "module",
   "author": "AI3 Inc. <support@redme.ai> (https://redme.ai)",

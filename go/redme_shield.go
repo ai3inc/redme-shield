@@ -1,4 +1,4 @@
-// Package redmeshield provides the Redme Shield Open-Source AI Attack Defense Harness (Go 1.21+, stdlib only, MIT License).
+// Package redmeshield provides Redme Shield, an open-source shield against AI hacking (Go 1.21+, stdlib only, MIT License).
 // Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
 //
 // 1-Line Quickstart (net/http, Chi, Gin, Echo, stdlib):

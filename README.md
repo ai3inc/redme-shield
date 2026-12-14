@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://redme.ai/en/open-source">
-    <img src="assets/hero-banner.png" alt="Redme Shield, the world's first AI hacking defense tool" width="100%" />
+    <img src="assets/hero-banner.png" alt="Redme Shield, the world's first open-source AI hacking shield" width="100%" />
   </a>
 </p>
 
@@ -19,7 +19,7 @@
 
 # Redme Shield
 
-**The world's first AI hacking defense tool.** Free and open source.
+**The world's first open-source AI hacking shield.** Free, under the MIT license.
 
 AI hacking tools scan servers all day, looking for exposed keys, settings files and backups. Add Redme Shield to your server and it places decoys on the paths they look for, then blocks whoever touches one.
 

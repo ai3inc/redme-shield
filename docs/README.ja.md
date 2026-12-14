@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://redme.ai/ja/open-source">
-    <img src="../assets/hero-banner.png" alt="Redme Shield、世界初のAIハッキング防御ツール" width="100%" />
+    <img src="../assets/hero-banner.png" alt="Redme Shield、世界初のオープンソースAIハッキングシールド" width="100%" />
   </a>
 </p>
 
@@ -19,7 +19,7 @@
 
 # Redme Shield
 
-**世界初のAIハッキング防御ツール。** 無料のオープンソースです。
+**世界初のオープンソースAIハッキングシールド。** MITライセンスで無料です。
 
 AIハッキングツールは一日中サーバーを探し回り、公開されたままのキー、設定ファイル、バックアップを見つけようとします。Redme Shield をサーバーに追加すると、そうしたツールがよく探すパスにおとりを置き、触れた相手を遮断します。
 

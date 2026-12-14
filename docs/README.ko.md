@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://redme.ai/open-source">
-    <img src="../assets/hero-banner.png" alt="Redme Shield, 세계 최초 AI 해킹 방어 도구" width="100%" />
+    <img src="../assets/hero-banner.png" alt="Redme Shield, 세계 최초 오픈소스 AI 해킹 쉴드" width="100%" />
   </a>
 </p>
 
@@ -19,7 +19,7 @@
 
 # Redme Shield
 
-**세계 최초 AI 해킹 방어 도구.** 무료 오픈소스입니다.
+**세계 최초 오픈소스 AI 해킹 쉴드.** MIT 라이선스로 무료입니다.
 
 AI 해킹 도구는 하루 종일 서버를 뒤지며 노출된 키, 설정 파일, 백업을 찾습니다. Redme Shield를 서버에 추가하면 그 도구들이 자주 찾는 경로에 미끼를 놓고, 걸려든 접속자를 차단합니다.
 
