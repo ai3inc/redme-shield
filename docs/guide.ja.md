@@ -1,0 +1,474 @@
+# 詳細ガイド
+
+[English](guide.md) · [한국어](guide.ko.md) · **日本語** · [简体中文](guide.zh-CN.md)
+
+[← README に戻る](README.ja.md)
+
+---
+
+## 30秒クイックスタート
+
+Redme Shield は、Node.js・Python・Go 向けの無料のミドルウェアで、MIT ライセンスです。アカウントなしで動き、Redme クラウドに接続しない限り、通信は一切行いません。1 リクエストあたりの追加時間は、Node.js と Go で約 1 µs、Python で約 9 µs です([実測](#実測オーバーヘッド))。Shield 自身にエラーが起きても、リクエストはそのままアプリに渡ります。
+
+言語を選んでください。`init` がフレームワークを見つけ、追加する行とその場所を表示し、ブラウザーで Redme クラウドに接続するかを尋ねます。どちらの手順もアカウントは不要です。接続を省くには `--offline` を付けます。
+
+**Node.js** (18+, ESM)
+
+```bash
+npx redme-shield init            # package.json に redme-shield を追加(1 回だけ確認します)、.env にシードを書き込み、ブラウザーで接続します
+```
+```javascript
+import { redmeShield } from 'redme-shield';
+app.use(redmeShield());          // Express / Connect — 見つけたフレームワークに合う行を CLI が表示します
+```
+
+**Python** (3.9+)
+
+```bash
+pip install redme-shield
+redme-shield init                # パッケージと一緒にインストールされます。`python -m redme_shield init` でも同じですが、現在のフォルダーを先に探します
+```
+```python
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 任意の ASGI アプリ
+```
+
+**Go** (1.21+)
+
+```bash
+go get github.com/ai3inc/redme-shield/go/v6@latest
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+```
+```go
+import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
+```
+
+どの言語でも、`init` が行うことは同じです。
+
+- フレームワークを検出し、追加する行とその場所を表示します。コードは書き換えません。
+- `.env` に `REDME_SHIELD_SEED` を書き込みます。`--offline` を付けない限り、ブラウザーを 1 回開いて Redme クラウドに接続し、受け取った鍵も `.env` に書き込みます。
+- 新しく作る `.env` は、所有者だけが読める状態(モード 600)にします。既存の `.env` は、モード・所有者・内容をそのまま保ちます。ほかのユーザーが読める場合は、`init` が知らせます。
+- ブラウザーでの接続を始める前に、`.env` に書き込めるかを確認します。そのため、発行された鍵が書き込みエラーで失われることはありません。
+- シークレットは表示しません。`.gitignore` は編集せず、`.env` が載っていなければ知らせます。
+
+インストールの確認と `--offline` について:
+
+- `npx redme-shield init` は **「Add redme-shield to this project? (Y/n)」**(redme-shield をこのプロジェクトに追加しますか、という質問です)を 1 回だけ尋ねます。「はい」と答えると、プロジェクト自身のパッケージマネージャー(npm・pnpm・yarn・bun。ロックファイルで判定します)を実行し、動作中の CLI とまったく同じバージョンをインストールします。`--yes` は質問を省き、`--no-install` はパッケージマネージャーを実行しません。
+- 端末がない場合(CI やパイプ)は、何も実行しません。代わりに、コマンドを表示し、エンジンファイルのコピーを書き出します。
+- **`node_modules` のないチェックアウトでは、既定の答えは「いいえ」です。** パッケージマネージャーが、プロジェクトのすべての依存関係をインストールし、そのインストールスクリプトを実行するためです。信頼できないリポジトリでは、`--no-install` を使ってください。
+- `--offline` は、3 言語のどれでも通信を一切行いません。例外は Node.js の `--offline --yes` だけです。パッケージマネージャーを実行するため、そのレジストリに接続します。
+
+> **エンジンは `REDME_SHIELD_*` を、`.env` ファイルではなくプロセスの環境変数から読みます。** 単なる `node app.js` は `.env` を読み込みません。その場合、アプリは未接続のまま動き、シードがないことを 1 回だけ知らせます。先にファイルを読み込ませてください。
+>
+> - Node.js: `node --env-file=.env app.js`(20.6 以降)または `import 'dotenv/config'`。Next.js と NestJS の `ConfigModule` は、`.env` を自分で読みます。
+> - Python: `uvicorn --env-file .env …` または `load_dotenv()`(どちらも python-dotenv が必要です)。gunicorn の場合は、起動の前に `set -a; . ./.env; set +a` を実行します。
+> - Go: `set -a; . ./.env; set +a`、systemd の `EnvironmentFile=`、または `github.com/joho/godotenv`。
+>
+> 値が `.env` にあって環境変数にない場合は、`doctor` が知らせます。
+
+### フレームワークに組み込む
+
+```javascript
+// Express / Connect / NestJS(NestFactory.create の後)— `(req, res, next)` 方式ならどれでも
+import { redmeShield } from 'redme-shield';
+app.use(redmeShield());
+
+// フレームワークなし: 標準の http モジュール
+import http from 'node:http';
+const shield = redmeShield();
+http.createServer((req, res) => shield(req, res, () => handle(req, res))).listen(3000);
+
+// Fastify: 先に Connect アダプターを登録します
+await app.register(import('@fastify/middie'));
+app.use(redmeShield());
+
+// Koa: ラップして使います
+import c2k from 'koa-connect';
+app.use(c2k(redmeShield()));
+
+// Node.js ランタイムの Next.js(Next 16 の `proxy.js`、またはルートハンドラー): エンジンを直接呼び出します。
+// Node.js 上の Hono(@hono/node-server)も同じ方式で、`npx redme-shield init` がそのコードを表示します。
+import { Shield } from 'redme-shield';
+const shield = Shield.fromEnv();
+export function proxy(request) {
+  // ここではソケットのアドレスを取得できないため、ホスティング環境が付ける転送ヘッダーを使います(構成の宣言は下のステップ 2)
+  const who = shield.resolveClient('', Object.fromEntries(request.headers));
+  const dec = shield.decideRequest({ method: request.method, path: request.nextUrl.pathname, query: request.nextUrl.search.slice(1),
+    host: request.headers.get('host') || '', clientIp: who.ip, clientScope: who.scope, headers: Object.fromEntries(request.headers) });
+  if (dec) return new Response(dec.body, { status: dec.status, headers: { 'content-type': dec.contentType, 'cache-control': 'private, no-store' } });
+}
+```
+
+```python
+# FastAPI / Starlette / ASGI
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)
+
+# Flask
+from redmeshield import ShieldWSGIMiddleware
+app.wsgi_app = ShieldWSGIMiddleware(app.wsgi_app)
+
+# Django — wsgi.py(asgi.py では ShieldMiddleware(get_asgi_application()))
+from redmeshield import ShieldWSGIMiddleware
+application = ShieldWSGIMiddleware(get_wsgi_application())
+```
+
+```go
+// net/http、Chi、Gin、Echo — http.Handler であればどれでも
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
+
+// Fiber — Fiber に同梱の net/http アダプター経由
+app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
+```
+
+Node.js パッケージは **ESM 専用**です(`import`。`require()` は Node.js 22 以降で使えます)。エッジランタイム(Edge ランタイムの Next.js `middleware.js`、Cloudflare Workers、Deno ベースのエッジ関数)は対象外です。エンジンは、Node.js サーバー向けに作り、検証しているためです。これらのランタイムでは、パッケージが代替モジュールを読み込み、1 行(`[redme-shield] NOT ACTIVE …`)を記録して、すべてのリクエストを通します。Node.js ランタイムに移るまで、何も保護されません。これらのランタイムでは、エクスポートされる `UNSUPPORTED_RUNTIME` が `true` になります。
+
+**Go のモジュールパス。** モジュールは `github.com/ai3inc/redme-shield/go/v6` です。Go は v2 以降、メジャーバージョンをパスに含めることを求めるため、`…/go@v6.x` は取得できません。リリースのタグは `go/v6.x.y` です。単一ファイルのコピーも引き続き使えます。`npx redme-shield init --stack go --offline` が `internal/redmeshield/redme_shield.go` を書き出します。
+
+### 手元のマシンで確かめる
+
+```bash
+npx redme-shield selftest        # または: python -m redme_shield selftest · go run …/cmd/redme-shield@latest selftest
+```
+
+エンジン単体で実行し、ソケットも通信も使わず、アプリには触れません。スキャナーにはおとりが返ること、そのあと同じアドレスは拒否されること、通常のクライアントは通過すること、既知のクローラーにはおとりが返らないこと、ローカルのクライアントは拒否されないことを確認できます。
+
+最後の点が、`curl http://localhost:3000/.env` の結果が一見おかしく見える理由です。毎回おとりが返り、403 にはなりません。**ループバックとプライベートアドレスは、設計上ブロックしません**(ヘルスチェック、自分のプロキシ、自分のマシンを止めないためです)。実行中のアプリで一連の流れを確かめるには、ローカルのプロキシが付けるヘッダーに、文書用アドレスを指定します。
+
+```bash
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/.env    # 200、おとり
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 以後 30 分間は 403
+curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googlebot のアドレス: アプリに届く(404)
+```
+
+リクエストがプライベートアドレス(自分のマシン)から届くため、エンジンはそれを、ヘッダーを追記したプロキシとして扱います。インターネット上のクライアントは、プロキシの構成が許さない限り、同じことはできません(下のステップ 2)。連携済みのエンジンは、ループバックとプライベートのクライアントについて何も報告しないので、ローカルの素の `curl` はコンソールに表示されません。上の文書用アドレスは、ほかのスキャナーと同じように報告されます。
+
+### 鍵を自分で設定する場合(サーバー・CI・プラットフォーム)
+
+ブラウザーでの接続には、人の操作が 1 回必要です。それ以外の場所では、`init` が書き込んだ 3 つの値(`REDME_SHIELD_URL`・`REDME_SHIELD_KEY_ID`・`REDME_SHIELD_SECRET`)と `REDME_SHIELD_SEED` を、お使いのプラットフォームがシークレットを保管する場所にコピーしてください。コンソール [redme.ai/app?tab=shield](https://redme.ai/app?tab=shield) で鍵を作成することもできます。名前は Node.js・Python・Go で共通です。鍵がなければ、エンジンはオフラインのオープンソースエンジンとして動きます。シードがなければ、署名付きの偽の値(カナリア)は再起動をまたげません。
+
+| 場所 | 設定方法 |
+| :--- | :--- |
+| **サーバー上の `.env`** | `init` が書いたファイル(モード 600)を、上で示した方法で読み込みます。コミットしないでください。 |
+| **Docker** | `docker run --env-file` は引用符を**取り除きません**。`init` が付ける引用符なしの `KEY=value` で書くか、`-e KEY` で渡してください。Compose の `env_file:` は、引用符付きでも読めます。イメージに `.env` を `COPY` しないでください。 |
+| **systemd** | ユニットに `EnvironmentFile=/etc/myapp/redme-shield.env`(root 所有、モード 600)を書きます。引用符付きでも読めます。 |
+| **Kubernetes** | `Secret` を作り、`envFrom.secretRef` で渡します。プロキシ構成も宣言してください(下のステップ 2)。 |
+| **Vercel** | Project → Settings → Environment Variables。エンジンは、Node.js ランタイムの関数とルートハンドラー(Next.js の `proxy.js`)で動き、Edge Middleware では動きません。ブロックリストは、関数インスタンスごとにメモリ上に持ちます。連携すると、インスタンス間でブロックリストを共有します。 |
+| **Netlify** | Project configuration → Environment variables。Functions(Node.js)のみです。Edge Functions は Deno で動くため、対象外です。 |
+| **Cloudflare Workers / Pages Functions** | **対象外です。** Workers は、`nodejs_compat` フラグで Node.js のモジュールを提供できます(互換性日付 2026-08-04 以降は既定で有効)が、このエンジンは Node.js サーバー向けに作られています。Workers では、パッケージがすべてのリクエストを通す代替モジュールを読み込み、その旨を表示します。代わりに、Cloudflare の背後にあるオリジンでエンジンを動かし、Cloudflare をプロキシとして宣言してください(下のステップ 2)。 |
+| **CI** | リポジトリまたは組織のシークレットを、ジョブの環境変数として渡します。`npx redme-shield scan` と `doctor --json` は、環境変数から読みます。CI では `init` は不要です。 |
+
+```bash
+npx redme-shield scan --app my-service     # ワーカー・コンテナー・CI 向けに、ロックファイルと Dockerfile の root 実行を点検します
+```
+
+---
+
+## 無料版でできること
+
+Redme Shield は、一般的なスキャナーのワードリストに含まれる 33 個のパス(`/.env`、`/.git/config`、`/.aws/credentials`、`/id_rsa`、`/backup.sql` など)へのリクエストを監視します。
+
+- **おとり。** これらのパスへの最初のリクエストには、おとりを返します。署名付きの偽の値(「カナリア」)を含む、偽のファイルです。その後は、同じアドレスからのリクエストを、ブロック期間中は拒否します(設定やログでは「隔離(quarantine)」と呼びます)。
+- **カナリアの再利用。** ツールがカナリアを認証情報ヘッダー(Bearer または Basic 認証、`X-Api-Key` …)に載せて送り返すと、そのアドレスをブロックします。URL、ほかのヘッダー、ブラウザーのリクエストで戻ってきたカナリアは、そのリクエストだけを拒否し、`canary_seen` として報告します。誰もブロックしません。ほかのサイトのページが、訪問者のブラウザーにそのようなリクエストを送らせることができるためです。Cookie 内のカナリアは、報告するだけです。カナリアは、シード(`REDME_SHIELD_SEED`)から導いた鍵で署名されるため、すべてのワーカーが、再起動後も識別できます。リクエスト本文は読まないので、本文の中のカナリアは検知しません。
+- **既知のクローラーは通過します。** 検索エンジン、リンクプレビューの取得ツール、AI クローラーは、送信元のアドレスで識別します(運営者が公開しているレンジ。逆引き DNS による確認は、任意で有効にします)。拒否も、ブロックも、おとりの応答も行いません。クローラーを名乗る `User-Agent` だけでは、特別扱いされません。詳細と制限: [セクション 4](#4-検索エンジンリンクプレビューai-クローラーは通過させます)。
+- **設計上の安全性。** ループバックとプライベート(RFC 1918)のアドレスは決してブロックせず、内部エラーが起きたときは、そのままアプリにリクエストを渡します。1 リクエストあたりのコストは、数マイクロ秒です([実測](#実測オーバーヘッド))。
+- **ローカルスキャン。** `npx redme-shield scan` が、手元のマシンでロックファイルと Dockerfile を点検します。コンテナーが `root`(`UID 0`)で動いていないかも調べます。
+
+無料版が単体で行うのは、おとりのパスを要求したクライアント、またはカナリアを再利用したクライアントを見つけ、ローカルでブロックして、知らせることです(`onEvent`、`stats().recent`、1 分に 1 行の要約ログ)。公開スキャンツールの既定の User-Agent と、1 つのアドレスからの 404/401 の急増は、報告するだけで、既定では拒否しません。学習済みのルールは持たず、クレデンシャルスタッフィング、列挙、スクレイピングは検知しません。33 個のパスのどれにも触れないスキャナーは、オープンソースエンジン単体では検知できません。
+
+---
+
+## 本番環境で安全に使う
+
+正規のユーザーをブロックすることは、防御ツールにとって最悪の失敗です。次の手順で、それを避けられます。
+
+**最初に、インストールにシードを与えてください。** `npx redme-shield init` が、`.env` に `REDME_SHIELD_SEED` を書き込みます。自分で設定することもできます。32 文字以上のランダムな文字列を、すべてのインスタンスで同じ値にしてください。シードがあれば、カナリアは再起動後も有効で、すべてのワーカーが識別します。シードがないと、カナリアは 1 つのプロセスに結び付き、エンジンは起動時にその旨を 1 回知らせます。シードを変更すると、それ以前に配ったカナリアはすべて無効になるため、全インスタンスで同時に変更してください。シードがログに出ることも、報告されることもありません。
+
+### 1. まず観察し、次に適用し、1行で戻す
+
+```bash
+REDME_SHIELD_MODE=observe REDME_SHIELD_MIRAGE=observe   # 拒否もおとりの応答もせず、検知した件数を数えるだけです
+```
+
+```javascript
+const mw = redmeShield();
+app.use(mw);
+app.get('/internal/shield', (req, res) => res.json(mw.shield.stats())); // このルートのアクセス制御は自分で設定してください
+```
+
+`stats().observe` で、適用していたら何をしたかを確認できます。ルールごとの件数、上位のパス、セッション Cookie や認証情報を持っていたヒットの割合(本物のユーザーらしさの目安)です。問題なければ、2 つの変数を外します。その後に問題が起きた場合は、次のように戻します。
+
+```bash
+REDME_SHIELD_MODE=observe      # 数えるのは続け、拒否だけを止めます
+REDME_SHIELD_DISABLED=1        # 緊急スイッチ: すべて素通しにします。ルールも通信もなし
+```
+
+### 2. プロキシ構成を宣言する
+
+クライアントのアドレスは、それを伝えたホップを信頼できる範囲でしか、信頼できません。設定がない場合、Shield は、直接接続のクライアントにはソケットのアドレスを使います。プライベートアドレスのプロキシの背後では、`X-Forwarded-For` の一番右のエントリ、つまり自社のプロキシが追記した値を使います。それより左の値は、ほかの誰かが書いたものなので、Shield は「申告」として扱います。申告は、ブロックの範囲を、転送されてきた個々のクライアントに絞るために使います。そのため、共有プロキシや CDN のエッジ経由のスキャンで、その背後の全員が締め出されることはありません。ただし、申告を身元として信頼することも、許可リストに載せることも、申告だけでアドレスをブロックすることもありません。
+
+**既定値の既知の制限。** Shield は、宣言されていない CDN のエッジと、ヘッダーを偽装するクライアントを区別できません。そのため、宣言がない状態では、スキャナーは、でたらめな `X-Forwarded-For` のエントリを 1 つ加えるだけで、30 分間のローカルのブロックを回避できます。nginx や ALB が 1 段あるだけの構成でも、同じです。おとり、カナリアの検知、共有ブロックリストは、引き続き働きます。**アプリの前段にプロキシがちょうど 1 段あり、その手前に CDN も別のプロキシもない場合は、`REDME_SHIELD_TRUST_PROXY_HOPS=1` を設定してください。** この隙間が閉じ、6.0 と同じ動作になります。稼働中のアプリは、10 分以上にわたって、単一のホップ経由で多数の異なるクライアントを確認し、CDN の痕跡がない場合に、`proxy_hint` を 1 回だけ記録します。CDN のヘッダーが見えた場合は、代わりに `cdn_hint` を記録します。その場合は、CDN を宣言し(下の表)、hops は 1 にしないでください。
+
+**自社のプロキシが 2 段以上続く構成**(ロードバランサーの背後にイングレスがあり、CDN はない): 設定がないと、一番右のエントリがプライベートアドレスになるため、ローカルのブロックは働きません。共有ブロックリストは、転送されたアドレスと引き続き照合します。`REDME_SHIELD_TRUSTED_PROXIES=private` を宣言してください。ただし、各プロキシが自分の見たアドレスを追記していて、最初のプロキシが本物のクライアントアドレスを見ている場合に限ります。手前にある何かが送信元アドレスを書き換える場合(SNAT、Docker ブリッジ、`externalTrafficPolicy: Cluster` の Kubernetes サービス)は、左側のエントリをクライアントが書けてしまうため、宣言しないでください。
+
+**ヘッダーを書くものがない構成(NAT またはレイヤー 4 ロードバランサーのみ)。** HTTP プロキシが前段にないのに、接続元(peer)のアドレスがプライベートになる構成があります。`externalTrafficPolicy: Cluster` の `LoadBalancer` タイプの Kubernetes `Service`、公開した Docker のポート、NAT ゲートウェイ、送信元アドレスを書き換える TCP 専用のロードバランサーなどです。この場合、アプリが見る接続元はプライベートアドレスで、エントリが 1 つだけの `X-Forwarded-For` は、*クライアント*が書いた値です。宣言がないと、Shield はそのエントリをクライアントのアドレスとして受け入れます。すると、インターネット上の誰でも、クローラーのアドレスをそこに書くだけで、すべてのルールを通過できます。プロキシの範囲なしで、クライアントアドレスのヘッダーだけを宣言した構成にも、同じ問題があります。実際の構成のとおりに宣言してください。
+
+- ヘッダーを書く HTTP プロキシがないなら、ヘッダーを無視します。コードで `trustProxy: false`(Python は `trust_proxy=False`、Go は `NoTrustProxy: true`。環境変数はありません)。または、本物の送信元アドレスが保たれるようにします(Kubernetes では `externalTrafficPolicy: Local`)。
+- ヘッダーを書くプロキシがあるなら、そのプロキシを宣言し(`REDME_SHIELD_TRUST_PROXY_HOPS=1`、または `REDME_SHIELD_TRUSTED_PROXIES=<そのアドレス>`)、アプリに到達できるのはそのプロキシだけにします。
+
+**オリジンを閉じ、プロキシにヘッダーを書かせてください。** どの構成を宣言する場合でも、オリジンに到達できるのは CDN またはプロキシだけにします(ファイアウォールやセキュリティグループで)。プロキシの範囲なしで宣言したクライアントアドレスのヘッダーと、`REDME_SHIELD_TRUST_PROXY_HOPS` を 2 以上にした構成は、アプリ前段のプロキシに接続できる相手を、誰でも信頼します。そこに直接到達できる人は、任意のアドレスをクライアントとして名乗り、そのアドレスをブロックさせることができます。どちらの設定でも、エンジンは起動時に 1 回警告します。範囲を宣言した場合は、その範囲を経由したリクエストのヘッダーだけを受け入れます。アプリ前段のプロキシは、`X-Forwarded-For` に追記するか、上書きしなければなりません(nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`)。クライアント自身のヘッダーをそのまま通すプロキシでは、誰でも任意のアドレスを名乗れます。
+
+構成を宣言すると、アドレス単位で厳密にブロックできます。
+
+| アプリの前段 | 設定 |
+| :--- | :--- |
+| なし(クライアントが直接接続) | 不要 |
+| NAT またはレイヤー 4 ロードバランサーのみ(ヘッダーを書くものがない: Kubernetes の `externalTrafficPolicy: Cluster`、Docker の公開ポート) | コードで `trustProxy: false`(Python は `trust_proxy=False`、Go は `NoTrustProxy: true`) |
+| `X-Forwarded-For` を追記するプロキシ/ロードバランサーが 1 台(nginx、AWS ALB、Kubernetes ingress) | `REDME_SHIELD_TRUST_PROXY_HOPS=1` |
+| プライベートなプロキシが 2 段以上続き、それぞれが自分の見たアドレスを追記する。前段に CDN も NAT もない | `REDME_SHIELD_TRUSTED_PROXIES=private` |
+| Cloudflare から直接アプリへ | `REDME_SHIELD_TRUSTED_PROXIES=<cloudflare.com/ips の範囲>` + `REDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip` |
+| Cloudflare → ロードバランサー → アプリ | `REDME_SHIELD_TRUSTED_PROXIES=private,<Cloudflare の範囲>` + `REDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip` |
+| クライアントアドレスのヘッダーを 1 つ渡すプラットフォーム(ヘッダー名はそのドキュメントを参照) | `REDME_SHIELD_CLIENT_IP_HEADER=<そのヘッダー>` |
+
+コードでも、同じオプション(`trustedProxies`、`clientIpHeader`、`trustProxyHops`)を使えます。宣言していないプロキシを見つけると、エンジンは警告を 1 回記録します。
+
+### 3. 誤ったユーザーをブロックしない
+
+```javascript
+app.use(redmeShield({
+  isProtected: (req) => Boolean(req.user?.id),           // 検証済みのログイン中・有料ユーザー: 報告のみで、ブロックはしない
+  allowPaths: ['/webhooks/', '/healthz'],                // 決済の Webhook、ヘルスチェック: すべてのルールの対象外
+  allowIps: ['203.0.113.0/24'],                          // オフィス、監視、自社のスキャナー(下の注を参照)
+  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, scanner_ua, burst, crawler_pass, cloud_degraded, …
+}));
+```
+
+**`allowIps` が照合するのは、エンジンが確かだと言えるアドレスだけです。** ソケットのアドレス、または自社のプロキシが証明したアドレスです。転送ヘッダーに書かれているだけのアドレスは、許可リストに入りません(そうでないと、偽造ヘッダー 1 つで、すべてのルールを無効にされてしまいます)。CDN の背後では、プロキシ構成を宣言しないと(ステップ 2)、許可リストはそのクライアントに一致しません。
+
+```python
+def verified_user(scope):  # ASGI の scope を受け取ります(WSGI では environ の辞書)
+    return bool((scope.get("session") or {}).get("user_id"))
+
+shield = Shield.from_env(is_protected=verified_user, allow_paths=["/webhooks/", "/healthz"])
+app.add_middleware(ShieldMiddleware, shield=shield)
+```
+
+```go
+sh := redmeshield.NewWithOptions(redmeshield.Options{
+    IsProtected: func(r *http.Request) bool { return verifiedUserID(r) != "" }, // 自分のセッション検査
+    AllowPaths:  []string{"/webhooks/", "/healthz"},
+})
+```
+
+**`isProtected` は、必ず検証済みの身元で判定してください。** セッションや認証のミドルウェアより後ろに Shield を組み込むか、フックの中でセッションを検証します。Cookie やヘッダーが「あるかどうか」だけを見る判定は、攻撃者でも満たせるため、その攻撃者に対してブロックが無効になってしまいます。フックは、ルールが実際に作動しようとするときにだけ呼ばれるので、通常のリクエストにはコストがかかりません。
+
+設定しなくても働く制限:
+
+- ブロックは 1 つのアドレスに適用され、メモリ上に保持され、既定では 30 分続きます。
+- プライベート範囲と、/20 より広いネットワークは、ブロックしません。
+- 拒否の応答は、素の `403 Forbidden`(`text/plain`。`blockResponse` で変更できます)です。理由は示しません。
+- クラウドから配信されるルールのうち、通常のトラフィックに当たるほど範囲が広いものは、ローカルで破棄します。
+- クラウドが遅い、停止している、またはレート制限をかけている場合でも、ローカルのルールは働き続け、その状態は `onEvent` でアプリに伝わります。
+
+知っておくべき制限が 1 つあります。ブロックはアドレス単位で適用されるため、共有アドレス(オフィスの NAT、キャリアの NAT)の背後にいる 1 人がおとりに触れると、そのアドレスの背後にいる全員が、ブロック期間中は拒否されます。`quarantineScope: 'ip+ua'` と `quarantineEscalate: true` で和らげられますが、その分、回避されやすくなります。
+
+無料版が見えないもの(実測に基づきます):
+
+- **33 個のパスを避けるスキャン。** これらのパスを一度も要求しないスキャナーには気づけません。
+- **リンクだけをたどるクローラーと、遅い推測。** 1 つのアドレスからの 404 応答が、1 分あたり 120 件未満にとどまるものです。
+- **テンプレート型のスキャナーは、既定の設定では遅れて止まります。** おとりのパスに届くまでに、多くのリクエストを送れます。既定では観察だけの 2 つのシグナルをブロックに切り替えると、もっと早く止まります。`scannerUa: 'block'` は、公開ツールの既定の User-Agent を拒否し、`burst: 'quarantine'` は、1 分間に 404 応答が 120 件に達したアドレスをブロックします。この 2 つは、別々に判断してください。`burst: 'quarantine'` は、クライアントが 404 を多く出す正規のユーザーも捕まえるためです。
+- **ブロックはプロセスごとです。** ワーカーが複数ある場合、それぞれが自分のリストを持つため、ブロックしたアドレスを拒否するのは、そのスキャンを見たワーカーだけです。シードで、すべてのワーカーがカナリアを識別できるようになりますが、ブロックリストは共有されません(共有には、連携済みのエンジンが必要です)。
+- **リクエスト本文の中のカナリア。**
+
+### 4. 検索エンジン・リンクプレビュー・AI クローラーは通過させます
+
+既知のクローラーからのリクエストは、どのパスを要求しても、また、そのアドレスが共有ブロックリストに載っていても、拒否もブロックもおとりの応答もしません。代わりに、作動するはずだったルールを報告し(`onEvent` → `crawler_pass`、`stats().crawlers`)、リクエストはアプリに渡します。
+
+**クローラーは、`User-Agent` ではなく、送信元のアドレスで識別します。** Google が公開しているレンジの外から `Googlebot` と名乗るリクエストは、特別扱いされません。エンジンには、各運営者が公開しているレンジのスナップショット(`CRAWLER_SNAPSHOT`。`npx redme-shield crawlers` で表示できます)が入っています。
+
+| id | クローラー | 運営者がレンジを公開している場所 |
+| :--- | :--- | :--- |
+| `googlebot` | Googlebot など、Google の一般的なクローラー | [common-crawlers.json](https://developers.google.com/static/crawling/ipranges/common-crawlers.json) ([Google の説明](https://developers.google.com/crawling/docs/crawlers-fetchers/verify-google-requests)) |
+| `google-special` | AdsBot など、Google の特殊用途のクローラー | [special-crawlers.json](https://developers.google.com/static/crawling/ipranges/special-crawlers.json) |
+| `google-fetchers` | ユーザーの依頼で Google が実行するフェッチャー。[Google の一覧](https://developers.google.com/crawling/docs/crawlers-fetchers/google-user-triggered-fetchers)には、Site Verifier、Feedfetcher、リンクプレビューのほか、Google Apps Script(`UrlFetchApp`)、Cloud Tasks、Pub/Sub push も含まれます。宛先・ヘッダー・本文をユーザーが決められる HTTP クライアントです(このうちどれが公開レンジから送信されるかは、Google は明記していません) | [user-triggered-fetchers-google.json](https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers-google.json) |
+| `google-agents` | Google の、ユーザーの依頼で動くエージェント | [user-triggered-agents.json](https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json) |
+| `bingbot` | Bingbot | [bingbot.json](https://www.bing.com/toolbox/bingbot.json) |
+| `applebot` | Applebot | [applebot.json](https://search.developer.apple.com/applebot.json) ([Apple](https://support.apple.com/en-us/119829)) |
+| `gptbot` · `oai-searchbot` · `chatgpt-user` · `oai-adsbot` | OpenAI のクローラーと、ユーザーの依頼による ChatGPT のフェッチ(`chatgpt-user` には GPT Actions、つまりカスタム GPT が外部 API に送る HTTP 呼び出しも含まれます) | [gptbot.json](https://openai.com/gptbot.json) · [searchbot.json](https://openai.com/searchbot.json) · [chatgpt-user.json](https://openai.com/chatgpt-user.json) · [adsbot.json](https://openai.com/adsbot.json) ([OpenAI](https://developers.openai.com/api/docs/bots)) |
+| `anthropic` | ClaudeBot、Claude-SearchBot、Claude-User | [bots.json](https://claude.com/crawling/bots.json) ([Anthropic](https://support.claude.com/en/articles/8896518)) |
+| `perplexitybot` · `perplexity-user` | PerplexityBot と、ユーザーの依頼による Perplexity のフェッチ | [perplexitybot.json](https://www.perplexity.ai/perplexitybot.json) · [perplexity-user.json](https://www.perplexity.ai/perplexity-user.json) ([Perplexity](https://docs.perplexity.ai/guides/bots)) |
+| `duckduckbot` | DuckDuckBot | [duckduckbot.json](https://duckduckgo.com/duckduckbot.json) ([DuckDuckGo](https://duckduckgo.com/duckduckgo-help-pages/results/duckduckbot)) |
+| `meta` | facebookexternalhit、meta-externalagent など、Meta のクローラー(Facebook・Instagram・Threads のリンクプレビュー) | リストファイルはありません。Meta の[クローラーのページ](https://developers.facebook.com/docs/sharing/webmasters/web-crawlers)は、アドレスで許可するよう案内していますが、アドレス自体は示していません。そのためスナップショットには、Meta が自社ネットワーク(AS32934)について公開ルーティングレジストリで自ら管理している経路オブジェクトを収め、それぞれを地域レジストリの保有者の記録と照合しています。スナップショットのみで、`crawlers update` では更新されません。 |
+| `telegram` | Telegram のリンクプレビュー | [cidr.txt](https://core.telegram.org/resources/cidr.txt) (Telegram の [Webhook ガイド](https://core.telegram.org/bots/webhooks)に、このうち 2 つのレンジが載っています) |
+| `discord` | Discordbot のリンクプレビュー | [discord.json](https://cdn.discordapp.com/ipranges/discord.json) ([Discord](https://support.discord.com/hc/en-us/articles/42500550752919)) |
+
+```javascript
+app.use(redmeShield({
+  excludeCrawlers: ['chatgpt-user'],            // 特別扱いしたくない運営者
+  allowCrawlerCidrs: ['203.0.113.0/24'],        // 自前のクローラー、または表にないクローラー
+  // knownCrawlers: 'off',                      // または REDME_SHIELD_CRAWLERS=off: 誰も特別扱いしない
+}));
+```
+
+Python: `exclude_crawlers`、`allow_crawler_cidrs`、`known_crawlers="off"`。Go: `ExcludeCrawlers`、`AllowCrawlerCIDRs`、`KnownCrawlers: "off"`。環境変数: `REDME_SHIELD_CRAWLERS_EXCLUDE`、`REDME_SHIELD_CRAWLER_CIDRS`、`REDME_SHIELD_CRAWLERS=off`。
+
+**新しいレンジの取得は、オプトインです。** エンジンが自分からどこかへ接続することはありません。スナップショットより新しいレンジが必要なときは、`npx redme-shield crawlers update` を実行してください(定期ジョブなどから)。上の表のリストをダウンロードし(固定の `https` の URL、リダイレクトなし、リストごとに 1 MB と 5 秒まで)、`redme-shield-crawlers.json` を書き出します。エンジンは、`REDME_SHIELD_CRAWLERS_FILE=<そのファイル>` を付けて起動します。コードからは `await shield.refreshCrawlerRanges()`(`refresh_crawler_ranges()`、`RefreshCrawlerRanges(ctx)`)を呼びます。
+
+ダウンロードしたリストは、次の場合は採用しません。
+
+- 取得できない、または公開プレフィックス以外のものが含まれている。
+- 使用中のリストの半分より短い、または 3 倍より長い。
+- 使用中のリストがカバーするアドレス空間の 3 倍を超えている。ただし、128 項目・IPv4 アドレス 16,384 個までは常に受け入れるので、小さな運営者が新しい /19 を公開しても採用されます。
+- 1 つの運営者で IPv4 アドレス 2,097,152 個(アドレス空間全体の約 0.05%)を超えている、または全運営者の合計で 4,194,304 個を超えている。
+
+これらの上限の目的は、提供元が突然 /12 のブロックを何千も公開しても、インターネットの大半が「クローラー」にならないようにすることです。リストを採用しなかった場合、使用中のレンジはそのままで、理由が返されます(`crawlers_update_kept` として 1 回ログにも残ります)。`crawlers update` も同じ検査を行い、エンジンが採用するリストだけを書き出します。採用されたものの、半分以上増えたリストは、記録されます(`crawlers_list_grew`)。運営者が本当にこれらの上限を超えて大きくなった場合は、`allowCrawlerCidrs` で新しいレンジを自分で追加してください。
+
+**ドメインでクローラーを許可する(オプトイン)。** レンジを公開せず、代わりに DNS による確認方法を案内している運営者があります。アドレスの名前を引き(逆引き DNS)、その名前が運営者のドメインの配下にある場合だけ認め、さらにその名前を引き直して、同じアドレスに戻る場合だけ受け入れる方法です。`crawlerDns: true`(`REDME_SHIELD_CRAWLER_DNS=on`)にすると、エンジンは、次のサフィックスと、追加したドメインについて、この確認を行います。
+
+| 受け入れる逆引き名 | id | 根拠となる文書 |
+| :--- | :--- | :--- |
+| `googlebot.com` 配下のすべての名前(`crawl-<アドレス>.googlebot.com`、`geo-crawl-<アドレス>.geo.googlebot.com`) | `googlebot` | [Google](https://developers.google.com/crawling/docs/crawlers-fetchers/verify-google-requests): 一般的なクローラーの逆引き DNS のマスク |
+| `google-proxy-<アドレス>.google.com` | `google-fetchers` | Google: ユーザーの依頼で動くフェッチャーのマスク(併記されている `gae.googleusercontent.com` の名前は、Google Cloud 上の顧客のコードのもので、受け付けません) |
+| `rate-limited-proxy-<アドレス>.google.com` | `google-special` | Google: 特殊用途のクローラーのマスク |
+| `search.msn.com` 配下のすべての名前 | `bingbot` | [Bing](https://blogs.bing.com/webmaster/2012/08/31/how-to-verify-that-bingbot-is-bingbot): 名前が `search.msn.com` で終わること |
+| `applebot.apple.com` 配下のすべての名前 | `applebot` | [Apple](https://support.apple.com/en-us/119829): 逆引き DNS が `*.applebot.apple.com` のドメインにあること |
+| `web.naver.com` 配下のすべての名前 | `naver` (Yeti) | [Naver](https://searchadvisor.naver.com/guide/seo-basic-firewall) は、名前が `.naver.com` で終わることを案内し、`crawl.125-209-235-169.web.naver.com` を例示しています。ルールは、その例にある `web.naver.com` の名前に絞っています |
+| `yandex.ru`、`yandex.net`、`yandex.com` 配下のすべての名前 | `yandex` | [Yandex](https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots): 「yandex.ru、yandex.net、yandex.com で終わる名前」("names ending in yandex.ru, yandex.net or yandex.com") |
+
+Google は、`google.com` の名前を 2 つの形でしか文書化しておらず、受け入れるのもその 2 つだけです。`google.com` の直下にラベルがちょうど 1 つあり、それが `google-proxy-` または `rate-limited-proxy-` で始まり、アドレス(数字、`a`–`f`、`-`)が続く形です。`mail-sor-f41.google.com`、`ns1.google.com` をはじめ、それ以外の `google.com` の名前は、クローラーではありません。各ルールは、同じ運営者のレンジリストの id を持ちます。そのため、`excludeCrawlers: ['google-fetchers']` は、その運営者のレンジと `google-proxy-*` の名前を、*両方*無効にします(`google-special` も同様です)。`naver` と `yandex` は、ここにレンジリストを同梱していないため、その id は名前のルールを無効にします。Yandex はサフィックスしか文書化していないため、**その配下のすべてのホストが確認を通過します。ネームサーバーやメールサーバーも含みます。** Naver のほかのロボット(Ads-Naver、Blueno)は、絞り込んだ `web.naver.com` のルールの対象外です。必要なら、`allowCrawlerCidrs` でそのアドレスを追加してください。
+
+```javascript
+app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com'] }));   // ドメインを指定すると有効になります
+```
+
+**逆引きからコピーした名前ではなく、自分が管理しているドメインを指定してください。** この確認が証明するのは、名前とアドレスが対応していることだけなので、その価値は、名前の信頼性そのものです。名前はサフィックスとして照合され、`allowCrawlerDomains` は、次のいずれか、またはその配下にあるドメインを拒否します。拒否したときは、項目と理由を示す `crawler_domain_refused` の警告を出します。これは設定エラーで、`npx redme-shield doctor` も報告します。拒否された項目だけでは、逆引きの問い合わせは有効になりません。
+
+| 拒否されるもの | 理由 | 例 |
+| :--- | :--- | :--- |
+| クラウドやサーバーホストが、すべての顧客に与える名前 | 事業者が、逆引き名と、それを確認する正引きレコードの両方を作ります | `amazonaws.com`(EC2: `ec2-….compute-1.amazonaws.com`)、`googleusercontent.com`(`bc.` と `gae.` も含む)、`azure.com`、`cloudapp.net`、`linode.com`、`linodeusercontent.com`、`vultr.com`、`vultrusercontent.com`、`ovh.net`、`your-server.de`(Hetzner)、`oraclecloud.com`、`hwclouds-dns.com`、`contaboserver.net`、`scw.cloud`、`secureserver.net`、`hetzner.com`、`leaseweb.net`、`1e100.net`、`compute.internal`、そして家庭やモバイル回線の逆引き名(`comcast.net`、`t-ipconnect.de`、`kornet.net`)… |
+| CDN のエッジ | エッジは、どの顧客の代わりにでも、オリジンから取得します | `cloudfront.net`、`akamaitechnologies.com`、`fastly.net`、`cloudflare.com` … |
+| ダイナミック DNS と、ワイルドカードアドレスのサービス | 誰でも名前を登録して、任意のアドレスに向けられます | `duckdns.org`、`no-ip.com`、`ddns.net`、`nip.io`、`sslip.io` … |
+| パブリックサフィックス | 無関係なサイトが共有しています | ラベル 1 つ(`com`)、`co.uk`、`com.au`、`or.kr`、`uk.com` …(Public Suffix List 自体は同梱していません。国コードの下の 2 ラベルのドメインは、最初のラベルが `co`・`com`・`net`・`org`・`gov`・`edu`・`ac`・`mil` のとき、またはその国のレジストリの第 2 レベルのラベル(`or.kr`・`ne.jp`・`me.uk`・`gob.mx` …)のときに拒否します。同じ文字でも、別の国コードの下にあるもの(`hs.fi`・`ad.nl`・`go.co`)は通常のドメインなので、受け入れます) |
+| IP アドレスから作られた名前 | アドレスごとの名前が示すのは、クローラーではなくサーバーです | `ec2-13-124-0-10.…`、`ip-51-77-1.eu`、`static.1.1.216.95.…` |
+| `google.com` とその配下 | 上の 2 つのホスト名の形だけが、Google のクローラーです | `google.com`、`mail.google.com` |
+
+完全なリストは、[tools/gen_crawlers.py](../tools/gen_crawlers.py) の `RENTED_PTR` で、3 つのエンジンが同じ 1 つのリストを使います。すべての事業者の名前が載っているわけではなく、リストにない有効なドメインは、書かれたとおりに受け入れます。事業者のドメインではなく、自分のドメインを指定してください。また、そのドメインを所有していない限り、逆引きで見かけた名前も指定しないでください。
+
+逆引きの確認の動作:
+
+- リクエストを遅らせることはありません。公開されたレンジのどれにもないアドレスに対して、ルールが初めて作動しようとしたときに、バックグラウンドで開始します。その最初のリクエストは、通常のルールで処理されます。答えが届くと、そのアドレスは通過し、その間に受けたブロックは解除されます(`crawler_verified`)。
+- 答えはキャッシュします。確認できた場合は 1 日、できなかった場合は 1 時間、タイムアウトやリゾルバーのエラーの後は 5 分です。
+- 1 件の確認に与える時間は 300 ms です(`crawlerDnsTimeoutMs`)。同時に実行するのは最大 8 件で、開始するのは毎秒約 10 件までです。
+- 確認できなかったアドレスは、単にクローラーではないものとして扱います。通常のルールが適用され、それより厳しくなることはありません。
+- Node.js と Go は、制限時間で問い合わせを取り消します。Python のシステムリゾルバーは中断できないため、制限時間を答えに適用します(遅れて届いた答えは、失敗した問い合わせとして数えます)。応答の遅い逆引きゾーンが 8 つの枠をすべて使い切らないよう、1 つの /24(IPv4)または /48(IPv6)につき、同時に実行する問い合わせは最大 2 件です。
+
+この機能が行わないこと:
+
+- **Slack は識別できません。** Slack が文書化しているのは、リンクプレビュー用ロボットの `User-Agent` だけです([api.slack.com/robots](https://api.slack.com/robots))。レンジも、DNS による確認方法もありません。そのため、`slack.com` をクローラーのドメインに指定しても、何も確認できません。また、Slack のアドレスが Slack の名前を持つのか、クラウド事業者の名前を持つのかは、公開資料からは確認できませんでした。Slackbot は、ほかのクライアントと同じに扱われます。影響があるのは、おとりのパスを要求した場合や、ブロックされたアドレスから来た場合だけです。これに対して Discord は、レンジを公開しています(上の表)。
+- **レンタルサーバーの逆引き名は受け付けません**(上の表を参照)。顧客自身のコードが Google Cloud 上で動かすフェッチャーのリスト(`user-triggered-fetchers.json`。名前は `*.gae.googleusercontent.com`)は、意図的にスナップショットに入れていません。Baidu も DNS による確認方法を文書化していますが、試した Baiduspider の名前には正引きレコードがなかったため、組み込んでいません。
+- **誰かがクローラーに依頼したフェッチも通過し、その中には汎用の HTTP クライアントも含まれます。** リンクプレビュー、`chatgpt-user`、`perplexity-user`、`google-fetchers`、`google-agents` は、人に頼まれて URL を取得するもので、誰でも頼めます。ページを取得するだけではないものもあります。Google のユーザー依頼型フェッチャーの一覧には、Google Apps Script(`UrlFetchApp`)、Cloud Tasks、Pub/Sub push が含まれ、OpenAI の `ChatGPT-User` には GPT Actions が含まれます。これらは、宛先・ヘッダー・本文をユーザーが決められるクライアントです。これらを経由して中継されたスキャンは、おとりではなくアプリに届きます(`crawler_pass` としては報告されます)。**既定で含めている理由:** 除外すると、誰にでも、より安上がりな攻撃手段を与えてしまうためです。これらのサービスにあなたのサイトの `/.env` を取得させると、その共有アドレスが 30 分間ブロックされ、そのサービス経由であなたのサイトに来る、ほかの全員が締め出されます。通過させることの代償は、これらのリクエストが、Shield のないアプリと同じ応答を受け取ることです。33 個のおとりのパスは、もともと公開されています。アプリがこうしたリクエストを信頼できる入力として扱っている場合は、その運営者を外してください: `excludeCrawlers: ['chatgpt-user']`(または `REDME_SHIELD_CRAWLERS_EXCLUDE=chatgpt-user,google-fetchers`)。クローラーのアドレスから再利用されたカナリアも通過させますが、毎回報告します。この報告は、警報として扱ってください。
+- **アドレスは、エンジンが確かだと言えるものでなければなりません。** `allowIps` と同じ規則です。宣言していない CDN やプロキシの背後(ステップ 2)では、クローラーのアドレスは、ヘッダーに書かれた申告にすぎず、認められません。HTTP プロキシがヘッダーを書かないのに、アプリが接続元のプライベートアドレスを見る構成(NAT、レイヤー 4 ロードバランサー、Kubernetes の `externalTrafficPolicy: Cluster`。ステップ 2 の「ヘッダーを書くものがない構成」を参照)や、アプリがプライベートネットワーク上にあるのにクライアントが直接到達できる構成でも同じです。ヘッダーにクローラーのアドレスを書くだけで、誰でもクローラーになりすませてしまいます。プロキシ構成を宣言し、オリジンに到達できるのはそのプロキシだけにしてください。
+- **スナップショットは古くなります。** `npx redme-shield doctor` は、180 日より古くなると警告します。それ以降に新しいアドレスへ移ったクローラーは、更新するまで、通常のクライアントと同じに扱われます。
+
+### 5. 1 コマンドで点検する
+
+```bash
+npx redme-shield doctor          # CI では --json、読み取り専用の通信確認を 1 回省くには --offline
+```
+
+同じコマンドが、Python(`python -m redme_shield doctor`)と Go(`go run …/cmd/redme-shield@latest doctor`)にもあります。それぞれが、自分のエンジンを計測します。次のことを報告します。
+
+- インストールされているエンジンのバージョンと、その整合性
+- `.env` の権限
+- 鍵が `.env` にだけあって、環境変数にないかどうか(ファイルの読み込ませ方も)
+- プロキシの設定。追加すべき行をそのまま示します
+- 時計のずれと、ルールサーバーに届くかどうか
+- 動作のセルフテストと、そのマシンで計測したオーバーヘッド
+
+シークレットは表示せず、ポートも開かず、テレメトリも送りません。QA 用のトラフィックには、`REDME_SHIELD_TEST_TOKEN` を設定し、`x-redme-shield-test: <token>` を付けて送ります。ルールは通常どおり応答しますが、何もブロックされず、数えられず、報告もされません。
+
+**署名付きのルール更新。** エンジンが確認する応答の署名は、1 種類です。接続のシークレットで作った、応答全体に対する署名で、`x-shield-resp-sig` ヘッダーに入ります。ルール更新がこのヘッダーなしで届くと、`doctor` がそう知らせます(ほかの署名ヘッダーを見つけた場合は、その名前も示しますが、このリリースはそれを検証しません)。その場合、完全性は、TLS と署名付きのリクエストに支えられます。`REDME_SHIELD_REQUIRE_SIGNED_LISTS=1` は、このヘッダーのない更新をすべて拒否します。ヘッダーを送らないサーバーに対しては、ルール更新が一切適用されなくなります(ローカルのルールは引き続き有効で、エンジンは `unsigned_lists` を記録します)。`doctor` が有効な応答署名を報告するまでは、有効にしないでください。
+
+### 実測オーバーヘッド
+
+<p align="center">
+  <img src="../assets/facts.png" alt="無料版の実測: Go・Node.js・Python の 1 リクエストあたりのコスト。通常のリクエスト 200,000 件中、拒否は 0 件。既知のクローラーのアドレス 177 件中 177 件が通過。bench/ で再現できます。" width="100%" />
+</p>
+
+通常のリクエストでは、6.2.0 のコストは 6.1.0 と同じです。クローラーの表は、ルールが作動しようとするときにしか参照しないためです。下の数値は、8 vCPU の Linux マシン 1 台で、2 つのバージョンを交互に 3 回ずつ計測したものです(Node.js と Python は p50 (p99) µs、Go は平均 µs)。
+
+| リクエスト (6.1.0 → **6.2.0**) | Node.js | Python | Go |
+| :--- | :---: | :---: | :---: |
+| 通常のリクエスト | 1.23 (1.56) → **1.24 (1.60)** | 8.81 (16.7) → **8.98 (17.5)** | 0.82 → **0.81** |
+| ブロック済みアドレスからのリクエスト | 1.21 → **1.44** | 9.77 → **10.3** | 1.25 → **1.26** |
+| 新しいおとりへのヒット | 19.4 → **20.9** | 49.1 → **52.4** | 8.48 → **8.65** |
+| クローラーのアドレスがおとりのパスを要求(通過させる) | **1.99** | **10.9** | **1.13** |
+
+ブロック済みアドレスからのリクエストのコストがわずかに増えるのは、拒否する前に、そのアドレスをクローラーの表と照合するためです。上の図の動作に関する数値(通常のリクエストの拒否数、クローラーのアドレスの通過数)は、`node bench/facts.mjs` で再現できます。
+
+下の表は、別のマシンで計測した、6.0.4 → 6.1.0 の比較です。ミドルウェア自身が、1 リクエストに加える時間を示します。プロセス内で計測し(ネットワークは含みません)、Linux x86-64 のクラウドインスタンス(4 vCPU)、Node.js 22.24、Python 3.11.2(WSGI ミドルウェア)、Go 1.22.10 を使って、2 回のうち良い方の値を採りました。6.0.4 と 6.1.0 は、同じインスタンスで、同じセッションの中で計測しています。
+
+| リクエスト (6.0.4 → **6.1.0**) | Node.js p50 (p99) µs | Python p50 (p99) µs | Go 平均 µs |
+| :--- | :---: | :---: | :---: |
+| 通常のリクエスト | 1.26 (2.49) → **0.84 (1.25)** | 13.6 (24.2) → **7.84 (13.5)** | 2.13 → **0.76** |
+| 通常のリクエスト(アドレス 50,000 件 + レンジ 10,000 件を読み込み済み) | 23.5 (32.6) → **3.68 (4.82)** | 1,990 (2,172) → **10.8 (20.0)** | 49.7 → **3.77** |
+| プロキシ経由(`X-Forwarded-For`、エントリ 2 つ) | 1.35 (1.79) → **1.51 (2.10)** | 13.7 (24.4) → **12.8 (23.4)** | 2.18 → **0.85** |
+| 8 KB の `User-Agent` + 8 KB のクエリ(リスト読み込み済み) | 28.3 (40.7) → **3.41 (4.47)** | 2,114 (2,289) → **25.1 (35.8)** | 188 → **2.73** |
+| 新しいアドレスからのおとりへのヒット(大量送信) | 20.1 (54.6) → **13.3 (23.9)** | 130 (236) → **43.7 (65.3)** | 39.8 → **7.91** |
+| ブロック済みアドレスからのリクエスト | 0.67 (1.06) → **0.80 (1.35)** | 12.2 (22.4) → **8.55 (16.2)** | 2.05 → **1.11** |
+
+6.0.4 より遅くなったのは、Node.js の 2 つの経路です。プロキシ経由(+0.16 µs。転送されたアドレスをもう 1 つ調べるためで、これが共有プロキシを丸ごとブロックしてしまうことを防いでいます)と、ブロック済みアドレスからのリクエスト(+0.13 µs)です。おとりの応答 1 件のコストは、Node.js で 13 µs、Python で 44 µs、Go で 8 µs です。1 件ごとに、リクエスト元のために生成し、署名するためです。
+
+実際のサーバー(wrk、1 行だけの最小のアプリ)では、Python のミドルウェアのコストは、1 リクエストあたり、FastAPI/uvicorn で約 +25 µs、Flask/gunicorn で +30〜45 µs です。この数値は 6.0.4 と 6.1.0 で同じで、Python の最後の最適化より前に計測したものです。処理に ms 単位かかるハンドラーでは、1% 未満です。Express と Go の `net/http` のスループットは、ミドルウェアの有無で、誤差の範囲内です。
+
+リクエスト本文は読まないので、アップロードのサイズは影響しません。同じインスタンスで実際の HTTP を使い、10 MB のアップロードと 1.2 MB の JSON POST を送ったところ、ミドルウェアの有無で所要時間は同じで、計測ごとのばらつきの範囲内でした。`node bench/bench_node.mjs`、`python3 bench/bench_python.py`、`cd go && go test -run '^$' -bench .` で再現できます。`bench/check.py` の上限を超えると、CI はビルドを失敗させます。稼働中のアプリは、自分の数値を `stats().overhead` で報告します。
+
+---
+
+## Redme クラウドとの接続(任意)
+
+無料版は、いつまでもオフラインで使えます。有料の機能が必要になったら、同じミドルウェアを Redme クラウドに接続してください。コードの変更は要りません。各プランで何が加わるかは、[README のプラン比較](README.ja.md#プランと料金の比較)をご覧ください。
+
+`--offline` を付けずに `init` を実行し、ブラウザーで 1 回承認します。
+
+```bash
+npx redme-shield init                                                       # Node.js
+python -m redme_shield init                                                 # Python
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
+```
+
+お支払いの前に、無料で接続できます(最大 2 ドメイン)。
+
+`init` は、次の値を `.env` に書き込みます。
+
+| 変数 | 内容 |
+| :--- | :--- |
+| `REDME_SHIELD_URL` | Redme クラウドのアドレス |
+| `REDME_SHIELD_KEY_ID` | 鍵の ID |
+| `REDME_SHIELD_SECRET` | 鍵のシークレット。非公開にし、コミットしないでください |
+| `REDME_SHIELD_SEED` | インストールのシード。接続していなくても使われます |
+
+サーバーや CI では、同じ値を、お使いのプラットフォームのシークレット保管場所に設定してください([鍵を自分で設定する場合](#鍵を自分で設定する場合サーバーciプラットフォーム))。鍵がなければ、エンジンはオフラインのオープンソースエンジンとして動きます。
+
+連携済みのエンジンがクラウドに送る情報と、決して送らない情報は、[SECURITY.md](../SECURITY.md) に記載しています。知っておくべき点が 1 つあります。テレメトリは、URL の単語のように読めるパスのセグメント(`wp-login.php`、`api`)をそのまま残し、それ以外を `~<length>` に置き換えます。そのため、404 を返した URL に含まれる、小文字のユーザー名、スラッグ、短いコードは、書かれたとおりに送信されます。パスの単語を一切送らないようにするには `REDME_SHIELD_TELEMETRY_PATHS=shape` を、依存関係の一覧(パッケージ名とバージョン)の送信を止めるには `REDME_SHIELD_SBOM=0` を設定します。
+
+---
+
+## 検証コマンドとリンク
+
+```bash
+npm test
+python3 -m unittest discover -s tests -p "test_*.py"
+cd go && go test -race ./...
+python3 bench/check.py        # 性能ゲート(3 エンジン)
+node bench/pack_check.mjs     # npm tarball の許可リスト
+python3 bench/wheel_check.py --no-isolation  # Python の wheel と sdist の許可リスト(先に: pip install --require-hashes -r tools/release-requirements.txt)
+bash tests/e2e/run.sh         # 3 言語のインストール往復 — 使い捨てのコンテナー内でのみ実行してください(ローカルサーバーを起動します)
+```
+
+リリースノートと移行ノート: [CHANGELOG.md](../CHANGELOG.md)。
+
+- **紹介資料:** [doc4.ai/v/6sVwLW](https://doc4.ai/v/6sVwLW) · **製品ページ:** [redme.ai/ja/open-source](https://redme.ai/ja/open-source) · **Shield に不具合が起きても安全でいられる仕組み:** [redme.ai/ja/shield-safety](https://redme.ai/ja/shield-safety) · **自分の弱点を探す(Redme Spear):** [redme.ai/ja/attack](https://redme.ai/ja/attack)
+- **ライセンスとセキュリティ:** MIT ([LICENSE](../LICENSE), AI3 Inc.) · 脆弱性の報告: [support@redme.ai](mailto:support@redme.ai) ([SECURITY.md](../SECURITY.md))

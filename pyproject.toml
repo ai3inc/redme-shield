@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "redme-shield"
 version = "6.2.1"
-description = "The World's First Open-Source AI Attack Defense Harness — Zero-dependency 1-line ASGI / WSGI middleware & active Mirage deception against autonomous AI hacking tools."
+description = "The world's first AI hacking defense tool. Free middleware for Python web apps (FastAPI, Flask, Django and any ASGI or WSGI app) that puts decoys on the paths hackers look for and blocks whoever touches one."
 dynamic = ["readme"]
 license = "MIT"
 license-files = ["LICENSE"]

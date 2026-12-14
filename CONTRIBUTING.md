@@ -7,7 +7,8 @@ Thank you for looking at Redme Shield.
 - **Bugs, false positives, a crawler that was refused, a framework that does not mount cleanly, unclear
   documentation:** open an issue at https://github.com/ai3inc/redme-shield/issues. Include the engine (Node.js,
   Python or Go) and version, how the engine is mounted, the proxy / CDN in front of the app, and what
-  `npx redme-shield doctor` prints (it never prints a secret).
+  `npx redme-shield doctor` prints (it never prints a secret). The documentation is the short
+  [README.md](README.md), the [full guide](docs/guide.md) and their translations in `docs/`.
 - **Security vulnerabilities:** do not open a public issue. Follow [SECURITY.md](SECURITY.md).
 - Never paste secrets, real customer data or unredacted production logs into an issue.
 

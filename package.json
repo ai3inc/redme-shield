@@ -1,7 +1,7 @@
 {
   "name": "redme-shield",
   "version": "6.2.1",
-  "description": "Open-Source AI Attack Defense Harness — Zero-dependency 1-line middleware & Mirage HTTP 200 deception against autonomous AI hacking bots (Node.js, Python, Go) + 1-click Redme Shield Pro & Ultra pairing.",
+  "description": "The world's first AI hacking defense tool. Free middleware for Node.js, Python and Go that puts decoys on the paths hackers look for and blocks whoever touches one.",
   "license": "MIT",
   "type": "module",
   "author": "AI3 Inc. <support@redme.ai> (https://redme.ai)",
