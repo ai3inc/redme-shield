@@ -270,6 +270,9 @@ def _init(o: dict, cwd: str, io: dict) -> int:
         if status in (404, 410):
             io["write"]("\n")
             raise RuntimeError("CLI pairing session expired.")
+        if 300 <= status < 400:
+            io["write"]("\n")
+            raise RuntimeError(f"The server answered the pairing request with a redirect, which is not followed (HTTP {status}).")
         if body.get("status") == "approved" and isinstance(body.get("key_id"), str) and isinstance(body.get("secret"), str) and body["key_id"] and body["secret"]:
             if not _eng._cli_valid_paired_key(body["key_id"], body["secret"]):
                 io["write"]("\n")

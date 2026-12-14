@@ -2998,6 +2998,9 @@ def _cli_init(argv: list[str], opener=None, sleep=None, clock=None, open_browser
         if status in (404, 410):
             print("")
             raise RuntimeError("CLI pairing session expired.")
+        if 300 <= status < 400:
+            print("")
+            raise RuntimeError(f"The server answered the pairing request with a redirect, which is not followed (HTTP {status}).")
         if body.get("status") == "approved" and isinstance(body.get("key_id"), str) and isinstance(body.get("secret"), str) and body["key_id"] and body["secret"]:
             if not _cli_valid_paired_key(body["key_id"], body["secret"]):
                 print("")

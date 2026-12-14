@@ -330,9 +330,10 @@ func TestExpiredSessionAndStartFailureWriteNoKey(t *testing.T) {
 	clearShieldEnv(t)
 	dir := t.TempDir()
 	for want, srv := range map[string]*fakeServer{
-		"pairing session expired":                {pollStatus: 410},
-		"Could not start CLI pairing (HTTP 503)": {startStatus: 503},
-		"unexpected answer":                      {start: map[string]any{"device_code": nil}},
+		"pairing session expired":                    {pollStatus: 410},
+		"redirect, which is not followed (HTTP 307)": {pollStatus: 307},
+		"Could not start CLI pairing (HTTP 503)":     {startStatus: 503},
+		"unexpected answer":                          {start: map[string]any{"device_code": nil}},
 	} {
 		if code, _, err := runCLI(t, srv, dir, "init", "--no-browser"); code == 0 || err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %d %v", want, code, err)

@@ -781,6 +781,10 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 			fmt.Fprintln(e.out)
 			return 1, errors.New("CLI pairing session expired.")
 		}
+		if status >= 300 && status < 400 {
+			fmt.Fprintln(e.out)
+			return 1, fmt.Errorf("The server answered the pairing request with a redirect, which is not followed (HTTP %d).", status)
+		}
 		if str(body, "status") == "approved" && str(body, "key_id") != "" && str(body, "secret") != "" {
 			if !validPairedKey(str(body, "key_id"), str(body, "secret")) {
 				fmt.Fprintln(e.out)

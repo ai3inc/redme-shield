@@ -58,8 +58,9 @@
 - **What the server sends is checked before it is used.** A key is written to `.env` only in the shape the service
   issues (letters, digits, `_` and `-`, within sensible lengths); the approval address is opened in the browser only when
   it is on the same origin as the pairing server (otherwise it is shown and left to you); the times the server gives
-  (`expires_in`, `interval`) are bounded; text from the server and values read from `.env` are shown without control
-  characters (including what `scan` prints).
+  (`expires_in`, `interval`) are bounded; a redirect is never followed and ends the pairing at once; text from the
+  server and values read from `.env` are shown without control characters (including what `scan` prints). `http` is
+  accepted only for `127.0.0.1`, `localhost` and `[::1]` as written, in all three command lines.
 - **`doctor` sends a key only to an address set in the same place as the key** — the environment or `.env` — and
   refuses an address that is not `https` (or `localhost`) before anything is sent. `--url` is still your own choice.
 - **Python: the command line runs the engine that was installed with the package.** `python -m` looks in the current

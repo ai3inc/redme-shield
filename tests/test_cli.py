@@ -217,6 +217,8 @@ class CliInit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(RuntimeError, "pairing session expired"):
                 run(["init", "--no-browser"], d, FakeServer(poll_status=410))
+            with self.assertRaisesRegex(RuntimeError, r"redirect, which is not followed \(HTTP 307\)"):
+                run(["init", "--no-browser"], d, FakeServer(poll_status=307))
             with self.assertRaisesRegex(RuntimeError, r"Could not start CLI pairing \(HTTP 503\)"):
                 run(["init", "--no-browser"], d, FakeServer(start_status=503))
             with self.assertRaisesRegex(RuntimeError, "unexpected answer"):
@@ -648,6 +650,8 @@ class SingleFileInit(unittest.TestCase):
             self.init(d, ["--no-browser", "--url", "http://127.0.0.1:8787"], FakeServer(paired={"key_id": "sk_x\x1b[2J0123456789"}))
         with self.assertRaisesRegex(RuntimeError, "Could not start CLI pairing \\(HTTP 503\\)"):
             self.init(d, ["--no-browser", "--url", "http://127.0.0.1:8787"], FakeServer(start_status=503))
+        with self.assertRaisesRegex(RuntimeError, "redirect, which is not followed \\(HTTP 307\\)"):
+            self.init(d, ["--no-browser", "--url", "http://127.0.0.1:8787"], FakeServer(poll_status=307))
 
     @unittest.skipIf(os.name == "nt", "links")
     def test_a_link_or_a_folder_stops_before_pairing_starts(self):
