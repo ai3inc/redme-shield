@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # 面向 worker / 容器 / CI 的本�
 - **尽早发现侦察,随后将其拒之门外：** `redme-shield` 在进程内存中监视常见扫描器词表中包含的 33 个路径(`/.env`、`/.git/config`、`/.aws/credentials`、`/id_rsa`、`/backup.sql` 等)。第一次命中时返回带有签名金丝雀的诱饵(33 个中有 29 个符合对应文件的语法,SSH 密钥和 `.htpasswd` 路径以一段简短文本应答),此后拒绝该客户端的请求,并在金丝雀通过请求头、Cookie、Basic 凭据、查询串或路径返回时检测到它(不读取请求体)。同时内置了避免误伤正常用户的[保护机制](#在生产环境中安全使用)。从不触碰这些路径的扫描器,仅靠开源引擎无法发现。
 
 <p align="center">
-  <img src="../assets/before-after-battle.svg" alt="开源引擎实测: Go、Node.js、Python 的单请求开销;20 万个普通请求中被拒绝 0 个;177 个已知爬虫地址中放行 177 个 — 可用 bench/ 复现" width="100%" />
+  <img src="../assets/facts.png" alt="实测,可在你自己的机器上复现: 20 万个普通请求中被拒绝 0 个;177 个已知爬虫地址中放行 177 个;每个请求约 1 µs(Go 0.81、Node.js 1.24、Python 8.98 µs)" width="100%" />
 </p>
 
 ---
@@ -410,7 +410,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/edge-brain-architecture.svg" alt="架构: 入站流量、应用内的开源引擎(诱饵、金丝雀重放、已知爬虫放行、fail-open)、可选的 Shield Pro 与 Ultra、你的应用" width="100%" />
+  <img src="../assets/architecture.png" alt="架构: 请求先经过运行在你应用内、可离线工作的 Redme Shield,再到达你的应用;Shield Pro 与 Ultra 为可选的云端" width="100%" />
 </p>
 
 | 能力 | **Redme Shield** *(MIT 开源)* | **Shield Pro** *(云端大脑)* | **Shield Ultra** *(主动反击)* |

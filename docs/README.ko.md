@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # 워커·컨테이너·CI 용 로컬
 - **정찰을 일찍 감지하고 이후 요청을 차단:** `redme-shield`는 흔히 쓰이는 스캐너 단어 목록에 들어 있는 경로 33개(`/.env`, `/.git/config`, `/.aws/credentials`, `/id_rsa`, `/backup.sql` 등)를 인메모리에서 지켜봅니다. 첫 요청에는 서명된 카나리가 든 미끼를 돌려주고(33개 중 29개는 해당 파일의 문법을 따르고, SSH 키와 `.htpasswd` 경로는 짧은 텍스트로 답합니다), 이후 그 클라이언트의 요청은 거절하며, 카나리가 헤더·쿠키·Basic 인증·쿼리·경로로 돌아오면 탐지합니다(요청 본문은 읽지 않습니다). 정상 사용자를 막지 않도록 [보호 장치](#운영-환경에서-안전하게-쓰기)가 들어 있습니다. 이 경로들을 한 번도 건드리지 않는 스캐너는 오픈소스 엔진 단독으로는 감지하지 못합니다.
 
 <p align="center">
-  <img src="../assets/before-after-battle.svg" alt="오픈소스 엔진 실측: Go·Node.js·Python 요청당 비용, 일반 요청 20만 건 중 거절 0, 알려진 크롤러 주소 177개 중 177개 통과 — bench/ 로 재현" width="100%" />
+  <img src="../assets/facts.png" alt="실측, 내 장비에서 재현 가능: 일반 요청 20만 건 중 거절 0, 알려진 크롤러 주소 177개 중 177개 통과, 요청당 약 1 µs(Go 0.81, Node.js 1.24, Python 8.98 µs)" width="100%" />
 </p>
 
 ### MIT 오픈소스 기본 제공 기능
@@ -408,7 +408,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/edge-brain-architecture.svg" alt="아키텍처: 들어오는 트래픽, 앱 안의 오픈소스 엔진(미끼·카나리 재사용·알려진 크롤러 통과·fail-open), 선택 사항인 Shield Pro·Ultra, 내 앱" width="100%" />
+  <img src="../assets/architecture.png" alt="아키텍처: 요청은 앱 안에서 오프라인으로도 동작하는 Redme Shield 를 거쳐 내 앱에 도달. Shield Pro·Ultra 는 선택 사항인 클라우드" width="100%" />
 </p>
 
 | 기능 | **Redme Shield** *(MIT 오픈소스)* | **Shield Pro** *(클라우드 두뇌)* | **Shield Ultra** *(해킹 AI 역공격)* |

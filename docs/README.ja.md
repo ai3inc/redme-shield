@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # ワーカー・コンテナー・CI
 - **偵察を早期に検知し、以降を遮断：** `redme-shield`は、一般的なスキャナーのワードリストに含まれる 33 個のパス(`/.env`・`/.git/config`・`/.aws/credentials`・`/id_rsa`・`/backup.sql` など)をインメモリで監視します。最初のアクセスには署名付きカナリア入りのデコイを返し(33 個のうち 29 個は該当ファイルの文法に従い、SSH 鍵と `.htpasswd` のパスは短いテキストで応答します)、以降そのクライアントのリクエストを拒否し、カナリアがヘッダー・Cookie・Basic 認証・クエリ文字列・パスで戻ってくると検知します(リクエスト本文は読みません)。正規ユーザーをブロックしないための[保護機能](#本番環境で安全に使う)を備えています。これらのパスに一度も触れないスキャナーは、オープンソースエンジン単体では検知できません。
 
 <p align="center">
-  <img src="../assets/before-after-battle.svg" alt="オープンソースエンジンの実測: Go・Node.js・Python のリクエストあたりコスト、通常リクエスト 20 万件中の拒否 0、既知クローラーのアドレス 177 件中 177 件通過 — bench/ で再現可能" width="100%" />
+  <img src="../assets/facts.png" alt="実測、自分のマシンで再現可能: 通常リクエスト 20 万件中の拒否 0、既知クローラーのアドレス 177 件中 177 件通過、リクエストあたり約 1 µs(Go 0.81、Node.js 1.24、Python 8.98 µs)" width="100%" />
 </p>
 
 ---
@@ -410,7 +410,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/edge-brain-architecture.svg" alt="構成: 流入トラフィック、アプリ内のオープンソースエンジン(デコイ・カナリア再利用・既知クローラー通過・fail-open)、任意の Shield Pro・Ultra、あなたのアプリ" width="100%" />
+  <img src="../assets/architecture.png" alt="構成: リクエストは、アプリ内でオフラインでも動作する Redme Shield を通ってあなたのアプリに届く。Shield Pro・Ultra は任意のクラウド" width="100%" />
 </p>
 
 | 機能 | **Redme Shield** *(MIT OSS)* | **Shield Pro** *(クラウド頭脳)* | **Shield Ultra** *(能動反撃)* |

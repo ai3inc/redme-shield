@@ -180,7 +180,7 @@ npx redme-shield scan --app my-service     # local runtime SBOM & Dockerfile roo
 - **Detect Recon Early, Then Shut It Out:** `redme-shield` watches, in process memory, for 33 paths that common scanner wordlists include (`/.env`, `/.git/config`, `/.aws/credentials`, `/id_rsa`, `/backup.sql` …). The first hit is answered with a decoy carrying a signed canary (29 of the 33 follow the syntax of the file they stand for; the SSH-key and `.htpasswd` paths answer with a short text note), the client is refused from then on, and the canary is detected when it comes back in a header, a cookie, a Basic credential, the query string or the path (request bodies are never read)—with [built-in guards](#running-it-safely-in-production) against blocking legitimate users. A scanner that never touches one of those paths is not detected by the open-source engine on its own.
 
 <p align="center">
-  <img src="assets/before-after-battle.svg" alt="What the open-source engine does, measured: per-request cost in Go, Node.js and Python; ordinary requests refused 0 of 200,000; known-crawler addresses passing 177 of 177 — reproducible with bench/" width="100%" />
+  <img src="assets/facts.png" alt="Measured, reproducible on your own machine: 0 of 200,000 ordinary requests refused; 177 of 177 known-crawler addresses pass; about 1 µs per request (Go 0.81, Node.js 1.24, Python 8.98 µs)" width="100%" />
 </p>
 
 ### What You Get Out of the Box (MIT Open Source)
@@ -495,7 +495,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="assets/edge-brain-architecture.svg" alt="Architecture: incoming traffic, the in-app open-source engine (decoys, canary replay, known crawlers pass, fail-open), optional Shield Pro and Ultra, your app" width="100%" />
+  <img src="assets/architecture.png" alt="Architecture: requests reach Redme Shield, which runs in your app and works offline, then your app; Shield Pro and Ultra are an optional cloud" width="100%" />
 </p>
 
 | Capability | **Redme Shield** *(MIT Open Source)* | **Shield Pro** *(Cloud Brain)* | **Shield Ultra** *(Active Counter-Strike)* |
