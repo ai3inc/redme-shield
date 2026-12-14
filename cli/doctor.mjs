@@ -215,7 +215,7 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
   if (['1', 'true', 'on', 'yes'].includes(get('REDME_SHIELD_DISABLED').toLowerCase())) {
     add('warn', 'mode', 'REDME_SHIELD_DISABLED is set: the middleware passes every request through.', 'Unset it to re-enable protection.');
   } else {
-    add('info', 'mode', `mode=${mode}, mirage=${mirage}` + (mode === 'observe' ? ' — nothing is refused; read shield.stats().observe before switching to enforce.' : ''));
+    add('info', 'mode', `mode=${clean(mode, 20)}, mirage=${clean(mirage, 20)}` + (mode === 'observe' ? ' — nothing is refused; read shield.stats().observe before switching to enforce.' : ''));
   }
   add('info', 'rollback', 'One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.');
 

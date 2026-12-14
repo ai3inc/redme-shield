@@ -134,7 +134,7 @@ class CliParity(unittest.TestCase):
             ({".env": "REDME_SHIELD_SEED=short\n"}, {"REDME_SHIELD_DISABLED": "1", "REDME_SHIELD_TRUSTED_PROXIES": "private,203.0.113.0/24", "REDME_SHIELD_CRAWLERS": "off", "KUBERNETES_SERVICE_HOST": "10.0.0.1"}),
             ({}, {"REDME_SHIELD_ALLOW_IPS": "198.51.100.7", "FLY_APP_NAME": "x", "REDME_SHIELD_TRUST_PROXY_HOPS": "0"}),
             # a readable .env holding the secret is a warning; export lines are read; control characters are not shown
-            ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\nREDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk,example-bot.com\n', ".gitignore": ".env\n"}, {}),
+            ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\nREDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk,example-bot.com\nREDME_SHIELD_MODE=obs\x1b[2Jerve\nREDME_SHIELD_MIRAGE=dec\x07eive\n', ".gitignore": ".env\n"}, {}),
         ]
         for files, extra in cases:
             rows = {}

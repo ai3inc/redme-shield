@@ -332,6 +332,27 @@ class EnvFileKeepsWhatItFinds(unittest.TestCase):
         cli.upsert_env_file(fresh, {"REDME_SHIELD_SEED": "abc"})
         self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
 
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "needs root: the file belongs to another account")
+    def test_run_as_root_an_existing_env_keeps_its_owner_and_the_account_it_belongs_to_still_reads_it(self):
+        d = _tmp_project()
+        os.chmod(d, 0o755)
+        for mode, uid, gid in ((0o644, 10001, 10001), (0o640, 1000, 10001), (0o600, 10001, 10001), (0o644, 0, 0)):
+            p = os.path.join(d, f"m{mode:o}-{uid}.env")
+            with open(p, "w") as f:
+                f.write("DATABASE_URL=postgres://u:p@db/x\nKEEP_ME=1\n")
+            os.chown(p, uid, gid)
+            os.chmod(p, mode)
+            cli.upsert_env_file(p, {"REDME_SHIELD_SEED": "abc"})
+            st = os.stat(p)
+            self.assertEqual((stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid), (mode, uid, gid), "mode, owner and group are kept")
+            reader = subprocess.run(["cat", p], user=10001, group=10001, extra_groups=[], capture_output=True, text=True)
+            self.assertEqual(reader.returncode == 0, bool(mode & 0o004) or (mode & 0o040 and gid == 10001) or (mode & 0o400 and uid == 10001), f"uid 10001 reads {mode:o} {uid}:{gid}")
+            if reader.returncode == 0:
+                self.assertIn("KEEP_ME=1", reader.stdout)
+        fresh = os.path.join(d, "new.env")
+        cli.upsert_env_file(fresh, {"REDME_SHIELD_SEED": "abc"})
+        self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600, "only a new file is owner-only")
+
     def test_where_a_rename_is_not_possible_the_file_is_rewritten_in_place_and_a_hard_link_stays_a_link(self):
         d = _tmp_project({".env": "A=1\n"})
         p = os.path.join(d, ".env")
@@ -514,7 +535,7 @@ class DoctorOnline(unittest.TestCase):
         d = _tmp_project({"requirements.txt": "flask\n"})
         env_path = os.path.join(d, ".env")
         with open(env_path, "w") as f:
-            f.write('REDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\n')
+            f.write('REDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk\nREDME_SHIELD_MODE=obs\x1b[2Jerve\nREDME_SHIELD_MIRAGE=dec\x07eive\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\n')
         os.chmod(env_path, 0o600)
         code, out = run(["doctor", "--offline"], d)
         self.assertNotRegex(out, "[\x00-\x08\x0b-\x1f]")
@@ -522,6 +543,7 @@ class DoctorOnline(unittest.TestCase):
         doc = json.loads(out)
         self.assertEqual([c for c in doc["checks"] if c["area"] == "seed"][0]["level"], "ok", "export REDME_SHIELD_SEED=... is read")
         self.assertTrue(any(c["area"] == "client-ip" and "header=x]0;Ty)" in c["msg"] for c in doc["checks"]))
+        self.assertTrue(any(c["area"] == "mode" and c["msg"] == "mode=obs[2jerve, mirage=deceive" for c in doc["checks"]), "mode and mirage are shown without control characters")
         with open(env_path, "w") as f:
             f.write("DATABASE_URL=postgres://u:p@db/x\n")
         os.chmod(env_path, 0o644)

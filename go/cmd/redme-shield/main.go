@@ -1246,7 +1246,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	case "1", "true", "on", "yes":
 		add("warn", "mode", "REDME_SHIELD_DISABLED is set: the middleware passes every request through.", "Unset it to re-enable protection.")
 	default:
-		msg := "mode=" + modeS + ", mirage=" + mirage
+		msg := "mode=" + printable(modeS, 20) + ", mirage=" + printable(mirage, 20)
 		if modeS == "observe" {
 			msg += " — nothing is refused; read shield.stats().observe before switching to enforce."
 		}

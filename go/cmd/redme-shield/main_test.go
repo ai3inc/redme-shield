@@ -783,7 +783,7 @@ func TestDoctorSendsAKeyOnlyToAnAddressSetInTheSamePlaceAsTheKey(t *testing.T) {
 func TestDoctorShowsEnvValuesWithoutControlCharactersAndReadsExportLines(t *testing.T) {
 	clearShieldEnv(t)
 	dir := t.TempDir()
-	write(t, dir, ".env", "REDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk\nexport REDME_SHIELD_SEED=\"0123456789abcdef0123456789abcdef\"\n", 0o600)
+	write(t, dir, ".env", "REDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk\nREDME_SHIELD_MODE=obs\x1b[2Jerve\nREDME_SHIELD_MIRAGE=dec\x07eive\nexport REDME_SHIELD_SEED=\"0123456789abcdef0123456789abcdef\"\n", 0o600)
 	code, out, _ := runCLI(t, nil, dir, "doctor", "--offline")
 	if regexp.MustCompile("[\x00-\x08\x0b-\x1f]").MatchString(strings.ReplaceAll(out, "\n", "")) {
 		t.Errorf("a control character was printed: %q", out)
@@ -796,8 +796,11 @@ func TestDoctorShowsEnvValuesWithoutControlCharactersAndReadsExportLines(t *test
 	if err := json.Unmarshal([]byte(out), &rep); err != nil {
 		t.Fatal(err)
 	}
-	seen := false
+	seen, modeSeen := false, false
 	for _, r := range rep.Checks {
+		if r.Area == "mode" && r.Msg == "mode=obs[2jerve, mirage=deceive" {
+			modeSeen = true
+		}
 		if r.Area == "seed" && r.Level != "ok" {
 			t.Errorf("export REDME_SHIELD_SEED=... is not read: %+v", r)
 		}
@@ -807,5 +810,8 @@ func TestDoctorShowsEnvValuesWithoutControlCharactersAndReadsExportLines(t *test
 	}
 	if !seen {
 		t.Error("the header is shown without its control characters")
+	}
+	if !modeSeen {
+		t.Error("mode and mirage are shown without control characters")
 	}
 }

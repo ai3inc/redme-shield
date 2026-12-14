@@ -124,7 +124,12 @@ What behaves differently, in one list:
 - **`allowCrawlerDomains`** refuses more names and takes registered domains under country codes it used to refuse;
   an updated crawler list may be larger (128 entries, 16,384 IPv4 addresses).
 - **`doctor`** counts one more warning in a project that keeps its settings only in `.env` (the engine reads the
-  environment, not the file); the exit code does not change for that.
+  environment, not the file); the exit code does not change for that. It sends a key only to an address that is set in
+  the same place as the key (or given with `--url`), and a readable `.env` is a warning, never a failure.
+- **`python3 redmeshield.py init`** (the single file copied into a project) follows the same rules as the command
+  lines: `https` only, no control characters from the server, `.env` kept as it is.
+- **Windows:** the browser is started as `%SystemRoot%\System32\rundll32.exe` and `bun` is looked up on `PATH`
+  without the current folder.
 
 ### Unchanged
 

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, upsertEnvBytes, ensureSeed, replaceFile, checkEnvWritable, installBundledSdk, detectPackageManager, installCommand, detectProjectStack, mountGuide, sameOriginAddress, validPairedKey, serverSeconds, browserCommand, findOnWindowsPath, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
 
 for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k];
@@ -116,6 +117,29 @@ test('.env: an existing file keeps its mode, its inode owner and its bytes; only
     const fresh = path.join(dir, 'new.env');
     upsertEnvFile(fresh, { REDME_SHIELD_SEED: 'abc' });
     assert.equal(fs.statSync(fresh).mode & 0o777, 0o600);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.env: run as root, an existing file keeps its owner, group and mode, and the account it belongs to still reads it', { skip: process.platform === 'win32' || typeof process.getuid !== 'function' || process.getuid() !== 0 }, () => {
+  const dir = tmp();
+  try {
+    fs.chmodSync(dir, 0o755);
+    for (const [mode, uid, gid] of [[0o644, 10001, 10001], [0o640, 1000, 10001], [0o600, 10001, 10001], [0o644, 0, 0]]) {
+      const p = path.join(dir, `m${mode.toString(8)}-${uid}.env`);
+      fs.writeFileSync(p, 'DATABASE_URL=postgres://u:p@db/x\nKEEP_ME=1\n');
+      fs.chownSync(p, uid, gid);
+      fs.chmodSync(p, mode);
+      upsertEnvFile(p, { REDME_SHIELD_SEED: 'abc' });
+      const st = fs.statSync(p);
+      assert.deepEqual([st.mode & 0o777, st.uid, st.gid], [mode, uid, gid], 'mode, owner and group are kept');
+      const r = spawnSync('cat', [p], { uid: 10001, gid: 10001, encoding: 'utf8' });
+      const mayRead = Boolean(mode & 0o004) || Boolean(mode & 0o040 && gid === 10001) || Boolean(mode & 0o400 && uid === 10001);
+      assert.equal(r.status === 0, mayRead, `uid 10001 reads ${mode.toString(8)} ${uid}:${gid}`);
+      if (r.status === 0) assert.ok(r.stdout.includes('KEEP_ME=1'));
+    }
+    const fresh = path.join(dir, 'new.env');
+    upsertEnvFile(fresh, { REDME_SHIELD_SEED: 'abc' });
+    assert.equal(fs.statSync(fresh).mode & 0o777, 0o600, 'only a new file is owner-only');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -504,7 +504,7 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
     if get("REDME_SHIELD_DISABLED").lower() in ("1", "true", "on", "yes"):
         add("warn", "mode", "REDME_SHIELD_DISABLED is set: the middleware passes every request through.", "Unset it to re-enable protection.")
     else:
-        add("info", "mode", f"mode={mode}, mirage={mirage}" + (" — nothing is refused; read shield.stats().observe before switching to enforce." if mode == "observe" else ""))
+        add("info", "mode", f"mode={printable(mode, 20)}, mirage={printable(mirage, 20)}" + (" — nothing is refused; read shield.stats().observe before switching to enforce." if mode == "observe" else ""))
     add("info", "rollback", "One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.")
 
     # 4. Client address trust

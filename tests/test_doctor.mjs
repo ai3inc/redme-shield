@@ -163,12 +163,13 @@ test('doctor: values read from .env are shown without control characters; `expor
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rms-doc-'));
   try {
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', dependencies: { express: '^4' } }));
-    fs.writeFileSync(path.join(dir, '.env'), 'REDME_SHIELD_CLIENT_IP_HEADER=x\u001b]0;T\u0007y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\u001b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\u001b[2J.co.uk\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, '.env'), 'REDME_SHIELD_CLIENT_IP_HEADER=x\u001b]0;T\u0007y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\u001b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\u001b[2J.co.uk\nREDME_SHIELD_MODE=obs\u001b[2Jerve\nREDME_SHIELD_MIRAGE=dec\u0007eive\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\n', { mode: 0o600 });
     const { doc, raw } = await doctor(dir);
     assert.ok(!/[\u0000-\u0008\u000b-\u001f]/.test(raw.replace(/\\u00[01][0-9a-f]/g, '')), 'no raw control character');
     assert.ok(doc.checks.every((c) => !/[\u0000-\u001f]/.test(c.msg + c.fix)));
     assert.equal(doc.checks.find((c) => c.area === 'seed').level, 'ok', 'export REDME_SHIELD_SEED=… is read');
     assert.ok(doc.checks.some((c) => c.area === 'client-ip' && /header=x\]0;Ty\)/.test(c.msg)));
+    assert.ok(doc.checks.some((c) => c.area === 'mode' && c.msg === 'mode=obs[2jerve, mirage=deceive'), 'mode and mirage are shown without control characters');
     // 6.2.0 behaviour kept by init: a readable .env stays readable, and doctor says so without failing.
     fs.writeFileSync(path.join(dir, '.env'), 'DATABASE_URL=postgres://u:p@db/x\n');
     fs.chmodSync(path.join(dir, '.env'), 0o644);
