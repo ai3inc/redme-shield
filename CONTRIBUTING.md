@@ -26,7 +26,24 @@ python3 -m unittest discover -s tests -p "test_*.py"  # Python engine
 cd go && go vet ./... && go test -race ./...          # Go engine
 python3 bench/check.py                                # performance gate
 node bench/pack_check.mjs                             # npm tarball allow-list
+python3 bench/wheel_check.py --no-isolation            # wheel and sdist allow-lists (first: pip install --require-hashes -r tools/release-requirements.txt)
 python3 tools/gen_crawlers.py --check                 # the three engines embed the same crawler snapshot
 ```
 
 No test opens a network connection or needs a credential.
+
+## Releases
+
+A release is made by the maintainers from a tagged commit on `main` whose CI is green. The tags `vX.Y.Z` (npm, PyPI)
+and `go/vX.Y.Z` (the Go module lives in the `go/` folder, so its tag carries that prefix) are pushed together, in one
+`git push`; tags cannot be moved or removed (a repository rule), and a Go tag cannot be undone once the Go module proxy
+has seen it, so a fix is a new patch release. The Python distribution is published by the workflow `publish-pypi.yml`.
+It runs only when a maintainer starts it by hand (Actions, "Publish to PyPI", Run workflow) with the release tag chosen
+as the workflow's ref — a tag, not a branch — and typed again as the input; the commit of that tag must be on `main` and
+carry the same version in `pyproject.toml`, `package.json` and the engine. The build job installs the build tools from
+`tools/release-requirements.txt` (hashes only), builds the wheel and the sdist, runs `bench/wheel_check.py` and
+`twine check --strict`, and prints the sha256 of every file and of the wheel's content. The publish job runs in the
+protected `pypi` environment (a required reviewer approves; only `v*` tags may deploy), is the only job that can ask for
+an OpenID Connect token, receives exactly the files of the build job and uploads them through PyPI Trusted Publishing
+with attestations — there is no upload token to leak. Every action in the workflow is pinned to a commit. The npm tarball
+is checked with `node bench/pack_check.mjs` and published from a clean checkout of the tag.

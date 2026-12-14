@@ -413,6 +413,55 @@ class CrawlerTests(unittest.TestCase):
             time.sleep(0.005)
         self.assertEqual(s._crw["dns"]["blocks"], {})                    # every slot is given back
 
+    def test_dns_slow_zones_in_many_blocks_do_not_stop_other_lookups(self):
+        # Eight different blocks whose reverse zones never answer hold eight resolver calls. Once those have run past
+        # the time allowed they no longer count towards the eight slots, their blocks get no new lookup for a while,
+        # and a crawler elsewhere is still confirmed. The number of calls left waiting stays bounded.
+        release = threading.Event()
+        started = []
+
+        class Mixed:
+            def reverse(self, ip):
+                started.append(ip)
+                if ip.startswith("46."):
+                    release.wait(5)
+                    return []
+                return ["crawl.example-bot.com"]
+
+            def resolve(self, host, family):
+                return ["45.9.9.9"]
+
+        s = Shield(crawler_dns=True, crawler_dns_timeout=0.08, crawler_dns_resolver=Mixed(), allow_crawler_domains=["example-bot.com"])
+        try:
+            for i in range(8):
+                hit(s, f"46.{i}.7.7")
+            for _ in range(200):
+                if len(started) >= 8:
+                    break
+                time.sleep(0.005)
+            self.assertEqual(len(started), 8)
+            self.assertEqual(s.verify_crawler("45.9.9.9"), "")            # all eight slots are taken right now
+            self.assertEqual(len(started), 8)
+            time.sleep(0.12)                                              # ... until the eight have run past the time allowed
+            self.assertEqual(s.verify_crawler("45.9.9.9"), "example-bot.com")
+            before = len(started)
+            hit(s, "46.3.7.99")                                           # a slow block is left alone for a while
+            self.assertEqual(len(started), before)
+            self.assertEqual(len(s._crw["dns"]["slow"]), 8)
+            for i in range(60):                                           # many more slow blocks: the waiting calls stay bounded
+                hit(s, f"46.{100 + i}.7.7")
+                time.sleep(0.004)
+            time.sleep(0.1)
+            self.assertLessEqual(len(s._crw["dns"]["flying"]), 8 + 24 + 8)
+            self.assertLessEqual(threading.active_count(), 8 + 24 + 8 + 4)
+        finally:
+            release.set()
+        for _ in range(400):
+            if not s._crw["dns"]["flying"]:
+                break
+            time.sleep(0.005)
+        self.assertEqual(s._crw["dns"]["blocks"], {})
+
     # ---- Range updates (opt-in) ----------------------------------------------------------------------------------
 
     def test_update_contacts_only_published_urls_and_validates(self):
@@ -612,8 +661,8 @@ class CrawlerTests(unittest.TestCase):
         self.assertEqual(s.stats()["crawlers"]["source"], before["source"])
         self.assertRegex(s.load_crawler_ranges({"ops": {"discord": blocks(60, 12)}})["kept"]["discord"], r"^covers 62914560 IPv4 addresses, more than the 2097152 allowed for one operator$")
         self.assertRegex(s.load_crawler_ranges({"ops": {"discord": blocks(10, 16)}})["kept"]["discord"], r"^covers 655360 IPv4 addresses, more than 3 times the 20 in use$")
-        self.assertRegex(s.load_crawler_ranges({"ops": {"discord": blocks(12, 32) + ["11.0.0.0/20"]}})["kept"]["discord"], r"more than 3 times the 20 in use$")
-        ok = s.load_crawler_ranges({"ops": {"discord": blocks(40, 32) + ["11.0.8.0/21"]}})
+        self.assertRegex(s.load_crawler_ranges({"ops": {"discord": blocks(12, 32) + ["11.0.0.0/17"]}})["kept"]["discord"], r"more than 3 times the 20 in use$")
+        ok = s.load_crawler_ranges({"ops": {"discord": blocks(40, 32) + ["11.0.0.0/19"]}})
         self.assertEqual(ok["updated"], ["discord"])
         self.assertEqual(s.crawler_of("11.0.8.77"), "discord")
         meta = next(o for o in crawler_operators() if o["id"] == "meta")

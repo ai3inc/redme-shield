@@ -1,29 +1,43 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "redme-shield"
-version = "6.2.0"
-description = "The World's First Open-Source AI Attack Defense Harness — Zero-dependency 1-line ASGI middleware & active Mirage deception against autonomous AI hacking tools."
-readme = "README.md"
-license = { text = "MIT" }
+version = "6.2.1"
+description = "The World's First Open-Source AI Attack Defense Harness — Zero-dependency 1-line ASGI / WSGI middleware & active Mirage deception against autonomous AI hacking tools."
+dynamic = ["readme"]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "AI3 Inc.", email = "support@redme.ai" }]
-keywords = ["ai-security", "ai-defense", "fastapi", "asgi", "waf", "deception", "honeypot", "canary"]
+keywords = ["ai-security", "ai-defense", "fastapi", "django", "flask", "asgi", "wsgi", "waf", "deception", "honeypot", "canary", "middleware"]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Framework :: Django",
+  "Framework :: FastAPI",
+  "Framework :: Flask",
   "Topic :: Security",
   "Topic :: Internet :: WWW/HTTP :: WSGI :: Middleware",
 ]
+dependencies = []
 
 [project.urls]
 Homepage = "https://redme.ai/open-source"
+Repository = "https://github.com/ai3inc/redme-shield"
+Changelog = "https://github.com/ai3inc/redme-shield/blob/main/CHANGELOG.md"
+Issues = "https://github.com/ai3inc/redme-shield/issues"
 Console = "https://redme.ai/app?tab=shield"
 
+[project.scripts]
+redme-shield = "redme_shield.cli:main"
+
+# The engine is the single module `redmeshield`; the package `redme_shield` holds the command line.
 [tool.setuptools]
 package-dir = {"" = "python"}
 py-modules = ["redmeshield"]
+packages = ["redme_shield"]
+include-package-data = false

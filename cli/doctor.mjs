@@ -20,6 +20,9 @@ const ENV_KEYS = [
   'REDME_SHIELD_CRAWLERS', 'REDME_SHIELD_CRAWLERS_FILE', 'REDME_SHIELD_CRAWLER_DOMAINS',
 ];
 
+// Text from a file or a server is shown without control characters.
+const clean = (v, max = 200) => String(v ?? '').replace(/[^\x20-\x7e]/g, '').slice(0, max);
+
 function readSettings(cwd) {
   const out = {};
   let envFile = null;
@@ -31,7 +34,7 @@ function readSettings(cwd) {
       for (const ln of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
         const eq = ln.indexOf('=');
         if (eq < 1) continue;
-        const k = ln.slice(0, eq).trim();
+        const k = ln.slice(0, eq).trim().replace(/^export[ \t]+/, '');
         if (!ENV_KEYS.includes(k)) continue;
         let v = ln.slice(eq + 1).trim();
         if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
@@ -144,10 +147,10 @@ async function probeCloud(url, keyId, secret) {
     }
     try { doc = JSON.parse(txt); } catch { doc = null; }
   }
-  return { status: r.status, ms, skewS, doc, signed, retryAfter: r.headers.get('retry-after') };
+  return { status: r.status, ms, skewS, doc, signed, otherSig: r.ok && Boolean(r.headers.get('x-shield-sig')), retryAfter: r.headers.get('retry-after') };
 }
 
-export async function runDoctor({ cwd = process.cwd(), url = '', json = false, offline = false, cliVersion = '', detected = null } = {}) {
+export async function runDoctor({ cwd = process.cwd(), url = '', json = false, offline = false, cliVersion = '', detected = null, envLoadNote = {}, checkUrl = (u) => u } = {}) {
   const rows = [];
   const add = (level, area, msg, fix = '') => rows.push({ level, area, msg, fix });
   const { settings, envFile } = readSettings(cwd);
@@ -185,7 +188,9 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
   const paired = Boolean(get('REDME_SHIELD_KEY_ID') && get('REDME_SHIELD_SECRET'));
   if (envFile) {
     const loose = process.platform !== 'win32' && (envFile.mode & 0o077) !== 0;
-    add(loose && settings.REDME_SHIELD_SECRET?.from === '.env' ? 'fail' : loose ? 'warn' : 'ok', 'secrets', `.env permissions ${envFile.mode.toString(8).padStart(3, '0')}`, loose ? 'chmod 600 .env' : '');
+    // A warning, not a failure: init leaves the mode of an existing .env as it was, and an application that runs as
+    // another account may need to read it.
+    add(loose ? 'warn' : 'ok', 'secrets', `.env permissions ${envFile.mode.toString(8).padStart(3, '0')}`, loose ? 'chmod 600 .env (or chmod 640 and the application\'s group, if it runs as another account)' : '');
     const gi = readSmall(path.join(cwd, '.gitignore'), 256 * 1024) || '';
     const ignored = /^\s*\/?\.env\*?\s*$/m.test(gi);
     add(ignored ? 'ok' : 'warn', 'secrets', ignored ? '.env is git-ignored' : '.env is not listed in .gitignore', ignored ? '' : 'Add `.env` to .gitignore.');
@@ -193,6 +198,10 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
   add('info', 'pairing', paired ? `Paired (key id from ${settings.REDME_SHIELD_KEY_ID.from}; secret present, not shown)` : 'Not paired: running as the offline open-source engine (no network calls).');
   if (get('REDME_SHIELD_KEY_ID') && !/^sk_[a-z0-9-]{2,40}_[0-9a-f]{12}$/.test(get('REDME_SHIELD_KEY_ID'))) {
     add('warn', 'pairing', 'REDME_SHIELD_KEY_ID does not look like a key id (sk_<app>_<12 hex>).', 'Re-run `npx redme-shield init`.');
+  }
+  const onlyFile = ['REDME_SHIELD_KEY_ID', 'REDME_SHIELD_SECRET', 'REDME_SHIELD_SEED'].filter((k) => settings[k]?.from === '.env');
+  if (onlyFile.length) {
+    add('warn', 'env-load', `${onlyFile.join(', ')}: set in .env but not in the environment this command runs in. The engine reads the process environment only — an application started the same way runs without these values (not paired, no seed).`, envLoadNote[detected?.stack || 'node'] || envLoadNote.node || '');
   }
 
   const seedLen = get('REDME_SHIELD_SEED').length;
@@ -206,7 +215,7 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
   if (['1', 'true', 'on', 'yes'].includes(get('REDME_SHIELD_DISABLED').toLowerCase())) {
     add('warn', 'mode', 'REDME_SHIELD_DISABLED is set: the middleware passes every request through.', 'Unset it to re-enable protection.');
   } else {
-    add('info', 'mode', `mode=${mode}, mirage=${mirage}` + (mode === 'observe' ? ' — nothing is refused; read shield.stats().observe before switching to enforce.' : ''));
+    add('info', 'mode', `mode=${clean(mode, 20)}, mirage=${clean(mirage, 20)}` + (mode === 'observe' ? ' — nothing is refused; read shield.stats().observe before switching to enforce.' : ''));
   }
   add('info', 'rollback', 'One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.');
 
@@ -216,9 +225,9 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
   const hdr = get('REDME_SHIELD_CLIENT_IP_HEADER');
   const plat = platformHint();
   if (hops || proxies || hdr) {
-    add('ok', 'client-ip', `Proxy topology declared (${[hops && `hops=${hops}`, proxies && `trusted proxies=${proxies.split(',').length} entr${proxies.split(',').length === 1 ? 'y' : 'ies'}`, hdr && `header=${hdr}`].filter(Boolean).join(', ')}): forwarded addresses are trusted only from those proxies; quarantine is strict per client.`);
-    if (Number(hops) >= 2) add('warn', 'client-ip', `REDME_SHIELD_TRUST_PROXY_HOPS=${hops} assumes every request passed all ${hops} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined).`, 'Restrict the origin to your CDN ranges, or declare REDME_SHIELD_TRUSTED_PROXIES with those ranges instead.');
-    if (hdr && !proxies) add('warn', 'client-ip', `REDME_SHIELD_CLIENT_IP_HEADER=${hdr} is honoured from any private-address peer. That is safe only if the proxy overwrites this header and nothing else can reach the app.`, 'Also set REDME_SHIELD_TRUSTED_PROXIES so only your CDN can supply it.');
+    add('ok', 'client-ip', `Proxy topology declared (${[hops && `hops=${clean(hops, 20)}`, proxies && `trusted proxies=${proxies.split(',').length} entr${proxies.split(',').length === 1 ? 'y' : 'ies'}`, hdr && `header=${clean(hdr, 64)}`].filter(Boolean).join(', ')}): forwarded addresses are trusted only from those proxies; quarantine is strict per client.`);
+    if (Number(hops) >= 2) add('warn', 'client-ip', `REDME_SHIELD_TRUST_PROXY_HOPS=${clean(hops, 20)} assumes every request passed all ${clean(hops, 20)} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined).`, 'Restrict the origin to your CDN ranges, or declare REDME_SHIELD_TRUSTED_PROXIES with those ranges instead.');
+    if (hdr && !proxies) add('warn', 'client-ip', `REDME_SHIELD_CLIENT_IP_HEADER=${clean(hdr, 64)} is honoured from any private-address peer. That is safe only if the proxy overwrites this header and nothing else can reach the app.`, 'Also set REDME_SHIELD_TRUSTED_PROXIES so only your CDN can supply it.');
     if (hops && !/^[1-9]\d?$/.test(hops)) add('fail', 'client-ip', 'REDME_SHIELD_TRUST_PROXY_HOPS must be a number from 1 to 16.', 'Set it to the number of proxies in front of the app.');
   } else {
     add('warn', 'client-ip', 'Proxy topology not declared. Default in effect: the socket address is used for direct clients; behind a private-address peer, the right-most X-Forwarded-For entry (the one that proxy appended) is used; and whenever that address could be a shared proxy or CDN edge, quarantine is narrowed to the individual forwarded client so nobody else behind it is locked out. Known limit of this default: a prober can escape the LOCAL quarantine by adding a forged X-Forwarded-For entry (decoys, canary detection and paired blocklists still apply).',
@@ -229,16 +238,33 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
 
   // 5. Cloud link, clock, rule signature
   if (paired && !offline) {
-    try {
-      const c = await probeCloud((url || get('REDME_SHIELD_URL') || 'https://redme.ai').replace(/\/+$/, ''), get('REDME_SHIELD_KEY_ID'), get('REDME_SHIELD_SECRET'));
+    // A key is signed for the address that was set in the same place as the key: a .env in a checkout must not choose
+    // where a key from the environment goes (and the other way round). --url is the person's own choice.
+    const keyFrom = settings.REDME_SHIELD_KEY_ID?.from === settings.REDME_SHIELD_SECRET?.from ? settings.REDME_SHIELD_SECRET?.from : '';
+    const urlSet = settings.REDME_SHIELD_URL;
+    let target = url;
+    if (!target) {
+      if (urlSet && urlSet.from === keyFrom) target = urlSet.value;
+      else {
+        target = 'https://redme.ai';
+        if (urlSet) add('warn', 'cloud', `REDME_SHIELD_URL is set in ${urlSet.from}, but the key is ${keyFrom ? `in the ${keyFrom === '.env' ? '.env file' : keyFrom}` : 'split between the environment and .env'}: this check used ${target}. A key is only sent to an address that is set in the same place as the key.`, 'Set the address and the key in the same place, or pass --url.');
+      }
+    }
+    let origin = '';
+    let refused = '';
+    try { origin = checkUrl(target.replace(/\/+$/, '')); } catch (e) { refused = clean(e?.message, 200); }
+    if (refused) {
+      add('warn', 'cloud', `Rule server address refused: ${refused} Nothing was sent.`);
+    } else try {
+      const c = await probeCloud(origin, get('REDME_SHIELD_KEY_ID'), get('REDME_SHIELD_SECRET'));
       if (c.skewS !== null) add(Math.abs(c.skewS) > 120 ? 'fail' : 'ok', 'clock', `Clock differs from the server by ${c.skewS}s`, Math.abs(c.skewS) > 120 ? 'Fix NTP on this host: signed requests are rejected when the clock is off.' : '');
       if (c.status === 200) {
         const d = c.doc || {};
         const cnt = (k) => (Array.isArray(d[k]) ? d[k].length : d[k] && typeof d[k] === 'object' ? Object.keys(d[k]).length : 0);
         add('ok', 'cloud', `Rule server reachable in ${c.ms} ms (HTTP 200): ${cnt('ip')} addresses, ${cnt('cidr')} ranges, ${cnt('dynamic_decoys') + cnt('dynamic_prefixes')} decoy rules, ${cnt('dynamic_uas')} agent signatures.`);
-        add(c.signed === true ? 'ok' : c.signed === false ? 'fail' : 'info', 'rule-signature', c.signed === true ? 'Rule update carries a valid response signature.' : c.signed === false ? 'Rule update carries an INVALID response signature.' : 'This server does not sign rule updates yet; integrity rests on TLS + request signing. (REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse them.)');
+        add(c.signed === true ? 'ok' : c.signed === false ? 'fail' : 'info', 'rule-signature', c.signed === true ? 'Rule update carries a valid response signature.' : c.signed === false ? 'Rule update carries an INVALID response signature.' : `The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing.${c.otherSig ? ' The server did send an x-shield-sig header; this release does not verify that format.' : ''} REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates.`);
       } else if (c.status === 429) {
-        add('warn', 'cloud', `Rule server answered 429 (rate limited${c.retryAfter ? `, retry after ${c.retryAfter}s` : ''}). This is not an outage: local rules stay enforced and the engine waits.`);
+        add('warn', 'cloud', `Rule server answered 429 (rate limited${c.retryAfter ? `, retry after ${clean(c.retryAfter, 12)}s` : ''}). This is not an outage: local rules stay enforced and the engine waits.`);
       } else if (c.status === 401 || c.status === 403) {
         add('fail', 'cloud', `Rule server rejected the credentials (HTTP ${c.status}).`, 'Check the key pair (or the clock, above); re-run `npx redme-shield init` to re-pair.');
       } else {
@@ -257,7 +283,7 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
     perf = await overhead(BUNDLED.node, get('REDME_SHIELD_CRAWLER_DOMAINS').split(',').map((x) => x.trim()).filter(Boolean));
     for (const [name, ok] of perf.checks) add(ok ? 'ok' : 'fail', 'self-test', name);
     add('ok', 'overhead', `Node.js engine ${perf.sdk}: p50 ${perf.p50Us} µs, p99 ${perf.p99Us} µs added per ordinary request on this machine (${perf.n} in-process calls).` + (stack !== 'node' ? ` For ${stack}, run the benchmark in the repository's bench/ folder; a running app reports its own numbers through stats().` : ' A running app reports its own numbers through shield.stats().overhead.'));
-    if (perf.domainsRefused?.length) add('warn', 'crawlers', `REDME_SHIELD_CRAWLER_DOMAINS: ignored ${perf.domainsRefused.join('; ')}. No crawler is recognised through an ignored entry.`, 'Use a domain you control, or the domain of a crawler operator that documents its host names.');
+    if (perf.domainsRefused?.length) add('warn', 'crawlers', `REDME_SHIELD_CRAWLER_DOMAINS: ignored ${clean(perf.domainsRefused.join('; '), 400)}. No crawler is recognised through an ignored entry.`, 'Use a domain you control, or the domain of a crawler operator that documents its host names.');
     if (perf.crawlerSnapshot) {
       const off = ['off', '0', 'false', 'no'].includes(String(get('REDME_SHIELD_CRAWLERS') || '').trim().toLowerCase());
       const days = Math.floor((Date.now() - Date.parse(`${perf.crawlerSnapshot}T00:00:00Z`)) / 86_400_000);
@@ -284,4 +310,39 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
     console.log(`\n${fails} failed, ${warns} warning(s). ${fails ? 'Fix the failed checks above.' : 'No blocking problem found.'}`);
   }
   return fails === 0 ? 0 : 1;
+}
+
+// `npx redme-shield selftest`: what the engine does to a prober, an ordinary client, a known crawler and a local
+// client, shown on the bundled engine in-process. No socket, no network, and the application is not touched.
+export async function runSelftest({ port = 3000 } = {}) {
+  const saved = {};
+  for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) { saved[k] = process.env[k]; delete process.env[k]; }
+  process.env.REDME_SHIELD_QUIET = '1';
+  let fails = 0;
+  try {
+    const { Shield, SDK_VERSION } = await import(pathToFileURL(BUNDLED.node).href);
+    const s = new Shield({});
+    const hit = (p, ip) => { const d = s.decideRequest({ path: p, clientIp: ip, host: 'app.example.com' }); return d ? { status: d.status, body: String(d.body) } : { status: 0, body: '' }; };
+    console.log(`Redme Shield selftest (Node.js engine ${SDK_VERSION}, in-process: no socket, no network, your application is not touched)\n`);
+    const row = (n, what, want, ok) => { if (!ok) fails++; console.log(`  ${ok ? '[ ok ]' : '[FAIL]'} ${n}. ${what.padEnd(44)} -> ${want}`); };
+    let a = hit('/.env', '203.0.113.10');
+    row(1, 'GET /.env   from 203.0.113.10', '200, a decoy carrying a canary', a.status === 200 && /[a-z][a-z0-9]{3}_[0-9a-f]{32}/.test(a.body));
+    row(2, 'GET /       from 203.0.113.10', '403, refused: the address is quarantined', hit('/', '203.0.113.10').status === 403);
+    row(3, 'GET /       from 198.51.100.7', 'reaches the application', hit('/', '198.51.100.7').status === 0);
+    a = hit('/.env', '66.249.66.1');
+    row(4, 'GET /.env   from 66.249.66.1 (Googlebot range)', 'reaches the application: known crawlers are never given a decoy', a.status === 0 && hit('/', '66.249.66.1').status === 0);
+    a = hit('/.env', '127.0.0.1');
+    row(5, 'GET /.env   from 127.0.0.1, then GET /', 'decoy, then the application: loopback and private addresses are never refused', a.status === 200 && hit('/', '127.0.0.1').status === 0);
+    s.close();
+  } finally {
+    delete process.env.REDME_SHIELD_QUIET;
+    Object.assign(process.env, saved);
+  }
+  if (fails) { console.log(`\n${fails} step(s) failed.`); return 1; }
+  console.log('\nAll steps behaved as designed.');
+  console.log('Against your running application, curl from the same machine shows step 5 (a decoy every time, no 403). To see steps 1 and 2,');
+  console.log('name a documentation address in the header a local proxy would add:');
+  console.log(`  curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:${port}/.env    # 200 decoy`);
+  console.log(`  curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:${port}/        # 403`);
+  return 0;
 }

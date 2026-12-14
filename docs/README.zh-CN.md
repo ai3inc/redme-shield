@@ -33,51 +33,74 @@
 
 **Redme Shield** 是一款 MIT 开源、零依赖的应用内边缘防御框架，在 **50+ 个线上生产端点**历经每周 **748,000+ 次自主 AI 黑客攻击**实战淬炼。每个请求的额外延迟:Node.js、Go 约 1µs,Python 进程内约 8µs(在真实 uvicorn/gunicorn 服务器上,中间件整体开销约为每请求 +25~45µs,为最后一次 Python 优化之前的测量值)([实测](#实测开销))，严格故障自动放行（Fail-Open），支持 **100% 离线独立运行**。
 
+选择你的语言:一行安装,一行连接。两行都不需要账号。第二行会询问是否在浏览器中与 Redme 云端配对,加上 `--offline` 即可跳过。
+
+**Node.js** (18+, ESM)
+
 ```bash
-# 安装 MIT 开源中间件
-npm i redme-shield
-
-# 可选：离线模式自动识别技术栈（Node.js / Python / Go）
-npx redme-shield init --offline
-
-# 本地运行运行时 SBOM 与 Dockerfile root 权限链扫描
-npx redme-shield scan --app my-service
+npx redme-shield init            # 把 redme-shield 加入 package.json(只询问一次)· 向 .env 写入种子 · 在浏览器中配对
+```
+```javascript
+import { redmeShield } from 'redme-shield';
+app.use(redmeShield());          // Express / Connect — CLI 会给出适合所检测到框架的那一行
 ```
 
-### 一行代码接入中间件
+**Python** (3.9+)
+
+```bash
+pip install redme-shield
+redme-shield init                # 随包安装;`python -m redme_shield init` 效果相同,但会先在当前文件夹中查找
+```
+```python
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 任何 ASGI 应用
+```
+
+**Go** (1.21+)
+
+```bash
+go get github.com/ai3inc/redme-shield/go/v6@latest
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+```
+```go
+import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
+```
+
+`init` 在三种语言中做的事情相同:检测框架并给出要添加的代码行及位置(不会修改你的代码),向 `.env` 写入 `REDME_SHIELD_SEED`,并且在没有 `--offline` 时打开一次浏览器完成配对,再把密钥写入 `.env`。新建的 `.env` 只有所有者可读(权限 600);已有的 `.env` 保持原有的权限和所有者(其他用户可读时会提示你),原有内容也保持不变。开始浏览器配对之前会先确认能写入 `.env`,因此已签发的密钥不会因写入错误而丢失。此外,密钥不会显示在终端,`.gitignore` 不会被修改(如果其中没有 `.env` 会提示你)。
+
+- `npx redme-shield init` 会询问一次 **“是否把 redme-shield 添加到此项目? (Y/n)”**,然后用项目自己的包管理器(npm、pnpm、yarn 或 bun — 根据 lockfile 判断)安装与当前运行的 CLI 完全相同的版本。`--yes` 跳过询问,`--no-install` 不运行包管理器。不在终端中(CI、管道)时不会运行任何命令:只打印该命令,并像以前的版本一样写出一份引擎文件副本。**在没有 `node_modules` 的检出中,默认答案是「否」**:包管理器会安装项目的全部依赖并运行它们的安装脚本。对不信任的仓库请使用 `--no-install`。
+- `--offline` 在三种语言中都不发起任何网络请求(唯一的例外是 Node.js 的 `--offline --yes`:它会运行包管理器,而包管理器会连接其仓库)。
+
+> **引擎从进程环境变量读取 `REDME_SHIELD_*`,而不是从 `.env` 读取。** 直接 `node app.js` 不会加载 `.env`:应用会以未配对状态运行,并提示一次没有种子。请加载该文件 — Node.js:`node --env-file=.env app.js`(20.6 及以上)或 `import 'dotenv/config'`;Next.js 和 NestJS 的 `ConfigModule` 会自行读取 `.env`。Python:`uvicorn --env-file .env …` 或 `load_dotenv()`(两者都需要 python-dotenv),或在 gunicorn 之前执行 `set -a; . ./.env; set +a`。Go:`set -a; . ./.env; set +a`、systemd 的 `EnvironmentFile=`,或 `github.com/joho/godotenv`。当这些值只在 `.env` 中而不在环境变量中时,`doctor` 会提示。
+
+### 接入你的框架
 
 ```javascript
-// Node.js — Express / Connect(`(req, res, next)` 形式)
+// Express / Connect / NestJS(在 NestFactory.create 之后)— 任何 `(req, res, next)` 形式的栈
 import { redmeShield } from 'redme-shield';
 app.use(redmeShield());
-```
 
-```python
-# Python — FastAPI / Starlette / ASGI（Flask / Django WSGI 请使用 ShieldWSGIMiddleware）
-from redmeshield import ShieldMiddleware
-app.add_middleware(ShieldMiddleware)
-```
+// 不用框架:标准 http 模块
+import http from 'node:http';
+const shield = redmeShield();
+http.createServer((req, res) => shield(req, res, () => handle(req, res))).listen(3000);
 
-```go
-// Go — net/http / Chi / Gin
-http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
-```
-
-**其他 Node.js 框架** —— 中间件为 Connect 形式 `(req, res, next)`。Fastify 需先注册 Connect 适配器,Koa 需包装后使用,Next.js 需在 Node.js 运行时中直接调用引擎。
-
-```javascript
-// Fastify
+// Fastify:先注册 Connect 适配器
 await app.register(import('@fastify/middie'));
 app.use(redmeShield());
 
-// Koa
+// Koa:包装后使用
 import c2k from 'koa-connect';
 app.use(c2k(redmeShield()));
 
-// Next.js (Node.js runtime: proxy.js in Next 16, or a route handler)
+// Next.js(Node.js 运行时:Next 16 的 `proxy.js` 或路由处理器):直接调用引擎。
+// Node.js 上的 Hono(@hono/node-server)同理,`npx redme-shield init` 会给出那段代码。
 import { Shield } from 'redme-shield';
 const shield = Shield.fromEnv();
 export function proxy(request) {
+  // 这里拿不到套接字地址,因此使用托管平台设置的转发请求头(请在下面第 2 步声明拓扑)
   const who = shield.resolveClient('', Object.fromEntries(request.headers));
   const dec = shield.decideRequest({ method: request.method, path: request.nextUrl.pathname, query: request.nextUrl.search.slice(1),
     host: request.headers.get('host') || '', clientIp: who.ip, clientScope: who.scope, headers: Object.fromEntries(request.headers) });
@@ -85,9 +108,68 @@ export function proxy(request) {
 }
 ```
 
-Edge 运行时(Next.js Edge `middleware.js`、Workers)没有 Node.js 内置模块,引擎无法运行。在此类运行时中导入本包时,不会报错崩溃,而是加载一个替代模块:输出一行 `[redme-shield] NOT ACTIVE …` 并放行所有请求。在迁移到 Node.js 运行时之前不提供任何保护(可通过 `UNSUPPORTED_RUNTIME` 判断)。本包仅支持 ESM(`import`;`require()` 需 Node.js 22 及以上)。
+```python
+# FastAPI / Starlette / ASGI
+from redmeshield import ShieldMiddleware
+app.add_middleware(ShieldMiddleware)
 
-**Go:** 请使用 `npx redme-shield init --stack go --offline` 将引擎文件复制到项目中(`internal/redmeshield/redme_shield.go`)。未发布带版本号的 Go 模块标签。引擎为单个文件,除标准库外没有依赖。
+# Flask
+from redmeshield import ShieldWSGIMiddleware
+app.wsgi_app = ShieldWSGIMiddleware(app.wsgi_app)
+
+# Django — wsgi.py(asgi.py 用 ShieldMiddleware(get_asgi_application()))
+from redmeshield import ShieldWSGIMiddleware
+application = ShieldWSGIMiddleware(get_wsgi_application())
+```
+
+```go
+// net/http、Chi、Gin、Echo — 任何 http.Handler
+http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(router))
+
+// Fiber — 通过 Fiber 自带的 net/http 适配器
+app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
+```
+
+Node.js 包**仅支持 ESM**(`import`;`require()` 自 Node.js 22 起可用)。边缘运行时(Edge 运行时上的 Next.js `middleware.js`、Cloudflare Workers、基于 Deno 的边缘函数)均不受支持:引擎是为 Node.js 服务器编写并测试的。在选择 `edge-light` 或 `workerd` 导出条件的运行时中导入本包,会加载一个替身模块:它输出一行(`[redme-shield] NOT ACTIVE …`)并放行所有请求,而不是报错 — 在迁移到 Node.js 运行时之前不会有任何保护(此时导出的 `UNSUPPORTED_RUNTIME` 为 `true`)。
+
+**Go 模块路径。** 模块是 `github.com/ai3inc/redme-shield/go/v6`(Go 从 v2 起要求路径中带主版本号,`…/go@v6.x` 无法解析)。发布标签为 `go/v6.x.y`。单文件副本仍然可用:`npx redme-shield init --stack go --offline` 会写出 `internal/redmeshield/redme_shield.go`。
+
+### 在自己的机器上验证
+
+```bash
+npx redme-shield selftest        # 或:python -m redme_shield selftest · go run …/cmd/redme-shield@latest selftest
+```
+
+它在进程内的引擎上(不开套接字、不联网、不触碰你的应用)演示五件事:探测者拿到诱饵,同一地址随后被拒绝,普通客户端通过,已知爬虫不会收到诱饵,本地客户端永远不会被拒绝。
+
+正因为最后一点,`curl http://localhost:3000/.env` 看起来很奇怪:每次都得到诱饵,却从不出现 403。**回环地址和私有地址永远不会被隔离**,这是有意的设计(健康检查、你自己的代理、你自己的机器)。要在运行中的应用上看到真实的流程,请在本地代理会添加的请求头里写一个文档专用地址:
+
+```bash
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/.env    # 200,带金丝雀的诱饵
+curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 之后 30 分钟内返回 403
+curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googlebot 的地址:到达你的应用(404)
+```
+
+这样可行,是因为请求来自私有地址(你的机器),引擎把它当作追加了该请求头的代理;互联网上的客户端做不到同样的事,除非你的拓扑允许(见下面第 2 步)。已配对的引擎不会上报任何关于回环和私有客户端的信息,所以本地直接 `curl` 不会出现在控制台中(上面的文档专用地址会像其他探测者一样被上报)。
+
+### 需要自己设置密钥时(服务器、CI、各平台)
+
+浏览器配对需要人工操作一次。其他地方,请把 `init` 写入的三个值(`REDME_SHIELD_URL`、`REDME_SHIELD_KEY_ID`、`REDME_SHIELD_SECRET`)以及 `REDME_SHIELD_SEED` 放进平台保存机密的位置(或在控制台 [redme.ai/app?tab=shield](https://redme.ai/app?tab=shield) 创建密钥)。变量名在 Node.js、Python 和 Go 中相同。没有密钥时引擎以离线开源引擎运行;没有种子时,金丝雀在重启后失效。
+
+| 位置 | 做法 |
+| :--- | :--- |
+| **服务器上的 `.env`** | 使用 `init` 写出的文件(权限 600),按上文方式加载。不要提交到仓库。 |
+| **Docker** | `docker run --env-file` **不会**去掉引号 — 请写成不带 `init` 所加引号的 `KEY=value`,或用 `-e KEY` 传入。Compose 的 `env_file:` 可以接受带引号的写法。不要把 `.env` `COPY` 进镜像。 |
+| **systemd** | 在 unit 中写 `EnvironmentFile=/etc/myapp/redme-shield.env`(root 所有、权限 600);带引号也可以。 |
+| **Kubernetes** | 创建 `Secret`,用 `envFrom.secretRef` 注入。同时声明代理拓扑(下面第 2 步)。 |
+| **Vercel** | Project → Settings → Environment Variables。引擎运行在 Node.js 运行时的函数和路由处理器(Next.js `proxy.js`)中,不能运行在 Edge Middleware 中。每个函数实例各自保存隔离记录;配对后它们共享封禁列表。 |
+| **Netlify** | Project configuration → Environment variables。仅支持 Functions(Node.js);Edge Functions 运行在 Deno 上,不受支持。 |
+| **Cloudflare Workers / Pages Functions** | **不支持。** Workers 可通过 `nodejs_compat` 标志提供 Node.js 模块(兼容日期 2026-08-04 起默认开启),但本引擎面向 Node.js 服务器:在 Workers 上,包会加载一个放行所有请求的替身模块并给出提示。请在 Cloudflare 后面的源站上运行引擎,并把 Cloudflare 声明为代理(下面第 2 步)。 |
+| **CI** | 使用仓库或组织的 secrets,并作为环境变量提供给任务。`npx redme-shield scan` 和 `doctor --json` 从环境变量读取;CI 中不需要 `init`。 |
+
+```bash
+npx redme-shield scan --app my-service     # 面向 worker / 容器 / CI 的本地运行时 SBOM 与 Dockerfile root 权限链检查
+```
 
 ---
 
@@ -237,7 +319,7 @@ app.use(redmeShield({
 
 Python: `exclude_crawlers`、`allow_crawler_cidrs`、`known_crawlers="off"`。Go: `ExcludeCrawlers`、`AllowCrawlerCIDRs`、`KnownCrawlers: "off"`。环境变量: `REDME_SHIELD_CRAWLERS_EXCLUDE`、`REDME_SHIELD_CRAWLER_CIDRS`、`REDME_SHIELD_CRAWLERS=off`。
 
-**获取更新的地址段需要你主动开启。** 引擎不会自行连接任何地方。需要比快照更新的地址段时,运行 `npx redme-shield crawlers update`(例如放在定时任务里):它下载上表中的列表(固定的 `https` 地址、不跟随重定向、每个列表 1 MB 和 5 秒),写出 `redme-shield-crawlers.json`;然后用 `REDME_SHIELD_CRAWLERS_FILE=<该文件>` 启动引擎。代码中可调用 `await shield.refreshCrawlerRanges()`(`refresh_crawler_ranges()`、`RefreshCrawlerRanges(ctx)`)。下载失败、含有非公网前缀、长度不到当前列表一半或超过当前列表三倍的列表不会被采用;覆盖的地址空间超过在用列表三倍的列表(允许一小段余量)、单个运营方覆盖超过 2,097,152 个 IPv4 地址(约占地址空间的 0.05%)的列表、所有运营方合计超过 4,194,304 个的列表同样不会被采用:即使来源突然公布成千上万个 /12 地址块,也不会让互联网的大部分地址变成「爬虫」。条目按原样计数,重叠的条目只会算得更多,不会更少。正在使用的地址段保持不变,并返回原因(同时记录一次 `crawlers_update_kept` 日志);`crawlers update` 做同样的检查,只写入引擎会采用的列表。被采用但增长超过一半的列表会被记录(`crawlers_list_grew`)。如果某个运营方确实超出了这些上限,请用 `allowCrawlerCidrs` 自行添加它的新地址段。
+**获取更新的地址段需要你主动开启。** 引擎不会自行连接任何地方。需要比快照更新的地址段时,运行 `npx redme-shield crawlers update`(例如放在定时任务里):它下载上表中的列表(固定的 `https` 地址、不跟随重定向、每个列表 1 MB 和 5 秒),写出 `redme-shield-crawlers.json`;然后用 `REDME_SHIELD_CRAWLERS_FILE=<该文件>` 启动引擎。代码中可调用 `await shield.refreshCrawlerRanges()`(`refresh_crawler_ranges()`、`RefreshCrawlerRanges(ctx)`)。下载失败、含有非公网前缀、长度不到当前列表一半或超过当前列表三倍的列表不会被采用;覆盖的地址空间超过在用列表三倍的列表(列表始终可以包含 128 个条目并覆盖 16,384 个 IPv4 地址,因此小型运营方新公布一个 /19 也会被采用)、单个运营方覆盖超过 2,097,152 个 IPv4 地址(约占地址空间的 0.05%)的列表、所有运营方合计超过 4,194,304 个的列表同样不会被采用:即使来源突然公布成千上万个 /12 地址块,也不会让互联网的大部分地址变成「爬虫」。条目按原样计数,重叠的条目只会算得更多,不会更少。正在使用的地址段保持不变,并返回原因(同时记录一次 `crawlers_update_kept` 日志);`crawlers update` 做同样的检查,只写入引擎会采用的列表。被采用但增长超过一半的列表会被记录(`crawlers_list_grew`)。如果某个运营方确实超出了这些上限,请用 `allowCrawlerCidrs` 自行添加它的新地址段。
 
 **按域名放行爬虫(需主动开启)。** 有些运营方不公布地址段,而是说明用 DNS 验证:查询该地址的名称(反向 DNS),仅当名称位于运营方域名之下才认可,然后再查询该名称,仅当它指回同一地址时才接受。设置 `crawlerDns: true`(`REDME_SHIELD_CRAWLER_DNS=on`)后,引擎会对下列后缀以及你添加的域名执行这一验证。
 
@@ -264,13 +346,13 @@ app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com']
 | 云厂商或服务器主机发给每个客户的名称 | 厂商会同时创建反向名称和用于确认它的正向记录 | `amazonaws.com`(EC2:`ec2-….compute-1.amazonaws.com`)、`googleusercontent.com`(含 `bc.`、`gae.`)、`azure.com`、`cloudapp.net`、`linode.com`、`linodeusercontent.com`、`vultr.com`、`vultrusercontent.com`、`ovh.net`、`your-server.de`(Hetzner)、`oraclecloud.com`、`hwclouds-dns.com`、`contaboserver.net`、`scw.cloud`、`1e100.net`、`compute.internal` … |
 | CDN 边缘节点 | 边缘节点替任何客户回源抓取 | `cloudfront.net`、`akamaitechnologies.com`、`fastly.net`、`cloudflare.com` … |
 | 动态 DNS 与通配地址服务 | 任何人都能注册名称并指向任意地址 | `duckdns.org`、`no-ip.com`、`ddns.net`、`nip.io`、`sslip.io` … |
-| 公共后缀 | 被互不相关的网站共用 | 单个标签(`com`)、`co.uk`、`com.au`、`or.kr` …(不随包附带 Public Suffix List:国家代码之下、首个标签为 `co`、`com`、`or`、`ne`、`ac` … 的两段域名会被拒绝) |
+| 公共后缀 | 被互不相关的网站共用 | 单个标签(`com`)、`co.uk`、`com.au`、`or.kr`、`uk.com` …(不随包附带 Public Suffix List:国家代码之下的两段域名,当首个标签为 `co`、`com`、`net`、`org`、`gov`、`edu`、`ac`、`mil`,或是该国注册局的二级标签(`or.kr`、`ne.jp`、`me.uk`、`gob.mx` …)时会被拒绝;同样的字母在其他国家代码之下(`hs.fi`、`ad.nl`、`go.co`)是普通域名,会被接受) |
 | 由 IP 地址派生的名称 | 每个地址一个名称,标识的是服务器而不是爬虫 | `ec2-13-124-0-10.…`、`ip-51-77-1.eu`、`static.1.1.216.95.…` |
 | `google.com` 及其下 | 只有上面两种主机名形式才是 Google 的爬虫 | `google.com`、`mail.google.com` |
 
 完整列表是 [tools/gen_crawlers.py](../tools/gen_crawlers.py) 中的 `RENTED_PTR`,三个引擎共用一份。它并未列出所有厂商:不在其中的有效域名会按你写的原样接受。请填写你自己拥有的域名,不要填厂商的域名,也不要填在反向查询里看到、但你并不拥有其域名的名称。
 
-查询不会拖慢任何请求。当规则第一次将要作用于不在任何公布地址段内的地址时,查询在后台启动;这第一个请求按普通规则处理。得到答案后,该地址即被放行,期间受到的隔离会被解除(`crawler_verified`)。结果会被缓存(验证通过保存一天,未通过一小时,超时或解析器错误五分钟),单次验证限时 300 ms(`crawlerDnsTimeoutMs`),同时最多 8 个,每秒大约最多启动 10 个。未能验证的地址只是不算爬虫,照常适用普通规则(不会更严格)。Node.js 和 Go 会在时限到达时取消查询。Python 无法中断系统解析器,因此把时限用在答案上(迟到的答案按失败处理),并且一次查询会一直占着名额,直到解析器放弃(通常约 5 秒);为了让一个响应缓慢的反向区域无法占满八个名额,同一个 /24(IPv4)或 /48(IPv6)同时最多进行两个查询。
+查询不会拖慢任何请求。当规则第一次将要作用于不在任何公布地址段内的地址时,查询在后台启动;这第一个请求按普通规则处理。得到答案后,该地址即被放行,期间受到的隔离会被解除(`crawler_verified`)。结果会被缓存(验证通过保存一天,未通过一小时,超时或解析器错误五分钟),单次验证限时 300 ms(`crawlerDnsTimeoutMs`),同时最多 8 个,每秒大约最多启动 10 个。未能验证的地址只是不算爬虫,照常适用普通规则(不会更严格)。Node.js 和 Go 会在时限到达时取消查询。Python 无法中断系统解析器,因此把时限用在答案上(迟到的答案按失败处理),并且一次查询会一直占着名额,直到解析器放弃(通常约 5 秒);为了让一个响应缓慢的反向区域无法占满八个名额,同一个 /24(IPv4)或 /48(IPv6)同时最多进行两个查询。超过时限的查询(其答案本来就会被丢弃)不再占用这八个名额,它所在的 /24 或 /48 在五分钟内不再发起新查询,并且最多只允许 24 个这样的查询继续等待解析器 — 因此即使缓慢的区域分散在许多地址块中,也不会妨碍其他爬虫的验证。
 
 此功能不做的事:
 
@@ -285,6 +367,10 @@ app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com']
 ```bash
 npx redme-shield doctor          # CI 中使用 --json;跳过只读联网检查使用 --offline
 ```
+
+Python(`python -m redme_shield doctor`)和 Go(`go run …/cmd/redme-shield@latest doctor`)也有同样的命令,各自测量自己的引擎。当密钥只在 `.env` 中而不在环境变量中时也会提示(并说明如何加载该文件)。
+
+**带签名的规则更新。** 引擎只校验一种响应签名:用配对密钥计算的响应 HMAC(`x-shield-resp-sig` 请求头)。当规则更新不带这个头时,`doctor` 会如实说明(如果看到其他签名头也会指出其名称,但本版本不校验它),此时完整性依赖 TLS 和已签名的请求。`REDME_SHIELD_REQUIRE_SIGNED_LISTS=1` 会拒绝所有不带该头的更新 — 面对不发送该头的服务器,这意味着任何规则更新都不会生效(本地规则继续执行,引擎记录 `unsigned_lists`)。只有在 `doctor` 报告响应签名有效时才开启它。
 
 以文本形式显示引擎版本与完整性、`.env` 权限、代理设置(含需要添加的配置行)、时钟偏差、规则服务器可达性、功能自检,以及在该机器上实测的开销。不会输出密钥,不会打开端口,也不会发送遥测。对于 QA 流量,设置 `REDME_SHIELD_TEST_TOKEN` 并附带 `x-redme-shield-test: <token>` 请求头后,规则照常响应,但这些请求不计入隔离、统计和上报。
 
@@ -318,7 +404,9 @@ npx redme-shield doctor          # CI 中使用 --json;跳过只读联网检查�
 开源中间件可永久离线独立运行。当团队需要实时全球威胁情报、响应机密线速防泄漏、多节点集群联防或主动反制攻击源时，可直接复用**同一份中间件**，通过 1 键 OAuth 连接 Redme 云端大脑：
 
 ```bash
-npx redme-shield init
+npx redme-shield init                                                       # Node.js
+python -m redme_shield init                                                 # Python
+go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
@@ -352,7 +440,11 @@ python3 -m unittest discover -s tests -p "test_*.py"
 cd go && go test -race ./...
 python3 bench/check.py        # 性能门禁(三个引擎)
 node bench/pack_check.mjs     # npm 包文件白名单
+python3 bench/wheel_check.py --no-isolation  # Python wheel 与 sdist 白名单(先执行:pip install --require-hashes -r tools/release-requirements.txt)
+bash tests/e2e/run.sh         # 三种语言的安装往返 — 仅限一次性容器(会启动本地服务)
 ```
+
+发布说明与迁移说明:[CHANGELOG.md](../CHANGELOG.md)。
 
 发布说明与迁移说明:[CHANGELOG.md](../CHANGELOG.md)。
 

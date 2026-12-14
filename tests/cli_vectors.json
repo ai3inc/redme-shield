@@ -1,0 +1,449 @@
+{
+ "_comment": "Shared by the Node.js, Python and Go command-line tests: every CLI must give exactly these results. env: the content of .env before (null = no file), the keys written, the content after. env_bytes: the same on bytes (hex), so that a line in any encoding is kept as it was. seed: whether the line counts as an existing REDME_SHIELD_SEED.",
+ "slug": [
+  {
+   "in": "my-app",
+   "out": "my-app"
+  },
+  {
+   "in": "@scope/My_App",
+   "out": "my-app"
+  },
+  {
+   "in": "  ",
+   "out": "web-app"
+  },
+  {
+   "in": "e2e-thing",
+   "out": "web-app"
+  },
+  {
+   "in": "a",
+   "out": "web-app"
+  },
+  {
+   "in": "Web Shop (prod)",
+   "out": "web-shop-prod"
+  },
+  {
+   "in": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "out": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "in": "--a--b--",
+   "out": "a--b"
+  },
+  {
+   "in": "\u00fcn\u00efcode-app",
+   "out": "n-code-app"
+  },
+  {
+   "in": "app.v2",
+   "out": "app-v2"
+  }
+ ],
+ "base_url": [
+  {
+   "in": "https://redme.ai",
+   "origin": "https://redme.ai",
+   "ok": true
+  },
+  {
+   "in": "https://redme.ai/",
+   "origin": "https://redme.ai",
+   "ok": true
+  },
+  {
+   "in": "https://redme.ai:443/x",
+   "origin": "https://redme.ai",
+   "ok": true
+  },
+  {
+   "in": "https://Shield.Example.com:8443",
+   "origin": "https://shield.example.com:8443",
+   "ok": true
+  },
+  {
+   "in": "http://127.0.0.1:8787",
+   "origin": "http://127.0.0.1:8787",
+   "ok": true
+  },
+  {
+   "in": "http://localhost:9000/base",
+   "origin": "http://localhost:9000",
+   "ok": true
+  },
+  {
+   "in": "http://example.com",
+   "ok": false
+  },
+  {
+   "in": "ftp://redme.ai",
+   "ok": false
+  },
+  {
+   "in": "https://user:pw@redme.ai",
+   "ok": false
+  },
+  {
+   "in": "not a url",
+   "ok": false
+  },
+  {
+   "in": "",
+   "ok": false
+  },
+  {
+   "in": "//redme.ai",
+   "ok": false
+  },
+  {
+   "in": "http://127.0.0.1.evil.example",
+   "ok": false
+  },
+  {
+   "in": "https://[::1]:8443",
+   "origin": "https://[::1]:8443",
+   "ok": true
+  },
+  {
+   "in": "http://127.1:9",
+   "ok": false
+  },
+  {
+   "in": "http://2130706433:9",
+   "ok": false
+  },
+  {
+   "in": "http://[0:0:0:0:0:0:0:1]:9",
+   "ok": false
+  },
+  {
+   "in": "http://[::1]:9",
+   "origin": "http://[::1]:9",
+   "ok": true
+  },
+  {
+   "in": "http://LOCALHOST:9",
+   "origin": "http://localhost:9",
+   "ok": true
+  },
+  {
+   "in": "http://127.0.0.1:8787/x",
+   "origin": "http://127.0.0.1:8787",
+   "ok": true
+  }
+ ],
+ "lock": [
+  {
+   "base": "https://redme.ai",
+   "paired": "https://redme.ai",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "https://redme.ai",
+   "paired": "https://redme.ai/app",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "https://redme.ai",
+   "paired": "https://evil.example",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "https://redme.ai",
+   "paired": "http://redme.ai",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "https://redme.ai",
+   "paired": "",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "https://redme.ai",
+   "paired": "https://redme.ai:444",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "https://redme.ai",
+   "paired": "https://redme.ai.evil.example",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "https://redme.ai",
+   "paired": "javascript:alert(1)",
+   "out": "https://redme.ai"
+  },
+  {
+   "base": "http://127.0.0.1:8787",
+   "paired": "http://127.0.0.1:8787/x",
+   "out": "http://127.0.0.1:8787"
+  },
+  {
+   "base": "http://127.0.0.1:8787",
+   "paired": "http://127.0.0.1:9999",
+   "out": "http://127.0.0.1:8787"
+  }
+ ],
+ "printable": [
+  {
+   "in": "plain",
+   "out": "plain"
+  },
+  {
+   "in": "a\u001b[31mred\u001b[0m\nb\r\tc",
+   "out": "a[31mred[0mbc"
+  },
+  {
+   "in": "\ud55c\uae00 ok",
+   "out": " ok"
+  },
+  {
+   "in": "\u0007bell\u0000nul",
+   "out": "bellnul"
+  }
+ ],
+ "env": [
+  {
+   "before": null,
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "abc123"
+    ]
+   ],
+   "after": "# Redme Shield\nREDME_SHIELD_SEED=\"abc123\"\n"
+  },
+  {
+   "before": "",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "abc123"
+    ]
+   ],
+   "after": "\n# Redme Shield\nREDME_SHIELD_SEED=\"abc123\"\n"
+  },
+  {
+   "before": "DATABASE_URL=postgres://u:p@h/db\nPORT=3000\n",
+   "set": [
+    [
+     "REDME_SHIELD_URL",
+     "https://redme.ai"
+    ],
+    [
+     "REDME_SHIELD_KEY_ID",
+     "sk_demo-app_0123456789ab"
+    ],
+    [
+     "REDME_SHIELD_SECRET",
+     "shs_TESTVALUE"
+    ]
+   ],
+   "after": "DATABASE_URL=postgres://u:p@h/db\nPORT=3000\n\n# Redme Shield\nREDME_SHIELD_URL=\"https://redme.ai\"\nREDME_SHIELD_KEY_ID=\"sk_demo-app_0123456789ab\"\nREDME_SHIELD_SECRET=\"shs_TESTVALUE\"\n"
+  },
+  {
+   "before": "PORT=3000",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "abc"
+    ]
+   ],
+   "after": "PORT=3000\n\n# Redme Shield\nREDME_SHIELD_SEED=\"abc\"\n"
+  },
+  {
+   "before": "# mine\nREDME_SHIELD_KEY_ID=old\nOTHER=1\nREDME_SHIELD_SECRET='old secret'\n",
+   "set": [
+    [
+     "REDME_SHIELD_URL",
+     "https://redme.ai"
+    ],
+    [
+     "REDME_SHIELD_KEY_ID",
+     "sk_demo-app_0123456789ab"
+    ],
+    [
+     "REDME_SHIELD_SECRET",
+     "shs_NEW"
+    ]
+   ],
+   "after": "# mine\nREDME_SHIELD_KEY_ID=\"sk_demo-app_0123456789ab\"\nOTHER=1\nREDME_SHIELD_SECRET=\"shs_NEW\"\n\n# Redme Shield\nREDME_SHIELD_URL=\"https://redme.ai\"\n"
+  },
+  {
+   "before": "A=1\r\nREDME_SHIELD_SEED=keep\r\n",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "k"
+    ]
+   ],
+   "after": "A=1\nREDME_SHIELD_SEED=keep\n\n# Redme Shield\nREDME_SHIELD_KEY_ID=\"k\"\n"
+  },
+  {
+   "before": "  REDME_SHIELD_KEY_ID = spaced\n\n\n",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "k2"
+    ]
+   ],
+   "after": "REDME_SHIELD_KEY_ID=\"k2\"\n"
+  },
+  {
+   "before": "export REDME_SHIELD_KEY_ID=x\n",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "k3"
+    ]
+   ],
+   "after": "export REDME_SHIELD_KEY_ID=x\n\n# Redme Shield\nREDME_SHIELD_KEY_ID=\"k3\"\n"
+  },
+  {
+   "before": "X=1\n",
+   "set": [
+    [
+     "REDME_SHIELD_SECRET",
+     "a\"b$c`d\\e\nf\rg"
+    ]
+   ],
+   "after": "X=1\n\n# Redme Shield\nREDME_SHIELD_SECRET=\"abcdefg\"\n"
+  },
+  {
+   "before": "REDME_SHIELD_KEY_ID=a\nREDME_SHIELD_KEY_ID=b\n",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "new"
+    ]
+   ],
+   "after": "REDME_SHIELD_KEY_ID=\"new\"\nREDME_SHIELD_KEY_ID=b\n"
+  },
+  {
+   "before": "lower_key=1\n",
+   "set": [
+    [
+     "bad-key",
+     "x"
+    ],
+    [
+     "REDME_SHIELD_SEED",
+     "s"
+    ]
+   ],
+   "after": "lower_key=1\n\n# Redme Shield\nREDME_SHIELD_SEED=\"s\"\n"
+  }
+ ],
+ "env_bytes": [
+  {
+   "before_hex": "504153533d636166e90a4b4545505f4d453d310a",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "abc"
+    ]
+   ],
+   "after_hex": "504153533d636166e90a4b4545505f4d453d310a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d22616263220a"
+  },
+  {
+   "before_hex": "5245444d455f534849454c445f4b45595f49443dfffe0a413de90a",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "k"
+    ]
+   ],
+   "after_hex": "5245444d455f534849454c445f4b45595f49443d226b220a413de90a"
+  },
+  {
+   "before_hex": "413d636166e90d0a423d320d0a",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "s"
+    ]
+   ],
+   "after_hex": "413d636166e90a423d320a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d2273220a"
+  },
+  {
+   "before_hex": "413d310aa0",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "s"
+    ]
+   ],
+   "after_hex": "413d310aa00a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d2273220a"
+  },
+  {
+   "before_hex": "efbbbf413d310a",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "s"
+    ]
+   ],
+   "after_hex": "efbbbf413d310a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d2273220a"
+  },
+  {
+   "before_hex": "413d310a",
+   "set": [
+    [
+     "REDME_SHIELD_URL",
+     "https://redme.ai/\u00fc"
+    ]
+   ],
+   "after_hex": "413d310a0a23205265646d6520536869656c640a5245444d455f534849454c445f55524c3d2268747470733a2f2f7265646d652e61692fc3bc220a"
+  },
+  {
+   "before_hex": "095245444d455f534849454c445f4b45595f4944203d206f6c640a423de9",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "k"
+    ]
+   ],
+   "after_hex": "5245444d455f534849454c445f4b45595f49443d226b220a423de90a"
+  }
+ ],
+ "seed": [
+  {
+   "before_hex": "5245444d455f534849454c445f534545443d616263",
+   "present": true
+  },
+  {
+   "before_hex": "6578706f7274205245444d455f534849454c445f534545443d616263",
+   "present": true
+  },
+  {
+   "before_hex": "20206578706f72742020205245444d455f534849454c445f53454544203d206162630a",
+   "present": true
+  },
+  {
+   "before_hex": "413d310a5245444d455f534849454c445f534545443d2778270a",
+   "present": true
+  },
+  {
+   "before_hex": "5245444d455f534849454c445f534545443d0a",
+   "present": false
+  },
+  {
+   "before_hex": "23205245444d455f534849454c445f534545443d6162630a",
+   "present": false
+  },
+  {
+   "before_hex": "585245444d455f534849454c445f534545443d6162630a",
+   "present": false
+  },
+  {
+   "before_hex": "6578706f72745245444d455f534849454c445f534545443d6162630a",
+   "present": false
+  },
+  {
+   "before_hex": "a05245444d455f534849454c445f534545443d6162630a",
+   "present": false
+  }
+ ]
+}

@@ -6,7 +6,7 @@
     python3 tools/gen_crawlers.py --save-dir DIR  # also keep what was downloaded
     python3 tools/gen_crawlers.py --check         # only verify that the three engines embed the same snapshot
     python3 tools/gen_crawlers.py --policy-only   # offline: keep the embedded ranges, rewrite only the DNS rules and
-                                                  # name lists (DNS_RULES, RENTED_PTR, PUBLIC_SLD) in the engines
+                                                  # name lists (DNS_RULES, RENTED_PTR, PUBLIC_SLD, PUBLIC_SLD_CC) in the engines
 
 Development tool: it is not part of the published package and is the only place where the snapshot is produced.
 Every range comes from a list its operator publishes (see SOURCES); nothing is inferred from traffic.
@@ -95,19 +95,56 @@ RENTED_PTR = [
     "contaboserver.net", "contabo.net",
     "scw.cloud", "online.net", "poneytelecom.eu",
     "softlayer.com",
+    "secureserver.net", "hostwindsdns.com", "colocrossing.com", "kimsufi.com", "ovh.ca", "leaseweb.com", "leaseweb.net",
+    "scaleway.com", "onlinehome-server.com", "onlinehome-server.info", "hetzner.com", "hetzner.de", "hetzner.cloud",
+    # access providers (the reverse name of a home or mobile connection)
+    "comcast.net", "rr.com", "verizon.net", "sbcglobal.net", "cox.net", "charter.com", "t-ipconnect.de", "t-dialin.net",
+    "kornet.net", "bbtec.net", "hinet.net", "btcentralplus.com", "virginm.net", "proxad.net", "wanadoo.fr",
+    # registries under a generic top-level domain that sell third-level names to anyone
+    "uk.com", "us.com", "eu.com", "de.com", "gb.net", "uk.net", "se.net", "br.com", "cn.com", "jpn.com", "sa.com", "za.com",
+    "ru.com", "co.com", "eu.org",
     # content delivery networks (their addresses fetch from origins on behalf of any customer)
     "cloudfront.net", "akamaitechnologies.com", "akamaiedge.net", "fastly.net", "cloudflare.com", "cloudflare.net", "azureedge.net",
     # dynamic DNS and wildcard-address services
     "duckdns.org", "no-ip.com", "no-ip.org", "no-ip.biz", "no-ip.info", "noip.com", "ddns.net", "dyndns.org", "dyndns.com", "dyn.com",
     "dynu.com", "dynu.net", "hopto.org", "zapto.org", "sytes.net", "myftp.org", "servehttp.com", "afraid.org", "mooo.com", "changeip.com",
-    "ddnss.de", "nip.io", "sslip.io", "xip.io", "traefik.me", "ngrok.io", "ngrok.app", "ngrok-free.app", "trycloudflare.com", "loca.lt", "serveo.net",
+    "ddnss.de", "nip.io", "sslip.io", "xip.io", "traefik.me", "ngrok.io", "ngrok.app", "ngrok-free.app", "trycloudflare.com", "loca.lt", "serveo.net", "dynv6.net", "freeddns.org",
 ]
-# Second-level labels that, under a two-letter country code, make a public suffix (co.uk, com.au, or.kr ...): a domain of
-# exactly this shape is a shared suffix, not a site. The Public Suffix List itself is not shipped (size, no dependencies).
-PUBLIC_SLD = [
-    "ac", "ad", "biz", "co", "com", "ed", "edu", "es", "go", "gob", "gouv", "gov", "gr", "hs", "info", "int", "kg", "lg", "ltd",
-    "me", "mil", "ms", "ne", "net", "nhs", "nom", "or", "org", "pe", "plc", "police", "re", "sc", "sch",
-]
+# Second-level labels that make a public suffix under a two-letter country code (co.uk, com.au, org.nz ...): a domain
+# of exactly this shape is a shared suffix, not a site. The Public Suffix List itself is not shipped (size, no
+# dependencies). PUBLIC_SLD: labels the registries use so widely that they are refused under every country code.
+PUBLIC_SLD = ["ac", "co", "com", "edu", "gov", "mil", "net", "org"]
+# PUBLIC_SLD_CC: labels that are a registry's second level only under the country codes listed. Under any other
+# country code the same two labels are an ordinary registered domain (hs.fi, ad.nl, go.co, int.pl, ms.dk) and are taken.
+PUBLIC_SLD_CC = {
+    "ad": "jp vn",
+    "biz": "az bb cy et fj gh id in ki ls mv mw my ni nr pk pl pr ss tj tr tt ua vn zm",
+    "ed": "ao ci cr jp",
+    "es": "kr",
+    "go": "ci cr id it jp ke kr th tj tz ug",
+    "gob": "ar bo cl cu do ec es gt hn mx ni pa pe pk sv ve",
+    "gouv": "ci fr ht km ml sn",
+    "gr": "it jp",
+    "hs": "kr",
+    "info": "az bb bd bj bo ec eg et fj gu ht hu in ke ki la ls ml mv nf ni nr pl pr ro sd tn tr tt tz ve vn zm",
+    "int": "ar az bo ci cv in la lk mv mw ni pt tj ve vn",
+    "kg": "kr",
+    "lg": "jp ua",
+    "ltd": "cy gi lk uk",
+    "me": "bw eg in it ke kr so ss tz uk us",
+    "ms": "it kr us",
+    "ne": "jp ke kr tz ug us",
+    "nhs": "uk",
+    "nom": "ag co es fr io km mg nc ni pa pe pl ro tm ve za",
+    "or": "at bi ci cr id it jp ke kr mu th tz ug us",
+    "pe": "ca it kr",
+    "plc": "ly uk",
+    "police": "uk",
+    "pp": "az se ua",
+    "re": "it kr no",
+    "sc": "cn ke kr ls tz ug us",
+    "sch": "ae bd id ir jo lk ly ng qa sa ss uk zm",
+}
 
 MIN_V4, MIN_V6 = 12, 24          # nothing broader is accepted (the engines apply the same floor)
 MAX_BYTES = 1024 * 1024
@@ -269,6 +306,7 @@ def build_spec(args) -> tuple[dict, dict]:
         "dns": DNS_RULES,
         "rented": RENTED_PTR,
         "sld": PUBLIC_SLD,
+        "sldcc": PUBLIC_SLD_CC,
     }
     return spec, {op: ops[op] for op in order}
 
@@ -377,8 +415,8 @@ def main() -> int:
         if first is None:
             raise SystemExit("no embedded snapshot found")
         spec = json.loads(first)
-        spec["dns"], spec["rented"], spec["sld"] = DNS_RULES, RENTED_PTR, PUBLIC_SLD
-        spec = {k: spec[k] for k in ("date", "ops", "src", "dns", "rented", "sld")}
+        spec["dns"], spec["rented"], spec["sld"], spec["sldcc"] = DNS_RULES, RENTED_PTR, PUBLIC_SLD, PUBLIC_SLD_CC
+        spec = {k: spec[k] for k in ("date", "ops", "src", "dns", "rented", "sld", "sldcc")}
         ops = None
     else:
         if args.save_dir:
@@ -404,7 +442,7 @@ def main() -> int:
         json.dump(vec, fh, indent=1)
         fh.write("\n")
     if ops is None:
-        print(f"policy rewritten: {len(DNS_RULES)} DNS rules, {len(RENTED_PTR)} refused suffixes, {len(PUBLIC_SLD)} public second-level labels; ranges untouched")
+        print(f"policy rewritten: {len(DNS_RULES)} DNS rules, {len(RENTED_PTR)} refused suffixes, {len(PUBLIC_SLD) + len(PUBLIC_SLD_CC)} public second-level labels; ranges untouched")
         return 0
     total = sum(len(v) for v in ops.values())
     print(f"snapshot {spec['date']}: {len(ops)} operators, {total} ranges, {len(text)} bytes; engines and tests/crawler_vectors.json rewritten")

@@ -40,7 +40,7 @@ test('Mirage decoy trap + rotated-proxy HMAC canary quarantine', () => {
   assert.equal(s.blocked({ ip: '198.51.100.200' }), true);
 });
 
-test('CLI detectProjectStack & upsertEnvFile: new .env is 0600, existing mode kept, symlink untouched, .gitignore only advised', () => {
+test('CLI detectProjectStack & upsertEnvFile: new .env is 0600, an existing one keeps its mode (with a warning), symlink untouched, .gitignore only advised', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rms-cli-'));
   try {
     fs.writeFileSync(path.join(dir, 'pyproject.toml'), '[project]\ndependencies = ["fastapi"]\n');
@@ -61,11 +61,12 @@ test('CLI detectProjectStack & upsertEnvFile: new .env is 0600, existing mode ke
     assert.ok(first.notes.some((n) => /not listed in \.gitignore/.test(n)) && !envIgnored(envFile));
     fs.writeFileSync(path.join(dir, '.gitignore'), 'node_modules\n.env\n');
     assert.ok(envIgnored(envFile));
-    // An existing .env keeps its mode; group/other read is reported, not changed.
+    // An existing .env that others could read keeps its mode (an application that runs as another account may need it);
+    // the person is told, and nothing is changed.
     fs.chmodSync(envFile, 0o644);
     const again = upsertEnvFile(envFile, { REDME_SHIELD_URL: 'https://redme.ai' });
     assert.equal(fs.statSync(envFile).mode & 0o777, 0o644);
-    assert.ok(again.notes.some((n) => /can be read by other users/.test(n)) && !again.notes.some((n) => /gitignore/.test(n)));
+    assert.ok(again.notes.some((n) => /can be read by other users on this machine \(mode 644\); its mode was left as it was\. Consider chmod 600 \.env\./.test(n)) && !again.notes.some((n) => /gitignore/.test(n)));
     assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp.')), [], 'no temporary file is left behind');
     // A symbolic link is left alone, and so is what it points to.
     fs.mkdirSync(path.join(dir, 'link'));

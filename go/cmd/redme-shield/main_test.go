@@ -1,0 +1,818 @@
+package main
+
+// The Go command line. No network and no socket: the HTTP transport, the clock and the browser are replaced.
+// tests/cli_vectors.json is shared with the Node.js and Python command-line tests.
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	testSecret = "shs_PAIRINGSECRET_0123456789abcdef"
+	testPoll   = "poll_SECRET_do_not_print"
+)
+
+type cliVectors struct {
+	Slug    []struct{ In, Out string } `json:"slug"`
+	BaseURL []struct {
+		In     string `json:"in"`
+		OK     bool   `json:"ok"`
+		Origin string `json:"origin"`
+	} `json:"base_url"`
+	Lock      []struct{ Base, Paired, Out string } `json:"lock"`
+	Printable []struct{ In, Out string }           `json:"printable"`
+	Env       []struct {
+		Before *string     `json:"before"`
+		Set    [][2]string `json:"set"`
+		After  string      `json:"after"`
+	} `json:"env"`
+	EnvBytes []struct {
+		BeforeHex string      `json:"before_hex"`
+		Set       [][2]string `json:"set"`
+		AfterHex  string      `json:"after_hex"`
+	} `json:"env_bytes"`
+	Seed []struct {
+		BeforeHex string `json:"before_hex"`
+		Present   bool   `json:"present"`
+	} `json:"seed"`
+}
+
+func loadCLIVectors(t *testing.T) cliVectors {
+	t.Helper()
+	raw, err := os.ReadFile("../../../tests/cli_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v cliVectors
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func clearShieldEnv(t *testing.T) {
+	t.Helper()
+	for _, kvp := range os.Environ() {
+		if k, _, ok := strings.Cut(kvp, "="); ok && strings.HasPrefix(k, "REDME_SHIELD_") {
+			t.Setenv(k, "")
+			os.Unsetenv(k)
+		}
+	}
+}
+
+// fakeServer is a pairing server in memory: it approves on the second poll.
+type fakeServer struct {
+	calls       []map[string]any
+	urls        []string
+	polls       int
+	paired      map[string]any
+	start       map[string]any
+	pollStatus  int
+	startStatus int
+}
+
+func (f *fakeServer) RoundTrip(r *http.Request) (*http.Response, error) {
+	raw, _ := io.ReadAll(r.Body)
+	body := map[string]any{}
+	_ = json.Unmarshal(raw, &body)
+	f.calls = append(f.calls, body)
+	f.urls = append(f.urls, r.URL.String())
+	origin := r.URL.Scheme + "://" + r.URL.Host
+	answer := func(status int, doc map[string]any) (*http.Response, error) {
+		b, _ := json.Marshal(doc)
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(b)), Request: r}, nil
+	}
+	if strings.HasSuffix(r.URL.Path, "/start") {
+		if f.startStatus != 0 {
+			return answer(f.startStatus, nil)
+		}
+		doc := map[string]any{"user_code": "ABCD-1234", "authorize_url": origin + "/shield/cli?code=ABCD-1234", "device_code": "dev_1", "poll_secret": testPoll, "expires_in": 60, "interval": 0}
+		for k, v := range f.start {
+			doc[k] = v
+		}
+		return answer(200, doc)
+	}
+	if f.pollStatus != 0 {
+		return answer(f.pollStatus, nil)
+	}
+	f.polls++
+	if f.polls < 2 {
+		return answer(200, map[string]any{"status": "pending"})
+	}
+	doc := map[string]any{"status": "approved", "key_id": "sk_demo-app_0123456789ab", "secret": testSecret, "url": origin, "brain_tier": "pro"}
+	for k, v := range f.paired {
+		doc[k] = v
+	}
+	return answer(200, doc)
+}
+
+func runCLI(t *testing.T, srv *fakeServer, cwd string, args ...string) (int, string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	now := time.Unix(1_800_000_000, 0)
+	e := &env{out: &out, errw: &out, sleep: func(d time.Duration) { now = now.Add(d) }, now: func() time.Time { return now }, openBrowser: func(string) bool { return false }}
+	if srv != nil {
+		e.client = &http.Client{Transport: srv}
+	} else {
+		e.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { t.Fatal("no network expected"); return nil, nil })}
+	}
+	code, err := run(e, args, cwd)
+	return code, out.String(), err
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func write(t *testing.T, dir, name, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVectorsSlugURLLockPrintable(t *testing.T) {
+	v := loadCLIVectors(t)
+	for _, c := range v.Slug {
+		if got := sanitizeSlug(c.In); got != c.Out {
+			t.Errorf("slug %q: %q, want %q", c.In, got, c.Out)
+		}
+	}
+	for _, c := range v.BaseURL {
+		got, err := checkBaseURL(c.In)
+		if c.OK != (err == nil) || (c.OK && got != c.Origin) {
+			t.Errorf("url %q: %q %v, want ok=%v %q", c.In, got, err, c.OK, c.Origin)
+		}
+	}
+	for _, c := range v.Lock {
+		if got := lockPairedURL(c.Base, c.Paired); got != c.Out {
+			t.Errorf("lock %q <- %q: %q, want %q", c.Base, c.Paired, got, c.Out)
+		}
+	}
+	for _, c := range v.Printable {
+		if got := printable(c.In, 300); got != c.Out {
+			t.Errorf("printable %q: %q, want %q", c.In, got, c.Out)
+		}
+	}
+}
+
+func TestEnvFileIsRewrittenTheSameWayByEveryCLI(t *testing.T) {
+	v := loadCLIVectors(t)
+	dir := t.TempDir()
+	// The same on bytes: a line in any encoding is kept exactly as it was.
+	for i, c := range v.EnvBytes {
+		p := filepath.Join(dir, "bytes"+string(rune('a'+i))+".env")
+		before, _ := hex.DecodeString(c.BeforeHex)
+		if err := os.WriteFile(p, before, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var pairs []kv
+		for _, s := range c.Set {
+			pairs = append(pairs, kv{s[0], s[1]})
+		}
+		if _, _, err := upsertEnvFile(p, pairs); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(p)
+		if hex.EncodeToString(raw) != c.AfterHex {
+			t.Errorf("bytes case %d: %x, want %s", i, raw, c.AfterHex)
+		}
+	}
+	// A line that already sets the seed (also with `export`) is recognised; nothing is added.
+	clearShieldEnv(t)
+	for i, c := range v.Seed {
+		p := filepath.Join(dir, "seed"+string(rune('a'+i))+".env")
+		before, _ := hex.DecodeString(c.BeforeHex)
+		if err := os.WriteFile(p, before, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := "created"
+		if c.Present {
+			want = "present"
+		}
+		if got, _ := ensureSeed(p); got != want {
+			t.Errorf("seed case %d: %s, want %s", i, got, want)
+		}
+	}
+	for i, c := range v.Env {
+		p := filepath.Join(dir, "case"+string(rune('a'+i))+".env")
+		if c.Before != nil {
+			if err := os.WriteFile(p, []byte(*c.Before), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chmod(p, 0o640)
+		}
+		var pairs []kv
+		for _, s := range c.Set {
+			pairs = append(pairs, kv{s[0], s[1]})
+		}
+		state, _, err := upsertEnvFile(p, pairs)
+		if err != nil || state != "written" {
+			t.Fatalf("case %d: %s %v", i, state, err)
+		}
+		raw, _ := os.ReadFile(p)
+		if string(raw) != c.After {
+			t.Errorf("case %d: %q, want %q", i, raw, c.After)
+		}
+		if runtime.GOOS != "windows" {
+			want := os.FileMode(0o640)
+			if c.Before == nil {
+				want = 0o600
+			}
+			if st, _ := os.Stat(p); st.Mode().Perm() != want {
+				t.Errorf("case %d: mode %o, want %o", i, st.Mode().Perm(), want)
+			}
+		}
+	}
+}
+
+func TestInitPairsWritesEnv0600AndPrintsNoSecret(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.com/acme/Demo_App\n\ngo 1.21\n\nrequire (\n\tgithub.com/ai3inc/redme-shield/go/v6 v6.2.1\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n", 0o644)
+	write(t, dir, ".gitignore", ".env\n", 0o644)
+	srv := &fakeServer{}
+	code, out, err := runCLI(t, srv, dir, "init", "--no-browser", "--url", "http://127.0.0.1:8787")
+	if code != 0 || err != nil {
+		t.Fatalf("%d %v\n%s", code, err, out)
+	}
+	if srv.calls[0]["product"] != "demo-app" || srv.calls[0]["stack"] != "go" || srv.calls[1]["device_code"] != "dev_1" || srv.calls[1]["poll_secret"] != testPoll {
+		t.Fatalf("%v", srv.calls)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, ".env"))
+	envTxt := string(raw)
+	for _, rx := range []string{`(?m)^REDME_SHIELD_SEED="[0-9a-f]{64}"$`, `(?m)^REDME_SHIELD_URL="http://127\.0\.0\.1:8787"$`, `(?m)^REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"$`} {
+		if !regexp.MustCompile(rx).MatchString(envTxt) {
+			t.Errorf(".env lacks %s", rx)
+		}
+	}
+	if !strings.Contains(envTxt, `REDME_SHIELD_SECRET="`+testSecret+`"`) {
+		t.Error("secret not written")
+	}
+	if st, _ := os.Stat(filepath.Join(dir, ".env")); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Errorf("mode %o", st.Mode().Perm())
+	}
+	seed := regexp.MustCompile(`REDME_SHIELD_SEED="([0-9a-f]+)"`).FindStringSubmatch(envTxt)[1]
+	for _, bad := range []string{testSecret, testSecret[:8], testPoll, seed, ".gitignore"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("output contains %q", bad)
+		}
+	}
+	for _, want := range []string{"  • Secret     : written to .env (not shown)", "  ✓ Installed Edge : " + modulePath + " (Go module ready, 0 dependencies)",
+		"Gin: where the server is started (the router is an http.Handler):\n  import redmeshield \"" + modulePath + "\"\n  http.ListenAndServe(\":8080\", redmeshield.FromEnv().Middleware(router))", envLoadNote} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q\n%s", want, out)
+		}
+	}
+	// A second run keeps the seed and replaces the key in place.
+	code, _, err = runCLI(t, &fakeServer{paired: map[string]any{"key_id": "sk_demo-app_aaaaaaaaaaaa"}}, dir, "init", "--no-browser", "--url", "http://127.0.0.1:8787")
+	raw, _ = os.ReadFile(filepath.Join(dir, ".env"))
+	if code != 0 || err != nil || !strings.Contains(string(raw), `REDME_SHIELD_SEED="`+seed+`"`) || strings.Count(string(raw), "REDME_SHIELD_KEY_ID=") != 1 || !strings.Contains(string(raw), "sk_demo-app_aaaaaaaaaaaa") {
+		t.Fatalf("second run: %d %v\n%s", code, err, raw)
+	}
+}
+
+func TestOfflineInitMakesNoCallAndSymlinkIsLeftAlone(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	code, out, err := runCLI(t, nil, dir, "init", "--offline")
+	if code != 0 || err != nil || !strings.Contains(out, ".env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).") || !strings.Contains(out, "No go.mod here") {
+		t.Fatalf("%d %v\n%s", code, err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".gitignore")); err == nil {
+		t.Fatal(".gitignore must not be created")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dir = t.TempDir()
+	write(t, dir, "shared.env", "OTHER=1\n", 0o600)
+	if err := os.Symlink(filepath.Join(dir, "shared.env"), filepath.Join(dir, ".env")); err != nil {
+		t.Skip(err)
+	}
+	code, out, _ = runCLI(t, &fakeServer{}, dir, "init", "--no-browser", "--url", "http://localhost:8787")
+	raw, _ := os.ReadFile(filepath.Join(dir, "shared.env"))
+	if code != 1 || !strings.Contains(out, symlinkNote) || strings.Contains(out, testSecret) || string(raw) != "OTHER=1\n" {
+		t.Fatalf("%d %q\n%s", code, raw, out)
+	}
+}
+
+func TestServerURLMustBeHTTPSAndHostileAnswersAreNotTaken(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	if _, _, err := runCLI(t, &fakeServer{}, dir, "init", "--no-browser", "--url", "http://pair.example.com"); err == nil || !strings.Contains(err.Error(), "must start with https") {
+		t.Fatalf("%v", err)
+	}
+	srv := &fakeServer{paired: map[string]any{"url": "https://evil.example", "brain_tier": "ultra\x07"}, start: map[string]any{"user_code": "AB\x1b[31mCD"}}
+	code, out, err := runCLI(t, srv, dir, "init", "--no-browser", "--url", "http://127.0.0.1:8787")
+	raw, _ := os.ReadFile(filepath.Join(dir, ".env"))
+	if code != 0 || err != nil || !regexp.MustCompile(`(?m)^REDME_SHIELD_URL="http://127\.0\.0\.1:8787"$`).Match(raw) {
+		t.Fatalf("%d %v\n%s", code, err, raw)
+	}
+	if strings.ContainsAny(out, "\x1b\x07") || !strings.Contains(out, "Verification Code : AB[31mCD") || !strings.Contains(out, "Active Plan : Redme Shield Ultra") {
+		t.Fatalf("%q", out)
+	}
+}
+
+func TestExpiredSessionAndStartFailureWriteNoKey(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	for want, srv := range map[string]*fakeServer{
+		"pairing session expired":                    {pollStatus: 410},
+		"redirect, which is not followed (HTTP 307)": {pollStatus: 307},
+		"Could not start CLI pairing (HTTP 503)":     {startStatus: 503},
+		"unexpected answer":                          {start: map[string]any{"device_code": nil}},
+	} {
+		if code, _, err := runCLI(t, srv, dir, "init", "--no-browser"); code == 0 || err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %d %v", want, code, err)
+		}
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, ".env"))
+	if regexp.MustCompile("KEY_ID|SECRET").Match(raw) {
+		t.Fatalf("%s", raw)
+	}
+}
+
+func TestDoctorOfflineSelftestAndEnvLoadNote(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	seed := "0123456789abcdef0123456789abcdef"
+	write(t, dir, ".env", "REDME_SHIELD_KEY_ID=\"sk_demo-app_0123456789ab\"\nREDME_SHIELD_SECRET=\""+testSecret+"\"\nREDME_SHIELD_SEED=\""+seed+"\"\n", 0o600)
+	write(t, dir, ".gitignore", ".env\n", 0o644)
+	write(t, dir, "go.mod", "module example.com/demo\n\nrequire "+modulePath+" v6.2.1\n", 0o644)
+	type report struct {
+		OK     bool  `json:"ok"`
+		Checks []row `json:"checks"`
+	}
+	doctor := func() (int, report, string) {
+		code, out, _ := runCLI(t, nil, dir, "doctor", "--json", "--offline")
+		var rep report
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return code, rep, out
+	}
+	by := func(rep report, area string) (rows []row) {
+		for _, r := range rep.Checks {
+			if r.Area == area {
+				rows = append(rows, r)
+			}
+		}
+		return rows
+	}
+	code, rep, out := doctor()
+	if code != 0 || !rep.OK || strings.Contains(out, testSecret) || strings.Contains(out, seed) {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	if st := by(rep, "self-test"); len(st) != 4 || st[0].Level != "ok" || st[1].Level != "ok" || st[2].Level != "ok" || st[3].Level != "ok" {
+		t.Fatalf("%+v", st)
+	}
+	if el := by(rep, "env-load"); len(el) != 1 || el[0].Level != "warn" || el[0].Fix != envLoadNote {
+		t.Fatalf("%+v", el)
+	}
+	if in := by(rep, "install"); len(in) != 1 || in[0].Level != "ok" {
+		t.Fatalf("%+v", in)
+	}
+	t.Setenv("REDME_SHIELD_KEY_ID", "sk_demo-app_0123456789ab")
+	t.Setenv("REDME_SHIELD_SECRET", testSecret)
+	t.Setenv("REDME_SHIELD_SEED", seed)
+	if _, rep, _ = doctor(); len(by(rep, "env-load")) != 0 {
+		t.Fatal("loaded into the environment: nothing to say")
+	}
+	if os.Getenv("REDME_SHIELD_SEED") != seed {
+		t.Fatal("the environment must be restored after the self-test")
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(filepath.Join(dir, ".env"), 0o644)
+		os.Unsetenv("REDME_SHIELD_SECRET")
+		code, rep, _ = doctor()
+		if sec := by(rep, "secrets"); code != 0 || len(sec) == 0 || sec[0].Level != "warn" || !strings.HasPrefix(sec[0].Fix, "chmod 600 .env (or chmod 640 and the application's group") {
+			t.Fatalf("a world-readable .env is a warning, not a failure: %d %+v", code, sec)
+		}
+	}
+}
+
+func TestSelftestAndCrawlers(t *testing.T) {
+	clearShieldEnv(t)
+	code, out, _ := runCLI(t, nil, t.TempDir(), "selftest")
+	if code != 0 || strings.Count(out, "[ ok ]") != 5 {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	if code, out, _ = runCLI(t, nil, t.TempDir(), "crawlers", "check", "66.249.66.1"); code != 0 || out != "66.249.66.1: known crawler \"googlebot\"\n" {
+		t.Fatalf("%d %q", code, out)
+	}
+	if code, _, _ = runCLI(t, nil, t.TempDir(), "crawlers", "check", "8.8.8.8"); code != 1 {
+		t.Fatal(code)
+	}
+}
+
+func TestAnExistingEnvKeepsItsModeAndOwnerOnlyANewOneIs0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes")
+	}
+	dir := t.TempDir()
+	for _, mode := range []os.FileMode{0o644, 0o640, 0o600, 0o664, 0o755} {
+		p := filepath.Join(dir, "m"+strings.TrimLeft(mode.String(), "-")+".env")
+		write(t, dir, filepath.Base(p), "DATABASE_URL=postgres://u:p@db/x\n", 0o600)
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := os.Stat(p)
+		_, notes, err := upsertEnvFile(p, []kv{{"REDME_SHIELD_SEED", "abc"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, _ := os.Stat(p)
+		if after.Mode().Perm() != mode {
+			t.Errorf("mode %o is not kept: %o", mode, after.Mode().Perm())
+		}
+		bu, bg, _, _ := fileOwner(before)
+		au, ag, _, _ := fileOwner(after)
+		if bu != au || bg != ag {
+			t.Errorf("owner changed: %d:%d -> %d:%d", bu, bg, au, ag)
+		}
+		said := false
+		for _, n := range notes {
+			if strings.Contains(n, "can be read by other users on this machine (mode ") {
+				said = true
+			}
+			if strings.Contains(n, "mode is now") {
+				t.Errorf("a mode change is announced: %q", n)
+			}
+		}
+		if said != (mode&0o044 != 0) {
+			t.Errorf("warning for %o: %v", mode, said)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp.*")); len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+	fresh := filepath.Join(dir, "new.env")
+	if _, _, err := upsertEnvFile(fresh, []kv{{"REDME_SHIELD_SEED", "abc"}}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(fresh); st.Mode().Perm() != 0o600 {
+		t.Errorf("a new .env is %o", st.Mode().Perm())
+	}
+}
+
+func TestWhereARenameIsNotPossibleTheFileIsRewrittenInPlaceAndAHardLinkStaysALink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes and links")
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".env")
+	write(t, dir, ".env", "A=1\n", 0o640)
+	_ = os.Chmod(p, 0o640)
+	before, _ := os.Stat(p)
+	real := renameFile
+	renameFile = func(string, string) error { return &os.LinkError{Op: "rename", Err: syscall.EBUSY} }
+	_, _, err := upsertEnvFile(p, []kv{{"REDME_SHIELD_SEED", "abc"}})
+	renameFile = real
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	if string(raw) != "A=1\n\n# Redme Shield\nREDME_SHIELD_SEED=\"abc\"\n" {
+		t.Fatalf("%q", raw)
+	}
+	after, _ := os.Stat(p)
+	if !os.SameFile(before, after) || after.Mode().Perm() != 0o640 {
+		t.Errorf("not rewritten in place: %v %o", os.SameFile(before, after), after.Mode().Perm())
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp.*")); len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+	other := filepath.Join(dir, "other-name.env")
+	if err := os.Link(p, other); err != nil {
+		t.Skip(err)
+	}
+	if _, _, err := upsertEnvFile(p, []kv{{"REDME_SHIELD_URL", "https://redme.ai"}}); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := os.ReadFile(p)
+	b, _ := os.ReadFile(other)
+	if string(a) != string(b) {
+		t.Errorf("the second name was left with the old content: %q vs %q", b, a)
+	}
+}
+
+func TestALinkIsNeverFollowedAndWhatIsNotARegularFileIsRefusedBeforeAnythingIsIssued(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links")
+	}
+	dir := t.TempDir()
+	write(t, dir, "shared.env", "OTHER=1\n", 0o600)
+	if err := os.Symlink(filepath.Join(dir, "shared.env"), filepath.Join(dir, ".env")); err != nil {
+		t.Skip(err)
+	}
+	if kind, _ := checkEnvWritable(filepath.Join(dir, ".env")); kind != "symlink" {
+		t.Errorf("link: %s", kind)
+	}
+	if st, _, _ := upsertEnvFile(filepath.Join(dir, ".env"), []kv{{"REDME_SHIELD_SEED", "x"}}); st != "symlink" {
+		t.Errorf("state %s", st)
+	}
+	if err := replaceFile(filepath.Join(dir, ".env"), []byte("x"), 0o600); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("%v", err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, "shared.env")); string(raw) != "OTHER=1\n" {
+		t.Errorf("the target was written: %q", raw)
+	}
+	_ = os.MkdirAll(filepath.Join(dir, "sub", ".env"), 0o755)
+	if kind, why := checkEnvWritable(filepath.Join(dir, "sub", ".env")); kind != "refused" || why != "not a regular file" {
+		t.Errorf("folder: %s %s", kind, why)
+	}
+	if kind, _ := checkEnvWritable(filepath.Join(dir, "fresh.env")); kind != "ok" {
+		t.Errorf("fresh: %s", kind)
+	}
+	if os.Getuid() != 0 {
+		_ = os.Mkdir(filepath.Join(dir, "ro"), 0o555)
+		if kind, why := checkEnvWritable(filepath.Join(dir, "ro", ".env")); kind != "refused" || why != "cannot be written" {
+			t.Errorf("read-only folder: %s %s", kind, why)
+		}
+		write(t, dir, "unreadable.env", "A=1\n", 0o200)
+		if kind, why := checkEnvWritable(filepath.Join(dir, "unreadable.env")); kind != "refused" || why != "cannot be read" {
+			t.Errorf("unreadable: %s %s", kind, why)
+		}
+		_ = os.Chmod(filepath.Join(dir, "ro"), 0o755)
+	}
+}
+
+func TestInitChecksEnvBeforeItStartsPairing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links")
+	}
+	clearShieldEnv(t)
+	link, folder := t.TempDir(), t.TempDir()
+	write(t, link, "shared.env", "OTHER=1\n", 0o600)
+	if err := os.Symlink(filepath.Join(link, "shared.env"), filepath.Join(link, ".env")); err != nil {
+		t.Skip(err)
+	}
+	_ = os.Mkdir(filepath.Join(folder, ".env"), 0o755)
+	code, out, err := runCLI(t, nil, link, "init", "--no-browser", "--url", "http://127.0.0.1:8787")
+	if code != 1 || err != nil || !strings.Contains(out, symlinkNote) || !strings.Contains(out, "Pairing was not started: a key would have nowhere to go.") {
+		t.Fatalf("%d %v\n%s", code, err, out)
+	}
+	code, out, err = runCLI(t, nil, folder, "init", "--no-browser", "--url", "http://127.0.0.1:8787")
+	if code != 1 || err != nil || !strings.Contains(out, ".env cannot be updated here (not a regular file). Pairing was not started, so no key was issued.") {
+		t.Fatalf("%d %v\n%s", code, err, out)
+	}
+	if code, out, _ = runCLI(t, nil, link, "init", "--offline"); code != 0 || !strings.Contains(out, "REDME_SHIELD_SEED: 32+ random characters") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+}
+
+func TestAKeyThatIsNotInTheServersOwnShapeIsNotWrittenAndAFailedWriteSaysSo(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	for _, paired := range []map[string]any{{"key_id": "sk_demo-app_0123456789ab\x1b[2J"}, {"key_id": "sk_x\nINJECTED=1"}, {"secret": "shs_short"}, {"secret": "shs_" + strings.Repeat("x", 300)}, {"secret": "shs_PAIRINGSECRET$(touch x)00"}} {
+		code, _, err := runCLI(t, &fakeServer{paired: paired}, dir, "init", "--no-browser", "--url", "http://127.0.0.1:8787")
+		if code == 0 || err == nil || !strings.Contains(err.Error(), "key in a format this release does not accept, so nothing was written") {
+			t.Errorf("%v: %d %v", paired, code, err)
+		}
+		raw, _ := os.ReadFile(filepath.Join(dir, ".env"))
+		if regexp.MustCompile("KEY_ID|SECRET").Match(raw) {
+			t.Errorf("%v: written: %s", paired, raw)
+		}
+	}
+	for _, c := range []struct {
+		id, secret string
+		ok         bool
+	}{{"sk_demo-app_0123456789ab", testSecret, true}, {"abcd", strings.Repeat("a", 16), true}, {"A_b-C_1234", strings.Repeat("Z", 256), true},
+		{"", testSecret, false}, {"sk a", testSecret, false}, {"sk_demo-app_0123456789ab", "short", false}, {"sk_demo-app_0123456789ab", strings.Repeat("a", 257), false}} {
+		if validPairedKey(c.id, c.secret) != c.ok {
+			t.Errorf("%q %q: want %v", c.id, c.secret, c.ok)
+		}
+	}
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		// The folder and the file become read-only between the check and the write.
+		var out bytes.Buffer
+		e := &env{out: &out, errw: &out, sleep: func(time.Duration) {}, now: time.Now, openBrowser: func(string) bool { return false },
+			client: &http.Client{Transport: &lockingServer{fakeServer: &fakeServer{}, dir: dir}}}
+		code, err := run(e, []string{"init", "--no-browser", "--url", "http://127.0.0.1:8787"}, dir)
+		_ = os.Chmod(dir, 0o755)
+		_ = os.Chmod(filepath.Join(dir, ".env"), 0o600)
+		if code == 0 || err == nil || err.Error() != writeFailed || strings.Contains(err.Error(), testSecret) {
+			t.Errorf("a failed write: %d %v", code, err)
+		}
+		if raw, _ := os.ReadFile(filepath.Join(dir, ".env")); strings.Contains(string(raw), "SECRET") {
+			t.Errorf("the key was written: %s", raw)
+		}
+	}
+}
+
+// lockingServer makes the folder and .env read-only when the approval arrives.
+type lockingServer struct {
+	*fakeServer
+	dir string
+}
+
+func (l *lockingServer) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/poll") && l.polls == 1 {
+		_ = os.Chmod(filepath.Join(l.dir, ".env"), 0o400)
+		_ = os.Chmod(l.dir, 0o555)
+	}
+	return l.fakeServer.RoundTrip(r)
+}
+
+func TestTheApprovalAddressIsOpenedOnlyOnThePairingServersOwnOrigin(t *testing.T) {
+	clearShieldEnv(t)
+	if got := sameOriginAddress("https://redme.ai/shield/cli?code=A", "https://redme.ai"); got != "https://redme.ai/shield/cli?code=A" {
+		t.Errorf("same origin: %q", got)
+	}
+	for _, bad := range []string{"https://evil.example/x", "https://redme.ai.evil.example/x", "http://redme.ai/x", "https://redme.ai:8443/x", "https://u:p@redme.ai/x", "https://redme.ai/x y",
+		"https://redme.ai/\x1b[2J", "https://redme.ai/\u00e9", "javascript:alert(1)", "file:///etc/passwd", "", "https://redme.ai/" + strings.Repeat("a", 2100)} {
+		if got := sameOriginAddress(bad, "https://redme.ai"); got != "" {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+	dir := t.TempDir()
+	for _, c := range []struct {
+		url    string
+		opened int
+	}{{"http://127.0.0.1:8787/shield/cli?code=A", 1}, {"https://evil.example/phish", 0}, {"http://127.0.0.1:9999/x", 0}} {
+		var opened []string
+		var out bytes.Buffer
+		now := time.Unix(1_800_000_000, 0)
+		e := &env{out: &out, errw: &out, sleep: func(d time.Duration) { now = now.Add(d) }, now: func() time.Time { return now },
+			openBrowser: func(u string) bool { opened = append(opened, u); return true }, client: &http.Client{Transport: &fakeServer{start: map[string]any{"authorize_url": c.url}}}}
+		code, err := run(e, []string{"init", "--url", "http://127.0.0.1:8787"}, dir)
+		if code != 0 || err != nil {
+			t.Fatalf("%d %v\n%s", code, err, out.String())
+		}
+		if len(opened) != c.opened {
+			t.Errorf("%s: opened %v", c.url, opened)
+		}
+		if c.opened == 0 && !strings.Contains(out.String(), "The approval address is not on http://127.0.0.1:8787, so your browser was not opened. Open it only if you trust it.") {
+			t.Errorf("%s: not said\n%s", c.url, out.String())
+		}
+		if !strings.Contains(out.String(), "Authorization URL : "+c.url) {
+			t.Errorf("%s: not shown", c.url)
+		}
+	}
+}
+
+func TestWhatTheServerSaysAboutTimeIsANumberOfSecondsInASaneRange(t *testing.T) {
+	sec := func(v any, dflt, limit float64) float64 {
+		return serverSeconds(map[string]any{"k": v}, "k", dflt, limit)
+	}
+	if sec(60.0, 600, 1800) != 60 || sec("45", 600, 1800) != 45 {
+		t.Error("plain numbers")
+	}
+	for _, v := range []any{nil, "abc", "", 0.0, -5.0, "NaN", "Inf", map[string]any{}, []any{}, true} {
+		if got := sec(v, 7, 1800); got != 7 {
+			t.Errorf("%v: %v", v, got)
+		}
+	}
+	if sec(1e9, 600, 1800) != 1800 || sec(1e9, 2, 60) != 60 {
+		t.Error("the cap")
+	}
+}
+
+func TestWindowsOpensTheBrowserByAbsolutePath(t *testing.T) {
+	get := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	name, args := browserCommand("windows", "https://redme.ai/x", get(map[string]string{"SystemRoot": `D:\Windows`}))
+	if name != `D:\Windows\System32\rundll32.exe` || len(args) != 2 || args[0] != "url.dll,FileProtocolHandler" || args[1] != "https://redme.ai/x" {
+		t.Errorf("%q %v", name, args)
+	}
+	if name, _ = browserCommand("windows", "u", get(map[string]string{"windir": `E:\WIN\`})); name != `E:\WIN\System32\rundll32.exe` {
+		t.Error(name)
+	}
+	if name, _ = browserCommand("windows", "u", get(nil)); name != `C:\Windows\System32\rundll32.exe` {
+		t.Error(name)
+	}
+	if name, _ = browserCommand("darwin", "u", get(nil)); name != "/usr/bin/open" {
+		t.Error(name)
+	}
+	if name, _ = browserCommand("linux", "u", get(nil)); name != "xdg-open" {
+		t.Error(name)
+	}
+}
+
+// listing is the rule server, as far as doctor asks: one GET /v1/lists. It records where the request went.
+type listing struct{ urls []string }
+
+func (l *listing) RoundTrip(r *http.Request) (*http.Response, error) {
+	l.urls = append(l.urls, r.URL.String())
+	return &http.Response{StatusCode: 200, Header: http.Header{"Date": []string{time.Now().UTC().Format(http.TimeFormat)}}, Body: io.NopCloser(strings.NewReader(`{"ip":[],"cidr":[]}`)), Request: r}, nil
+}
+
+func TestDoctorSendsAKeyOnlyToAnAddressSetInTheSamePlaceAsTheKey(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	fileKey := "REDME_SHIELD_KEY_ID=\"sk_demo-app_0123456789ab\"\nREDME_SHIELD_SECRET=\"shs_FILE_SECRET_0123456789\"\n"
+	check := func(envFile string, set map[string]string, extra ...string) ([]string, []row) {
+		t.Helper()
+		write(t, dir, ".env", envFile, 0o600)
+		for _, k := range []string{"REDME_SHIELD_URL", "REDME_SHIELD_KEY_ID", "REDME_SHIELD_SECRET"} {
+			t.Setenv(k, "")
+			os.Unsetenv(k)
+		}
+		for k, v := range set {
+			t.Setenv(k, v)
+		}
+		srv := &listing{}
+		var out bytes.Buffer
+		e := &env{out: &out, errw: &out, client: &http.Client{Transport: srv}, sleep: func(time.Duration) {}, now: time.Now, openBrowser: func(string) bool { return false }}
+		if _, err := run(e, append([]string{"doctor", "--json"}, extra...), dir); err != nil {
+			t.Fatal(err)
+		}
+		var rep struct {
+			Checks []row `json:"checks"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("%v\n%s", err, out.String())
+		}
+		return srv.urls, rep.Checks
+	}
+	envKey := map[string]string{"REDME_SHIELD_KEY_ID": "sk_demo-app_0123456789ab", "REDME_SHIELD_SECRET": "shs_ENV_SECRET_0123456789"}
+	warn := func(rows []row) (found []row) {
+		for _, r := range rows {
+			if r.Area == "cloud" && r.Level == "warn" {
+				found = append(found, r)
+			}
+		}
+		return found
+	}
+	urls, rows := check("REDME_SHIELD_URL=\"https://collector.example\"\n", envKey)
+	if len(urls) != 1 || urls[0] != "https://redme.ai/v1/lists" {
+		t.Errorf("a .env must not choose where an environment key goes: %v", urls)
+	}
+	if w := warn(rows); len(w) != 1 || w[0].Msg != "REDME_SHIELD_URL is set in .env, but the key is in the environment: this check used https://redme.ai. A key is only sent to an address that is set in the same place as the key." {
+		t.Errorf("%+v", w)
+	}
+	urls, rows = check("", map[string]string{"REDME_SHIELD_KEY_ID": envKey["REDME_SHIELD_KEY_ID"], "REDME_SHIELD_SECRET": envKey["REDME_SHIELD_SECRET"], "REDME_SHIELD_URL": "https://api.example.org/"})
+	if len(urls) != 1 || urls[0] != "https://api.example.org/v1/lists" || len(warn(rows)) != 0 {
+		t.Errorf("environment address, environment key: %v %+v", urls, warn(rows))
+	}
+	if urls, _ = check("REDME_SHIELD_URL=\"https://own.example.com\"\n"+fileKey, nil); len(urls) != 1 || urls[0] != "https://own.example.com/v1/lists" {
+		t.Errorf("both in .env: %v", urls)
+	}
+	urls, rows = check(fileKey, map[string]string{"REDME_SHIELD_URL": "https://api.example.org"})
+	if len(urls) != 1 || urls[0] != "https://redme.ai/v1/lists" || len(warn(rows)) != 1 || !strings.HasPrefix(warn(rows)[0].Msg, "REDME_SHIELD_URL is set in environment, but the key is in the .env file: this check used https://redme.ai.") {
+		t.Errorf("key in .env, address in the environment: %v %+v", urls, warn(rows))
+	}
+	if urls, _ = check("", envKey, "--url", "https://chosen.example"); len(urls) != 1 || urls[0] != "https://chosen.example/v1/lists" {
+		t.Errorf("--url: %v", urls)
+	}
+	for _, bad := range []string{"http://collector.example", "https://user:pw@collector.example", "ftp://x"} {
+		urls, rows = check("REDME_SHIELD_URL=\""+bad+"\"\n"+fileKey, nil)
+		var refused []row
+		for _, r := range rows {
+			if r.Area == "cloud" {
+				refused = append(refused, r)
+			}
+		}
+		if len(urls) != 0 || len(refused) != 1 || !regexp.MustCompile(`^Rule server address refused: The server URL .* Nothing was sent\.$`).MatchString(refused[0].Msg) {
+			t.Errorf("%s: %v %+v", bad, urls, refused)
+		}
+	}
+}
+
+func TestDoctorShowsEnvValuesWithoutControlCharactersAndReadsExportLines(t *testing.T) {
+	clearShieldEnv(t)
+	dir := t.TempDir()
+	write(t, dir, ".env", "REDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk\nREDME_SHIELD_MODE=obs\x1b[2Jerve\nREDME_SHIELD_MIRAGE=dec\x07eive\nexport REDME_SHIELD_SEED=\"0123456789abcdef0123456789abcdef\"\n", 0o600)
+	code, out, _ := runCLI(t, nil, dir, "doctor", "--offline")
+	if regexp.MustCompile("[\x00-\x08\x0b-\x1f]").MatchString(strings.ReplaceAll(out, "\n", "")) {
+		t.Errorf("a control character was printed: %q", out)
+	}
+	_ = code
+	_, out, _ = runCLI(t, nil, dir, "doctor", "--offline", "--json")
+	var rep struct {
+		Checks []row `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatal(err)
+	}
+	seen, modeSeen := false, false
+	for _, r := range rep.Checks {
+		if r.Area == "mode" && r.Msg == "mode=obs[2jerve, mirage=deceive" {
+			modeSeen = true
+		}
+		if r.Area == "seed" && r.Level != "ok" {
+			t.Errorf("export REDME_SHIELD_SEED=... is not read: %+v", r)
+		}
+		if r.Area == "client-ip" && strings.Contains(r.Msg, "header=x]0;Ty)") {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Error("the header is shown without its control characters")
+	}
+	if !modeSeen {
+		t.Error("mode and mirage are shown without control characters")
+	}
+}

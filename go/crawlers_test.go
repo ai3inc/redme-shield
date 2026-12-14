@@ -965,8 +965,8 @@ func TestCrawlerUpdateAListThatSuddenlyCoversMuchOfTheAddressSpaceIsNotTaken(t *
 	}
 	want(sh, "discord", blocksOf(60, 12), `^covers 62914560 IPv4 addresses, more than the 2097152 allowed for one operator$`)
 	want(sh, "discord", blocksOf(10, 16), `^covers 655360 IPv4 addresses, more than 3 times the 20 in use$`)
-	want(sh, "discord", append(blocksOf(12, 32), "11.0.0.0/20"), `more than 3 times the 20 in use$`)
-	if rep := load(sh, "discord", append(blocksOf(40, 32), "11.0.8.0/21")...); !reflect.DeepEqual(rep.Updated, []string{"discord"}) || sh.CrawlerOf("11.0.8.77") != "discord" {
+	want(sh, "discord", append(blocksOf(12, 32), "11.0.0.0/17"), `more than 3 times the 20 in use$`)
+	if rep := load(sh, "discord", append(blocksOf(40, 32), "11.0.0.0/19")...); !reflect.DeepEqual(rep.Updated, []string{"discord"}) || sh.CrawlerOf("11.0.8.77") != "discord" {
 		t.Fatalf("%+v", rep)
 	}
 	if rep := load(NewWithOptions(Options{}), "meta", append(metaOwn(), "8.8.0.0/12")...); !reflect.DeepEqual(rep.Updated, []string{"meta"}) {
