@@ -2596,13 +2596,92 @@ class ShieldWSGIMiddleware:
         return resp
 
 
+# ---- command line support: .env, the pairing server address, text that came from the network ------------------------
+# `python3 redmeshield.py init` (a copied single file) and the `redme_shield` command line (pip) share what follows, so
+# that both treat .env, the server address and the server's answers the same way. Nothing here runs on a request.
+
+_ENV_KEY_RX = re.compile(rb"^[ \t]*([A-Z0-9_]+)[ \t]*=")
+_ENV_SEED_RX = re.compile(rb"^[ \t]*(?:export[ \t]+)?REDME_SHIELD_SEED[ \t]*=[ \t]*[^ \t\r\n]", re.M)
+_PAIRING_KEY_ID_RX = re.compile(r"[A-Za-z0-9_-]{4,128}")
+_PAIRING_SECRET_RX = re.compile(r"[A-Za-z0-9_-]{16,256}")
+_SYMLINK_NOTE = ".env is a symbolic link and was left untouched. Set the values in the file it points to."
+_WRITE_FAILED = "Could not write .env; the new key was not stored. Create a key in the console and set it yourself."
+
+
+def _cli_printable(v, limit: int = 300) -> str:
+    """Text that came from the network (or from a file) is printed without control characters."""
+    return re.sub(r"[^\x20-\x7e]", "", str("" if v is None else v))[:limit]
+
+
+def _cli_sanitize_slug(raw) -> str:
+    s = str(raw or "web-app").lower()
+    s = re.sub(r"^@[^/]+/", "", s)
+    s = re.sub(r"[^a-z0-9-]+", "-", s)
+    s = re.sub(r"^-+|-+$", "", s)[:38]
+    return s if re.match(r"^[a-z0-9][a-z0-9-]{1,38}$", s) and not s.startswith("e2e") else "web-app"
+
+
+def _cli_check_base_url(raw) -> str:
+    """The pairing server: https, or http on this machine only (used by tests). Returns the origin."""
+    import urllib.parse
+    try:
+        u = urllib.parse.urlsplit(str(raw))
+        host = (u.hostname or "").lower()
+        port = u.port
+    except ValueError:
+        raise ValueError("The server URL is not a URL.") from None
+    if u.scheme not in ("http", "https") or not host:
+        raise ValueError("The server URL is not a URL." if not host or not u.scheme else "The server URL must start with https:// (http:// is accepted for localhost only).")
+    if u.scheme != "https" and host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("The server URL must start with https:// (http:// is accepted for localhost only).")
+    if u.username or u.password:
+        raise ValueError("The server URL must not contain credentials.")
+    if port is not None and port == (443 if u.scheme == "https" else 80):
+        port = None
+    shown = f"[{host}]" if ":" in host else host
+    return f"{u.scheme}://{shown}" + (f":{port}" if port is not None else "")
+
+
+def _cli_same_origin_address(raw, base: str) -> str:
+    """The approval address the server sent, when it is plain printable text on the same origin as the pairing server
+    ('' otherwise): only such an address is opened in the browser, any other is shown and left to the person."""
+    if not isinstance(raw, str) or len(raw) > 2048 or not re.fullmatch(r"[\x21-\x7e]+", raw):
+        return ""
+    try:
+        return raw if _cli_check_base_url(raw) == _cli_check_base_url(base) else ""
+    except ValueError:
+        return ""
+
+
+def _cli_valid_paired_key(key_id, secret) -> bool:
+    """What the server may hand out as a key: letters, digits, `_` and `-` within a sensible length."""
+    return (isinstance(key_id, str) and isinstance(secret, str)
+            and bool(_PAIRING_KEY_ID_RX.fullmatch(key_id)) and bool(_PAIRING_SECRET_RX.fullmatch(secret)))
+
+
+def _cli_seconds(v, dflt: float, cap: float = 1800.0) -> float:
+    """Seconds from a server answer: a number in (0, cap], else the default."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        try:
+            v = float(v) if isinstance(v, str) and v.strip() else None
+        except ValueError:
+            v = None
+    if v is None or v != v or v in (float("inf"), float("-inf")) or v <= 0:
+        return dflt
+    return min(float(v), cap)
+
+
+def _cli_clean_env_val(v) -> str:
+    return re.sub(r'[\r\n\0"$\\`]', "", str("" if v is None else v)).strip()
+
+
 def _env_ignored(env_path: str) -> bool:
     """True when a .gitignore next to .env lists it (plain `.env`, `/.env`, `.env*` or `*.env`)."""
     try:
-        gi = os.path.join(os.path.dirname(os.path.abspath(env_path)), ".gitignore")
-        rows = [ln.strip() for ln in open(gi, "r", encoding="utf-8").read().splitlines()]
+        with open(os.path.join(os.path.dirname(os.path.abspath(env_path)), ".gitignore"), "r", encoding="utf-8") as f:
+            rows = [ln.strip() for ln in f.read().splitlines()]
         return any(r in (".env", "/.env", ".env*", "/.env*", "*.env", ".env.*") for r in rows)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False
 
 
@@ -2617,125 +2696,313 @@ def _env_open_note(env_path: str) -> str:
     return ""
 
 
-def _write_env(env_path: str, text: str) -> None:
-    """Temporary file next to .env, then rename. A new .env gets mode 0600; an existing one keeps its mode."""
+def _cli_replace_file(dest: str, data: bytes, new_mode: int = 0o600) -> None:
+    """Replaces a regular file (or creates it) with `data`, never writing through a link. The content goes to a
+    temporary file in the same folder and is renamed over the old one, so a failure half-way cannot lose what the file
+    held. A new file gets `new_mode`; an existing one keeps its mode and its owner and group (copied from the old
+    file; a user who may not hand the file to its owner rewrites it in place instead). Where a rename is not possible
+    (a single file mounted into a container, a folder the user cannot write) the file is rewritten in place."""
+    import stat
     try:
-        mode = os.stat(env_path).st_mode & 0o777
+        st = os.lstat(dest)
     except OSError:
-        mode = 0o600
-    tmp = f"{env_path}.tmp.{os.getpid()}"
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise OSError(f"{os.path.basename(dest)} is not a regular file")
+    binary = getattr(os, "O_BINARY", 0)
+    tmp = f"{dest}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
+    renamed = False
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, new_mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
-            os.fsync(f.fileno())
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        kept = True
+        if st is not None:
+            if hasattr(os, "chown"):
+                try:
+                    os.chown(tmp, st.st_uid, st.st_gid)
+                except OSError:
+                    try:
+                        os.chown(tmp, -1, st.st_gid)
+                    except OSError:
+                        pass
+            try:
+                os.chmod(tmp, stat.S_IMODE(st.st_mode) & 0o777)
+            except OSError:
+                pass
+            now = os.lstat(tmp)
+            kept = now.st_uid == st.st_uid and now.st_gid == st.st_gid and st.st_nlink <= 1
+            if not kept and not os.access(dest, os.W_OK):
+                kept = True  # not writable in place: replace it
+        if kept:
+            os.replace(tmp, dest)
+            renamed = True
+    except OSError:
+        if st is None:
+            raise
+    finally:
         try:
-            os.chmod(tmp, mode)
+            os.unlink(tmp)
         except OSError:
             pass
-        os.replace(tmp, env_path)
+    if renamed:
+        return
+    with open(dest, "rb") as f:
+        orig = f.read()
+    fd = os.open(dest, os.O_WRONLY | binary | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        try:
+            os.ftruncate(fd, 0)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        except OSError:
+            try:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, 0)
+                os.write(fd, orig)
+            except OSError:
+                pass
+            raise
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        os.close(fd)
 
 
-def _ensure_seed(env_path: str) -> str:
-    """Writes REDME_SHIELD_SEED to .env once. The value is never printed.
+def _cli_check_env_writable(env_path: str):
+    """Whether .env can be updated here, asked before anything is issued: ('ok', ''), ('symlink', '') or ('refused', why)."""
+    import stat
+    try:
+        st = os.lstat(env_path)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return "refused", "cannot be read"
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        return "symlink", ""
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        return "refused", "not a regular file"
+    if st is not None and not os.access(env_path, os.R_OK):
+        return "refused", "cannot be read"
+    probe = f"{env_path}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
+    made = False
+    try:
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        made = True
+    except OSError:
+        made = False
+    finally:
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+    if made or (st is not None and os.access(env_path, os.W_OK)):
+        return "ok", ""
+    return "refused", "cannot be written"
 
-    Written to a temporary file next to .env and renamed over it, so a failure half-way cannot lose what .env
-    already held. A new .env gets mode 0600; an existing one keeps the mode it had. A symbolic link is left alone ("symlink"): the caller tells the operator to set the
-    seed where that link points. Returns environment | present | created | symlink | failed."""
+
+def _cli_upsert_env_bytes(data, kv: dict) -> bytes:
+    """The new content of .env, as bytes. The file is handled byte by byte: a line this tool does not set is kept exactly
+    as it was, in whatever encoding it has. Lines that set one of the keys are replaced, the other keys are appended
+    under a `# Redme Shield` comment, line ends become \\n and the file ends with one. `data` is None when there is no
+    .env yet."""
+    lines = re.split(rb"\r?\n", data) if data is not None else []
+    remaining = dict(kv)
+    updated = []
+    for ln in lines:
+        m = _ENV_KEY_RX.match(ln)
+        if m and m.group(1).decode("ascii") in remaining:
+            key = m.group(1).decode("ascii")
+            updated.append(f'{key}="{_cli_clean_env_val(remaining.pop(key))}"'.encode("utf-8"))
+        else:
+            updated.append(ln)
+    if remaining:
+        if updated and not re.fullmatch(rb"[ \t\r\f\v]*", updated[-1]):
+            updated.append(b"")
+        updated.append(b"# Redme Shield")
+        for k, v in remaining.items():
+            if re.match(r"^[A-Z0-9_]+$", k):
+                updated.append(f'{k}="{_cli_clean_env_val(v)}"'.encode("utf-8"))
+    return re.sub(rb"\n*$", b"\n", b"\n".join(updated), count=1)
+
+
+def _cli_upsert_env_file(env_path: str, kv: dict):
+    """Writes keys into .env. Returns (state, notes): 'written' (a new file gets mode 0600; an existing one keeps its
+    mode, owner and group, and a note says when others can read it) or 'symlink' (left untouched). A write error is
+    raised. .gitignore is never edited."""
+    import stat
+    notes: list = []
+    try:
+        st = os.lstat(env_path)
+    except OSError:
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        return "symlink", notes
+    data = None
+    if st is not None:
+        with open(env_path, "rb") as f:
+            data = f.read()
+    _cli_replace_file(env_path, _cli_upsert_env_bytes(data, kv), 0o600)
+    mode = stat.S_IMODE(st.st_mode) & 0o777 if st is not None else 0o600
+    if st is not None and (mode & 0o044) and os.name != "nt":
+        notes.append(f".env can be read by other users on this machine (mode {mode:o}); its mode was left as it was. Consider chmod 600 .env.")
+    if not _env_ignored(env_path):
+        notes.append(".env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).")
+    return "written", notes
+
+
+def _ensure_seed(env_path: str, notes=None) -> str:
+    """Writes REDME_SHIELD_SEED to .env once. The value is never printed. A new .env gets mode 0600; an existing one keeps
+    its mode and owner. A symbolic link is left alone ("symlink"): the caller tells the operator to set the seed where
+    that link points. Returns environment | present | created | symlink | failed."""
     try:
         if os.environ.get("REDME_SHIELD_SEED"):
             return "environment"
-        if os.path.islink(env_path):
+        if os.path.exists(env_path):
+            with open(env_path, "rb") as f:
+                if _ENV_SEED_RX.search(f.read()):
+                    return "present"
+        state, got = _cli_upsert_env_file(env_path, {"REDME_SHIELD_SEED": secrets.token_hex(32)})
+        if state == "symlink":
             return "symlink"
-        text = open(env_path, "r", encoding="utf-8").read() if os.path.exists(env_path) else ""
-        if re.search(r"^\s*REDME_SHIELD_SEED\s*=\s*\S", text, re.M):
-            return "present"
-        import secrets
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += "# Redme Shield: canary seed (keep secret; the same value on every instance of this app)\n"
-        text += f'REDME_SHIELD_SEED="{secrets.token_hex(32)}"\n'
-        _write_env(env_path, text)
+        if notes is not None:
+            notes.extend(got)
         return "created"
     except Exception:
         return "failed"
 
 
-def _cli_init(argv: list[str]) -> int:
-    import subprocess
-    import sys
+def _cli_post_json(opener, url: str, doc: dict, timeout: float = 10.0):
+    """POST without following redirects. Returns (status, parsed JSON object or {})."""
+    req = urllib.request.Request(url, data=json.dumps(doc).encode("utf-8"), method="POST",
+                                 headers={"content-type": "application/json", "user-agent": f"redme-shield-cli/{SDK_VERSION}"})
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            status = getattr(r, "status", 200)
+            raw = r.read(1024 * 1024 + 1)
+    except urllib.error.HTTPError as e:
+        status = e.code
+        raw = b""
+        e.close()
+    try:
+        got = json.loads(raw[:1024 * 1024].decode("utf-8")) if raw else {}
+    except ValueError:
+        got = {}
+    return status, got if isinstance(got, dict) else {}
 
+
+def _cli_browser_command(platform: str, href: str, env=None) -> list:
+    """The command that opens an address, by absolute path where the platform looks in the current folder first (Windows)
+    or has one fixed place for it (macOS)."""
+    env = os.environ if env is None else env
+    if platform == "darwin":
+        return ["/usr/bin/open", href]
+    if platform in ("win32", "nt"):
+        root = env.get("SystemRoot") or env.get("windir") or "C:\\Windows"
+        return [root.rstrip("\\/") + "\\System32\\rundll32.exe", "url.dll,FileProtocolHandler", href]
+    return ["xdg-open", href]
+
+
+def _cli_open_browser(raw_url: str) -> bool:
+    import subprocess
+    import urllib.parse
+    try:
+        u = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return False
+    if u.scheme != "https" and not (u.scheme == "http" and (u.hostname or "") in ("127.0.0.1", "localhost")):
+        return False
+    try:
+        subprocess.Popen(_cli_browser_command("win32" if os.name == "nt" else sys.platform, raw_url), stdin=subprocess.DEVNULL,  # noqa: S603 - argument list, no shell
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:  # noqa: BLE001 - no browser: the URL is printed anyway
+        return False
+
+
+def _cli_init(argv: list[str], opener=None, sleep=None, clock=None, open_browser=None) -> int:
+    """`python3 redmeshield.py init`: a seed in .env and, unless --offline, the browser pairing with Shield Pro / Ultra.
+    The hooks let tests replace the network, the clock and the browser."""
+    opener = opener or _OPENER
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    open_browser = open_browser or _cli_open_browser
     base_url = os.environ.get("REDME_SHIELD_URL") or "https://redme.ai"
     standalone = "--standalone" in argv or "--offline" in argv
     no_browser = "--no-browser" in argv
-    app_slug = re.sub(r"[^a-z0-9-]+", "-", os.path.basename(os.getcwd()).lower()).strip("-")[:38] or "web-app"
+    app_slug = _cli_sanitize_slug(os.path.basename(os.getcwd()))
     for i, a in enumerate(argv):
         if a == "--url" and i + 1 < len(argv):
-            base_url = argv[i + 1].rstrip("/")
+            base_url = argv[i + 1]
         elif a == "--app" and i + 1 < len(argv):
-            app_slug = re.sub(r"[^a-z0-9-]+", "-", argv[i + 1].lower()).strip("-")[:38] or "web-app"
+            app_slug = _cli_sanitize_slug(argv[i + 1].lower())
+    base_url = re.sub(r"/+$", "", base_url)
+    env_path = os.path.join(os.getcwd(), ".env")
 
     print(f"\n[Redme] Redme Shield v{VERSION} — Autonomous AI Attack Defense Harness (Python)")
+    if not standalone:
+        base_url = _cli_check_base_url(base_url)
+        # The key that pairing issues has to be stored in .env: that is checked now, before anything is started.
+        kind, why = _cli_check_env_writable(env_path)
+        if kind == "symlink":
+            print(f"  ! {_SYMLINK_NOTE}")
+            print("  ! Pairing was not started: a key would have nowhere to go. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET in the file the link points to, or run this command where the real file is.")
+            return 1
+        if kind != "ok":
+            print(f"  ✗ .env cannot be updated here ({why}). Pairing was not started, so no key was issued. Fix the permissions of .env or of this folder, then run init again.")
+            return 1
+    notes: list = []
+    seed_state = _ensure_seed(env_path, notes)
+    if seed_state == "created":
+        print("  ✓ Wrote REDME_SHIELD_SEED to .env (keep it secret; use the same value on every instance).")
+    elif seed_state == "symlink":
+        print("  ! .env is a symbolic link and was left untouched. Set REDME_SHIELD_SEED (32+ random characters) in the file it points to.")
+    elif seed_state == "failed":
+        print("  ! Could not write REDME_SHIELD_SEED to .env; set it yourself to a random string of 32+ characters.")
+    for n in notes:
+        print(f"  ! {n}")
     if standalone:
-        seed_state = _ensure_seed(os.path.join(os.getcwd(), ".env"))
-        if seed_state == "created":
-            print("  ✓ Wrote REDME_SHIELD_SEED to .env (keep it secret; use the same value on every instance).")
-            if not _env_ignored(os.path.join(os.getcwd(), ".env")):
-                print("  ! .env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).")
-            if _env_open_note(os.path.join(os.getcwd(), ".env")):
-                print("  ! " + _env_open_note(os.path.join(os.getcwd(), ".env")))
-        elif seed_state == "symlink":
-            print("  ! .env is a symbolic link and was left untouched. Set REDME_SHIELD_SEED (32+ random characters) in the file it points to.")
-        elif seed_state == "failed":
-            print("  ! Could not write REDME_SHIELD_SEED to .env; set it yourself to a random string of 32+ characters.")
         print("  ✓ Standalone mode ready. Add ShieldMiddleware in 1 line:")
         print("    from redmeshield import Shield, ShieldMiddleware")
         print("    app.add_middleware(ShieldMiddleware, shield=Shield.from_env())\n")
         return 0
 
-    req = urllib.request.Request(
-        f"{base_url}/api/shield/cli/start",
-        data=json.dumps({"product": app_slug, "stack": "python"}).encode(),
-        method="POST",
-        headers={"content-type": "application/json", "user-agent": f"redmeshield-py-cli/{VERSION}"},
-    )
-    with _OPENER.open(req, timeout=10) as resp:
-        sess = json.loads(resp.read().decode())
-
+    status, sess = _cli_post_json(opener, f"{base_url}/api/shield/cli/start", {"product": app_slug, "stack": "python"})
+    if status < 200 or status > 299:
+        raise RuntimeError(f"Could not start CLI pairing (HTTP {status})")
+    if not all(isinstance(sess.get(k), str) for k in ("device_code", "poll_secret", "authorize_url")):
+        raise RuntimeError("Could not start CLI pairing (unexpected answer from the server).")
     print("  -> Pair with Redme Shield Pro / Ultra (Zero Copy-Paste Browser OAuth)")
-    print(f"     Verification Code : {sess['user_code']}")
-    print(f"     Authorization URL : {sess['authorize_url']}")
-    auth_url = str(sess.get("authorize_url", ""))
-    if not no_browser and (auth_url.startswith("https://") or auth_url.startswith("http://127.0.0.1") or auth_url.startswith("http://localhost")):
-        try:
-            if sys.platform == "darwin":
-                subprocess.Popen(["open", auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif sys.platform.startswith("linux"):
-                subprocess.Popen(["xdg-open", auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+    print(f"     Verification Code : {_cli_printable(sess.get('user_code'), 40)}")
+    print(f"     Authorization URL : {_cli_printable(sess['authorize_url'], 600)}")
+    if not no_browser:
+        approval = _cli_same_origin_address(sess["authorize_url"], base_url)
+        if not approval:
+            print(f"     ! The approval address is not on {base_url}, so your browser was not opened. Open it only if you trust it.")
+        elif open_browser(approval):
+            print('     Opened your browser automatically — click "Authorize" once to finish.')
 
-    deadline = time.time() + int(sess.get("expires_in", 600))
-    interval = max(1.5, float(sess.get("interval", 2)))
+    deadline = clock() + _cli_seconds(sess.get("expires_in"), 600.0)
+    interval = max(1.5, _cli_seconds(sess.get("interval"), 2.0, 60.0))
     sys.stdout.write("     Waiting for browser approval ")
     sys.stdout.flush()
     paired = None
-    while time.time() < deadline:
-        time.sleep(interval)
-        preq = urllib.request.Request(
-            f"{base_url}/api/shield/cli/poll",
-            data=json.dumps({"device_code": sess["device_code"], "poll_secret": sess["poll_secret"]}).encode(),
-            method="POST",
-            headers={"content-type": "application/json", "user-agent": f"redmeshield-py-cli/{VERSION}"},
-        )
-        with _OPENER.open(preq, timeout=10) as presp:
-            pdoc = json.loads(presp.read().decode())
-        if pdoc.get("status") == "approved" and pdoc.get("key_id") and pdoc.get("secret"):
-            paired = pdoc
+    while clock() < deadline:
+        sleep(interval)
+        status, body = _cli_post_json(opener, f"{base_url}/api/shield/cli/poll", {"device_code": sess["device_code"], "poll_secret": sess["poll_secret"]})
+        if status in (404, 410):
+            print("")
+            raise RuntimeError("CLI pairing session expired.")
+        if body.get("status") == "approved" and isinstance(body.get("key_id"), str) and isinstance(body.get("secret"), str) and body["key_id"] and body["secret"]:
+            if not _cli_valid_paired_key(body["key_id"], body["secret"]):
+                print("")
+                raise RuntimeError("The server sent a key in a format this release does not accept, so nothing was written. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET yourself.")
+            paired = body
             break
         sys.stdout.write(".")
         sys.stdout.flush()
@@ -2743,42 +3010,19 @@ def _cli_init(argv: list[str]) -> int:
     if not paired:
         raise RuntimeError("Timed out waiting for browser authorization.")
 
-    def _clean_env(v: str) -> str:
-        return re.sub(r'[\r\n\0"$\\`]', "", str(v or "")).strip()
-
-    env_path = os.path.join(os.getcwd(), ".env")
-    lines = open(env_path, "r", encoding="utf-8").read().splitlines() if os.path.exists(env_path) else []
-    kv_key_id = _clean_env(paired["key_id"])
-    kv = {
-        "REDME_SHIELD_URL": _clean_env(base_url),
-        "REDME_SHIELD_KEY_ID": _clean_env(paired["key_id"]),
-        "REDME_SHIELD_SECRET": _clean_env(paired["secret"]),
-    }
-    out_lines = []
-    for ln in lines:
-        k = ln.split("=", 1)[0].strip() if "=" in ln else ""
-        if k in kv:
-            out_lines.append(f'{k}="{kv.pop(k)}"')
-        else:
-            out_lines.append(ln)
-    if kv:
-        if out_lines and out_lines[-1].strip():
-            out_lines.append("")
-        out_lines.append("# Redme Shield")
-        for k, v in kv.items():
-            out_lines.append(f'{k}="{v}"')
-    if os.path.islink(env_path):
-        print("  ! .env is a symbolic link and was left untouched. Put these three values in the file it points to:")
-        print(f"    REDME_SHIELD_URL, REDME_SHIELD_KEY_ID={kv_key_id}, REDME_SHIELD_SECRET (shown once in the console)")
+    try:
+        state, got = _cli_upsert_env_file(env_path, {"REDME_SHIELD_URL": base_url, "REDME_SHIELD_KEY_ID": paired["key_id"], "REDME_SHIELD_SECRET": paired["secret"]})
+    except OSError:
+        raise RuntimeError(_WRITE_FAILED) from None
+    if state == "symlink":
+        print(f"  ! {_SYMLINK_NOTE}")
+        print(f"    REDME_SHIELD_URL={base_url}  REDME_SHIELD_KEY_ID={_cli_printable(paired['key_id'], 80)}  REDME_SHIELD_SECRET=<create a new key in the console; this one was not stored>")
         return 1
-    _write_env(env_path, "\n".join(out_lines) + "\n")
-    if _env_open_note(env_path):
-        print("  ! " + _env_open_note(env_path))
-    if not _env_ignored(env_path):
-        print("  ! .env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).")
-
+    for n in got:
+        if n not in notes:
+            print(f"  ! {n}")
     print("[Redme] Paired & Configured Automatically — Zero Copy-Paste")
-    print(f"  • Key ID : {paired['key_id']} (secret written to .env)\n")
+    print(f"  • Key ID : {_cli_printable(paired['key_id'], 80)} (secret written to .env, not shown)\n")
     return 0
 
 
@@ -2791,5 +3035,12 @@ if __name__ == "__main__":
     if _cli_main is not None:
         _cli_main(_sys.argv[1:])
     if len(_sys.argv) > 1 and _sys.argv[1] == "init":
-        raise SystemExit(_cli_init(_sys.argv[2:]))
+        try:
+            _code = _cli_init(_sys.argv[2:])
+        except KeyboardInterrupt:
+            _code = 130
+        except Exception as _e:  # noqa: BLE001 - one line, no traceback, no secret
+            print(f"\n✗ {_cli_printable(_e, 300)}", file=_sys.stderr)
+            _code = 1
+        raise SystemExit(_code)
     print(f"Redme Shield Python Edge Engine v{VERSION} — Run 'python3 redmeshield.py init' to pair Redme Shield Pro / Ultra.")

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,6 +40,7 @@ const (
 	defaultBase = "https://redme.ai"
 	modulePath  = "github.com/ai3inc/redme-shield/go/v6"
 	symlinkNote = ".env is a symbolic link and was left untouched. Set the values in the file it points to."
+	writeFailed = "Could not write .env; the new key was not stored. Create a key in the console and set it yourself."
 	envLoadNote = "The engine reads REDME_SHIELD_* from the process environment, not from .env: load the file before starting (`set -a; . ./.env; set +a`, systemd EnvironmentFile=, github.com/joho/godotenv), or set the same names on your platform."
 )
 
@@ -70,9 +72,13 @@ var (
 	slugScopeRx = regexp.MustCompile(`^@[^/]+/`)
 	slugBadRx   = regexp.MustCompile(`[^a-z0-9-]+`)
 	slugOKRx    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}$`)
-	envLineRx   = regexp.MustCompile(`^\s*([A-Z0-9_]+)\s*=`)
+	envLineRx   = regexp.MustCompile(`^[ \t]*([A-Z0-9_]+)[ \t]*=`)
 	envKeyRx    = regexp.MustCompile(`^[A-Z0-9_]+$`)
-	seedRx      = regexp.MustCompile(`(?m)^\s*REDME_SHIELD_SEED\s*=\s*\S`)
+	seedRx      = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?REDME_SHIELD_SEED[ \t]*=[ \t]*[^ \t\r\n]`)
+	keyIDValRx  = regexp.MustCompile(`^[A-Za-z0-9_-]{4,128}$`)
+	secretValRx = regexp.MustCompile(`^[A-Za-z0-9_-]{16,256}$`)
+	printableRx = regexp.MustCompile(`^[\x21-\x7e]+$`)
+	exportRx    = regexp.MustCompile(`^export[ \t]+`)
 	keyIDRx     = regexp.MustCompile(`^sk_[a-z0-9-]{2,40}_[0-9a-f]{12}$`)
 	hopsRx      = regexp.MustCompile(`^[1-9]\d?$`)
 	gitEnvRx    = regexp.MustCompile(`(?m)^\s*/?\.env\*?\s*$`)
@@ -187,7 +193,7 @@ func upsertEnvText(text string, exists bool, pairs []kv) string {
 		}
 	}
 	if len(rest) > 0 {
-		if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+		if len(out) > 0 && strings.Trim(out[len(out)-1], " \t\r\f\v") != "" {
 			out = append(out, "")
 		}
 		out = append(out, "# Redme Shield")
@@ -218,8 +224,140 @@ func envIgnored(envPath string) bool {
 	return false
 }
 
-// upsertEnvFile writes keys into .env. state is "written" (mode 0600; an existing file loses any access for group and
-// others) or "symlink" (left untouched). Temporary file next to .env, then rename. .gitignore is never edited.
+// renameFile is os.Rename; tests replace it to see what happens where a rename is not possible.
+var renameFile = os.Rename
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// replaceFile replaces a regular file (or creates it) with data, never writing through a link. The content goes to a
+// temporary file in the same folder and is renamed over the old one, so a failure half-way cannot lose what the file
+// held. A new file gets newMode; an existing one keeps its mode and its owner and group (copied from the old file; a
+// user who may not hand the file to its owner rewrites it in place instead). Where a rename is not possible (a single
+// file mounted into a container, a folder the user cannot write) the file is rewritten in place.
+func replaceFile(dest string, data []byte, newMode os.FileMode) error {
+	st, statErr := os.Lstat(dest)
+	exists := statErr == nil
+	if exists && !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", filepath.Base(dest))
+	}
+	tmp := dest + ".tmp." + strconv.Itoa(os.Getpid()) + "." + randHex(4)
+	renamed, err := func() (bool, error) {
+		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, newMode)
+		if err != nil {
+			return false, err
+		}
+		defer os.Remove(tmp) // nothing left behind (a no-op once it was renamed)
+		_, err = f.Write(data)
+		if err == nil {
+			_ = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return false, err
+		}
+		kept := true
+		if exists {
+			uid, gid, links, known := fileOwner(st)
+			if known {
+				if os.Chown(tmp, uid, gid) != nil {
+					_ = os.Chown(tmp, -1, gid)
+				}
+			}
+			_ = os.Chmod(tmp, st.Mode().Perm())
+			if tfi, e := os.Lstat(tmp); e == nil && known {
+				tu, tg, _, _ := fileOwner(tfi)
+				kept = tu == uid && tg == gid && links <= 1
+			}
+			if !kept {
+				if w, e := os.OpenFile(dest, os.O_WRONLY|noFollow, 0); e == nil {
+					w.Close()
+				} else {
+					kept = true // not writable in place: replace it
+				}
+			}
+		}
+		if !kept {
+			return false, nil
+		}
+		return true, renameFile(tmp, dest)
+	}()
+	if renamed && err == nil {
+		return nil
+	}
+	if !exists {
+		return err
+	}
+	// In place.
+	orig, rerr := os.ReadFile(dest)
+	if rerr != nil {
+		return rerr
+	}
+	f, oerr := os.OpenFile(dest, os.O_WRONLY|noFollow, 0)
+	if oerr != nil {
+		return oerr
+	}
+	defer f.Close()
+	werr := f.Truncate(0)
+	if werr == nil {
+		_, werr = f.WriteAt(data, 0)
+	}
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if werr != nil {
+		if f.Truncate(0) == nil {
+			_, _ = f.WriteAt(orig, 0)
+		}
+		return werr
+	}
+	return nil
+}
+
+// checkEnvWritable says whether .env can be updated here, asked before anything is issued: "ok", "symlink" or
+// "refused" with a short reason.
+func checkEnvWritable(envPath string) (kind, why string) {
+	st, err := os.Lstat(envPath)
+	exists := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "refused", "cannot be read"
+	}
+	if exists && st.Mode()&os.ModeSymlink != 0 {
+		return "symlink", ""
+	}
+	if exists && !st.Mode().IsRegular() {
+		return "refused", "not a regular file"
+	}
+	if exists {
+		f, e := os.Open(envPath)
+		if e != nil {
+			return "refused", "cannot be read"
+		}
+		f.Close()
+	}
+	probe := envPath + ".tmp." + strconv.Itoa(os.Getpid()) + "." + randHex(4)
+	if f, e := os.OpenFile(probe, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); e == nil {
+		f.Close()
+		os.Remove(probe)
+		return "ok", ""
+	}
+	if exists {
+		if f, e := os.OpenFile(envPath, os.O_WRONLY|noFollow, 0); e == nil {
+			f.Close()
+			return "ok", ""
+		}
+	}
+	return "refused", "cannot be written"
+}
+
+// upsertEnvFile writes keys into .env. state is "written" (a new file gets mode 0600; an existing one keeps its mode,
+// owner and group, and a note says when others can read it) or "symlink" (left untouched). A write error is returned.
+// .gitignore is never edited.
 func upsertEnvFile(envPath string, pairs []kv) (state string, notes []string, err error) {
 	st, statErr := os.Lstat(envPath)
 	exists := statErr == nil
@@ -236,26 +374,11 @@ func upsertEnvFile(envPath string, pairs []kv) (state string, notes []string, er
 		text = string(raw)
 		mode = st.Mode().Perm()
 	}
-	tmp := envPath + ".tmp." + strconv.Itoa(os.Getpid())
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err = replaceFile(envPath, []byte(upsertEnvText(text, exists, pairs)), 0o600); err != nil {
 		return "", nil, err
 	}
-	defer os.Remove(tmp)
-	if _, err = f.WriteString(upsertEnvText(text, exists, pairs)); err != nil {
-		f.Close()
-		return "", nil, err
-	}
-	if err = f.Close(); err != nil {
-		return "", nil, err
-	}
-	tight := mode&0o700 | 0o600 // .env holds secrets: group and others get no access
-	_ = os.Chmod(tmp, tight)
-	if err = os.Rename(tmp, envPath); err != nil {
-		return "", nil, err
-	}
-	if exists && mode&0o077 != 0 && runtime.GOOS != "windows" {
-		notes = append(notes, fmt.Sprintf(".env could be read by other users on this machine (mode %o); it holds secrets, so its mode is now %o.", mode, tight))
+	if exists && mode&0o044 != 0 && runtime.GOOS != "windows" {
+		notes = append(notes, fmt.Sprintf(".env can be read by other users on this machine (mode %o); its mode was left as it was. Consider chmod 600 .env.", mode))
 	}
 	if !envIgnored(envPath) {
 		notes = append(notes, ".env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).")
@@ -426,6 +549,25 @@ func realEnv() *env {
 
 func (e *env) say(format string, a ...any) { fmt.Fprintf(e.out, format+"\n", a...) }
 
+// browserCommand is the command that opens an address, by absolute path where the platform looks in the current folder
+// first (Windows) or has one fixed place for it (macOS).
+func browserCommand(goos, href string, getenv func(string) string) (string, []string) {
+	switch goos {
+	case "darwin":
+		return "/usr/bin/open", []string{href}
+	case "windows":
+		root := getenv("SystemRoot")
+		if root == "" {
+			root = getenv("windir")
+		}
+		if root == "" {
+			root = `C:\Windows`
+		}
+		return strings.TrimRight(root, `\/`) + `\System32\rundll32.exe`, []string{"url.dll,FileProtocolHandler", href}
+	}
+	return "xdg-open", []string{href}
+}
+
 func openBrowser(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -435,20 +577,54 @@ func openBrowser(raw string) bool {
 	if u.Scheme != "https" && !(u.Scheme == "http" && local) {
 		return false
 	}
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", raw)
-	case "windows":
-		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", raw)
-	default:
-		cmd = exec.Command("xdg-open", raw)
-	}
+	name, args := browserCommand(runtime.GOOS, raw, os.Getenv)
+	cmd := exec.Command(name, args...)
 	if err := cmd.Start(); err != nil {
 		return false
 	}
 	go func() { _ = cmd.Wait() }()
 	return true
+}
+
+// sameOriginAddress returns the approval address the server sent when it is plain printable text on the same origin
+// as the pairing server ("" otherwise): only such an address is opened in the browser, any other is shown and left to
+// the person.
+func sameOriginAddress(raw, base string) string {
+	if len(raw) > 2048 || !printableRx.MatchString(raw) {
+		return ""
+	}
+	a, errA := checkBaseURL(raw)
+	b, errB := checkBaseURL(base)
+	if errA != nil || errB != nil || a != b {
+		return ""
+	}
+	return raw
+}
+
+// validPairedKey: what the server may hand out as a key is letters, digits, `_` and `-` within a sensible length.
+func validPairedKey(keyID, secret string) bool {
+	return keyIDValRx.MatchString(keyID) && secretValRx.MatchString(secret)
+}
+
+// serverSeconds is a number of seconds from a server answer: a number in (0, max], else the default.
+func serverSeconds(m map[string]any, k string, dflt, limit float64) float64 {
+	usable := func(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 }
+	f, ok := m[k].(float64)
+	if !ok || !usable(f) {
+		ok = false
+		if str, isStr := m[k].(string); isStr {
+			if g, err := strconv.ParseFloat(strings.TrimSpace(str), 64); err == nil && usable(g) {
+				f, ok = g, true
+			}
+		}
+	}
+	if !ok {
+		return dflt
+	}
+	if f > limit {
+		return limit
+	}
+	return f
 }
 
 func (e *env) postJSON(target string, doc any) (int, map[string]any, error) {
@@ -473,13 +649,6 @@ func (e *env) postJSON(target string, doc any) (int, map[string]any, error) {
 func str(m map[string]any, k string) string {
 	s, _ := m[k].(string)
 	return s
-}
-
-func num(m map[string]any, k string, dflt float64) float64 {
-	if f, ok := m[k].(float64); ok && f > 0 {
-		return f
-	}
-	return dflt
 }
 
 func banner(e *env) {
@@ -539,6 +708,19 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 		e.say("  ! No go.mod here: run this in the directory of your Go module, then: go get %s@v%s", modulePath, version)
 	}
 
+	// Pairing issues a key that has to be stored in .env: that is checked now, before anything is started, so that a key
+	// which was issued is never lost to a write error afterwards.
+	if !o.offline {
+		switch kind, why := checkEnvWritable(envPath); kind {
+		case "symlink":
+			e.say("  ! %s", symlinkNote)
+			e.say("  ! Pairing was not started: a key would have nowhere to go. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET in the file the link points to, or run this command where the real file is.")
+			return 1, nil
+		case "refused":
+			e.say("  ✗ .env cannot be updated here (%s). Pairing was not started, so no key was issued. Fix the permissions of .env or of this folder, then run init again.", why)
+			return 1, nil
+		}
+	}
 	seedState, envNotes := ensureSeed(envPath)
 	switch seedState {
 	case "created":
@@ -573,12 +755,16 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 	e.say("\n  -> Pair with Redme Shield Pro / Ultra (Zero Copy-Paste Browser OAuth)")
 	e.say("     Verification Code : %s", printable(str(sess, "user_code"), 40))
 	e.say("     Authorization URL : %s", printable(authURL, 600))
-	if o.openBrowser && e.openBrowser(authURL) {
-		e.say(`     Opened your browser automatically — click "Authorize" once to finish.`)
+	if o.openBrowser {
+		if approval := sameOriginAddress(authURL, o.url); approval == "" {
+			e.say("     ! The approval address is not on %s, so your browser was not opened. Open it only if you trust it.", o.url)
+		} else if e.openBrowser(approval) {
+			e.say(`     Opened your browser automatically — click "Authorize" once to finish.`)
+		}
 	}
 
-	deadline := e.now().Add(time.Duration(num(sess, "expires_in", 600) * float64(time.Second)))
-	interval := time.Duration(num(sess, "interval", 2) * float64(time.Second))
+	deadline := e.now().Add(time.Duration(serverSeconds(sess, "expires_in", 600, 1800) * float64(time.Second)))
+	interval := time.Duration(serverSeconds(sess, "interval", 2, 60) * float64(time.Second))
 	if interval < 1500*time.Millisecond {
 		interval = 1500 * time.Millisecond
 	}
@@ -596,6 +782,10 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 			return 1, errors.New("CLI pairing session expired.")
 		}
 		if str(body, "status") == "approved" && str(body, "key_id") != "" && str(body, "secret") != "" {
+			if !validPairedKey(str(body, "key_id"), str(body, "secret")) {
+				fmt.Fprintln(e.out)
+				return 1, errors.New("The server sent a key in a format this release does not accept, so nothing was written. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET yourself.")
+			}
 			paired = body
 			break
 		}
@@ -609,7 +799,7 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 	safeURL := lockPairedURL(o.url, str(paired, "url"))
 	state, notes, err := upsertEnvFile(envPath, []kv{{"REDME_SHIELD_URL", safeURL}, {"REDME_SHIELD_KEY_ID", str(paired, "key_id")}, {"REDME_SHIELD_SECRET", str(paired, "secret")}})
 	if err != nil {
-		return 1, errors.New("Could not write .env; the new key was not stored. Create a key in the console and set it yourself.")
+		return 1, errors.New(writeFailed)
 	}
 	if state == "symlink" {
 		e.say("\n  ! %s", symlinkNote)
@@ -855,7 +1045,7 @@ func readSettings(cwd string) (map[string]setting, os.FileMode, bool) {
 				if eq < 1 {
 					continue
 				}
-				k := strings.TrimSpace(ln[:eq])
+				k := exportRx.ReplaceAllString(strings.TrimSpace(ln[:eq]), "")
 				if !known[k] {
 					continue
 				}
@@ -997,12 +1187,11 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	paired := get("REDME_SHIELD_KEY_ID") != "" && get("REDME_SHIELD_SECRET") != ""
 	if hasFile {
 		loose := runtime.GOOS != "windows" && mode&0o077 != 0
+		// A warning, not a failure: init leaves the mode of an existing .env as it was, and an application that runs as
+		// another account may need to read it.
 		level, fix := "ok", ""
 		if loose {
-			level, fix = "warn", "chmod 600 .env"
-			if settings["REDME_SHIELD_SECRET"].from == ".env" {
-				level = "fail"
-			}
+			level, fix = "warn", "chmod 600 .env (or chmod 640 and the application's group, if it runs as another account)"
 		}
 		add(level, "secrets", fmt.Sprintf(".env permissions %03o", mode), fix)
 		gi, _ := readSmall(filepath.Join(cwd, ".gitignore"), 256*1024)
@@ -1071,7 +1260,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	if hops != "" || proxies != "" || hdr != "" {
 		var parts []string
 		if hops != "" {
-			parts = append(parts, "hops="+hops)
+			parts = append(parts, "hops="+printable(hops, 20))
 		}
 		if proxies != "" {
 			n := len(strings.Split(proxies, ","))
@@ -1082,14 +1271,14 @@ func cmdDoctor(e *env, o options, cwd string) int {
 			parts = append(parts, fmt.Sprintf("trusted proxies=%d %s", n, word))
 		}
 		if hdr != "" {
-			parts = append(parts, "header="+hdr)
+			parts = append(parts, "header="+printable(hdr, 64))
 		}
 		add("ok", "client-ip", "Proxy topology declared ("+strings.Join(parts, ", ")+"): forwarded addresses are trusted only from those proxies; quarantine is strict per client.", "")
 		if n, err := strconv.Atoi(hops); err == nil && n >= 2 {
-			add("warn", "client-ip", "REDME_SHIELD_TRUST_PROXY_HOPS="+hops+" assumes every request passed all "+hops+" proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined).", "Restrict the origin to your CDN ranges, or declare REDME_SHIELD_TRUSTED_PROXIES with those ranges instead.")
+			add("warn", "client-ip", "REDME_SHIELD_TRUST_PROXY_HOPS="+printable(hops, 20)+" assumes every request passed all "+printable(hops, 20)+" proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined).", "Restrict the origin to your CDN ranges, or declare REDME_SHIELD_TRUSTED_PROXIES with those ranges instead.")
 		}
 		if hdr != "" && proxies == "" {
-			add("warn", "client-ip", "REDME_SHIELD_CLIENT_IP_HEADER="+hdr+" is honoured from any private-address peer. That is safe only if the proxy overwrites this header and nothing else can reach the app.", "Also set REDME_SHIELD_TRUSTED_PROXIES so only your CDN can supply it.")
+			add("warn", "client-ip", "REDME_SHIELD_CLIENT_IP_HEADER="+printable(hdr, 64)+" is honoured from any private-address peer. That is safe only if the proxy overwrites this header and nothing else can reach the app.", "Also set REDME_SHIELD_TRUSTED_PROXIES so only your CDN can supply it.")
 		}
 		if hops != "" && !hopsRx.MatchString(hops) {
 			add("fail", "client-ip", "REDME_SHIELD_TRUST_PROXY_HOPS must be a number from 1 to 16.", "Set it to the number of proxies in front of the app.")
@@ -1110,19 +1299,44 @@ func cmdDoctor(e *env, o options, cwd string) int {
 
 	// 5. Cloud link, clock, rule signature
 	if paired && !o.offline {
-		base := get("REDME_SHIELD_URL")
+		// A key is signed for the address that was set in the same place as the key: a .env in a checkout must not choose
+		// where a key from the environment goes (and the other way round). --url is the person's own choice.
+		keyFrom := ""
+		if settings["REDME_SHIELD_KEY_ID"].from == settings["REDME_SHIELD_SECRET"].from {
+			keyFrom = settings["REDME_SHIELD_SECRET"].from
+		}
+		urlSet, hasURL := settings["REDME_SHIELD_URL"]
+		base := ""
 		if o.urlExplicit {
 			base = o.url
 		}
 		if base == "" {
-			base = defaultBase
+			if hasURL && urlSet.from == keyFrom {
+				base = urlSet.value
+			} else {
+				base = defaultBase
+				if hasURL {
+					where := "split between the environment and .env"
+					switch keyFrom {
+					case ".env":
+						where = "in the .env file"
+					case "environment":
+						where = "in the environment"
+					}
+					add("warn", "cloud", "REDME_SHIELD_URL is set in "+urlSet.from+", but the key is "+where+": this check used "+base+". A key is only sent to an address that is set in the same place as the key.", "Set the address and the key in the same place, or pass --url.")
+				}
+			}
 		}
-		origin, err := checkBaseURL(base)
+		origin, err := checkBaseURL(strings.TrimRight(base, "/"))
 		var c cloudProbe
-		if err == nil {
+		if err != nil {
+			add("warn", "cloud", "Rule server address refused: "+printable(err.Error(), 200)+" Nothing was sent.", "")
+		} else {
 			c, err = probeCloud(e, origin, get("REDME_SHIELD_KEY_ID"), get("REDME_SHIELD_SECRET"))
 		}
-		if err != nil {
+		if origin == "" {
+			// the address was refused: nothing was asked
+		} else if err != nil {
 			add("warn", "cloud", "Rule server unreachable ("+netErr(err)+"). Local rules stay enforced; the engine retries with backoff.", "")
 		} else {
 			if c.skew != nil {
@@ -1186,7 +1400,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	}
 	add("ok", "overhead", fmt.Sprintf("Go engine %s: p50 %v µs, p99 %v µs added per ordinary request on this machine (%d in-process calls). A running app reports its own numbers through shield.stats().overhead.", version, pf.p50, pf.p99, pf.n), "")
 	if len(pf.refused) > 0 {
-		add("warn", "crawlers", "REDME_SHIELD_CRAWLER_DOMAINS: ignored "+strings.Join(pf.refused, "; ")+". No crawler is recognised through an ignored entry.", "Use a domain you control, or the domain of a crawler operator that documents its host names.")
+		add("warn", "crawlers", "REDME_SHIELD_CRAWLER_DOMAINS: ignored "+printable(strings.Join(pf.refused, "; "), 400)+". No crawler is recognised through an ignored entry.", "Use a domain you control, or the domain of a crawler operator that documents its host names.")
 	}
 	if pf.snapshot != "" {
 		days := 0

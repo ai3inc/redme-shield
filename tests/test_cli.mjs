@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, detectPackageManager, installCommand, detectProjectStack, mountGuide, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
+import { runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, upsertEnvBytes, ensureSeed, replaceFile, checkEnvWritable, installBundledSdk, detectPackageManager, installCommand, detectProjectStack, mountGuide, sameOriginAddress, validPairedKey, serverSeconds, browserCommand, findOnWindowsPath, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
 
 for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k];
 const V = JSON.parse(fs.readFileSync(new URL('./cli_vectors.json', import.meta.url), 'utf8'));
@@ -64,17 +64,104 @@ test('vectors: slug, server URL, origin lock, printable', () => {
   for (const c of V.printable) assert.equal(printable(c.in), c.out);
 });
 
-test('vectors: .env is rewritten the same way by every CLI; the file ends up 0600', () => {
+test('vectors: .env is rewritten the same way by every CLI; a new file is 0600, an existing one keeps its mode', () => {
   const dir = tmp();
   try {
     V.env.forEach((c, i) => {
       const p = path.join(dir, `case${i}.env`);
-      if (c.before !== null) fs.writeFileSync(p, c.before, { mode: 0o640 });
+      if (c.before !== null) { fs.writeFileSync(p, c.before); fs.chmodSync(p, 0o640); }
       const r = upsertEnvFile(p, Object.fromEntries(c.set));
       assert.equal(r.state, 'written');
       assert.equal(fs.readFileSync(p, 'utf8'), c.after, `case ${i}`);
-      if (process.platform !== 'win32') assert.equal(fs.statSync(p).mode & 0o777, 0o600, `mode of case ${i}`);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(p).mode & 0o777, c.before === null ? 0o600 : 0o640, `mode of case ${i}`);
     });
+    // The same on bytes: a line in any encoding is kept exactly as it was.
+    V.env_bytes.forEach((c, i) => {
+      const p = path.join(dir, `bytes${i}.env`);
+      fs.writeFileSync(p, Buffer.from(c.before_hex, 'hex'));
+      upsertEnvFile(p, Object.fromEntries(c.set));
+      assert.equal(fs.readFileSync(p).toString('hex'), c.after_hex, `bytes case ${i}`);
+      assert.equal(upsertEnvBytes(Buffer.from(c.before_hex, 'hex'), Object.fromEntries(c.set)).toString('hex'), c.after_hex);
+    });
+    // A line that already sets the seed (also with `export`) is recognised; nothing is added.
+    const saved = process.env.REDME_SHIELD_SEED;
+    delete process.env.REDME_SHIELD_SEED;
+    try {
+      V.seed.forEach((c, i) => {
+        const p = path.join(dir, `seed${i}.env`);
+        fs.writeFileSync(p, Buffer.from(c.before_hex, 'hex'));
+        assert.equal(ensureSeed(p), c.present ? 'present' : 'created', `seed case ${i}`);
+      });
+    } finally { if (saved !== undefined) process.env.REDME_SHIELD_SEED = saved; }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.env: an existing file keeps its mode, its inode owner and its bytes; only a new file is 0600; a warning says who can read it', { skip: process.platform === 'win32' }, () => {
+  const dir = tmp();
+  try {
+    for (const mode of [0o644, 0o640, 0o600, 0o664, 0o755]) {
+      const p = path.join(dir, `m${mode.toString(8)}.env`);
+      fs.writeFileSync(p, 'DATABASE_URL=postgres://u:p@db/x\n');
+      fs.chmodSync(p, mode);
+      const before = fs.statSync(p);
+      const r = upsertEnvFile(p, { REDME_SHIELD_SEED: 'abc' });
+      const after = fs.statSync(p);
+      assert.equal(after.mode & 0o777, mode, `mode ${mode.toString(8)} is kept`);
+      assert.equal(after.uid, before.uid);
+      assert.equal(after.gid, before.gid);
+      assert.equal(r.notes.some((n) => /can be read by other users on this machine \(mode /.test(n)), Boolean(mode & 0o044), `warning for ${mode.toString(8)}`);
+      assert.ok(!r.notes.some((n) => /mode is now/.test(n)), 'nothing is said to have been changed');
+    }
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp.')), [], 'no temporary file is left behind');
+    const fresh = path.join(dir, 'new.env');
+    upsertEnvFile(fresh, { REDME_SHIELD_SEED: 'abc' });
+    assert.equal(fs.statSync(fresh).mode & 0o777, 0o600);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.env: where a rename is not possible (a single file mounted into a container) the file is rewritten in place; a hard link stays a link', { skip: process.platform === 'win32' }, () => {
+  const dir = tmp();
+  const realRename = fs.renameSync;
+  try {
+    const p = path.join(dir, '.env');
+    fs.writeFileSync(p, 'A=1\n');
+    fs.chmodSync(p, 0o640);
+    const inode = fs.statSync(p).ino;
+    fs.renameSync = () => { const e = new Error('EBUSY: resource busy or locked'); e.code = 'EBUSY'; throw e; };
+    upsertEnvFile(p, { REDME_SHIELD_SEED: 'abc' });
+    fs.renameSync = realRename;
+    assert.equal(fs.readFileSync(p, 'utf8'), 'A=1\n\n# Redme Shield\nREDME_SHIELD_SEED="abc"\n');
+    assert.equal(fs.statSync(p).ino, inode, 'the same file was rewritten');
+    assert.equal(fs.statSync(p).mode & 0o777, 0o640);
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp.')), []);
+    // Another name of the same file: a rename would leave that name with the old content.
+    const q = path.join(dir, 'other-name.env');
+    fs.linkSync(p, q);
+    upsertEnvFile(p, { REDME_SHIELD_URL: 'https://redme.ai' });
+    assert.equal(fs.readFileSync(q, 'utf8'), fs.readFileSync(p, 'utf8'));
+    assert.equal(fs.statSync(p).nlink, 2);
+  } finally { fs.renameSync = realRename; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.env: a symbolic link is never followed, and a path that is not a regular file is refused before anything is issued', { skip: process.platform === 'win32' }, () => {
+  const dir = tmp({ 'shared.env': 'OTHER=1\n' });
+  try {
+    fs.symlinkSync(path.join(dir, 'shared.env'), path.join(dir, '.env'));
+    assert.deepEqual(checkEnvWritable(path.join(dir, '.env')), { ok: false, link: true });
+    assert.equal(upsertEnvFile(path.join(dir, '.env'), { REDME_SHIELD_SEED: 'x' }).state, 'symlink');
+    assert.throws(() => replaceFile(path.join(dir, '.env'), Buffer.from('x')), /not a regular file/);
+    assert.equal(fs.readFileSync(path.join(dir, 'shared.env'), 'utf8'), 'OTHER=1\n');
+    fs.mkdirSync(path.join(dir, 'sub', '.env'), { recursive: true });
+    assert.deepEqual(checkEnvWritable(path.join(dir, 'sub', '.env')), { ok: false, why: 'not a regular file' });
+    assert.equal(checkEnvWritable(path.join(dir, 'fresh.env')).ok, true);
+    if (process.getuid && process.getuid() !== 0) {
+      fs.mkdirSync(path.join(dir, 'ro'));
+      fs.chmodSync(path.join(dir, 'ro'), 0o555);
+      assert.deepEqual(checkEnvWritable(path.join(dir, 'ro', '.env')), { ok: false, why: 'cannot be written' });
+      fs.writeFileSync(path.join(dir, 'unreadable.env'), 'A=1\n', { mode: 0o200 });
+      assert.deepEqual(checkEnvWritable(path.join(dir, 'unreadable.env')), { ok: false, why: 'cannot be read' });
+      fs.chmodSync(path.join(dir, 'ro'), 0o755);
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -103,7 +190,7 @@ test('package manager: lockfile, packageManager field, parent lockfile, the tool
 });
 
 test('init: asks once, installs this exact version with the project\'s package manager, pairs, writes .env 0600, prints no secret', async () => {
-  const dir = tmp({ 'package.json': '{"name":"@acme/Demo_App","dependencies":{"express":"^4.19.0"}}', 'pnpm-lock.yaml': '', 'server.js': '', '.gitignore': '.env\n' });
+  const dir = tmp({ 'package.json': '{"name":"@acme/Demo_App","dependencies":{"express":"^4.19.0"}}', 'pnpm-lock.yaml': '', 'server.js': '', '.gitignore': '.env\n', 'node_modules/.keep': '' });
   const calls = [];
   const installs = [];
   const asked = [];
@@ -112,12 +199,13 @@ test('init: asks once, installs this exact version with the project\'s package m
     const { code, out } = await withFetch(fakeFetch(calls), () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], dir, {
       ...IO,
       isInteractive: () => true,
-      ask: async (q) => { asked.push(q); return true; },
+      ask: async (q, defaultYes) => { asked.push({ q, defaultYes }); return true; },
       install: async (inst, cwd) => { installs.push({ inst, cwd }); return { ok: true }; },
     })));
     assert.equal(code, 0, out);
     assert.equal(asked.length, 1);
-    assert.match(asked[0], /Add redme-shield to this project\? Runs: pnpm add --save-exact redme-shield@\d+\.\d+\.\d+ {2}\(Y\/n\)/);
+    assert.equal(asked[0].defaultYes, true, 'dependencies are installed already: the default is Yes');
+    assert.match(asked[0].q, /Add redme-shield to this project\? Runs: pnpm add --save-exact redme-shield@\d+\.\d+\.\d+ {2}\(Y\/n\)/);
     assert.deepEqual(installs, [{ inst: { cmd: 'pnpm', args: ['add', '--save-exact', `redme-shield@${pkgVersion}`] }, cwd: dir }]);
     assert.ok(!fs.existsSync(path.join(dir, 'redme-shield.mjs')), 'no engine copy when the package was added');
     assert.deepEqual(calls[0].body, { product: 'demo-app', stack: 'node' });
@@ -204,7 +292,7 @@ test('init: the server URL must be https (http for localhost only); a foreign pa
   try {
     await assert.rejects(() => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://pair.example.com'], dir, IO)), /must start with https/);
     const calls = [];
-    const { code, out } = await withFetch(fakeFetch(calls, { paired: { url: 'https://evil.example', key_id: 'sk_demo-app_0123456789ab\u001b[2J', brain_tier: 'ultra\u0007' }, start: { user_code: 'AB\u001b[31mCD' } }),
+    const { code, out } = await withFetch(fakeFetch(calls, { paired: { url: 'https://evil.example', brain_tier: 'ultra\u0007' }, start: { user_code: 'AB\u001b[31mCD' } }),
       () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], dir, IO)));
     assert.equal(code, 0, out);
     assert.match(fs.readFileSync(path.join(dir, '.env'), 'utf8'), /^REDME_SHIELD_URL="http:\/\/127\.0\.0\.1:8787"$/m);
@@ -278,4 +366,169 @@ test('doctor: keys that are only in .env are pointed out, with how to load the f
     for (const k of ['REDME_SHIELD_KEY_ID', 'REDME_SHIELD_SECRET', 'REDME_SHIELD_SEED']) delete process.env[k];
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('init asks, and the default is No, when there is no node_modules: the package manager would install every dependency and run install scripts', async () => {
+  const mk = (files = {}) => tmp({ 'package.json': '{"name":"demo","dependencies":{"express":"4.19.0"}}', 'package-lock.json': '', ...files });
+  const dirs = [mk(), mk({ 'node_modules/.keep': '' })];
+  try {
+    const asked = [];
+    for (const dir of dirs) {
+      await withFetch(fakeFetch([]), () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], dir, { ...IO, isInteractive: () => true, ask: async (q, d) => { asked.push({ q, d }); return false; }, install: async () => { throw new Error('answering no runs nothing'); } })));
+    }
+    assert.equal(asked[0].d, false);
+    assert.match(asked[0].q, /Runs: npm install --save-exact redme-shield@\d+\.\d+\.\d+ — this installs all of the project's dependencies and runs their install scripts \(there is no node_modules here yet\) {2}\(y\/N\) $/);
+    assert.equal(asked[1].d, true);
+    assert.match(asked[1].q, /redme-shield@\d+\.\d+\.\d+ {2}\(Y\/n\) $/);
+    assert.ok(!/install scripts/.test(asked[1].q));
+    // --yes is the person's explicit answer: it still runs, and --ignore-scripts is not added behind their back.
+    const installs = [];
+    await withFetch(fakeFetch([]), () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--yes', '--url', 'http://127.0.0.1:8787'], mk(), { ...IO, install: async (i) => { installs.push(i); return { ok: false, why: 'x' }; } })));
+    assert.equal(installs.length, 1);
+    assert.ok(!installs[0].args.includes('--ignore-scripts'));
+  } finally { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('init: .env that cannot take a key is found before anything is issued: a link, a folder, no calls, nothing written', { skip: process.platform === 'win32' }, async () => {
+  const link = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.2.1"}}', 'shared.env': 'OTHER=1\n' });
+  const folder = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.2.1"}}' });
+  try {
+    fs.symlinkSync(path.join(link, 'shared.env'), path.join(link, '.env'));
+    fs.mkdirSync(path.join(folder, '.env'));
+    const calls = [];
+    const never = async (...a) => { calls.push(a); throw new Error('no call before the check'); };
+    let r = await withFetch(never, () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], link, IO)));
+    assert.equal(r.code, 1);
+    assert.match(r.out, /\.env is a symbolic link and was left untouched\. Set the values in the file it points to\./);
+    assert.match(r.out, /Pairing was not started: a key would have nowhere to go\./);
+    assert.equal(fs.readFileSync(path.join(link, 'shared.env'), 'utf8'), 'OTHER=1\n');
+    r = await withFetch(never, () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], folder, IO)));
+    assert.equal(r.code, 1);
+    assert.match(r.out, /\.env cannot be updated here \(not a regular file\)\. Pairing was not started, so no key was issued\./);
+    assert.equal(calls.length, 0);
+    // --offline only writes a seed: a link is a note there, as before.
+    r = await capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], link, IO));
+    assert.equal(r.code, 0);
+    assert.match(r.out, /REDME_SHIELD_SEED: 32\+ random characters/);
+  } finally { for (const d of [link, folder]) fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('init: a key in another shape than the server\'s own, or a write that fails after the approval, ends with one line and no secret', async () => {
+  const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.2.1"}}' });
+  try {
+    for (const paired of [{ key_id: 'sk_demo-app_0123456789ab\u001b[2J' }, { key_id: 'sk_x\nINJECTED=1' }, { secret: 'shs_short' }, { secret: `shs_${'x'.repeat(300)}` }, { secret: 'shs_PAIRINGSECRET$(touch x)00' }]) {
+      await assert.rejects(() => withFetch(fakeFetch([], { paired }), () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], dir, IO))), /key in a format this release does not accept, so nothing was written/);
+      assert.ok(!/KEY_ID|SECRET/.test(fs.readFileSync(path.join(dir, '.env'), 'utf8')), JSON.stringify(paired));
+    }
+    for (const [id, secret] of [['sk_demo-app_0123456789ab', SECRET], ['abcd', 'a'.repeat(16)], ['A_b-C_1234', 'Z'.repeat(256)]]) assert.ok(validPairedKey(id, secret));
+    for (const [id, secret] of [['', SECRET], ['sk a', SECRET], ['sk_demo-app_0123456789ab', 'short'], ['sk_demo-app_0123456789ab', 'a'.repeat(257)], [1, SECRET], ['sk_demo-app_0123456789ab', null]]) assert.ok(!validPairedKey(id, secret));
+    // The folder and the file become read-only between the check and the write: the key is not stored, and that is said
+    // plainly (not as root: root can write anywhere).
+    if (process.platform !== 'win32' && process.getuid && process.getuid() !== 0) {
+      let polls = 0;
+      const inner = fakeFetch([]);
+      const lock = async (url, init) => { if (String(url).endsWith('/poll') && ++polls === 2) { fs.chmodSync(path.join(dir, '.env'), 0o400); fs.chmodSync(dir, 0o555); } return inner(url, init); };
+      try {
+        await assert.rejects(() => withFetch(lock, () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], dir, IO))), (e) => /^Could not write \.env; the new key was not stored\. Create a key in the console and set it yourself\.$/.test(e.message) && !e.message.includes(SECRET));
+      } finally { fs.chmodSync(dir, 0o755); fs.chmodSync(path.join(dir, '.env'), 0o600); }
+      assert.ok(!/SECRET/.test(fs.readFileSync(path.join(dir, '.env'), 'utf8')));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('init: the approval address is opened only on the pairing server\'s own origin; anything else is shown, not opened', async () => {
+  assert.equal(sameOriginAddress('https://redme.ai/shield/cli?code=A', 'https://redme.ai'), 'https://redme.ai/shield/cli?code=A');
+  assert.equal(sameOriginAddress('http://127.0.0.1:8787/x', 'http://127.0.0.1:8787'), 'http://127.0.0.1:8787/x');
+  for (const bad of ['https://evil.example/x', 'https://redme.ai.evil.example/x', 'http://redme.ai/x', 'https://redme.ai:8443/x', 'https://u:p@redme.ai/x', 'https://redme.ai/x y', 'https://redme.ai/\u001b[2J', 'https://redme.ai/\u00e9', 'javascript:alert(1)', 'file:///etc/passwd', '', null, `https://redme.ai/${'a'.repeat(2100)}`]) {
+    assert.equal(sameOriginAddress(bad, 'https://redme.ai'), '', String(bad).slice(0, 40));
+  }
+  const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.2.1"}}' });
+  try {
+    const opened = [];
+    for (const [authorize_url, want] of [['http://127.0.0.1:8787/shield/cli?code=A', 1], ['https://evil.example/phish', 0], ['http://127.0.0.1:9999/x', 0]]) {
+      opened.length = 0;
+      const r = await withFetch(fakeFetch([], { start: { authorize_url } }), () => capture(() => runCli(['node', 'redme-shield', 'init', '--url', 'http://127.0.0.1:8787'], dir, { ...IO, openBrowser: (u) => { opened.push(u); return true; } })));
+      assert.equal(opened.length, want, authorize_url);
+      assert.equal(r.code, 0, r.out);
+      if (!want) assert.match(r.out, /The approval address is not on http:\/\/127\.0\.0\.1:8787, so your browser was not opened\. Open it only if you trust it\./);
+      assert.ok(r.out.includes(`Authorization URL : ${authorize_url}`), 'the address is always shown');
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('what the server says about time is a number of seconds in a sane range', () => {
+  assert.equal(serverSeconds(60, 600), 60);
+  assert.equal(serverSeconds('45', 600), 45);
+  for (const v of [undefined, null, 'abc', '', 0, -5, NaN, Infinity, {}, [], true]) assert.equal(serverSeconds(v, 7), 7, String(v));
+  assert.equal(serverSeconds(1e9, 600), 1800);
+  assert.equal(serverSeconds(1e9, 2, 60), 60);
+});
+
+test('engine file copy: a link at the file or in a folder on the way is refused, nothing outside the project is written', { skip: process.platform === 'win32' }, async () => {
+  const root = tmp();
+  const outside = tmp({ 'victim.txt': 'precious\n' });
+  try {
+    const mkProject = (name) => { const d = path.join(root, name); fs.mkdirSync(d); return d; };
+    // 1. the file itself is a link (Python and Node projects)
+    const py = mkProject('py'); fs.writeFileSync(path.join(py, 'requirements.txt'), 'flask\n');
+    fs.symlinkSync(path.join(outside, 'victim.txt'), path.join(py, 'redmeshield.py'));
+    await assert.rejects(() => capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], py, IO)), /redmeshield\.py is a symbolic link or lies behind one \(redmeshield\.py\); nothing was copied/);
+    const nd = mkProject('node'); fs.writeFileSync(path.join(nd, 'package.json'), '{"name":"v"}');
+    fs.symlinkSync(path.join(outside, 'victim.txt'), path.join(nd, 'redme-shield.mjs'));
+    await assert.rejects(() => capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], nd, IO)), /symbolic link/);
+    // 2. a folder on the way is a link (Go projects keep the file in internal/redmeshield/)
+    const go = mkProject('go'); fs.writeFileSync(path.join(go, 'go.mod'), 'module example.com/v\n\ngo 1.21\n');
+    fs.mkdirSync(path.join(outside, 'elsewhere'));
+    fs.symlinkSync(path.join(outside, 'elsewhere'), path.join(go, 'internal'));
+    await assert.rejects(() => capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], go, IO)), /internal\/redmeshield\/redme_shield\.go is a symbolic link or lies behind one \(internal\)/);
+    assert.deepEqual(fs.readdirSync(path.join(outside, 'elsewhere')), []);
+    assert.equal(fs.readFileSync(path.join(outside, 'victim.txt'), 'utf8'), 'precious\n');
+    // 3. nothing was half-done: no .env either (the copy comes first)
+    for (const d of [py, nd, go]) assert.ok(!fs.existsSync(path.join(d, '.env')), d);
+    // 4. a regular file there is replaced, keeping its mode; a missing folder is created
+    const ok = mkProject('ok'); fs.writeFileSync(path.join(ok, 'go.mod'), 'module example.com/v\n\ngo 1.21\n');
+    assert.equal((await capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], ok, IO))).code, 0);
+    assert.ok(fs.statSync(path.join(ok, 'internal/redmeshield/redme_shield.go')).size > 100000);
+    fs.chmodSync(path.join(ok, 'internal/redmeshield/redme_shield.go'), 0o664);
+    assert.equal((await capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], ok, IO))).code, 0);
+    assert.equal(fs.statSync(path.join(ok, 'internal/redmeshield/redme_shield.go')).mode & 0o777, 0o664);
+  } finally { for (const d of [root, outside]) fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('a file written by this tool (crawlers update --out, the engine copy) is never written through a link', { skip: process.platform === 'win32' }, () => {
+  const dir = tmp({ 'victim.txt': 'precious\n' });
+  try {
+    fs.symlinkSync(path.join(dir, 'victim.txt'), path.join(dir, 'ranges.json'));
+    assert.throws(() => replaceFile(path.join(dir, 'ranges.json'), Buffer.from('{}\n'), 0o644), /not a regular file/);
+    assert.equal(fs.readFileSync(path.join(dir, 'victim.txt'), 'utf8'), 'precious\n');
+    replaceFile(path.join(dir, 'new.json'), Buffer.from('{}\n'), 0o644);
+    assert.equal(fs.readFileSync(path.join(dir, 'new.json'), 'utf8'), '{}\n');
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp.')), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('scan: text from the server is printed without control characters', async () => {
+  const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{}}' });
+  const saved = { ...process.env };
+  Object.assign(process.env, { REDME_SHIELD_KEY_ID: 'sk_demo-app_0123456789ab', REDME_SHIELD_SECRET: SECRET });
+  try {
+    await assert.rejects(() => withFetch(async () => new Response(JSON.stringify({ error: 'bad\u001b]0;pwned\u0007text' }), { status: 400 }), () => capture(() => runCli(['node', 'redme-shield', 'scan', '--url', 'http://127.0.0.1:8787'], dir, IO))), (e) => !/[\u0000-\u001f]/.test(e.message) && /HTTP 400: bad\]0;pwnedtext\)$/.test(e.message));
+    const r = await withFetch(async () => new Response(JSON.stringify({ hygiene_findings: '2\u001b[2J', local_cve_hits: 'x\u0007' }), { status: 200 }), () => capture(() => runCli(['node', 'redme-shield', 'scan', '--url', 'http://127.0.0.1:8787'], dir, IO)));
+    assert.equal(r.code, 0);
+    assert.ok(!/[\u0000-\u0008\u000b-\u001f]/.test(r.out.replace(/\n/g, '')));
+    assert.match(r.out, /hygiene=2\[2J, local_cve=x\)/);
+  } finally { for (const k of ['REDME_SHIELD_KEY_ID', 'REDME_SHIELD_SECRET']) delete process.env[k]; Object.assign(process.env, Object.fromEntries(Object.entries(saved).filter(([k]) => !/^REDME_SHIELD_/.test(k)))); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Windows: the browser and bun are started by absolute path, never by a name the current folder could answer', () => {
+  assert.deepEqual(browserCommand('win32', 'https://redme.ai/x', { SystemRoot: 'D:\\Windows' }), { cmd: 'D:\\Windows\\System32\\rundll32.exe', args: ['url.dll,FileProtocolHandler', 'https://redme.ai/x'] });
+  assert.equal(browserCommand('win32', 'u', { windir: 'E:\\WIN' }).cmd, 'E:\\WIN\\System32\\rundll32.exe');
+  assert.equal(browserCommand('win32', 'u', {}).cmd, 'C:\\Windows\\System32\\rundll32.exe');
+  assert.equal(browserCommand('darwin', 'u').cmd, '/usr/bin/open');
+  assert.equal(browserCommand('linux', 'u').cmd, 'xdg-open');
+  const have = new Set(['C:\\tools\\bun.exe', 'C:\\proj\\bun.exe', 'rel\\bun.exe']);
+  const exists = (f) => have.has(f);
+  assert.equal(findOnWindowsPath('bun', 'C:\\proj;C:\\tools;D:\\none', 'C:\\proj', exists), 'C:\\tools\\bun.exe', 'the project folder is skipped');
+  assert.equal(findOnWindowsPath('bun', 'C:\\PROJ\;rel;.;;C:\\tools', 'c:\\proj', exists), 'C:\\tools\\bun.exe', 'case, trailing slash and relative entries');
+  assert.equal(findOnWindowsPath('bun', '.;rel;C:\\proj', 'C:\\proj', exists), '');
 });

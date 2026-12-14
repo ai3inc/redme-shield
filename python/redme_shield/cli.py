@@ -8,7 +8,9 @@
     python -m redme_shield crawlers [list | check <ip> [--dns] | update [--out <file>]]
 
 Standard library only. The pairing protocol, the way .env is written and the messages are the same as in the
-Node.js CLI (`npx redme-shield`). Secrets are written to .env and never printed.
+Node.js CLI (`npx redme-shield`). Secrets are written to .env and never printed. The code that touches .env, the
+pairing server's address and its answers lives in the engine module (`redmeshield`), which the copied single file
+`python3 redmeshield.py init` uses as well.
 """
 from __future__ import annotations
 
@@ -18,11 +20,9 @@ import json
 import os
 import re
 import secrets
-import subprocess
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
 
@@ -55,38 +55,13 @@ ENV_LOAD_NOTE = "The engine reads REDME_SHIELD_* from the process environment, n
 
 # ---- helpers shared in behaviour with the Node.js and Go CLIs (tests/cli_vectors.json) --------------------------------
 
-def sanitize_slug(raw) -> str:
-    s = str(raw or "web-app").lower()
-    s = re.sub(r"^@[^/]+/", "", s)
-    s = re.sub(r"[^a-z0-9-]+", "-", s)
-    s = re.sub(r"^-+|-+$", "", s)[:38]
-    return s if re.match(r"^[a-z0-9][a-z0-9-]{1,38}$", s) and not s.startswith("e2e") else "web-app"
-
-
-def printable(v, limit: int = 300) -> str:
-    """Text that came from the network is printed without control characters."""
-    return re.sub(r"[^\x20-\x7e]", "", str("" if v is None else v))[:limit]
-
-
-def check_base_url(raw: str) -> str:
-    """The pairing server: https, or http on this machine only (used by tests). Returns the origin."""
-    try:
-        u = urllib.parse.urlsplit(str(raw))
-        host = (u.hostname or "").lower()
-        port = u.port
-    except ValueError:
-        raise ValueError("The server URL is not a URL.") from None
-    if u.scheme not in ("http", "https") or not host:
-        raise ValueError("The server URL is not a URL." if not host or not u.scheme else "The server URL must start with https:// (http:// is accepted for localhost only).")
-    local = host in ("127.0.0.1", "localhost", "::1")
-    if u.scheme != "https" and not local:
-        raise ValueError("The server URL must start with https:// (http:// is accepted for localhost only).")
-    if u.username or u.password:
-        raise ValueError("The server URL must not contain credentials.")
-    if port is not None and port == (443 if u.scheme == "https" else 80):
-        port = None
-    shown = f"[{host}]" if ":" in host else host
-    return f"{u.scheme}://{shown}" + (f":{port}" if port is not None else "")
+sanitize_slug = _eng._cli_sanitize_slug
+printable = _eng._cli_printable
+check_base_url = _eng._cli_check_base_url
+clean_env_val = _eng._cli_clean_env_val
+env_ignored = _eng._env_ignored
+upsert_env_file = _eng._cli_upsert_env_file  # (state, notes): 'written' | 'symlink'; a write error is raised
+ensure_seed = _eng._ensure_seed
 
 
 def lock_paired_url(base: str, paired_url) -> str:
@@ -98,98 +73,6 @@ def lock_paired_url(base: str, paired_url) -> str:
         except ValueError:
             pass
     return base
-
-
-def clean_env_val(v) -> str:
-    return re.sub(r'[\r\n\0"$\\`]', "", str("" if v is None else v)).strip()
-
-
-def env_ignored(env_path: str) -> bool:
-    try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(env_path)), ".gitignore"), "r", encoding="utf-8") as f:
-            rows = [r.strip() for r in f.read().splitlines()]
-    except (OSError, UnicodeDecodeError):
-        return False
-    return any(r in (".env", "/.env", ".env*", "/.env*", "*.env", ".env.*") for r in rows)
-
-
-def upsert_env_text(text, kv: dict) -> str:
-    """The new content of .env: lines that set one of the keys are replaced, the other keys are appended under a
-    `# Redme Shield` comment, everything else is kept as it was. `text` is None when there is no .env yet."""
-    lines = re.split(r"\r?\n", text) if text is not None else []
-    remaining = dict(kv)
-    updated = []
-    for ln in lines:
-        m = re.match(r"^\s*([A-Z0-9_]+)\s*=", ln)
-        if m and m.group(1) in remaining:
-            updated.append(f'{m.group(1)}="{clean_env_val(remaining.pop(m.group(1)))}"')
-        else:
-            updated.append(ln)
-    if remaining:
-        if updated and updated[-1].strip() != "":
-            updated.append("")
-        updated.append("# Redme Shield")
-        for k, v in remaining.items():
-            if re.match(r"^[A-Z0-9_]+$", k):
-                updated.append(f'{k}="{clean_env_val(v)}"')
-    return re.sub(r"\n*$", "\n", "\n".join(updated), count=1)
-
-
-def upsert_env_file(env_path: str, kv: dict):
-    """Writes keys into .env. Returns (state, notes): 'written' (mode 0600; an existing file loses any access for
-    group and others) or 'symlink' (left untouched). Temporary file next to .env, then rename. .gitignore is never edited."""
-    notes: list = []
-    try:
-        st = os.lstat(env_path)
-    except OSError:
-        st = None
-    if st is not None and os.path.islink(env_path):
-        return "symlink", notes
-    text = None
-    if st is not None:
-        with open(env_path, "r", encoding="utf-8") as f:
-            text = f.read()
-    mode = (st.st_mode & 0o777) if st is not None else 0o600
-    tight = (mode & 0o700) | 0o600  # .env holds secrets: group and others get no access
-    tmp = f"{env_path}.tmp.{os.getpid()}"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            f.write(upsert_env_text(text, kv))
-        try:
-            os.chmod(tmp, tight)
-        except OSError:
-            pass
-        os.replace(tmp, env_path)
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-    if st is not None and (mode & 0o077) and os.name != "nt":
-        notes.append(f".env could be read by other users on this machine (mode {mode:o}); it holds secrets, so its mode is now {tight:o}.")
-    if not env_ignored(env_path):
-        notes.append(".env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).")
-    return "written", notes
-
-
-def ensure_seed(env_path: str, notes: list) -> str:
-    """Written once; an existing value is never replaced or printed."""
-    try:
-        if os.environ.get("REDME_SHIELD_SEED"):
-            return "environment"
-        if os.path.exists(env_path):
-            with open(env_path, "r", encoding="utf-8") as f:
-                if re.search(r"^\s*REDME_SHIELD_SEED\s*=\s*\S", f.read(), re.M):
-                    return "present"
-        state, got = upsert_env_file(env_path, {"REDME_SHIELD_SEED": secrets.token_hex(32)})
-        if state == "symlink":
-            return "symlink"
-        notes.extend(got)
-        return "created"
-    except Exception:  # noqa: BLE001 - reported to the operator, never raised
-        return "failed"
 
 
 def format_cloud_tier(raw) -> str:
@@ -251,44 +134,8 @@ def _print_mount_guide(kind: str, out) -> None:
 
 # ---- network ----------------------------------------------------------------------------------------------------------
 
-def _post_json(opener, url: str, doc: dict, timeout: float = 10.0):
-    """POST without following redirects. Returns (status, parsed JSON or {})."""
-    req = urllib.request.Request(url, data=json.dumps(doc).encode("utf-8"), method="POST",
-                                 headers={"content-type": "application/json", "user-agent": f"redme-shield-cli/{VERSION}"})
-    try:
-        with opener.open(req, timeout=timeout) as r:
-            status = getattr(r, "status", 200)
-            raw = r.read(1024 * 1024 + 1)
-    except urllib.error.HTTPError as e:
-        status = e.code
-        raw = b""
-        e.close()
-    try:
-        got = json.loads(raw[:1024 * 1024].decode("utf-8")) if raw else {}
-    except ValueError:
-        got = {}
-    return status, got if isinstance(got, dict) else {}
-
-
-def _open_browser(raw_url: str) -> bool:
-    try:
-        u = urllib.parse.urlsplit(raw_url)
-    except ValueError:
-        return False
-    local = (u.hostname or "") in ("127.0.0.1", "localhost")
-    if u.scheme != "https" and not (u.scheme == "http" and local):
-        return False
-    try:
-        if sys.platform == "darwin":
-            cmd = ["open", raw_url]
-        elif os.name == "nt":
-            cmd = ["rundll32.exe", "url.dll,FileProtocolHandler", raw_url]
-        else:
-            cmd = ["xdg-open", raw_url]
-        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # noqa: S603 - argument list, no shell
-        return True
-    except Exception:  # noqa: BLE001 - no browser: the URL is printed anyway
-        return False
+_post_json = _eng._cli_post_json
+_open_browser = _eng._cli_open_browser
 
 
 # ---- arguments --------------------------------------------------------------------------------------------------------
@@ -367,6 +214,18 @@ def _init(o: dict, cwd: str, io: dict) -> int:
     out(f"  ✓ Detected stack : {det['framework']} (app: {app_slug})")
     out(f"  ✓ Installed Edge : redme-shield {VERSION} (pip package ready, 0 dependencies)")
 
+    # Pairing issues a key that has to be stored in .env: that is checked now, before anything is started, so that a
+    # key which was issued is never lost to a write error afterwards.
+    if not o["offline"]:
+        kind, why = _eng._cli_check_env_writable(env_path)
+        if kind == "symlink":
+            out(f"  ! {SYMLINK_NOTE}")
+            out("  ! Pairing was not started: a key would have nowhere to go. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET in the file the link points to, or run this command where the real file is.")
+            return 1
+        if kind != "ok":
+            out(f"  ✗ .env cannot be updated here ({why}). Pairing was not started, so no key was issued. Fix the permissions of .env or of this folder, then run init again.")
+            return 1
+
     env_notes: list = []
     seed_state = ensure_seed(env_path, env_notes)
     if seed_state == "created":
@@ -394,17 +253,15 @@ def _init(o: dict, cwd: str, io: dict) -> int:
     out("\n  -> Pair with Redme Shield Pro / Ultra (Zero Copy-Paste Browser OAuth)")
     out(f"     Verification Code : {printable(sess.get('user_code'), 40)}")
     out(f"     Authorization URL : {printable(sess['authorize_url'], 600)}")
-    if o["open_browser"] and io["open_browser"](sess["authorize_url"]):
-        out('     Opened your browser automatically — click "Authorize" once to finish.')
+    if o["open_browser"]:
+        approval = _eng._cli_same_origin_address(sess["authorize_url"], o["url"])
+        if not approval:
+            out(f"     ! The approval address is not on {o['url']}, so your browser was not opened. Open it only if you trust it.")
+        elif io["open_browser"](approval):
+            out('     Opened your browser automatically — click "Authorize" once to finish.')
 
-    def num(v, dflt):
-        try:
-            return float(v) if v else dflt
-        except (TypeError, ValueError):
-            return dflt
-
-    deadline = io["clock"]() + num(sess.get("expires_in"), 600.0)
-    interval = max(1.5, num(sess.get("interval"), 2.0))
+    deadline = io["clock"]() + _eng._cli_seconds(sess.get("expires_in"), 600.0)
+    interval = max(1.5, _eng._cli_seconds(sess.get("interval"), 2.0, 60.0))
     io["write"]("     Waiting for browser approval ")
     paired = None
     while io["clock"]() < deadline:
@@ -414,6 +271,9 @@ def _init(o: dict, cwd: str, io: dict) -> int:
             io["write"]("\n")
             raise RuntimeError("CLI pairing session expired.")
         if body.get("status") == "approved" and isinstance(body.get("key_id"), str) and isinstance(body.get("secret"), str) and body["key_id"] and body["secret"]:
+            if not _eng._cli_valid_paired_key(body["key_id"], body["secret"]):
+                io["write"]("\n")
+                raise RuntimeError("The server sent a key in a format this release does not accept, so nothing was written. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET yourself.")
             paired = body
             break
         io["write"](".")
@@ -422,7 +282,10 @@ def _init(o: dict, cwd: str, io: dict) -> int:
         raise RuntimeError("Timed out waiting for browser authorization.")
 
     safe_url = lock_paired_url(o["url"], paired.get("url"))
-    state, notes = upsert_env_file(env_path, {"REDME_SHIELD_URL": safe_url, "REDME_SHIELD_KEY_ID": paired["key_id"], "REDME_SHIELD_SECRET": paired["secret"]})
+    try:
+        state, notes = upsert_env_file(env_path, {"REDME_SHIELD_URL": safe_url, "REDME_SHIELD_KEY_ID": paired["key_id"], "REDME_SHIELD_SECRET": paired["secret"]})
+    except OSError:
+        raise RuntimeError(_eng._WRITE_FAILED) from None
     if state == "symlink":
         out(f"\n  ! {SYMLINK_NOTE}")
         out(f"    REDME_SHIELD_URL={safe_url}  REDME_SHIELD_KEY_ID={printable(paired['key_id'], 80)}  REDME_SHIELD_SECRET=<create a new key in the console; this one was not stored>")
@@ -465,7 +328,7 @@ def _read_settings(cwd: str):
                     eq = ln.find("=")
                     if eq < 1:
                         continue
-                    k = ln[:eq].strip()
+                    k = re.sub(r"^export[ \t]+", "", ln[:eq].strip())
                     if k not in ENV_KEYS:
                         continue
                     v = ln[eq + 1:].strip()
@@ -593,28 +456,28 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
     # 1. Runtime & install
     ok_rt = sys.version_info >= (3, 9)
     add("ok" if ok_rt else "fail", "runtime", f"Python {sys.version.split()[0]}", "" if ok_rt else "Python 3.9 or newer is required.")
-    packaged = _read_small(getattr(_eng, "__file__", "") or "", 2 * 1024 * 1024)
-    vendored = _read_small(os.path.join(cwd, "redmeshield.py"), 2 * 1024 * 1024)
-    if vendored is not None and os.path.realpath(os.path.join(cwd, "redmeshield.py")) != os.path.realpath(getattr(_eng, "__file__", "") or ""):
-        m = re.search(r"SDK_?VERSION\s*=\s*[\"']([0-9]+\.[0-9]+\.[0-9]+)[\"']", vendored)
+    # The engine this command runs is the one installed with the package (see redme_shield/__init__.py). A copy named
+    # redmeshield.py in the current folder is not that engine: an application started here imports the copy instead.
+    engine_file = getattr(_eng, "__file__", "") or ""
+    add("ok", "install", f"Engine {VERSION} (pip package)")
+    copy_path = os.path.join(cwd, "redmeshield.py")
+    copy = _read_small(copy_path, 2 * 1024 * 1024)
+    if copy is not None and os.path.realpath(copy_path) != os.path.realpath(engine_file):
+        m = re.search(r"SDK_?VERSION\s*=\s*[\"']([0-9]+\.[0-9]+\.[0-9]+)[\"']", copy)
         ver = m.group(1) if m else None
-        same = hashlib.sha256(vendored.encode("utf-8")).hexdigest() == hashlib.sha256(packaged.encode("utf-8")).hexdigest() if packaged else None
-        how = "redmeshield.py"
-    else:
-        ver, same, how = VERSION, None, "pip package"
-    if not ver:
-        add("warn", "install", f"Engine found ({how}) but it predates 6.1.0 (no version marker): it lacks the 6.1.0 hardening.", "Remove the copied file and use the installed package: pip install -U redme-shield")
-    else:
-        older = _version_older(ver, VERSION)
-        tail = " — differs from the file shipped in this CLI release" if same is False else " — identical to the file shipped in this CLI release (SHA-256)" if same else ""
-        add("warn" if older else "ok", "install", f"Engine {ver} ({how}){tail}", f"This CLI ships {VERSION}. Upgrade the engine." if older else "")
+        packaged = _read_small(engine_file, 2 * 1024 * 1024)
+        same = packaged is not None and hashlib.sha256(copy.encode("utf-8")).hexdigest() == hashlib.sha256(packaged.encode("utf-8")).hexdigest()
+        which = f"version {ver}" if ver else "a version without a version marker (older than 6.1.0)"
+        add("warn", "install", f"A copy of the engine ({which}) sits in this folder as redmeshield.py{' (identical to the installed package)' if same else ''}: an application started here can import that copy instead of the installed package ({VERSION}).",
+            "Delete redmeshield.py to use the installed package, or replace it with the current file.")
 
     # 2. Secrets
     paired = bool(get("REDME_SHIELD_KEY_ID") and get("REDME_SHIELD_SECRET"))
     if env_file:
         loose = os.name != "nt" and (env_file["mode"] & 0o077) != 0
-        level = "fail" if loose and settings.get("REDME_SHIELD_SECRET", {}).get("from") == ".env" else "warn" if loose else "ok"
-        add(level, "secrets", f".env permissions {env_file['mode']:03o}", "chmod 600 .env" if loose else "")
+        # A warning, not a failure: init leaves the mode of an existing .env as it was, and an application that runs as
+        # another account may need to read it.
+        add("warn" if loose else "ok", "secrets", f".env permissions {env_file['mode']:03o}", "chmod 600 .env (or chmod 640 and the application's group, if it runs as another account)" if loose else "")
         gi = _read_small(os.path.join(cwd, ".gitignore"), 256 * 1024) or ""
         ignored = bool(re.search(r"^\s*/?\.env\*?\s*$", gi, re.M))
         add("ok" if ignored else "warn", "secrets", ".env is git-ignored" if ignored else ".env is not listed in .gitignore", "" if ignored else "Add `.env` to .gitignore.")
@@ -649,13 +512,13 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
     plat = _platform_hint()
     if hops or proxies or hdr:
         n_px = len(proxies.split(","))
-        parts = [x for x in (hops and f"hops={hops}", proxies and f"trusted proxies={n_px} entr{'y' if n_px == 1 else 'ies'}", hdr and f"header={hdr}") if x]
+        parts = [x for x in (hops and f"hops={printable(hops, 20)}", proxies and f"trusted proxies={n_px} entr{'y' if n_px == 1 else 'ies'}", hdr and f"header={printable(hdr, 64)}") if x]
         add("ok", "client-ip", f"Proxy topology declared ({', '.join(parts)}): forwarded addresses are trusted only from those proxies; quarantine is strict per client.")
         if hops.isdigit() and int(hops) >= 2:
-            add("warn", "client-ip", f"REDME_SHIELD_TRUST_PROXY_HOPS={hops} assumes every request passed all {hops} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined).",
+            add("warn", "client-ip", f"REDME_SHIELD_TRUST_PROXY_HOPS={printable(hops, 20)} assumes every request passed all {printable(hops, 20)} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined).",
                 "Restrict the origin to your CDN ranges, or declare REDME_SHIELD_TRUSTED_PROXIES with those ranges instead.")
         if hdr and not proxies:
-            add("warn", "client-ip", f"REDME_SHIELD_CLIENT_IP_HEADER={hdr} is honoured from any private-address peer. That is safe only if the proxy overwrites this header and nothing else can reach the app.",
+            add("warn", "client-ip", f"REDME_SHIELD_CLIENT_IP_HEADER={printable(hdr, 64)} is honoured from any private-address peer. That is safe only if the proxy overwrites this header and nothing else can reach the app.",
                 "Also set REDME_SHIELD_TRUSTED_PROXIES so only your CDN can supply it.")
         if hops and not re.match(r"^[1-9]\d?$", hops):
             add("fail", "client-ip", "REDME_SHIELD_TRUST_PROXY_HOPS must be a number from 1 to 16.", "Set it to the number of proxies in front of the app.")
@@ -669,34 +532,53 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
 
     # 5. Cloud link, clock, rule signature
     if paired and not o["offline"]:
-        try:
-            base = check_base_url(o["url"] if o["url_explicit"] else (get("REDME_SHIELD_URL") or DEFAULT_BASE))
-            c = _probe_cloud(io["opener"], base, get("REDME_SHIELD_KEY_ID"), get("REDME_SHIELD_SECRET"))
-            if c["skew"] is not None:
-                off = abs(c["skew"]) > 120
-                add("fail" if off else "ok", "clock", f"Clock differs from the server by {c['skew']}s", "Fix NTP on this host: signed requests are rejected when the clock is off." if off else "")
-            if c["status"] == 200:
-                d = c["doc"] or {}
-
-                def cnt(k):
-                    return len(d[k]) if isinstance(d.get(k), (list, dict)) else 0
-                add("ok", "cloud", f"Rule server reachable in {c['ms']} ms (HTTP 200): {cnt('ip')} addresses, {cnt('cidr')} ranges, {cnt('dynamic_decoys') + cnt('dynamic_prefixes')} decoy rules, {cnt('dynamic_uas')} agent signatures.")
-                if c["signed"] is True:
-                    add("ok", "rule-signature", "Rule update carries a valid response signature.")
-                elif c["signed"] is False:
-                    add("fail", "rule-signature", "Rule update carries an INVALID response signature.")
-                else:
-                    add("info", "rule-signature", "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing."
-                        + (" The server did send an x-shield-sig header; this release does not verify that format." if c["other_sig"] else "") + " REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates.")
-            elif c["status"] == 429:
-                ra = printable(c["retry_after"], 12)
-                add("warn", "cloud", f"Rule server answered 429 (rate limited{f', retry after {ra}s' if ra else ''}). This is not an outage: local rules stay enforced and the engine waits.")
-            elif c["status"] in (401, 403):
-                add("fail", "cloud", f"Rule server rejected the credentials (HTTP {c['status']}).", f"Check the key pair (or the clock, above); re-run `{SELF} init` to re-pair.")
+        # A key is signed for the address that was set in the same place as the key: a .env in a checkout must not choose
+        # where a key from the environment goes (and the other way round). --url is the person's own choice.
+        key_from = settings["REDME_SHIELD_SECRET"]["from"] if settings["REDME_SHIELD_KEY_ID"]["from"] == settings["REDME_SHIELD_SECRET"]["from"] else ""
+        url_set = settings.get("REDME_SHIELD_URL")
+        target = o["url"] if o["url_explicit"] else ""
+        if not target:
+            if url_set and url_set["from"] == key_from:
+                target = url_set["value"]
             else:
-                add("warn", "cloud", f"Rule server answered HTTP {c['status']} in {c['ms']} ms. Local rules stay enforced.")
-        except Exception as e:  # noqa: BLE001 - reported as a warning
-            add("warn", "cloud", f"Rule server unreachable ({type(e).__name__[:60]}). Local rules stay enforced; the engine retries with backoff.")
+                target = DEFAULT_BASE
+                if url_set:
+                    where = ("in the .env file" if key_from == ".env" else "in the environment") if key_from else "split between the environment and .env"
+                    add("warn", "cloud", f"REDME_SHIELD_URL is set in {url_set['from']}, but the key is {where}: this check used {target}. A key is only sent to an address that is set in the same place as the key.",
+                        "Set the address and the key in the same place, or pass --url.")
+        try:
+            base = check_base_url(re.sub(r"/+$", "", target))
+        except ValueError as e:
+            add("warn", "cloud", f"Rule server address refused: {printable(e, 200)} Nothing was sent.")
+            base = ""
+        if base:
+            try:
+                c = _probe_cloud(io["opener"], base, get("REDME_SHIELD_KEY_ID"), get("REDME_SHIELD_SECRET"))
+                if c["skew"] is not None:
+                    off = abs(c["skew"]) > 120
+                    add("fail" if off else "ok", "clock", f"Clock differs from the server by {c['skew']}s", "Fix NTP on this host: signed requests are rejected when the clock is off." if off else "")
+                if c["status"] == 200:
+                    d = c["doc"] or {}
+
+                    def cnt(k):
+                        return len(d[k]) if isinstance(d.get(k), (list, dict)) else 0
+                    add("ok", "cloud", f"Rule server reachable in {c['ms']} ms (HTTP 200): {cnt('ip')} addresses, {cnt('cidr')} ranges, {cnt('dynamic_decoys') + cnt('dynamic_prefixes')} decoy rules, {cnt('dynamic_uas')} agent signatures.")
+                    if c["signed"] is True:
+                        add("ok", "rule-signature", "Rule update carries a valid response signature.")
+                    elif c["signed"] is False:
+                        add("fail", "rule-signature", "Rule update carries an INVALID response signature.")
+                    else:
+                        add("info", "rule-signature", "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing."
+                            + (" The server did send an x-shield-sig header; this release does not verify that format." if c["other_sig"] else "") + " REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates.")
+                elif c["status"] == 429:
+                    ra = printable(c["retry_after"], 12)
+                    add("warn", "cloud", f"Rule server answered 429 (rate limited{f', retry after {ra}s' if ra else ''}). This is not an outage: local rules stay enforced and the engine waits.")
+                elif c["status"] in (401, 403):
+                    add("fail", "cloud", f"Rule server rejected the credentials (HTTP {c['status']}).", f"Check the key pair (or the clock, above); re-run `{SELF} init` to re-pair.")
+                else:
+                    add("warn", "cloud", f"Rule server answered HTTP {c['status']} in {c['ms']} ms. Local rules stay enforced.")
+            except Exception as e:  # noqa: BLE001 - reported as a warning
+                add("warn", "cloud", f"Rule server unreachable ({type(e).__name__[:60]}). Local rules stay enforced; the engine retries with backoff.")
     elif paired:
         add("info", "cloud", "Skipped (--offline).")
 
@@ -708,7 +590,7 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
             add("ok" if ok else "fail", "self-test", name)
         add("ok", "overhead", f"Python engine {perf['sdk']}: p50 {perf['p50Us']} µs, p99 {perf['p99Us']} µs added per ordinary request on this machine ({perf['n']} in-process calls). A running app reports its own numbers through shield.stats().overhead.")
         if perf["refused"]:
-            add("warn", "crawlers", f"REDME_SHIELD_CRAWLER_DOMAINS: ignored {'; '.join(perf['refused'])}. No crawler is recognised through an ignored entry.", "Use a domain you control, or the domain of a crawler operator that documents its host names.")
+            add("warn", "crawlers", f"REDME_SHIELD_CRAWLER_DOMAINS: ignored {printable('; '.join(perf['refused']), 400)}. No crawler is recognised through an ignored entry.", "Use a domain you control, or the domain of a crawler operator that documents its host names.")
         if perf["snapshot"]:
             off = (get("REDME_SHIELD_CRAWLERS") or "").strip().lower() in ("off", "0", "false", "no")
             days = int((time.time() - _utc_midnight(perf["snapshot"])) // 86400)
@@ -830,15 +712,7 @@ def _crawlers(o: dict, cwd: str, io: dict) -> int:
             return 1
         if os.path.islink(target):
             raise RuntimeError(f"{target} is a symbolic link; it was left untouched. Choose another --out path.")
-        tmp = f"{target}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"format": 1, "updated": fetched.get("updated"), "ops": ops}, separators=(",", ":")) + "\n")
-            os.replace(tmp, target)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        _eng._cli_replace_file(target, (json.dumps({"format": 1, "updated": fetched.get("updated"), "ops": ops}, separators=(",", ":")) + "\n").encode("utf-8"), 0o644)
         if o["json"]:
             out(json.dumps({"ok": True, "written": target, "updated": list(ops), "failed": failed}, indent=2))
             return 0

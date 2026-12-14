@@ -16,8 +16,10 @@
 //   - Engine files are copied from this npm package only; nothing is downloaded.
 //   - Strict URL scheme allowlist + execFile (zero shell interpolation) when opening browser.
 //   - The package manager is started with an argument array (no shell), for this exact version of redme-shield only.
-//   - Secret keys are written to .env (temporary file + rename; mode 0600, an existing file loses group/other access;
-//     a symbolic link is left untouched) and are never printed. .gitignore is never edited.
+//   - Secret keys are written to .env (temporary file + rename) and are never printed. A new file gets mode 0600; an
+//     existing one keeps its mode and owner (a warning says when others can read it). A symbolic link is never followed.
+//     The file is checked before the browser approval, so a key that was issued is never lost to a write error.
+//     .gitignore is never edited.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -396,6 +398,19 @@ export function installCommand(pm, version = VERSION) {
   return { cmd: 'npm', args: ['install', '--save-exact', spec] };
 }
 
+// `name.exe` found on PATH, skipping the current folder and any relative entry: Windows looks in the current folder
+// before PATH, so a repository could otherwise supply its own `bun.exe`.
+export function findOnWindowsPath(name, pathVar, cwd, exists = fs.existsSync) {
+  const here = path.win32.resolve(cwd).toLowerCase();
+  for (const raw of String(pathVar || '').split(';')) {
+    const dir = raw.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir || !path.win32.isAbsolute(dir) || path.win32.resolve(dir).toLowerCase() === here) continue;
+    const file = path.win32.join(dir, `${name}.exe`);
+    if (exists(file)) return file;
+  }
+  return '';
+}
+
 function runInstall({ cmd, args }, cwd) {
   return new Promise((resolve) => {
     let bin = cmd;
@@ -405,7 +420,10 @@ function runInstall({ cmd, args }, cwd) {
       // itself started by the same package manager, its JavaScript entry point is known and is run with node instead.
       const ep = String(process.env.npm_execpath || '');
       if (/\.c?js$/i.test(ep) && path.basename(ep).toLowerCase().startsWith(cmd)) { bin = process.execPath; argv = [ep, ...args]; }
-      else if (cmd !== 'bun') { resolve({ ok: false, why: 'cannot start the package manager without a shell on Windows' }); return; }
+      else if (cmd === 'bun') {
+        bin = findOnWindowsPath('bun', process.env.PATH || process.env.Path, cwd);
+        if (!bin) { resolve({ ok: false, why: 'bun.exe was not found on PATH' }); return; }
+      } else { resolve({ ok: false, why: 'cannot start the package manager without a shell on Windows' }); return; }
     }
     let child;
     try {
@@ -417,14 +435,18 @@ function runInstall({ cmd, args }, cwd) {
   });
 }
 
-function askYesNo(question) {
+function askYesNo(question, defaultYes = true) {
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     let done = false;
     const finish = (v) => { if (!done) { done = true; rl.close(); resolve(v); } };
     rl.on('close', () => finish(false));
-    rl.question(question, (ans) => finish(!/^\s*n/i.test(ans)));
+    rl.question(question, (ans) => finish(defaultYes ? !/^\s*n/i.test(ans) : /^\s*y/i.test(ans)));
   });
+}
+
+function isDirectory(p) {
+  try { return fs.statSync(p).isDirectory(); } catch { return false; }
 }
 
 function isInteractive() {
@@ -464,26 +486,48 @@ export function sanitizeSlug(raw) {
   return /^[a-z0-9][a-z0-9-]{1,38}$/.test(s) && !s.startsWith('e2e') ? s : 'web-app';
 }
 
+// The command that opens an address in the browser, by absolute path where the platform looks in the current folder
+// first (Windows) or has one fixed place for it (macOS).
+export function browserCommand(platform, href, env = process.env) {
+  if (platform === 'darwin') return { cmd: '/usr/bin/open', args: [href] };
+  if (platform === 'win32') {
+    const root = String(env.SystemRoot || env.windir || 'C:\\Windows');
+    return { cmd: path.win32.join(root, 'System32', 'rundll32.exe'), args: ['url.dll,FileProtocolHandler', href] };
+  }
+  return { cmd: 'xdg-open', args: [href] };
+}
+
 function safeOpenBrowser(rawUrl) {
   let u;
   try { u = new URL(rawUrl); } catch { return false; }
   const isLocal = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
   if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLocal)) return false;
-  const href = u.toString();
   try {
-    if (process.platform === 'darwin') {
-      execFile('open', [href], () => {});
-      return true;
-    }
-    if (process.platform === 'win32') {
-      execFile('rundll32.exe', ['url.dll,FileProtocolHandler', href], () => {});
-      return true;
-    }
-    execFile('xdg-open', [href], () => {});
+    const { cmd, args } = browserCommand(process.platform, u.toString());
+    execFile(cmd, args, () => {});
     return true;
   } catch {
     return false;
   }
+}
+
+// The approval address the server sent is opened only when it is on the same origin as the pairing server; anything
+// else is shown and left to the person.
+export function sameOriginAddress(raw, base) {
+  if (typeof raw !== 'string' || raw.length > 2048 || !/^[\x21-\x7e]+$/.test(raw)) return '';
+  try { return checkBaseUrl(raw) === checkBaseUrl(base) ? raw : ''; } catch { return ''; }
+}
+
+// What the server may hand out as a key: letters, digits, `_` and `-`, within a sensible length. Anything else is not
+// written to .env.
+export function validPairedKey(keyId, secret) {
+  return typeof keyId === 'string' && typeof secret === 'string' && /^[A-Za-z0-9_-]{4,128}$/.test(keyId) && /^[A-Za-z0-9_-]{16,256}$/.test(secret);
+}
+
+// Seconds from a server answer: a number in (0, max], else the default.
+export function serverSeconds(v, dflt, max = 1800) {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.min(n, max) : dflt;
 }
 
 function cleanEnvVal(v) {
@@ -500,60 +544,120 @@ export function envIgnored(envPath) {
   }
 }
 
+// A file is replaced, never written through a link: the content goes to a temporary file in the same folder and is
+// renamed over the old one, so a failure half-way cannot lose what the file held. A new file gets `newMode`; an
+// existing regular file keeps its mode and its owner and group (copied from the old file; a user who may not hand the
+// file to its owner rewrites it in place instead). Where a rename is not possible — a single file mounted into a
+// container, a folder the user cannot write — the file is rewritten in place. A symbolic link is refused.
+export function replaceFile(dest, data, newMode = 0o600) {
+  let st = null;
+  try { st = fs.lstatSync(dest); } catch { st = null; }
+  if (st && !st.isFile()) throw new Error(`${path.basename(dest)} is not a regular file`);
+  const tmp = `${dest}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const writeAll = (fd, buf) => { let off = 0; while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off, off); };
+  const inPlace = () => {
+    const orig = fs.readFileSync(dest);
+    const fd = fs.openSync(dest, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+      try { fs.ftruncateSync(fd, 0); writeAll(fd, data); fs.fsyncSync(fd); } catch (e) {
+        try { fs.ftruncateSync(fd, 0); writeAll(fd, orig); } catch { /* the original could not be put back either */ }
+        throw e;
+      }
+    } finally { fs.closeSync(fd); }
+  };
+  let renamed = false;
+  try {
+    const fd = fs.openSync(tmp, 'wx', newMode);
+    try { writeAll(fd, data); try { fs.fsyncSync(fd); } catch { /* not supported here */ } } finally { fs.closeSync(fd); }
+    let keptOwner = true;
+    if (st && process.platform !== 'win32') {
+      try { fs.chownSync(tmp, st.uid, st.gid); } catch { try { fs.chownSync(tmp, -1, st.gid); } catch { /* not ours to give */ } }
+      try { fs.chmodSync(tmp, st.mode & 0o777); } catch { /* keep what the temporary file has */ }
+      const now = fs.lstatSync(tmp);
+      keptOwner = now.uid === st.uid && now.gid === st.gid && st.nlink <= 1;
+    } else if (st) {
+      try { fs.chmodSync(tmp, st.mode & 0o777); } catch { /* Windows */ }
+    }
+    if (!keptOwner) {
+      try { fs.accessSync(dest, fs.constants.W_OK); } catch { keptOwner = true; } // not writable in place: replace it
+    }
+    if (keptOwner) { fs.renameSync(tmp, dest); renamed = true; }
+  } catch (e) {
+    if (!st) throw e;
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* nothing to clean */ }
+  }
+  if (!renamed) inPlace();
+}
+
+// Whether .env can be updated here, asked before anything is issued: 'ok', 'symlink' or a short reason.
+export function checkEnvWritable(envPath) {
+  let st = null;
+  try { st = fs.lstatSync(envPath); } catch (e) { if (e && e.code !== 'ENOENT') return { ok: false, why: 'cannot be read' }; }
+  if (st && st.isSymbolicLink()) return { ok: false, link: true };
+  if (st && !st.isFile()) return { ok: false, why: 'not a regular file' };
+  if (st) { try { fs.accessSync(envPath, fs.constants.R_OK); } catch { return { ok: false, why: 'cannot be read' }; } }
+  const probe = `${envPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  let canMake = false;
+  try { fs.closeSync(fs.openSync(probe, 'wx', 0o600)); canMake = true; } catch { canMake = false; } finally { try { fs.unlinkSync(probe); } catch { /* none made */ } }
+  if (canMake) return { ok: true };
+  if (st) { try { fs.accessSync(envPath, fs.constants.W_OK); return { ok: true }; } catch { /* below */ } }
+  return { ok: false, why: 'cannot be written' };
+}
+
+// The new content of .env, as bytes. The file is handled byte by byte: a line this tool does not set is kept exactly
+// as it was, in whatever encoding it has. Lines that set one of the keys are replaced, the other keys are appended
+// under a `# Redme Shield` comment, line ends become \n and the file ends with one.
+export function upsertEnvBytes(existing, kvMap) {
+  const bin = (s) => Buffer.from(s, 'utf8').toString('latin1');
+  const lines = existing ? existing.toString('latin1').split(/\r?\n/) : [];
+  const remaining = new Map(Object.entries(kvMap));
+  const updated = lines.map((ln) => {
+    const m = /^[ \t]*([A-Z0-9_]+)[ \t]*=/.exec(ln);
+    if (m && remaining.has(m[1])) {
+      const val = cleanEnvVal(remaining.get(m[1]));
+      remaining.delete(m[1]);
+      return `${m[1]}="${bin(val)}"`;
+    }
+    return ln;
+  });
+  if (remaining.size > 0) {
+    if (updated.length && !/^[ \t\r\f\v]*$/.test(updated[updated.length - 1])) updated.push('');
+    updated.push('# Redme Shield');
+    for (const [k, v] of remaining.entries()) {
+      if (/^[A-Z0-9_]+$/.test(k)) updated.push(`${k}="${bin(cleanEnvVal(v))}"`);
+    }
+  }
+  return Buffer.from(updated.join('\n').replace(/\n*$/, '\n'), 'latin1');
+}
+
 // Writes keys into .env. Returns { state, notes }:
-//   state 'written' — a new file is created with mode 0600; an existing file loses any access for group and others;
+//   state 'written' — a new file is created with mode 0600; an existing file keeps its mode, owner and group (the notes
+//                     say when others can read it: that is a warning, not a change);
 //   state 'symlink' — .env is a symbolic link and was left untouched (the caller tells the operator).
-// The content goes to a temporary file next to .env and is renamed over it, so a failure half-way cannot lose what
-// .env already held. .gitignore is never edited: `notes` says when .env is not listed there, and when the mode of an
-// existing .env was tightened.
+// A write error is thrown. .gitignore is never edited: `notes` says when .env is not listed there.
 export function upsertEnvFile(envPath, kvMap) {
   const notes = [];
   let st = null;
   try { st = fs.lstatSync(envPath); } catch { st = null; }
   if (st && st.isSymbolicLink()) return { state: 'symlink', notes };
-  const lines = st ? fs.readFileSync(envPath, 'utf8').split(/\r?\n/) : [];
-  const remaining = new Map(Object.entries(kvMap));
-  const updated = lines.map((ln) => {
-    const m = /^\s*([A-Z0-9_]+)\s*=/.exec(ln);
-    if (m && remaining.has(m[1])) {
-      const val = cleanEnvVal(remaining.get(m[1]));
-      remaining.delete(m[1]);
-      return `${m[1]}="${val}"`;
-    }
-    return ln;
-  });
-  if (remaining.size > 0) {
-    if (updated.length && updated[updated.length - 1].trim() !== '') updated.push('');
-    updated.push('# Redme Shield');
-    for (const [k, v] of remaining.entries()) {
-      if (/^[A-Z0-9_]+$/.test(k)) {
-        updated.push(`${k}="${cleanEnvVal(v)}"`);
-      }
-    }
-  }
+  const existing = st ? fs.readFileSync(envPath) : null;
+  replaceFile(envPath, upsertEnvBytes(existing, kvMap), 0o600);
   const mode = st ? st.mode & 0o777 : 0o600;
-  const tight = (mode & 0o700) | 0o600; // .env holds secrets: group and others get no access
-  const tmp = `${envPath}.tmp.${process.pid}`;
-  try {
-    fs.writeFileSync(tmp, updated.join('\n').replace(/\n*$/, '\n'), { mode: 0o600, flag: 'wx' });
-    try { fs.chmodSync(tmp, tight); } catch { /* Windows */ }
-    fs.renameSync(tmp, envPath);
-  } finally {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* nothing to clean */ }
-  }
-  if (st && (mode & 0o077) && process.platform !== 'win32') notes.push(`.env could be read by other users on this machine (mode ${mode.toString(8)}); it holds secrets, so its mode is now ${tight.toString(8)}.`);
+  if (st && (mode & 0o044) && process.platform !== 'win32') notes.push(`.env can be read by other users on this machine (mode ${mode.toString(8)}); its mode was left as it was. Consider chmod 600 .env.`);
   if (!envIgnored(envPath)) notes.push('.env is not listed in .gitignore here. Add it before you commit (this tool does not edit .gitignore).');
   return { state: 'written', notes };
 }
 
 const SYMLINK_NOTE = '.env is a symbolic link and was left untouched. Set the values in the file it points to.';
+const WRITE_FAILED = 'Could not write .env; the new key was not stored. Create a key in the console and set it yourself.';
 
 // A per-installation seed keeps canary tokens valid across restarts, workers and instances. Written once; an
 // existing value is never replaced or printed.
 export function ensureSeed(envPath, notes = []) {
   try {
     if (process.env.REDME_SHIELD_SEED) return 'environment';
-    if (fs.existsSync(envPath) && /^\s*REDME_SHIELD_SEED\s*=\s*\S/m.test(fs.readFileSync(envPath, 'utf8'))) return 'present';
+    if (fs.existsSync(envPath) && /^[ \t]*(?:export[ \t]+)?REDME_SHIELD_SEED[ \t]*=[ \t]*[^ \t\r\n]/m.test(fs.readFileSync(envPath).toString('latin1'))) return 'present';
     const r = upsertEnvFile(envPath, { REDME_SHIELD_SEED: crypto.randomBytes(32).toString('hex') });
     if (r.state === 'symlink') return 'symlink';
     notes.push(...r.notes);
@@ -564,15 +668,25 @@ export function ensureSeed(envPath, notes = []) {
 }
 
 // The engine files come from this npm package only (their integrity is npm's tarball hash). Nothing is downloaded.
-export function installBundledSdk(sdkFile, destPath) {
+// A symbolic link at the destination, or in any folder of the way to it below `root`, is refused: the copy would
+// otherwise overwrite whatever the link points to, which may be outside the project.
+export function installBundledSdk(sdkFile, destPath, root = path.dirname(destPath)) {
   const bundled = BUNDLED_SDKS[sdkFile];
   if (!bundled || !fs.existsSync(bundled)) {
     throw new Error(`Engine file ${sdkFile} is missing from this redme-shield package. Reinstall it: npm i redme-shield@latest`);
   }
-  const text = fs.readFileSync(bundled, 'utf8');
+  const rel = path.relative(path.resolve(root), path.resolve(destPath));
+  let cur = path.resolve(root);
+  for (const part of rel.split(path.sep)) {
+    cur = path.join(cur, part);
+    let st = null;
+    try { st = fs.lstatSync(cur); } catch { break; } // not there yet: what is created below is a real folder
+    if (st.isSymbolicLink()) throw new Error(`${rel} is a symbolic link or lies behind one (${part}); nothing was copied. Remove the link, or copy the file by hand.`);
+  }
+  const data = fs.readFileSync(bundled);
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  fs.writeFileSync(destPath, text, 'utf8');
-  return { bytes: Buffer.byteLength(text), source: 'bundled' };
+  replaceFile(destPath, data, 0o644);
+  return { bytes: data.length, source: 'bundled' };
 }
 
 function formatCloudTier(rawTier) {
@@ -621,7 +735,7 @@ function printMountGuide(detected, useNpmImport = false) {
   console.log(`${C.dim}  ${ENV_LOAD_NOTE[detected.stack] || ENV_LOAD_NOTE.node}${C.reset}\n`);
 }
 
-// `io` lets tests replace the prompt, the package-manager run and the terminal check; it is not a public interface.
+// `io` lets tests replace the prompt, the package-manager run, the browser and the terminal check; it is not a public interface.
 export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) {
   const opts = parseArgs(argv);
   const write = io.write || ((t) => process.stdout.write(t));
@@ -654,7 +768,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
     } catch {
       throw new Error('`doctor` ships with the npm package. Run: npx redme-shield@latest doctor');
     }
-    return mod.runDoctor({ cwd, url: opts.urlExplicit ? opts.url : '', json: opts.json, offline: opts.standalone, cliVersion: VERSION, detected: detectProjectStack(cwd), envLoadNote: ENV_LOAD_NOTE });
+    return mod.runDoctor({ cwd, url: opts.urlExplicit ? opts.url : '', json: opts.json, offline: opts.standalone, cliVersion: VERSION, detected: detectProjectStack(cwd), envLoadNote: ENV_LOAD_NOTE, checkUrl: checkBaseUrl });
   }
 
   if (opts.cmd === 'selftest') {
@@ -726,11 +840,11 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
         signal: AbortSignal.timeout(15000),
       });
       const upDoc = await upRes.json().catch(() => ({}));
-      if (!upRes.ok) throw new Error(`SBOM sync failed (HTTP ${upRes.status}: ${upDoc.error || 'unknown'})`);
+      if (!upRes.ok) throw new Error(`SBOM sync failed (HTTP ${upRes.status}: ${printable(upDoc.error, 80) || 'unknown'})`);
       if (opts.json) {
         console.log(JSON.stringify({ ok: true, synced: true, app: appSlug, ...upDoc }, null, 2));
       } else {
-        console.log(`\n  ${C.green}${C.bold}✓ Synced to Redme Shield DepWatch!${C.reset} (hygiene=${upDoc.hygiene_findings || 0}, local_cve=${upDoc.local_cve_hits || 0})`);
+        console.log(`\n  ${C.green}${C.bold}✓ Synced to Redme Shield DepWatch!${C.reset} (hygiene=${printable(upDoc.hygiene_findings, 20) || 0}, local_cve=${printable(upDoc.local_cve_hits, 20) || 0})`);
         console.log(`  • View live CVE matches & fixed versions: ${C.cyan}${targetUrl}/app?tab=shield${C.reset}\n`);
       }
       return 0;
@@ -745,6 +859,20 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
 
   if (!opts.standalone) opts.url = checkBaseUrl(opts.url);
   console.log(`  ${C.green}✓${C.reset} Detected stack : ${C.bold}${detected.framework}${C.reset} (${C.dim}app: ${appSlug}${C.reset})`);
+  // Pairing issues a key that has to be stored in .env: that is checked now, before anything is started, so that a key
+  // which was issued is never lost to a write error afterwards.
+  if (!opts.standalone) {
+    const can = checkEnvWritable(envPath);
+    if (!can.ok) {
+      if (can.link) {
+        console.log(`  ${C.yellow}!${C.reset} ${SYMLINK_NOTE}`);
+        console.log(`  ${C.yellow}!${C.reset} Pairing was not started: a key would have nowhere to go. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET in the file the link points to, or run this command where the real file is.`);
+      } else {
+        console.log(`  ${C.red}✗${C.reset} .env cannot be updated here (${can.why}). Pairing was not started, so no key was issued. Fix the permissions of .env or of this folder, then run init again.`);
+      }
+      return 1;
+    }
+  }
   // A Node.js project that does not have the engine yet: add it as a dependency, with the project's own package
   // manager, after asking once. Not a terminal (CI, a pipe): nothing is run, and the command is printed instead.
   if (detected.stack === 'node' && detected.hasPackageJson && !detected.hasNpmPkg && !opts.copySdk) {
@@ -755,8 +883,12 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
     } else {
       const interactive = io.isInteractive ? io.isInteractive() : isInteractive();
       let go = opts.yes;
-      if (!go && interactive) go = await (io.ask || askYesNo)(`  ? Add redme-shield to this project? Runs: ${line}  (Y/n) `);
-      else if (!go) console.log(`  ${C.yellow}!${C.reset} Not a terminal: redme-shield was not added to package.json. Run: ${C.bold}${line}${C.reset}  (or pass --yes)`);
+      // Without node_modules the package manager installs every dependency of the project and runs install scripts:
+      // the answer then defaults to No, and the question says so.
+      const installed = isDirectory(path.join(cwd, 'node_modules'));
+      if (!go && interactive) {
+        go = await (io.ask || askYesNo)(`  ? Add redme-shield to this project? Runs: ${line}${installed ? '' : ' — this installs all of the project\'s dependencies and runs their install scripts (there is no node_modules here yet)'}  (${installed ? 'Y/n' : 'y/N'}) `, installed);
+      } else if (!go) console.log(`  ${C.yellow}!${C.reset} Not a terminal: redme-shield was not added to package.json. Run: ${C.bold}${line}${C.reset}  (or pass --yes)`);
       if (go) {
         console.log(`  ${C.dim}$ ${line}${C.reset}`);
         const r = await (io.install || runInstall)(inst, cwd);
@@ -770,7 +902,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   if (useNpmImport) {
     console.log(`  ${C.green}✓${C.reset} Installed Edge : ${C.bold}redme-shield${C.reset} (${C.dim}npm package ready, 0 dependencies${C.reset})`);
   } else {
-    const dl = installBundledSdk(detected.sdkFile, sdkDest);
+    const dl = installBundledSdk(detected.sdkFile, sdkDest, cwd);
     console.log(`  ${C.green}✓${C.reset} Installed Edge : ${C.bold}${detected.targetRel}${C.reset} (${C.dim}bundled npm SDK, ${(dl.bytes / 1024).toFixed(1)} KB, 0 dependencies${C.reset})`);
   }
 
@@ -809,12 +941,13 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   console.log(`     Authorization URL : ${C.dim}${printable(sess.authorize_url, 600)}${C.reset}`);
 
   if (opts.openBrowser) {
-    const opened = safeOpenBrowser(sess.authorize_url);
-    if (opened) console.log(`     ${C.dim}Opened your browser automatically — click "Authorize" once to finish.${C.reset}`);
+    const approvalUrl = sameOriginAddress(sess.authorize_url, opts.url);
+    if (!approvalUrl) console.log(`     ${C.yellow}!${C.reset} ${C.dim}The approval address is not on ${opts.url}, so your browser was not opened. Open it only if you trust it.${C.reset}`);
+    else if ((io.openBrowser || safeOpenBrowser)(approvalUrl)) console.log(`     ${C.dim}Opened your browser automatically — click "Authorize" once to finish.${C.reset}`);
   }
 
-  const deadline = Date.now() + (Number(sess.expires_in || 600) * 1000);
-  const intervalMs = Math.max(1500, Number(sess.interval || 2) * 1000);
+  const deadline = Date.now() + serverSeconds(sess.expires_in, 600) * 1000;
+  const intervalMs = Math.max(1500, serverSeconds(sess.interval, 2, 60) * 1000);
   write(`     Waiting for browser approval `);
 
   let paired = null;
@@ -832,6 +965,10 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
     }
     const body = await pollRes.json().catch(() => ({}));
     if (body && body.status === 'approved' && typeof body.key_id === 'string' && typeof body.secret === 'string' && body.key_id && body.secret) {
+      if (!validPairedKey(body.key_id, body.secret)) {
+        write('\n');
+        throw new Error('The server sent a key in a format this release does not accept, so nothing was written. Create a key in the console and set REDME_SHIELD_KEY_ID and REDME_SHIELD_SECRET yourself.');
+      }
       paired = body;
       break;
     }
@@ -843,11 +980,14 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   const safePairedUrl = lockPairedUrl(opts.url, paired.url);
 
   const finalUseNpmImport = useNpmImport;
-  const written = upsertEnvFile(envPath, {
-    REDME_SHIELD_URL: safePairedUrl,
-    REDME_SHIELD_KEY_ID: paired.key_id,
-    REDME_SHIELD_SECRET: paired.secret,
-  });
+  let written;
+  try {
+    written = upsertEnvFile(envPath, {
+      REDME_SHIELD_URL: safePairedUrl,
+      REDME_SHIELD_KEY_ID: paired.key_id,
+      REDME_SHIELD_SECRET: paired.secret,
+    });
+  } catch { throw new Error(WRITE_FAILED); }
   if (written.state === 'symlink') {
     console.log(`\n  ${C.yellow}!${C.reset} ${SYMLINK_NOTE}`);
     console.log(`    REDME_SHIELD_URL=${safePairedUrl}  REDME_SHIELD_KEY_ID=${printable(paired.key_id, 80)}  REDME_SHIELD_SECRET=<create a new key in the console; this one was not stored>`);
@@ -909,9 +1049,7 @@ async function runCrawlers(opts, cwd) {
     let isLink = false;
     try { isLink = fs.lstatSync(target).isSymbolicLink(); } catch { isLink = false; }
     if (isLink) throw new Error(`${target} is a symbolic link; it was left untouched. Choose another --out path.`);
-    const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify({ format: 1, updated: doc.updated, ops: doc.ops })}\n`, { mode: 0o644, flag: 'wx' });
-    fs.renameSync(tmp, target);
+    replaceFile(target, Buffer.from(`${JSON.stringify({ format: 1, updated: doc.updated, ops: doc.ops })}\n`, 'utf8'), 0o644);
     if (opts.json) { say({ ok: true, written: target, updated: got, failed: doc.failed }); return 0; }
     for (const id of got) console.log(`  ${C.green}updated${C.reset}  ${id.padEnd(16)} ${doc.ops[id].length} entries`);
     for (const id of failed) console.log(`  ${C.yellow}kept${C.reset}     ${id.padEnd(16)} built-in list stays in use (${doc.failed[id]})`);

@@ -85,6 +85,47 @@ class CliParity(unittest.TestCase):
         self.assertEqual(envs["node"], envs["python"])
         self.assertEqual(envs["node"], envs["go"])
 
+    @unittest.skipIf(os.name == "nt", "file modes and links")
+    def test_an_existing_env_keeps_its_mode_and_the_three_say_the_same_about_it(self):
+        outs, envs = {}, {}
+        for lang in SELF:
+            d = self.project({"OTHER.txt": "x", ".env": "PORT=3000\nPASS=caf\u00e9\n", ".gitignore": ".env\n"})
+            with open(os.path.join(d, ".env"), "wb") as f:
+                f.write(b"PORT=3000\r\nPASS=caf\xe9\r\n")
+            os.chmod(os.path.join(d, ".env"), 0o644)
+            code, out, err = self.run_cli(lang, ["init", "--offline"], d)
+            self.assertEqual(code, 0, out + err)
+            lines = out.split("\nAdd this to your application")[0].splitlines()
+            outs[lang] = [ln for ln in lines if not re.search(r"Detected stack|Installed Edge|does not require the engine|No go\.mod here|Not adding redme-shield|Not a terminal", ln)]
+            self.assertEqual(os.stat(os.path.join(d, ".env")).st_mode & 0o777, 0o644, lang)
+            with open(os.path.join(d, ".env"), "rb") as f:
+                envs[lang] = re.sub(rb'SEED="[0-9a-f]{64}"', b'SEED="<64 hex>"', f.read())
+        self.assertIn("  ! .env can be read by other users on this machine (mode 644); its mode was left as it was. Consider chmod 600 .env.", outs["node"])
+        self.assertEqual(outs["node"], outs["python"])
+        self.assertEqual(outs["node"], outs["go"])
+        self.assertEqual(envs["node"], b'PORT=3000\nPASS=caf\xe9\n\n# Redme Shield\nREDME_SHIELD_SEED="<64 hex>"\n')
+        self.assertEqual(envs["node"], envs["python"])
+        self.assertEqual(envs["node"], envs["go"])
+
+    @unittest.skipIf(os.name == "nt", "links")
+    def test_a_link_or_a_folder_as_env_stops_every_init_before_pairing_starts_with_the_same_words(self):
+        for kind in ("link", "folder"):
+            outs = {}
+            for lang in SELF:
+                d = self.project({"OTHER.txt": "x", "shared.env": "OTHER=1\n"})
+                if kind == "link":
+                    os.symlink(os.path.join(d, "shared.env"), os.path.join(d, ".env"))
+                else:
+                    os.mkdir(os.path.join(d, ".env"))
+                code, out, err = self.run_cli(lang, ["init", "--no-browser", "--url", "http://127.0.0.1:9"], d)
+                self.assertEqual(code, 1, out + err)
+                outs[lang] = [ln for ln in out.splitlines() if not re.search(r"Detected stack|Installed Edge|does not require the engine|No go\.mod here|Not adding redme-shield|Not a terminal|Redme Shield v|Forged across|^$", ln)]
+                with open(os.path.join(d, "shared.env")) as f:
+                    self.assertEqual(f.read(), "OTHER=1\n")
+            self.assertEqual(outs["node"], outs["python"], kind)
+            self.assertEqual(outs["node"], outs["go"], kind)
+            self.assertIn("Pairing was not started", "\n".join(outs["node"]))
+
     def test_doctor_rows_are_the_same(self):
         cases = [
             ({}, {}),
@@ -92,11 +133,15 @@ class CliParity(unittest.TestCase):
             ({".env": 'REDME_SHIELD_KEY_ID="not-a-key"\nREDME_SHIELD_SECRET="shs_x"\nREDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip\nREDME_SHIELD_CRAWLER_DOMAINS=co.uk,example-bot.com,hs.fi,compute-1.amazonaws.com\n'}, {}),
             ({".env": "REDME_SHIELD_SEED=short\n"}, {"REDME_SHIELD_DISABLED": "1", "REDME_SHIELD_TRUSTED_PROXIES": "private,203.0.113.0/24", "REDME_SHIELD_CRAWLERS": "off", "KUBERNETES_SERVICE_HOST": "10.0.0.1"}),
             ({}, {"REDME_SHIELD_ALLOW_IPS": "198.51.100.7", "FLY_APP_NAME": "x", "REDME_SHIELD_TRUST_PROXY_HOPS": "0"}),
+            # a readable .env holding the secret is a warning; export lines are read; control characters are not shown
+            ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\nREDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk,example-bot.com\n', ".gitignore": ".env\n"}, {}),
         ]
         for files, extra in cases:
             rows = {}
             for lang in SELF:
                 d = self.project(files)
+                if ".env" in files and "shs_x" in files[".env"] and "\x1b" in files[".env"]:
+                    os.chmod(os.path.join(d, ".env"), 0o644)
                 code, out, err = self.run_cli(lang, ["doctor", "--json", "--offline"], d, extra)
                 doc = json.loads(out[out.index("{"):])
                 rows[lang] = [(c["level"], c["area"], c["msg"], c["fix"]) for c in doc["checks"] if c["area"] in SHARED_AREAS]

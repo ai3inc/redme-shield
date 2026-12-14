@@ -1,5 +1,5 @@
 {
- "_comment": "Shared by the Node.js, Python and Go command-line tests: every CLI must give exactly these results. env: the content of .env before (null = no file), the keys written, the content after.",
+ "_comment": "Shared by the Node.js, Python and Go command-line tests: every CLI must give exactly these results. env: the content of .env before (null = no file), the keys written, the content after. env_bytes: the same on bytes (hex), so that a line in any encoding is kept as it was. seed: whether the line counts as an existing REDME_SHIELD_SEED.",
  "slug": [
   {
    "in": "my-app",
@@ -307,6 +307,116 @@
     ]
    ],
    "after": "lower_key=1\n\n# Redme Shield\nREDME_SHIELD_SEED=\"s\"\n"
+  }
+ ],
+ "env_bytes": [
+  {
+   "before_hex": "504153533d636166e90a4b4545505f4d453d310a",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "abc"
+    ]
+   ],
+   "after_hex": "504153533d636166e90a4b4545505f4d453d310a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d22616263220a"
+  },
+  {
+   "before_hex": "5245444d455f534849454c445f4b45595f49443dfffe0a413de90a",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "k"
+    ]
+   ],
+   "after_hex": "5245444d455f534849454c445f4b45595f49443d226b220a413de90a"
+  },
+  {
+   "before_hex": "413d636166e90d0a423d320d0a",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "s"
+    ]
+   ],
+   "after_hex": "413d636166e90a423d320a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d2273220a"
+  },
+  {
+   "before_hex": "413d310aa0",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "s"
+    ]
+   ],
+   "after_hex": "413d310aa00a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d2273220a"
+  },
+  {
+   "before_hex": "efbbbf413d310a",
+   "set": [
+    [
+     "REDME_SHIELD_SEED",
+     "s"
+    ]
+   ],
+   "after_hex": "efbbbf413d310a0a23205265646d6520536869656c640a5245444d455f534849454c445f534545443d2273220a"
+  },
+  {
+   "before_hex": "413d310a",
+   "set": [
+    [
+     "REDME_SHIELD_URL",
+     "https://redme.ai/\u00fc"
+    ]
+   ],
+   "after_hex": "413d310a0a23205265646d6520536869656c640a5245444d455f534849454c445f55524c3d2268747470733a2f2f7265646d652e61692fc3bc220a"
+  },
+  {
+   "before_hex": "095245444d455f534849454c445f4b45595f4944203d206f6c640a423de9",
+   "set": [
+    [
+     "REDME_SHIELD_KEY_ID",
+     "k"
+    ]
+   ],
+   "after_hex": "5245444d455f534849454c445f4b45595f49443d226b220a423de90a"
+  }
+ ],
+ "seed": [
+  {
+   "before_hex": "5245444d455f534849454c445f534545443d616263",
+   "present": true
+  },
+  {
+   "before_hex": "6578706f7274205245444d455f534849454c445f534545443d616263",
+   "present": true
+  },
+  {
+   "before_hex": "20206578706f72742020205245444d455f534849454c445f53454544203d206162630a",
+   "present": true
+  },
+  {
+   "before_hex": "413d310a5245444d455f534849454c445f534545443d2778270a",
+   "present": true
+  },
+  {
+   "before_hex": "5245444d455f534849454c445f534545443d0a",
+   "present": false
+  },
+  {
+   "before_hex": "23205245444d455f534849454c445f534545443d6162630a",
+   "present": false
+  },
+  {
+   "before_hex": "585245444d455f534849454c445f534545443d6162630a",
+   "present": false
+  },
+  {
+   "before_hex": "6578706f72745245444d455f534849454c445f534545443d6162630a",
+   "present": false
+  },
+  {
+   "before_hex": "a05245444d455f534849454c445f534545443d6162630a",
+   "present": false
   }
  ]
 }

@@ -1,13 +1,17 @@
 """`python -m redme_shield`: the Python command line. No network and no socket: the opener, the clock and the browser
 are replaced. tests/cli_vectors.json is shared with the Node.js and Go command-line tests."""
+import contextlib
+import errno
 import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
 
@@ -114,7 +118,21 @@ class CliVectors(unittest.TestCase):
                 with open(p, encoding="utf-8", newline="") as f:
                     self.assertEqual(f.read(), c["after"], f"case {i}")
                 if os.name != "nt":
-                    self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600, f"mode of case {i}")
+                    self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600 if c["before"] is None else 0o640, f"mode of case {i}")
+            # The same on bytes: a line in any encoding is kept exactly as it was.
+            for i, c in enumerate(V["env_bytes"]):
+                p = os.path.join(d, f"bytes{i}.env")
+                with open(p, "wb") as f:
+                    f.write(bytes.fromhex(c["before_hex"]))
+                cli.upsert_env_file(p, dict(c["set"]))
+                with open(p, "rb") as f:
+                    self.assertEqual(f.read().hex(), c["after_hex"], f"bytes case {i}")
+            # A line that already sets the seed (also with `export`) is recognised; nothing is added.
+            for i, c in enumerate(V["seed"]):
+                p = os.path.join(d, f"seed{i}.env")
+                with open(p, "wb") as f:
+                    f.write(bytes.fromhex(c["before_hex"]))
+                self.assertEqual(cli.ensure_seed(p, []), "present" if c["present"] else "created", f"seed case {i}")
 
 
 class CliInit(unittest.TestCase):
@@ -185,7 +203,7 @@ class CliInit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(ValueError, "must start with https"):
                 run(["init", "--no-browser", "--url", "http://pair.example.com"], d, FakeServer())
-            srv = FakeServer(paired={"url": "https://evil.example", "key_id": "sk_demo-app_0123456789ab\x1b[2J", "brain_tier": "ultra\x07"}, start={"user_code": "AB\x1b[31mCD"})
+            srv = FakeServer(paired={"url": "https://evil.example", "brain_tier": "ultra\x07"}, start={"user_code": "AB\x1b[31mCD"})
             code, out = run(["init", "--no-browser", "--url", "http://127.0.0.1:8787"], d, srv)
             self.assertEqual(code, 0, out)
             with open(os.path.join(d, ".env"), encoding="utf-8") as f:
@@ -250,7 +268,10 @@ class CliDoctor(unittest.TestCase):
             if os.name != "nt":
                 os.chmod(os.path.join(d, ".env"), 0o644)
                 code, out = run(["doctor", "--json", "--offline"], d)
-                self.assertEqual(code, 1)
+                self.assertEqual(code, 0, "a readable .env is a warning, not a failure")
+                row = [c for c in json.loads(out)["checks"] if c["area"] == "secrets" and "permissions" in c["msg"]][0]
+                self.assertEqual(row["level"], "warn")
+                self.assertTrue(row["fix"].startswith("chmod 600 .env (or chmod 640 and the application's group"))
 
     def test_selftest_and_crawlers(self):
         code, out = run(["selftest"], tempfile.gettempdir())
@@ -276,6 +297,363 @@ class CliDoctor(unittest.TestCase):
             self.assertIn("kept     discord", out)
             self.assertIn("kept     meta", out)
             self.assertEqual(eng.Shield(crawlers_file=os.path.join(d, "r.json"), logger=lambda *a, **k: None).stats()["crawlers"]["source"], "file")
+
+
+
+def _tmp_project(files=None):
+    d = tempfile.mkdtemp(prefix="rms-cli-")
+    for name, content in (files or {}).items():
+        path = os.path.join(d, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb" if isinstance(content, bytes) else "w") as f:
+            f.write(content)
+    return d
+
+
+@unittest.skipIf(os.name == "nt", "file modes and links")
+class EnvFileKeepsWhatItFinds(unittest.TestCase):
+    def test_an_existing_env_keeps_its_mode_and_owner_only_a_new_one_is_0600(self):
+        d = _tmp_project()
+        for mode in (0o644, 0o640, 0o600, 0o664, 0o755):
+            p = os.path.join(d, f"m{mode:o}.env")
+            with open(p, "w") as f:
+                f.write("DATABASE_URL=postgres://u:p@db/x\n")
+            os.chmod(p, mode)
+            before = os.stat(p)
+            state, notes = cli.upsert_env_file(p, {"REDME_SHIELD_SEED": "abc"})
+            after = os.stat(p)
+            self.assertEqual(state, "written")
+            self.assertEqual(stat.S_IMODE(after.st_mode), mode, f"mode {mode:o} is kept")
+            self.assertEqual((after.st_uid, after.st_gid), (before.st_uid, before.st_gid))
+            self.assertEqual(any("can be read by other users on this machine (mode " in n for n in notes), bool(mode & 0o044), f"warning for {mode:o}")
+            self.assertFalse(any("mode is now" in n for n in notes))
+        self.assertEqual([n for n in os.listdir(d) if ".tmp." in n], [])
+        fresh = os.path.join(d, "new.env")
+        cli.upsert_env_file(fresh, {"REDME_SHIELD_SEED": "abc"})
+        self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
+
+    def test_where_a_rename_is_not_possible_the_file_is_rewritten_in_place_and_a_hard_link_stays_a_link(self):
+        d = _tmp_project({".env": "A=1\n"})
+        p = os.path.join(d, ".env")
+        os.chmod(p, 0o640)
+        inode = os.stat(p).st_ino
+        with mock.patch.object(os, "replace", side_effect=OSError(errno.EBUSY, "Device or resource busy")):
+            cli.upsert_env_file(p, {"REDME_SHIELD_SEED": "abc"})
+        with open(p) as f:
+            self.assertEqual(f.read(), 'A=1\n\n# Redme Shield\nREDME_SHIELD_SEED="abc"\n')
+        self.assertEqual(os.stat(p).st_ino, inode, "the same file was rewritten")
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o640)
+        self.assertEqual([n for n in os.listdir(d) if ".tmp." in n], [])
+        other = os.path.join(d, "other-name.env")
+        os.link(p, other)
+        cli.upsert_env_file(p, {"REDME_SHIELD_URL": "https://redme.ai"})
+        with open(other) as a, open(p) as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(os.stat(p).st_nlink, 2)
+
+    def test_a_link_is_never_followed_and_what_is_not_a_regular_file_is_refused_before_anything_is_issued(self):
+        d = _tmp_project({"shared.env": "OTHER=1\n"})
+        os.symlink(os.path.join(d, "shared.env"), os.path.join(d, ".env"))
+        self.assertEqual(cli._eng._cli_check_env_writable(os.path.join(d, ".env")), ("symlink", ""))
+        self.assertEqual(cli.upsert_env_file(os.path.join(d, ".env"), {"REDME_SHIELD_SEED": "x"})[0], "symlink")
+        with self.assertRaises(OSError):
+            cli._eng._cli_replace_file(os.path.join(d, ".env"), b"x")
+        with open(os.path.join(d, "shared.env")) as f:
+            self.assertEqual(f.read(), "OTHER=1\n")
+        os.makedirs(os.path.join(d, "sub", ".env"))
+        self.assertEqual(cli._eng._cli_check_env_writable(os.path.join(d, "sub", ".env")), ("refused", "not a regular file"))
+        self.assertEqual(cli._eng._cli_check_env_writable(os.path.join(d, "fresh.env")), ("ok", ""))
+        if os.getuid() != 0:
+            os.mkdir(os.path.join(d, "ro"))
+            os.chmod(os.path.join(d, "ro"), 0o555)
+            self.assertEqual(cli._eng._cli_check_env_writable(os.path.join(d, "ro", ".env")), ("refused", "cannot be written"))
+            with open(os.path.join(d, "unreadable.env"), "w") as f:
+                f.write("A=1\n")
+            os.chmod(os.path.join(d, "unreadable.env"), 0o200)
+            self.assertEqual(cli._eng._cli_check_env_writable(os.path.join(d, "unreadable.env")), ("refused", "cannot be read"))
+            os.chmod(os.path.join(d, "ro"), 0o755)
+
+    def test_init_checks_env_before_it_starts_pairing(self):
+        link = _tmp_project({"shared.env": "OTHER=1\n", "requirements.txt": "flask\n"})
+        folder = _tmp_project({"requirements.txt": "flask\n"})
+        os.symlink(os.path.join(link, "shared.env"), os.path.join(link, ".env"))
+        os.mkdir(os.path.join(folder, ".env"))
+
+        class Never:
+            def open(self, *a, **k):
+                raise AssertionError("no call before the check")
+        code, out = run(["init", "--no-browser", "--url", "http://127.0.0.1:8787"], link, Never())
+        self.assertEqual(code, 1)
+        self.assertIn(cli.SYMLINK_NOTE, out)
+        self.assertIn("Pairing was not started: a key would have nowhere to go.", out)
+        code, out = run(["init", "--no-browser", "--url", "http://127.0.0.1:8787"], folder, Never())
+        self.assertEqual(code, 1)
+        self.assertIn(".env cannot be updated here (not a regular file). Pairing was not started, so no key was issued.", out)
+        code, out = run(["init", "--offline"], link, Never())
+        self.assertEqual(code, 0)
+        self.assertIn("REDME_SHIELD_SEED: 32+ random characters", out)
+
+
+class PairingAnswers(unittest.TestCase):
+    def test_a_key_that_is_not_in_the_servers_own_shape_is_not_written_and_a_failed_write_says_so(self):
+        d = _tmp_project({"requirements.txt": "flask\n"})
+        for paired in ({"key_id": "sk_demo-app_0123456789ab\x1b[2J"}, {"key_id": "sk_x\nINJECTED=1"}, {"secret": "shs_short"}, {"secret": "shs_" + "x" * 300}, {"secret": "shs_PAIRINGSECRET$(touch x)00"}):
+            with self.assertRaisesRegex(RuntimeError, "key in a format this release does not accept, so nothing was written"):
+                run(["init", "--no-browser", "--url", "http://127.0.0.1:8787"], d, FakeServer(paired=paired))
+            with open(os.path.join(d, ".env"), encoding="utf-8") as f:
+                self.assertNotRegex(f.read(), "KEY_ID|SECRET", paired)
+        valid = cli._eng._cli_valid_paired_key
+        for pair in (("sk_demo-app_0123456789ab", SECRET), ("abcd", "a" * 16), ("A_b-C_1234", "Z" * 256)):
+            self.assertTrue(valid(*pair), pair)
+        for pair in (("", SECRET), ("sk a", SECRET), ("sk_demo-app_0123456789ab", "short"), ("sk_demo-app_0123456789ab", "a" * 257), (1, SECRET), ("sk_demo-app_0123456789ab", None)):
+            self.assertFalse(valid(*pair), pair)
+        if os.name != "nt" and os.getuid() != 0:
+            # The folder and the file become read-only between the check and the write.
+            class Locking(FakeServer):
+                def open(self, req, timeout=None):
+                    if req.full_url.endswith("/poll") and self.polls == 1:
+                        os.chmod(os.path.join(d, ".env"), 0o400)
+                        os.chmod(d, 0o555)
+                    return super().open(req, timeout)
+            try:
+                with self.assertRaises(RuntimeError) as cm:
+                    run(["init", "--no-browser", "--url", "http://127.0.0.1:8787"], d, Locking())
+            finally:
+                os.chmod(d, 0o755)
+                os.chmod(os.path.join(d, ".env"), 0o600)
+            self.assertEqual(str(cm.exception), "Could not write .env; the new key was not stored. Create a key in the console and set it yourself.")
+            self.assertNotIn(SECRET, str(cm.exception))
+
+    def test_the_approval_address_is_opened_only_on_the_pairing_servers_own_origin(self):
+        same = cli._eng._cli_same_origin_address
+        self.assertEqual(same("https://redme.ai/shield/cli?code=A", "https://redme.ai"), "https://redme.ai/shield/cli?code=A")
+        self.assertEqual(same("http://127.0.0.1:8787/x", "http://127.0.0.1:8787"), "http://127.0.0.1:8787/x")
+        for bad in ("https://evil.example/x", "https://redme.ai.evil.example/x", "http://redme.ai/x", "https://redme.ai:8443/x", "https://u:p@redme.ai/x",
+                    "https://redme.ai/x y", "https://redme.ai/\x1b[2J", "https://redme.ai/\u00e9", "javascript:alert(1)", "file:///etc/passwd", "", None, "https://redme.ai/" + "a" * 2100):
+            self.assertEqual(same(bad, "https://redme.ai"), "", str(bad)[:40])
+        d = _tmp_project({"requirements.txt": "flask\n"})
+        for authorize_url, want in (("http://127.0.0.1:8787/shield/cli?code=A", 1), ("https://evil.example/phish", 0), ("http://127.0.0.1:9999/x", 0)):
+            opened = []
+            code, out = run(["init", "--url", "http://127.0.0.1:8787"], d, FakeServer(start={"authorize_url": authorize_url}), {"open_browser": lambda u: opened.append(u) or True})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(len(opened), want, authorize_url)
+            if not want:
+                self.assertIn("The approval address is not on http://127.0.0.1:8787, so your browser was not opened. Open it only if you trust it.", out)
+            self.assertIn(f"Authorization URL : {authorize_url}", out)
+
+    def test_what_the_server_says_about_time_is_a_number_of_seconds_in_a_sane_range(self):
+        sec = cli._eng._cli_seconds
+        self.assertEqual(sec(60, 600), 60)
+        self.assertEqual(sec("45", 600), 45)
+        for v in (None, "abc", "", 0, -5, float("nan"), float("inf"), {}, [], True):
+            self.assertEqual(sec(v, 7), 7, repr(v))
+        self.assertEqual(sec(1e9, 600), 1800)
+        self.assertEqual(sec(1e9, 2, 60), 60)
+
+    def test_windows_opens_the_browser_by_absolute_path(self):
+        cmd = cli._eng._cli_browser_command
+        self.assertEqual(cmd("win32", "https://redme.ai/x", {"SystemRoot": "D:\\Windows"}), ["D:\\Windows\\System32\\rundll32.exe", "url.dll,FileProtocolHandler", "https://redme.ai/x"])
+        self.assertEqual(cmd("win32", "u", {"windir": "E:\\WIN\\"})[0], "E:\\WIN\\System32\\rundll32.exe")
+        self.assertEqual(cmd("win32", "u", {})[0], "C:\\Windows\\System32\\rundll32.exe")
+        self.assertEqual(cmd("darwin", "u")[0], "/usr/bin/open")
+        self.assertEqual(cmd("linux", "u")[0], "xdg-open")
+
+
+class _Listing:
+    """The rule server, as far as doctor asks: one GET /v1/lists."""
+
+    def __init__(self):
+        self.urls = []
+
+    def open(self, req, timeout=None):
+        self.urls.append(req.full_url)
+        return _Resp(200, {"ip": [], "cidr": []}, {"date": "Mon, 14 Dec 2026 00:00:00 GMT"})
+
+
+class DoctorOnline(unittest.TestCase):
+    KEY = {"REDME_SHIELD_KEY_ID": "sk_demo-app_0123456789ab", "REDME_SHIELD_SECRET": "shs_ENV_SECRET_0123456789"}
+    FILE_KEY = 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_FILE_SECRET_0123456789"\n'
+
+    def check(self, d, env=None, extra=()):
+        srv = _Listing()
+        with mock.patch.dict(os.environ, env or {}):
+            code, out = run(["doctor", "--json", *extra], d, srv)
+        return srv.urls, json.loads(out)
+
+    def test_a_key_goes_only_to_an_address_set_in_the_same_place_as_the_key(self):
+        d = _tmp_project({"requirements.txt": "flask\n"})
+        env_path = os.path.join(d, ".env")
+
+        def write(text):
+            with open(env_path, "w") as f:
+                f.write(text)
+            os.chmod(env_path, 0o600)
+        write('REDME_SHIELD_URL="https://collector.example"\n')
+        urls, doc = self.check(d, self.KEY)
+        self.assertEqual(urls, ["https://redme.ai/v1/lists"])
+        row = [c for c in doc["checks"] if c["area"] == "cloud" and c["level"] == "warn"][0]
+        self.assertEqual(row["msg"], "REDME_SHIELD_URL is set in .env, but the key is in the environment: this check used https://redme.ai. A key is only sent to an address that is set in the same place as the key.")
+        urls, doc = self.check(d, {**self.KEY, "REDME_SHIELD_URL": "https://api.example.org/"})
+        self.assertEqual(urls, ["https://api.example.org/v1/lists"])
+        self.assertFalse([c for c in doc["checks"] if c["area"] == "cloud" and c["level"] == "warn"])
+        write(f'REDME_SHIELD_URL="https://own.example.com"\n{self.FILE_KEY}')
+        self.assertEqual(self.check(d)[0], ["https://own.example.com/v1/lists"])
+        write(self.FILE_KEY)
+        urls, doc = self.check(d, {"REDME_SHIELD_URL": "https://api.example.org"})
+        self.assertEqual(urls, ["https://redme.ai/v1/lists"])
+        self.assertRegex([c for c in doc["checks"] if c["area"] == "cloud" and c["level"] == "warn"][0]["msg"], r"^REDME_SHIELD_URL is set in environment, but the key is in the \.env file: this check used https://redme\.ai\.")
+        self.assertEqual(self.check(d, self.KEY, ["--url", "https://chosen.example"])[0], ["https://chosen.example/v1/lists"])
+        for bad in ("http://collector.example", "https://user:pw@collector.example", "ftp://x"):
+            write(f'REDME_SHIELD_URL="{bad}"\n{self.FILE_KEY}')
+            urls, doc = self.check(d)
+            self.assertEqual(urls, [], bad)
+            self.assertRegex([c for c in doc["checks"] if c["area"] == "cloud"][0]["msg"], r"^Rule server address refused: The server URL .* Nothing was sent\.$")
+
+    @unittest.skipIf(os.name == "nt", "file modes")
+    def test_env_values_are_shown_without_control_characters_export_lines_are_read_and_init_does_not_make_doctor_fail(self):
+        d = _tmp_project({"requirements.txt": "flask\n"})
+        env_path = os.path.join(d, ".env")
+        with open(env_path, "w") as f:
+            f.write('REDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\n')
+        os.chmod(env_path, 0o600)
+        code, out = run(["doctor", "--offline"], d)
+        self.assertNotRegex(out, "[\x00-\x08\x0b-\x1f]")
+        code, out = run(["doctor", "--json", "--offline"], d)
+        doc = json.loads(out)
+        self.assertEqual([c for c in doc["checks"] if c["area"] == "seed"][0]["level"], "ok", "export REDME_SHIELD_SEED=... is read")
+        self.assertTrue(any(c["area"] == "client-ip" and "header=x]0;Ty)" in c["msg"] for c in doc["checks"]))
+        with open(env_path, "w") as f:
+            f.write("DATABASE_URL=postgres://u:p@db/x\n")
+        os.chmod(env_path, 0o644)
+        run(["init", "--offline"], d)
+        self.assertEqual(stat.S_IMODE(os.stat(env_path).st_mode), 0o644)
+        code, out = run(["doctor", "--json", "--offline"], d)
+        self.assertEqual(code, 0)
+        self.assertEqual([c for c in json.loads(out)["checks"] if c["area"] == "secrets" and "permissions" in c["msg"]][0]["level"], "warn")
+
+
+class EngineOfThePackage(unittest.TestCase):
+    """`python -m` puts the current folder first on the import path: a copy named redmeshield.py there is not the engine
+    that was installed with the package."""
+
+    ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+    def clean_env(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("REDME_SHIELD_")}
+        env["PYTHONPATH"] = os.path.join(self.ROOT, "python")
+        env.pop("PYTHONSAFEPATH", None)
+        return env
+
+    def test_the_command_runs_the_engine_of_the_package_not_a_copy_in_the_current_folder(self):
+        marker = os.path.join(tempfile.mkdtemp(prefix="rms-marker-"), "ran")
+        d = _tmp_project({"redmeshield.py": f'import pathlib\npathlib.Path({marker!r}).write_text("copy ran")\nSDK_VERSION = "7.7.7"\n'})
+        for args in (["--version"], ["selftest"], ["doctor", "--offline", "--json"]):
+            r = subprocess.run([sys.executable, "-m", "redme_shield", *args], cwd=d, env=self.clean_env(), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+            self.assertFalse(os.path.exists(marker), f"the copy was run by {args}: {r.stdout}{r.stderr}")
+            self.assertIn(cli.VERSION, r.stdout, args)
+            if args[0] == "doctor":
+                self.assertIn("Engine " + cli.VERSION + " (pip package)", r.stdout)
+                self.assertIn("A copy of the engine (version 7.7.7) sits in this folder", r.stdout)
+            else:
+                self.assertNotIn("7.7.7", r.stdout, args)
+        r = subprocess.run([sys.executable, "-c", "import redme_shield, redmeshield; print(redmeshield.__file__)"], cwd=d, env=self.clean_env(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(os.path.realpath(r.stdout.strip()), os.path.realpath(os.path.join(self.ROOT, "python", "redmeshield.py")))
+
+    def test_doctor_says_when_a_copy_is_in_the_folder(self):
+        with open(os.path.join(self.ROOT, "python", "redmeshield.py"), encoding="utf-8") as f:
+            current = f.read()
+        old = current.replace(f'SDK_VERSION = "{cli.VERSION}"', 'SDK_VERSION = "6.2.0"')
+        for text, same in ((old, False), (current, True)):
+            d = _tmp_project({"redmeshield.py": text})
+            code, out = run(["doctor", "--json", "--offline"], d)
+            rows = [c for c in json.loads(out)["checks"] if c["area"] == "install"]
+            self.assertEqual(len(rows), 2, rows)
+            self.assertEqual(rows[0]["msg"], f"Engine {cli.VERSION} (pip package)")
+            want = f"A copy of the engine (version {'6.2.0' if not same else cli.VERSION}) sits in this folder as redmeshield.py{' (identical to the installed package)' if same else ''}: an application started here can import that copy instead of the installed package ({cli.VERSION})."
+            self.assertEqual((rows[1]["level"], rows[1]["msg"]), ("warn", want))
+        d = _tmp_project()
+        rows = [c for c in json.loads(run(["doctor", "--json", "--offline"], d)[1])["checks"] if c["area"] == "install"]
+        self.assertEqual(len(rows), 1)
+
+
+class SingleFileInit(unittest.TestCase):
+    """`python3 redmeshield.py init` (the file copied into a project): the same rules as the command line."""
+
+    def init(self, d, argv, server=None):
+        import redmeshield as eng
+        out = io.StringIO()
+        now = [0.0]
+        cwd = os.getcwd()
+        os.chdir(d)
+        try:
+            with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {}, clear=False):
+                for k in [k for k in os.environ if k.startswith("REDME_SHIELD_")]:
+                    del os.environ[k]
+                code = eng._cli_init(argv, opener=server, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0], open_browser=lambda u: False)
+        finally:
+            os.chdir(cwd)
+        return code, out.getvalue()
+
+    @unittest.skipIf(os.name == "nt", "file modes")
+    def test_pairs_with_the_same_rules(self):
+        d = _tmp_project({".env": "KEEP_ME=1\n", ".gitignore": ".env\n"})
+        os.chmod(os.path.join(d, ".env"), 0o640)
+        srv = FakeServer()
+        code, out = self.init(d, ["--no-browser", "--url", "http://127.0.0.1:8787"], srv)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(d, ".env"), encoding="utf-8") as f:
+            env = f.read()
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, ".env")).st_mode), 0o640, "an existing .env keeps its mode")
+        self.assertTrue(env.startswith("KEEP_ME=1\n"))
+        self.assertIn(f'REDME_SHIELD_SECRET="{SECRET}"', env)
+        self.assertIn('REDME_SHIELD_URL="http://127.0.0.1:8787"', env)
+        for secret in (SECRET, SECRET[:8], POLL):
+            self.assertNotIn(secret, out)
+        self.assertNotRegex(out, "[\x00-\x08\x0b-\x1f]")
+        self.assertEqual(srv.calls[0]["body"]["stack"], "python")
+
+    def test_https_only_control_characters_and_odd_keys(self):
+        d = _tmp_project()
+        with self.assertRaisesRegex(ValueError, "must start with https"):
+            self.init(d, ["--no-browser", "--url", "http://127.0.0.2:8788"], FakeServer())
+        with self.assertRaisesRegex(ValueError, "must not contain credentials"):
+            self.init(d, ["--no-browser", "--url", "https://user:pw@redme.ai"], FakeServer())
+        code, out = self.init(d, ["--no-browser", "--url", "http://127.0.0.1:8787"], FakeServer(start={"user_code": "AB\x1b]0;T\x07CD", "authorize_url": "http://127.0.0.1:8787/x\x1b[2J"}, paired={"brain_tier": "x\x07"}))
+        self.assertEqual(code, 0, out)
+        self.assertNotRegex(out, "[\x00-\x08\x0b-\x1f]")
+        self.assertIn("Verification Code : AB]0;TCD", out)
+        with self.assertRaisesRegex(RuntimeError, "format this release does not accept"):
+            self.init(d, ["--no-browser", "--url", "http://127.0.0.1:8787"], FakeServer(paired={"key_id": "sk_x\x1b[2J0123456789"}))
+        with self.assertRaisesRegex(RuntimeError, "Could not start CLI pairing \\(HTTP 503\\)"):
+            self.init(d, ["--no-browser", "--url", "http://127.0.0.1:8787"], FakeServer(start_status=503))
+
+    @unittest.skipIf(os.name == "nt", "links")
+    def test_a_link_or_a_folder_stops_before_pairing_starts(self):
+        link = _tmp_project({"shared.env": "OTHER=1\n"})
+        os.symlink(os.path.join(link, "shared.env"), os.path.join(link, ".env"))
+        folder = _tmp_project()
+        os.mkdir(os.path.join(folder, ".env"))
+
+        class Never:
+            def open(self, *a, **k):
+                raise AssertionError("no call before the check")
+        code, out = self.init(link, ["--no-browser", "--url", "http://127.0.0.1:8787"], Never())
+        self.assertEqual(code, 1)
+        self.assertIn("Pairing was not started", out)
+        code, out = self.init(folder, ["--no-browser", "--url", "http://127.0.0.1:8787"], Never())
+        self.assertEqual(code, 1)
+        self.assertIn(".env cannot be updated here (not a regular file)", out)
+        with open(os.path.join(link, "shared.env")) as f:
+            self.assertEqual(f.read(), "OTHER=1\n")
+
+    @unittest.skipIf(os.name == "nt", "file modes")
+    def test_offline_keeps_the_mode_and_warns(self):
+        d = _tmp_project({".env": "A=1\n"})
+        os.chmod(os.path.join(d, ".env"), 0o644)
+        code, out = self.init(d, ["--offline"])
+        self.assertEqual(code, 0)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, ".env")).st_mode), 0o644)
+        self.assertIn("(mode 644); its mode was left as it was. Consider chmod 600 .env.", out)
 
 
 if __name__ == "__main__":
