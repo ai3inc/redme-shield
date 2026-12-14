@@ -22,6 +22,8 @@ jobs:
           - { os: ubuntu-latest, node: "22", python: "3.12", go: "1.22" }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
@@ -42,6 +44,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -60,4 +64,6 @@ jobs:
       - name: Publish dry-run guard (file allow-list, no lifecycle scripts, zero dependencies)
         run: node bench/pack_check.mjs
       - name: Python publish dry-run guard (wheel and sdist allow-lists, zero dependencies, twine check)
-        run: python3 -m pip install --disable-pip-version-check build==1.6.1 twine==7.0.0 && python3 bench/wheel_check.py
+        run: |
+          python3 -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tools/release-requirements.txt
+          python3 bench/wheel_check.py --no-isolation

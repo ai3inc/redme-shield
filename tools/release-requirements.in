@@ -1,0 +1,4 @@
+# Tools that build and check the Python distribution. Locked with hashes: uv pip compile --generate-hashes --universal --python-version 3.12 tools/release-requirements.in -o tools/release-requirements.txt
+build==1.6.1
+twine==7.0.0
+setuptools>=77

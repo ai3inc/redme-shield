@@ -1,0 +1,157 @@
+name: Publish to PyPI
+
+# Started by hand, never by a push, a tag or a pull request: Actions -> "Publish to PyPI" -> Run workflow, from the main
+# branch, with the release tag as the input. The build job makes the distribution and checks it; the publish job takes
+# exactly those files and uploads them through PyPI Trusted Publishing (OpenID Connect: no token is stored anywhere).
+# The publish job runs in the `pypi` environment, which holds the required approval.
+#
+# Actions are pinned to a commit, not a tag. To update one, change the SHA and the version in the comment together.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, for example v6.2.1 (it must be on main and match the version in pyproject.toml)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and check
+    # Not from a fork, and only from the main branch: the workflow file that runs is the one on the branch it was started from.
+    if: github.repository == 'ai3inc/redme-shield' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      wheel_sha256: ${{ steps.hashes.outputs.wheel }}
+      sdist_sha256: ${{ steps.hashes.outputs.sdist }}
+    steps:
+      # The input is only ever read through the environment, and only after it has been matched against the one shape a
+      # release tag has.
+      - name: The tag has the shape of a release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::The input is not a release tag. Use the form v6.2.1."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag is on main and every version in the tree is the tag's
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::The tag is not on the main branch."; exit 1; }
+          version="${TAG#v}"
+          python3 - "$version" <<'PY'
+          import json, re, sys
+          want = sys.argv[1]
+          found = {
+              "pyproject.toml": re.search(r'^version = "([^"]+)"$', open("pyproject.toml", encoding="utf-8").read(), re.M),
+              "python/redmeshield.py": re.search(r'^SDK_VERSION = "([^"]+)"$', open("python/redmeshield.py", encoding="utf-8").read(), re.M),
+          }
+          versions = {name: (m.group(1) if m else None) for name, m in found.items()}
+          versions["package.json"] = json.load(open("package.json", encoding="utf-8")).get("version")
+          bad = {name: v for name, v in versions.items() if v != want}
+          if bad:
+              print(f"::error::The tag is {want}, but {bad} differ.")
+              sys.exit(1)
+          print(f"version {want}: " + ", ".join(sorted(versions)))
+          PY
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The build tools, and the build backend (setuptools), come from a lock file with hashes: nothing is resolved at
+      # build time. Packages only as wheels.
+      - name: Install the build tools
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tools/release-requirements.txt
+
+      - name: Build the wheel and the sdist, check them and print what is in them
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          python bench/wheel_check.py --no-isolation --keep dist | tee wheel-check.txt
+          python -m twine check --strict dist/*
+
+      - name: The distribution holds exactly one wheel and one sdist of this version
+        id: hashes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          find dist -type f
+          test "$(find dist -type f | wc -l)" -eq 2
+          wheel="dist/redme_shield-${VERSION}-py3-none-any.whl"
+          sdist="dist/redme_shield-${VERSION}.tar.gz"
+          test -f "$wheel" && test -f "$sdist"
+          echo "wheel=$(sha256sum "$wheel" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "sdist=$(sha256sum "$sdist" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha256sum dist/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist
+          path: |
+            dist/
+            wheel-check.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    if: github.repository == 'ai3inc/redme-shield' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Required reviewers (and main as the only allowed branch) are set on this environment in the repository settings.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/redme-shield/${{ needs.build.outputs.version }}/
+    # The only job that can ask for an OpenID Connect token; it checks nothing out and holds no other permission.
+    permissions:
+      id-token: write  # Trusted Publishing: PyPI exchanges this run's identity for a short-lived upload token
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: artifact
+
+      - name: These are the files the build job made
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          WHEEL_SHA256: ${{ needs.build.outputs.wheel_sha256 }}
+          SDIST_SHA256: ${{ needs.build.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(find artifact/dist -type f | wc -l)" -eq 2
+          echo "${WHEEL_SHA256}  artifact/dist/redme_shield-${VERSION}-py3-none-any.whl" | sha256sum --check
+          echo "${SDIST_SHA256}  artifact/dist/redme_shield-${VERSION}.tar.gz" | sha256sum --check
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: artifact/dist
+          attestations: true
+          print-hash: true

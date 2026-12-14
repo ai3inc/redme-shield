@@ -2,7 +2,8 @@
 checks that each holds exactly the allow-listed files, that the wheel declares no dependency, that the console
 command is there and that the long description renders (twine check) without repository-relative links.
 
-Run: python3 -m pip install build twine && python3 bench/wheel_check.py [--keep <dir>]"""
+Run: python3 -m pip install --require-hashes -r tools/release-requirements.txt && python3 bench/wheel_check.py --no-isolation [--keep <dir>]
+(Without --no-isolation the build tool installs the build backend itself, unpinned, into a temporary environment.)"""
 import hashlib
 import os
 import re
@@ -33,7 +34,8 @@ def main() -> int:
     keep = sys.argv[sys.argv.index("--keep") + 1] if "--keep" in sys.argv else None
     out = keep or tempfile.mkdtemp(prefix="rms-dist-")
     os.makedirs(out, exist_ok=True)
-    subprocess.run([sys.executable, "-m", "build", "--sdist", "--wheel", "--outdir", out, ROOT], check=True, stdout=subprocess.DEVNULL)
+    isolation = ["--no-isolation"] if "--no-isolation" in sys.argv else []
+    subprocess.run([sys.executable, "-m", "build", *isolation, "--sdist", "--wheel", "--outdir", out, ROOT], check=True, stdout=subprocess.DEVNULL)
     whl = os.path.join(out, f"{DIST}-py3-none-any.whl")
     sdist = os.path.join(out, f"{DIST}.tar.gz")
     problems = []
