@@ -408,7 +408,11 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/architecture.png" alt="아키텍처: 요청은 앱 안에서 오프라인으로도 동작하는 Redme Shield 를 거쳐 내 앱에 도달. Shield Pro·Ultra 는 선택 사항인 클라우드" width="100%" />
+  <img src="../assets/architecture.png" alt="아키텍처: 요청은 앱 안에서 오프라인으로도 동작하는 Redme Shield 를 거쳐 내 앱에 도달. Redme Cloud Brain 은 선택 사항이며 1클릭으로 연결" width="100%" />
+</p>
+
+<p align="center">
+  <img src="../assets/cloud-brain.png" alt="세 단계: Redme Shield(MIT 오픈소스) — 미끼, 격리, 오프라인 동작 / Shield Pro(Cloud Brain) — 60초 실시간 위협 피드, 시크릿 유출 보호, 0-day CVE 알림 / Shield Ultra(Active Counter-Strike) — 토큰 소모 미로, C2 식별, 서명된 테이크다운 문서. 같은 미들웨어에 1클릭으로 연결 — redme.ai" width="100%" />
 </p>
 
 | 기능 | **Redme Shield** *(MIT 오픈소스)* | **Shield Pro** *(클라우드 두뇌)* | **Shield Ultra** *(해킹 AI 역공격)* |

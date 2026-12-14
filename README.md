@@ -495,7 +495,11 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="assets/architecture.png" alt="Architecture: requests reach Redme Shield, which runs in your app and works offline, then your app; Shield Pro and Ultra are an optional cloud" width="100%" />
+  <img src="assets/architecture.png" alt="Architecture: requests reach Redme Shield, which runs in your app and works offline, then your app; Redme Cloud Brain is optional and pairs in 1 click" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/cloud-brain.png" alt="Three tiers: Redme Shield (MIT open source) — decoys, quarantine, works offline; Shield Pro (Cloud Brain) — live threat feed every 60 seconds, secret leak protection, 0-day CVE alerts; Shield Ultra (Active Counter-Strike) — token-drain maze, C2 unmasking, signed takedown dossiers. Pairs with the same middleware in 1 click — redme.ai" width="100%" />
 </p>
 
 | Capability | **Redme Shield** *(MIT Open Source)* | **Shield Pro** *(Cloud Brain)* | **Shield Ultra** *(Active Counter-Strike)* |

@@ -410,7 +410,11 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/architecture.png" alt="構成: リクエストは、アプリ内でオフラインでも動作する Redme Shield を通ってあなたのアプリに届く。Shield Pro・Ultra は任意のクラウド" width="100%" />
+  <img src="../assets/architecture.png" alt="構成: リクエストは、アプリ内でオフラインでも動作する Redme Shield を通ってあなたのアプリに届く。Redme Cloud Brain は任意で、1 クリックで接続" width="100%" />
+</p>
+
+<p align="center">
+  <img src="../assets/cloud-brain.png" alt="3 つの段階: Redme Shield(MIT オープンソース)— デコイ、隔離、オフライン動作 / Shield Pro(Cloud Brain)— 60 秒ごとのライブ脅威フィード、シークレット漏えい保護、0-day CVE アラート / Shield Ultra(Active Counter-Strike)— トークン消耗メイズ、C2 の特定、署名付きテイクダウン文書。同じミドルウェアに 1 クリックで接続 — redme.ai" width="100%" />
 </p>
 
 | 機能 | **Redme Shield** *(MIT OSS)* | **Shield Pro** *(クラウド頭脳)* | **Shield Ultra** *(能動反撃)* |

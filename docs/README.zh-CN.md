@@ -410,7 +410,11 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 ```
 
 <p align="center">
-  <img src="../assets/architecture.png" alt="架构: 请求先经过运行在你应用内、可离线工作的 Redme Shield,再到达你的应用;Shield Pro 与 Ultra 为可选的云端" width="100%" />
+  <img src="../assets/architecture.png" alt="架构: 请求先经过运行在你应用内、可离线工作的 Redme Shield,再到达你的应用;Redme Cloud Brain 为可选,一键配对" width="100%" />
+</p>
+
+<p align="center">
+  <img src="../assets/cloud-brain.png" alt="三个层级: Redme Shield(MIT 开源)— 诱饵、隔离、可离线工作;Shield Pro(Cloud Brain)— 每 60 秒的实时威胁推送、密钥泄露保护、0-day CVE 告警;Shield Ultra(Active Counter-Strike)— 令牌消耗迷宫、C2 溯源、签名的下线举报文件。与同一中间件一键配对 — redme.ai" width="100%" />
 </p>
 
 | 能力 | **Redme Shield** *(MIT 开源)* | **Shield Pro** *(云端大脑)* | **Shield Ultra** *(主动反击)* |
