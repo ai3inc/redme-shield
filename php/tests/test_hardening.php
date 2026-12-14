@@ -632,7 +632,7 @@ test('CLI: help shows the three plans of the README with their prices and the po
         foreach (['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'] as $want) {
             T::ok(strpos($h, $want) !== false, $want);
         }
-        T::eq(strpos($h, 'Redme Shield CLI v6.3.1 (PHP) — open-source AI hacking shield'), 0);
+        T::eq(strpos($h, 'Redme Shield CLI v6.4.0 (PHP) — open-source AI hacking shield'), 0);
         T::ok(strpos($h, "\n  Latest prices: https://redme.ai\n\n") !== false);
         $end = "\n\nCloud connection: see https://redme.ai";
         T::eq(substr_compare(rtrim($h), $end, -strlen($end)), 0, 'the help ends with the pointer');

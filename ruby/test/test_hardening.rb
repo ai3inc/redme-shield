@@ -197,7 +197,7 @@ class HardeningTest < Minitest::Test
       assert_equal 0, rc
       _, init = run.call(%w[init --offline])
       ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'].each { |want| assert_includes help, want }
-      assert help.start_with?("Redme Shield CLI v6.3.1 (Ruby) — open-source AI hacking shield\n")
+      assert help.start_with?("Redme Shield CLI v6.4.0 (Ruby) — open-source AI hacking shield\n")
       assert_includes help, "\n  Latest prices: https://redme.ai\n\n"
       assert help.rstrip.end_with?("\nCloud connection: see https://redme.ai"), 'the help ends with the pointer'
       [help, init].each { |text| refute_match(/Starter|15 domains|trial|Harness/, text) }

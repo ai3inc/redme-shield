@@ -1,5 +1,70 @@
 # Changelog
 
+## 6.4.0 — more for paired workspaces on a paid plan
+
+An install that is not paired with a workspace behaves exactly as in 6.3.1: the same decisions, the same responses, and
+no call to any server. Everything below needs a paired workspace, and most of it needs a paid plan.
+
+### Added (Node.js, Python and Go)
+
+- **Block once, on every server.** When one server of a workspace quarantines an address, the other servers of the
+  same workspace refuse it too, usually within a minute. It applies to addresses quarantined by address alone, it never
+  applies to known crawlers, your allow-list, `isProtected` callers or private addresses, and it ends when the
+  quarantine ends. On when the plan of the workspace includes it; `REDME_SHIELD_FLEET=off` switches it off.
+- **Response check** (off by default). With `REDME_SHIELD_DLP=detect` the engine counts values in your text responses
+  that look like an API key, a private key or a database password. With `REDME_SHIELD_DLP=swap` it also replaces the
+  kinds the workspace marks for it with a made-up value of the same length, and recognises that value if someone
+  sends it back. The response is never held back as a whole: a stream leaves as it is written. Paths that show a
+  user their own key can be excluded (`REDME_SHIELD_DLP_ALLOW_PATHS`). What one response may cost has a fixed ceiling
+  (2 ms and 1 MiB unless you raise it locally with `dlpLimits`, at most 10 ms and 4 MiB).
+- **Follow-up pages** (off by default). With `REDME_SHIELD_MAZE=on`, a client that took a decoy and follows the link
+  in it gets further made-up pages instead of the plain refusal, so an automated tool spends more requests and time.
+  Only a quarantined address with a signed link gets them, they never call your application, and they are limited in
+  number, size and time. `REDME_SHIELD_MAZE=observe` only counts.
+- **Who a returned canary was given to.** When a canary comes back from another address, the report says which
+  address it had been given to (as a keyed mark, not the address) and what kind of canary it is. When a request that
+  a rule already acted on names a call-back host in one of three fixed attack forms, the host name is reported.
+  `REDME_SHIELD_CHAIN=off` switches both off.
+- **Request totals for the console.** A paired engine reports how many requests it handled and how many site names it
+  saw (the count, never the names), every five minutes. `REDME_SHIELD_USAGE=0` switches it off.
+- `doctor` shows the plan of the workspace and which of these the rule server sent.
+
+### How it is kept safe
+
+- What to look for and what the pages look like comes from the rule server as plain data: fixed kinds, numbers and
+  short literal text. No pattern language, no code, no address to fetch. The engine checks every part before using it
+  and drops a part that fails, and it accepts none of it without a valid response signature.
+- The rule server can lower a setting, never raise it. A response is only ever changed when you switched that on
+  here, and `REDME_SHIELD_POLICY=off` ignores all of it.
+- A rule for the response check cannot be anchored on text that ordinary responses carry: common words, field names
+  of a login or API answer, or anything shaped like a field name, a path or markup.
+- Errors, timeouts and missing data all mean the same thing: your response goes out as your application wrote it.
+
+### What a paired engine now sends
+
+- With a rule update: the header `x-shield-caps`, the names of the features this engine understands.
+- With a decoy, canary or quarantine report: whether the quarantine named the address alone (`narrow`), and for a
+  returned canary its kind and the mark of the address it was given to.
+- New reports: request totals (`POST /v1/usage`), a response-check finding (kind, rule name, count, status and the
+  shape of the path — never the value, the path or the address the response went to), and steps through follow-up
+  pages (address, marks and counts).
+- Never sent: request or response bodies, header values, site names, or a value the response check found.
+
+### Fixed
+
+- Go: a rule update in which a field arrives in another form than the engine expects (a list sent as an object, for
+  instance) is applied, and only that field is left out, as in the other engines. Before, the Go engine refused such
+  an update as a whole and kept the rules it had.
+
+### Not in this release
+
+- PHP and Ruby: the engines are those of 6.3.1 with the new version number. They do not announce the features above,
+  so a rule server sends them the same rules as before.
+
+### Packages
+
+- All five packages are version 6.4.0.
+
 ## 6.3.1 — the command line does only what you ask
 
 ### Changed
