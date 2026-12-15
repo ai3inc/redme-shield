@@ -23,6 +23,7 @@ module RedmeShield
     def initialize(**opts)
       env = ENV
       @lock = Monitor.new
+      @wake = @lock.new_cond   # the background thread waits here between rounds; a close wakes it
       @clock = opts[:clock].respond_to?(:call) ? opts[:clock] : nil
       @on_event = opts[:on_event].respond_to?(:call) ? opts[:on_event] : nil
       @logger = opts[:logger].respond_to?(:call) ? opts[:logger] : nil
@@ -171,6 +172,9 @@ module RedmeShield
       @bg_pid = nil
       @bg = nil
       @closed = false
+      @sending = false         # the background thread is handing queued reports to the transport
+      @closing_deadline = nil
+      @close_wait_s = 2 * RedmeShield::Cloud::CLOSE_DRAIN_S
       # No thread is started here: a forking server (Puma cluster, Unicorn) builds the app before it forks, and a
       # thread does not survive the fork. The background thread starts with the first request each process handles.
       @background = opts[:background] != false
@@ -189,20 +193,37 @@ module RedmeShield
       new(**o.merge(overrides))
     end
 
+    # Ends the background work of this process.
+    #  - Nothing waits to be sent: returns at once.
+    #  - Reports are queued, or one is on its way: the background thread hands what is queued to the transport once
+    #    and ends by itself; close returns as soon as it has.
+    #  - The other side does not answer: close gives up after twice CLOSE_DRAIN_S (4 s) and stops the thread.
+    # No rule update and no inventory is started for a close, nothing is sent after it, and a second close does
+    # nothing. In a process that was forked from one that had a background thread and has not started its own,
+    # nothing is waited for: what the parent queued is the parent's to send.
     def close
-      # Give reports already queued a short, bounded chance to leave before the sole cloud thread stops. A stalled
-      # transport may make this wait reach twice CLOSE_DRAIN_S, never longer; closing never waits for a new rule update.
-      if @cloud_enabled && @background
-        @closing_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + RedmeShield::Cloud::CLOSE_DRAIN_S
-        start_background
-        flush_probes
-        until @lock.synchronize { @jobs.to_a.empty? } || !close_drain?
-          sleep(0.01)
+      return if @closed
+
+      own = @bg_pid.nil? || @bg_pid == Process.pid
+      if @cloud_enabled && @background && own
+        waiting = @lock.synchronize do
+          busy = @sending || !@jobs.to_a.empty? || (!@pending_probes.empty? && cloud_ready?)
+          if busy
+            @closing_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + RedmeShield::Cloud::CLOSE_DRAIN_S
+            @wake.signal
+          end
+          busy
         end
-        @bg&.join(RedmeShield::Cloud::CLOSE_DRAIN_S)
+        if waiting
+          start_background
+          @bg&.join(@close_wait_s)
+        end
       end
-      @closed = true
-      @bg&.kill
+      @lock.synchronize do
+        @closed = true
+        @wake.signal
+      end
+      @bg&.kill if @bg_pid == Process.pid
       @bg = nil
       t = @vis[:timer]
       @vis[:timer] = nil

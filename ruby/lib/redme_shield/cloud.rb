@@ -398,23 +398,12 @@ module RedmeShield
 
     # One background thread per process, started on first need and again in a forked worker (threads do not survive
     # a fork). It refreshes the lists, sends queued reports and the dependency inventory. Daemon: it never keeps the
-    # process alive. A close gives it a bounded grace period to deliver already queued reports.
+    # process alive. A close lets it hand what is queued to the transport once more (see Shield#close): it makes one
+    # more round, starts another only within CLOSE_DRAIN_S, and a close waits for it twice that long at the most.
     CLOSE_DRAIN_S = 2.0
 
     def close_drain?
       @closing_deadline && !@closed && Process.clock_gettime(Process::CLOCK_MONOTONIC) < @closing_deadline
-    end
-
-    def close_deadline!
-      # Only the background thread may enter here: a close in the caller never waits on the transport.
-      return unless close_drain?
-
-      flush_probes
-      @lock.synchronize do
-        list = @jobs || []
-        @jobs = []
-        list
-      end.each(&:call)
     end
 
     def start_background
@@ -425,6 +414,7 @@ module RedmeShield
         return if @bg_pid == Process.pid && @bg&.alive?
 
         @bg_pid = Process.pid
+        @sending = false   # a new thread: nothing is on its way (a forked process may have copied the parent's mark)
         @bg = Thread.new { background_loop }
         @bg.name = 'redme-shield' if @bg.respond_to?(:name=)
         @bg.report_on_exception = false
@@ -432,7 +422,7 @@ module RedmeShield
     end
 
     def background_loop
-      unless close_drain?
+      unless @closing_deadline
         refresh_now
         report_sbom_now if @sbom_enabled
       end
@@ -440,19 +430,39 @@ module RedmeShield
       last_tick = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       last_probes = last_tick
       until @closed
-        sleep(close_drain? ? 0.01 : 0.25)
+        closing = false
+        probes = false
         jobs = @lock.synchronize do
-          list = @jobs || []
-          @jobs = []
+          # Between rounds the thread waits here (a quarter of a second, as before); a close wakes it at once.
+          @wake.wait(0.25) if !@closed && !@closing_deadline
+          closing = !@closing_deadline.nil?
+          probes = closing || Process.clock_gettime(Process::CLOCK_MONOTONIC) - last_probes >= 3
+          list = @closed ? [] : (@jobs || [])
+          @jobs = [] unless @closed
+          # From here until the round is over something may be on its way: a close waits for it.
+          @sending = !@closed && (!list.empty? || (probes && !@pending_probes.empty?))
           list
         end
-        jobs.each(&:call)
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        if close_drain? || t - last_probes >= 3
-          last_probes = t
-          flush_probes
+        break if @closed
+
+        begin
+          jobs.each(&:call)
+          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          if probes
+            last_probes = t
+            flush_probes
+          end
+        ensure
+          @lock.synchronize { @sending = false }
         end
-        next if close_drain? || t - last_tick < step
+        if closing
+          # A close is waiting: once everything queued has been handed to the transport, or the time to start
+          # sending is over, this thread ends, and the close returns.
+          break if !close_drain? || @lock.synchronize { @jobs.to_a.empty? }
+
+          next
+        end
+        next if t - last_tick < step
 
         last_tick = t
         tick
@@ -465,6 +475,8 @@ module RedmeShield
       end
     rescue StandardError => e
       @last_error = "background: #{e.message.to_s[0, 100]}"
+    ensure
+      @lock.synchronize { @sending = false } if @lock
     end
 
     # What the app runs on: names and versions of its gems, read from Gemfile.lock found in `start_dir` or at most

@@ -7,6 +7,7 @@
 ENV['REDME_SHIELD_QUIET'] = '1'
 ENV.keys.each { |k| ENV.delete(k) if k.start_with?('REDME_SHIELD_') && k != 'REDME_SHIELD_QUIET' }
 
+require 'timeout'
 require 'minitest/autorun'
 require 'json'
 require 'tmpdir'
@@ -83,89 +84,158 @@ class HardeningTest < Minitest::Test
     assert_equal '', RedmeShield::Crawlers.domain_fault('hs.fi'), 'the same label under another country code is an ordinary domain'
   end
 
-  def test_close_gives_queued_reports_a_bounded_chance_to_leave
+  # ---- close: what it waits for. No test here measures time: a transport that holds a call until it is released, and
+  # the state of the engine, say what happened.
+
+  CLOSE_SECRET = 'shs_0123456789abcdef'
+
+  # A paired engine whose transport records every call. A call to a path in `hold` waits until `release` gets a value.
+  def closing_shield(hold: [], **opts)
     calls = Queue.new
     running = Queue.new
     release = Queue.new
-    secret = 'shs_0123456789abcdef'
     transport = lambda do |method, url, headers, body, _t, _m|
-      calls << "#{method} #{URI.parse(url).path} #{body}"
-      if url.end_with?('/v1/events')
-        running << true
+      path = URI.parse(url).path
+      calls << "#{method} #{path} #{body}"
+      if hold.include?(path)
+        running << path
         release.pop
       end
-      if url.end_with?('/v1/lists')
-        { status: 200, headers: { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', secret, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest('{}')}") }, body: '{}', error: '' }
-      else
-        { status: 200, headers: {}, body: '{}', error: '' }
-      end
+      sig = path == '/v1/lists' ? { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', CLOSE_SECRET, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest('{}')}") } : {}
+      { status: 200, headers: sig, body: '{}', error: '' }
     end
-    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: secret, transport: transport, background: false)
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: CLOSE_SECRET, transport: transport, **opts)
+    [s, calls, running, release]
+  end
+
+  # The next value of a queue; a value that never comes fails the test instead of holding it.
+  def take(queue)
+    Timeout.timeout(30) { queue.pop }
+  rescue Timeout::Error
+    flunk 'nothing reached the transport'
+  end
+
+  def drained(queue)
+    out = []
+    out << queue.pop until queue.empty?
+    out
+  end
+
+  # Waits for a state of the engine (a thread has to get its turn); nothing is measured.
+  def settle
+    20_000.times do
+      return true if yield
+
+      sleep 0.001
+    end
+    false
+  end
+
+  def test_close_sends_what_is_queued_once_and_returns_when_it_has_left
+    s, calls, running, release = closing_shield(hold: ['/v1/events'], background: false)
     assert s.refresh_now
     s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
     s.record_probe('recon_404', 'GET', 'app.example', '/missing', '', 404, '8.8.4.4', 'curl/8')
     s.instance_variable_set(:@background, true)
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    s.close
-    running.pop
+    closer = Thread.new { s.close }
+    assert_equal '/v1/events', take(running), 'the queued report is on its way'
+    assert closer.alive?, 'close waits while the report is on its way'
+    assert_nil closer.join(0.02)
     release << true
-    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, RedmeShield::Cloud::CLOSE_DRAIN_S + 3.0
-    sent = []
-    sent << calls.pop until calls.empty?
-    assert sent.any? { |x| x.include?('/v1/events') && x.include?('8.8.4.4') }, sent
-    assert sent.any? { |x| x.include?('/v1/probes') && x.include?('8.8.4.4') }, sent
-    assert_equal 1, sent.count { |x| x.include?('/v1/events') }, sent
+    closer.join
+    sent = drained(calls)
+    assert_equal 1, sent.count { |x| x.include?('/v1/events') && x.include?('8.8.4.4') }, sent
+    assert_equal 1, sent.count { |x| x.include?('/v1/probes') && x.include?('8.8.4.4') }, sent
+    assert_equal 1, sent.count { |x| x.include?('/v1/lists') }, 'no rule update is started for a close'
+    refute sent.any? { |x| x.include?('/v1/sbom') }, 'no inventory is started for a close'
     assert_empty s.instance_variable_get(:@jobs)
+    assert_nil s.instance_variable_get(:@bg)
+    # After the close nothing is sent and no thread is started.
+    s.event('canary_trip', ip: '8.8.8.8', detail: { path: '/.env' })
+    s.record_probe('recon_404', 'GET', 'app.example', '/missing', '', 404, '8.8.8.8', 'curl/8')
+    assert_nil s.instance_variable_get(:@bg), 'no thread is started after a close'
+    s.close
+    assert_nil s.instance_variable_get(:@bg)
+    assert_empty drained(calls)
   end
 
-  def test_close_does_not_wait_forever_for_a_stalled_report
-    calls = Queue.new
-    release = Queue.new
-    secret = 'shs_0123456789abcdef'
-    transport = lambda do |method, url, headers, body, _t, _m|
-      if url.end_with?('/v1/events')
-        calls << body
-        release.pop
-      end
-      if url.end_with?('/v1/lists')
-        { status: 200, headers: { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', secret, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest('{}')}") }, body: '{}', error: '' }
-      else
-        { status: 200, headers: {}, body: '{}', error: '' }
-      end
-    end
-    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: secret, transport: transport, timeout_ms: 30_000)
+  def test_close_waits_for_a_report_that_is_already_on_its_way
+    s, calls, running, release = closing_shield(hold: ['/v1/events'])
+    s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
+    assert_equal '/v1/events', take(running)
+    assert_empty s.instance_variable_get(:@jobs), 'nothing is queued: the report is with the transport'
+    closer = Thread.new { s.close }
+    assert_nil closer.join(0.05), 'close waits for it'
+    release << true
+    closer.join
+    assert_equal 1, drained(calls).count { |x| x.include?('/v1/events') }
+    assert_nil s.instance_variable_get(:@bg)
+  end
+
+  def test_close_with_nothing_to_send_returns_at_once
+    # Never started: no thread, no call, no waiting.
+    s, calls, = closing_shield
+    s.close
+    assert_nil s.instance_variable_get(:@closing_deadline), 'nothing was waited for'
+    assert_nil s.instance_variable_get(:@bg)
+    assert_empty drained(calls)
+    # A background thread that has sent its report and is idle: close stops it without waiting for anything.
+    s, calls, = closing_shield
+    s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
+    bg = s.instance_variable_get(:@bg)
+    assert settle { drained_has?(calls, '/v1/events') && !s.instance_variable_get(:@sending) && s.instance_variable_get(:@jobs).empty? }
+    assert bg.alive?
+    s.close
+    assert_nil s.instance_variable_get(:@closing_deadline), 'nothing was waited for'
+    bg.join
+    refute bg.alive?
+    assert_empty drained(calls)
+  end
+
+  def drained_has?(queue, path)
+    @seen ||= []
+    @seen.concat(drained(queue))
+    @seen.any? { |x| x.include?(path) }
+  end
+
+  def test_close_gives_up_on_a_transport_that_does_not_answer
+    assert_equal 4.0, 2 * RedmeShield::Cloud::CLOSE_DRAIN_S, 'the longest a close waits'
+    s, calls, running, release = closing_shield(hold: ["/v1/events"], timeout_ms: 30_000)
+    assert_equal 4.0, s.instance_variable_get(:@close_wait_s)
+    s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
+    assert_equal '/v1/events', take(running)
+    bg = s.instance_variable_get(:@bg)
+    s.instance_variable_set(:@close_wait_s, 0.05)   # the limit, shortened: the transport below never answers before it
+    s.close                                         # returns although the report is still on its way
+    bg.join
+    refute bg.alive?, 'the thread is stopped'
+    assert_equal 1, drained(calls).count { |x| x.include?('/v1/events') }
+    release << true
+    assert_empty drained(calls)
+  end
+
+  def test_close_twice_and_in_a_forked_process
+    s, calls, = closing_shield(background: false)
+    assert s.refresh_now
+    drained(calls)
+    s.close
+    s.close
+    assert_empty drained(calls)
+    # A process forked from one that had a background thread, before it started its own: what is queued is the
+    # parent's to send, and the parent's thread is neither waited for nor stopped.
+    s, calls, = closing_shield(background: false)
     assert s.refresh_now
     s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
-    sleep 0.05 until (bg = s.instance_variable_get(:@bg))&.alive? && s.instance_variable_get(:@jobs).empty?
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    s.close
-    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-    assert_operator elapsed, :>=, RedmeShield::Cloud::CLOSE_DRAIN_S
-    assert_operator elapsed, :<, RedmeShield::Cloud::CLOSE_DRAIN_S + 3.0
-    assert_equal 1, calls.length
-    release << true
-  end
-
-  def test_close_does_not_start_a_new_rule_update
-    calls = Queue.new
-    release = Queue.new
-    secret = 'shs_0123456789abcdef'
-    transport = lambda do |_method, url, headers, _body, _t, _m|
-      calls << URI.parse(url).path
-      if url.end_with?('/v1/lists')
-        release.pop
-        { status: 200, headers: { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', secret, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest('{}')}") }, body: '{}', error: '' }
-      else
-        { status: 200, headers: {}, body: '{}', error: '' }
-      end
-    end
-    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: secret, transport: transport, background: false)
+    drained(calls)
+    parent = Thread.new { sleep }
     s.instance_variable_set(:@background, true)
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    s.instance_variable_set(:@bg, parent)
+    s.instance_variable_set(:@bg_pid, Process.pid + 1)
     s.close
-    release << true
-    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, RedmeShield::Cloud::CLOSE_DRAIN_S + 3.0
-    refute_includes calls.size.times.map { calls.pop }, '/v1/lists'
+    assert_nil s.instance_variable_get(:@closing_deadline), 'nothing was waited for'
+    assert parent.alive?, 'a thread that is not this process\'s own is left alone'
+    assert_empty drained(calls)
+    parent.kill
   end
 
   def test_local_clients_are_not_reported_and_rules_not_applied_are_an_info_line
