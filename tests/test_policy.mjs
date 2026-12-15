@@ -446,7 +446,8 @@ test('usage: totals only, every five minutes, and a failed report changes nothin
     await settle();
     assert.equal(h.usage.length, 1);
     const u = h.usage[0];
-    assert.deepEqual(Object.keys(u).sort(), ['fleet', 'from', 'hosts', 'inst', 'policy_rejected', 'req', 'to']);
+    assert.deepEqual(Object.keys(u).sort(), ['dlp_local', 'fleet', 'from', 'hosts', 'inst', 'policy_rejected', 'req', 'to']);
+    assert.equal(u.dlp_local, 'off', 'what the operator allows the response check to do here');
     assert.match(u.inst, /^[0-9a-f]{32}$/);
     assert.equal(u.req, 8, 'requests on allowPaths are not counted');
     assert.equal(u.hosts, 2);
@@ -731,6 +732,25 @@ test('a decoy report: the path as written only for a decoy path itself; a reques
     assert.equal(by['45.4.0.2'].browser, undefined);
     assert.deepEqual([by['45.4.0.3'].browser, by['45.4.0.3'].narrow], [true, true]);
     assert.equal(h.s.stats().decoyBrowser, 1);
+    // A report says in a few fixed words how the request was put together, never a value of a header.
+    assert.equal(by['45.4.0.3'].hdr_sig, 'sf:xsite');
+    assert.equal(by['45.4.0.2'].hdr_sig, undefined);
+    // A canary in a credential header of a request a browser assembled: refused, nobody quarantined, and reported
+    // with the mark and without what ties addresses together.
+    const canary = h.s.mintCanary('45.4.0.9', 'env');
+    const viaBrowser = { authorization: `Bearer ${canary}`, origin: 'https://app.example.com', accept: 'application/json', 'accept-language': 'ko', 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty', cookie: 'sid=zz-not-reported' };
+    assert.equal(ask('/api/me', '45.4.0.4', viaBrowser).status, 403);
+    assert.equal(ask('/account', '45.4.0.4'), null, 'the visitor is not quarantined');
+    assert.equal(ask('/api/me', '45.4.0.5', { authorization: `Bearer ${canary}` }).status, 403);
+    assert.equal(ask('/account', '45.4.0.5').status, 403);
+    await settle();
+    const seen = sent.filter((e) => e.kind === 'canary_seen');
+    assert.equal(seen.length, 1, JSON.stringify(sent).slice(0, 600));
+    assert.equal(seen[0].ip, '45.4.0.4');
+    assert.deepEqual(seen[0].detail, { path: '/api/me', where: 'browser', ua: '', narrow: true, browser: true, hdr_sig: 'ac:json|al|sf' });
+    assert.ok(!JSON.stringify(seen[0]).includes(canary) && !JSON.stringify(seen[0]).includes('zz-not-reported'));
+    const trip = sent.filter((e) => e.kind === 'canary_trip');
+    assert.deepEqual(trip.map((e) => [e.ip, e.detail.browser]), [['45.4.0.5', undefined]]);
   } finally { globalThis.fetch = inner; h.restore(); }
 });
 

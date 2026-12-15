@@ -2818,6 +2818,61 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 	return "", ""
 }
 
+// headerShape: a few words that say how a request was put together, for a report: the kind of Accept it carries
+// (ac:html, ac:json, ac:any, ac:other), whether it has Accept-Language (al), fetch metadata of a browser (sf, or
+// sf:xsite for a request from another site or for a part of a page: an image, a script) and client hints (ch). The
+// words come from this fixed list, joined by "|". No value of a header is part of it.
+func headerShape(h http.Header) string {
+	var b []byte
+	add := func(w string) {
+		if len(b) > 0 {
+			b = append(b, '|')
+		}
+		b = append(b, w...)
+	}
+	if v := h["Accept"]; len(v) > 0 && v[0] != "" {
+		ac := strings.ToLower(cut(v[0], 512))
+		switch {
+		case strings.Contains(ac, "text/html"):
+			add("ac:html")
+		case strings.Contains(ac, "application/json"):
+			add("ac:json")
+		case strings.Contains(ac, "*/*"):
+			add("ac:any")
+		default:
+			add("ac:other")
+		}
+	}
+	if _, ok := h["Accept-Language"]; ok {
+		add("al")
+	}
+	site, hasSite := h["Sec-Fetch-Site"]
+	dest, hasDest := h["Sec-Fetch-Dest"]
+	_, hasMode := h["Sec-Fetch-Mode"]
+	_, hasUser := h["Sec-Fetch-User"]
+	if hasSite || hasDest || hasMode || hasUser {
+		xsite := len(site) > 0 && strings.EqualFold(strings.TrimSpace(site[0]), "cross-site")
+		if !xsite && len(dest) > 0 {
+			switch strings.ToLower(strings.TrimSpace(dest[0])) {
+			case "image", "img", "script", "style", "font", "audio", "video", "track", "embed", "object":
+				xsite = true
+			}
+		}
+		if xsite {
+			add("sf:xsite")
+		} else {
+			add("sf")
+		}
+	}
+	_, ch1 := h["Sec-Ch-Ua"]
+	_, ch2 := h["Sec-Ch-Ua-Mobile"]
+	_, ch3 := h["Sec-Ch-Ua-Platform"]
+	if ch1 || ch2 || ch3 {
+		add("ch")
+	}
+	return string(b)
+}
+
 // sentByBrowser: the request was assembled by a web browser. It carries Sec-Fetch-Site or Origin in the form a browser
 // writes them, or (pageLoad) Upgrade-Insecure-Requests: 1, which a browser sends with a page load, also to plain-http
 // sites, where Sec-Fetch-Site is left out. A page - another site's, or the application's own script copying a value out
@@ -4271,9 +4326,23 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				// Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
 				s.cCanarySeen.Add(1)
 				s.seen("canary_seen", ipStr, pl, where)
-				// Reported to the rule server only when it ties two addresses together and no browser assembled the
-				// request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
-				if tie["orig"] != nil && where != "browser" && !sentByBrowser(r, true) {
+				if where == "browser" {
+					// A canary in a credential header of a request a browser assembled: reported with that mark, and
+					// without what ties addresses together (a visitor is not part of anything).
+					if s.cloudEnabled {
+						extra := map[string]any{"where": "browser", "browser": true}
+						if sig := headerShape(r.Header); sig != "" {
+							extra["hdr_sig"] = sig
+						}
+						trap := ""
+						if tag == "d" || tag == "p" {
+							trap = "dlp"
+						}
+						s.autoEventE("canary_seen", ipStr, ShapePath(pl, s.pathWords), cut(ua, 160), 2, trap, extra)
+					}
+				} else if tie["orig"] != nil && !sentByBrowser(r, true) {
+					// Otherwise reported to the rule server only when it ties two addresses together and no browser
+					// assembled the request (a page can make a visitor's browser send a canary).
 					tie["where"] = where
 					s.autoEventE("canary_seen", ipStr, ShapePath(pl, s.pathWords), "", narrow, "", tie)
 				}
@@ -4433,6 +4502,14 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				shown := ShapePath(pl, s.pathWords)
 				if exactDecoy {
 					shown = cut(pl, 120)
+				}
+				if s.cloudEnabled {
+					if sig := headerShape(r.Header); sig != "" {
+						if tie == nil {
+							tie = map[string]any{}
+						}
+						tie["hdr_sig"] = sig
+					}
 				}
 				s.autoEventE("decoy_hit", ipStr, shown, cut(ua, 160), reported, "", tie)
 			}
@@ -9532,7 +9609,8 @@ func (s *Shield) usageFlush() bool {
 	if req < 0 {
 		req = 0
 	}
-	doc := map[string]any{"inst": u.inst, "from": u.from, "to": now.Unix(), "req": req, "hosts": hosts}
+	// dlp_local: what the operator allows the response check to do here (off, detect or swap).
+	doc := map[string]any{"inst": u.inst, "from": u.from, "to": now.Unix(), "req": req, "hosts": hosts, "dlp_local": s.dlpLocal}
 	u.from, u.base = now.Unix(), total
 	u.mu.Unlock()
 	extra := false

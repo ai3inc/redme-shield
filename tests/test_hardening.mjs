@@ -91,6 +91,13 @@ test('shared vectors: canonical e-mail', () => {
   }
 });
 
+test('shared vectors: the words that say how a request was put together', () => {
+  const s = new Shield({ seed: 'vector-seed-0123456789abcdef0123' });
+  for (const c of V.header_shape) assert.equal(s._headerShape(c.headers), c.want, JSON.stringify(c.headers));
+  // one value of a header, or a list of them
+  assert.equal(s._headerShape({ accept: ['text/html', 'x'], 'sec-fetch-site': ['cross-site'] }), 'ac:html|sf:xsite');
+});
+
 test('shared vectors: over-broad server rules are recognised', () => {
   for (const c of V.rules_too_broad) assert.equal(ruleIsTooBroad(c.kind, c.value), c.broad, `${c.kind}:${c.value}`);
 });

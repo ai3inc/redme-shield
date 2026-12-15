@@ -93,6 +93,27 @@ function sentByBrowser(headers, pageLoad = true) {
   if (origin && origin.length <= 300 && ORIGIN_RX.test(origin.trim())) return true;
   return pageLoad && firstValue(headers['upgrade-insecure-requests']).trim() === '1';
 }
+// A few words that say how a request was put together, for a report: the kind of Accept it carries (`ac:html`,
+// `ac:json`, `ac:any`, `ac:other`), whether it has Accept-Language (`al`), fetch metadata of a browser (`sf`, or
+// `sf:xsite` for a request from another site or for a part of a page: an image, a script) and client hints (`ch`).
+// The words come from this fixed list, joined by `|`. No value of a header is part of it.
+const PAGE_PART_DESTS = new Set(['image', 'img', 'script', 'style', 'font', 'audio', 'video', 'track', 'embed', 'object']);
+function headerShape(headers) {
+  const bits = [];
+  const ac = firstValue(headers.accept).slice(0, 512).toLowerCase();
+  if (ac.includes('text/html')) bits.push('ac:html');
+  else if (ac.includes('application/json')) bits.push('ac:json');
+  else if (ac.includes('*/*')) bits.push('ac:any');
+  else if (ac) bits.push('ac:other');
+  if (headers['accept-language'] !== undefined) bits.push('al');
+  const site = headers['sec-fetch-site'];
+  const dest = headers['sec-fetch-dest'];
+  if (site !== undefined || dest !== undefined || headers['sec-fetch-mode'] !== undefined || headers['sec-fetch-user'] !== undefined) {
+    bits.push(firstValue(site).trim().toLowerCase() === 'cross-site' || PAGE_PART_DESTS.has(firstValue(dest).trim().toLowerCase()) ? 'sf:xsite' : 'sf');
+  }
+  if (headers['sec-ch-ua'] !== undefined || headers['sec-ch-ua-mobile'] !== undefined || headers['sec-ch-ua-platform'] !== undefined) bits.push('ch');
+  return bits.join('|');
+}
 const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
 
 // Server-pushed rules are refused when they are generic enough to match ordinary traffic.
@@ -3556,9 +3577,18 @@ export class Shield {
           // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
           this._cv.canarySeen++;
           this._seen('canary_seen', ip, pl, canary.where);
-          // Reported to the rule server only when it ties two addresses together and no browser assembled the
-          // request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
-          if (tie && tie.orig && canary.where !== 'browser' && !sentByBrowser(headers)) this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: canary.where, narrow, ...tie });
+          if (canary.where === 'browser') {
+            // A canary in a credential header of a request a browser assembled: reported with that mark, and
+            // without what ties addresses together (a visitor is not part of anything).
+            if (this.cloudEnabled) {
+              const sig = headerShape(headers);
+              this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: 'browser', ua: ua.slice(0, 160), narrow: true, browser: true, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : {}), ...(sig ? { hdr_sig: sig } : {}) });
+            }
+          } else if (tie && tie.orig && !sentByBrowser(headers)) {
+            // Otherwise reported to the rule server only when it ties two addresses together and no browser
+            // assembled the request (a page can make a visitor's browser send a canary).
+            this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: canary.where, narrow, ...tie });
+          }
         }
       }
       this._count('canary', pl, headers, test, enforce);
@@ -3587,7 +3617,7 @@ export class Shield {
       for (let i = 0; i < uas.length; i++) {
         if (uaL.includes(uas[i])) {
           if (this._mayAct('ua', ip, scope, pl, req, test)) {
-            if (!test) this._recordProbe('ua_block', method, host, pl, q, 403, ip, ua);
+            if (!test) this._recordProbe('ua_block', method, host, pl, q, 403, ip, ua, this.cloudEnabled ? headerShape(headers) : '');
             this._count('ua', pl, headers, test, enforce);
             if (enforce) { if (!test) this._c.blocked++; return this._forbidden; }
           }
@@ -3638,8 +3668,9 @@ export class Shield {
           // The path is reported as written only when it is a decoy path itself; under a prefix rule the rest of
           // the path is whatever the caller asked for, so it is shaped like every other reported path.
           const shown = exactDecoy ? pl.slice(0, 120) : shapePath(pl, this._pathWords);
-          this._autoEvent('decoy_hit', ip, { path: shown, kind, ua: ua.slice(0, 160), narrow: narrow || viaBrowser, ...(viaBrowser ? { browser: true } : {}), ...(cb ? { cb } : {}) });
-          this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua);
+          const sig = this.cloudEnabled ? headerShape(headers) : '';
+          this._autoEvent('decoy_hit', ip, { path: shown, kind, ua: ua.slice(0, 160), narrow: narrow || viaBrowser, ...(viaBrowser ? { browser: true } : {}), ...(cb ? { cb } : {}), ...(sig ? { hdr_sig: sig } : {}) });
+          this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua, sig);
         }
         this._count('decoy', pl, headers, test, deceive);
         if (deceive) { if (!test) this._c.deceived++; return this._renderDecoy(kind, ip, pl, mz !== null && !test && !narrow); }
@@ -3697,7 +3728,7 @@ export class Shield {
             if (sc !== 404 && sc !== 401) return;
             this._noteStatus(sc, who.ip, who.scope, pathname, sentByBrowser(headers));
             if (sc === 404 && this.cloudEnabled) {
-              this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''));
+              this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), this.cloudEnabled ? headerShape(headers) : '');
             }
           });
         }
@@ -3978,6 +4009,9 @@ export class Shield {
     if (!this._dlpKey) Object.defineProperty(this, '_dlpKey', { value: crypto.createHmac('sha256', this._ck).update('redme-shield/v1/dlp-fill').digest(), enumerable: false });
     return new DlpEngine(value, mode, { key: this._dlpKey, pfxU: this._pfxU, canaryIn: (t) => this._canaryIn(t), mint: (ip) => this.mintCanary(ip, 'dlp'), vault, envSwap, allow: this._dlpAllow, limits: this._dlpLocal, ctMay: this._dlpCtMay });
   }
+
+  // The words a report holds about the headers of a request: for tests.
+  _headerShape(headers) { return headerShape(headers); }
 
   // Runs the response check over `pieces` (strings or Buffers) the way the middleware does, without a server: for
   // tests. `section` is a `dlp` policy section as the rule server sends it, `mode` the local setting. Returns
@@ -4262,7 +4296,7 @@ export class Shield {
     };
   }
 
-  _recordProbe(stage, method, host, path, query, statusCode, clientIp, ua) {
+  _recordProbe(stage, method, host, path, query, statusCode, clientIp, ua, sig = '') {
     if (!this.cloudEnabled) return;
     const now = Math.trunc(Date.now() / 1000);
     const cip = cleanIp(clientIp);
@@ -4280,6 +4314,7 @@ export class Shield {
       ts: now, n: 1, ip: cip, stage, method: String(method || 'GET').slice(0, 10),
       host: String(host || '').slice(0, 120), path: pClean, query_keys: qKeys,
       status_code: Number(statusCode || 0), ua: String(ua || '').slice(0, 180),
+      ...(sig ? { hdr_sig: sig } : {}),
     });
   }
 
@@ -4582,7 +4617,8 @@ export class Shield {
     const now = Math.trunc(Date.now() / 1000);
     u.nextAt = nowMs() + USAGE_EVERY_MS;
     const total = this._c.requests - u.skipped;
-    const doc = { inst: u.inst, from: u.from, to: now, req: Math.max(0, total - u.base), hosts: u.hosts.size };
+    // `dlp_local`: what the operator allows the response check to do here (off, detect or swap).
+    const doc = { inst: u.inst, from: u.from, to: now, req: Math.max(0, total - u.base), hosts: u.hosts.size, dlp_local: this._dlpCap };
     u.from = now; u.base = total; u.hosts = new Set(); u.seen = new Set();
     let extra = false;
     for (const name of this._pol.enabled) {

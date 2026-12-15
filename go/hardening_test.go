@@ -78,6 +78,10 @@ type vecConfig struct {
 }
 
 type vectors struct {
+	HeaderShape []struct {
+		Headers map[string]string `json:"headers"`
+		Want    string            `json:"want"`
+	} `json:"header_shape"`
 	CanonicalEmail []struct{ In, Out string } `json:"canonical_email"`
 	RulesTooBroad  []struct {
 		Kind, Value string
@@ -151,6 +155,14 @@ func mkReq(peer, path, query string, headers map[string]string) *http.Request {
 		}
 	}
 	return r
+}
+
+func TestSharedVectorsHeaderShape(t *testing.T) {
+	for _, c := range loadVectors(t).HeaderShape {
+		if got := headerShape(mkReq("203.0.113.10", "/", "", c.Headers).Header); got != c.Want {
+			t.Errorf("%v: %q want %q", c.Headers, got, c.Want)
+		}
+	}
 }
 
 func TestSharedVectorsRulesTooBroad(t *testing.T) {

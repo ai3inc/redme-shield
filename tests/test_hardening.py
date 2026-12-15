@@ -197,6 +197,10 @@ class TestSharedVectors(unittest.TestCase):
             self.assertEqual(canonical_email(c["in"]), c["out"], c["in"])
             self.assertEqual(email_hash(c["in"]), c["sha256"], c["in"])
 
+    def test_the_words_that_say_how_a_request_was_put_together(self):
+        for c in V["header_shape"]:
+            self.assertEqual(rs._header_shape(c["headers"]), c["want"], c["headers"])
+
     def test_rules_too_broad(self):
         for c in V["rules_too_broad"]:
             self.assertEqual(rule_is_too_broad(c["kind"], c["value"]), c["broad"], f"{c['kind']}:{c['value']}")

@@ -935,8 +935,11 @@ func TestUsageTotalsOnlyAndAFailedReportChangesNothing(t *testing.T) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if !reflect.DeepEqual(keys, []string{"fleet", "from", "hosts", "inst", "policy_rejected", "req", "to"}) {
+	if !reflect.DeepEqual(keys, []string{"dlp_local", "fleet", "from", "hosts", "inst", "policy_rejected", "req", "to"}) {
 		t.Fatalf("report keys %v", keys)
+	}
+	if u["dlp_local"] != "off" {
+		t.Errorf("dlp_local is %v: what the operator allows the response check to do here", u["dlp_local"])
 	}
 	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(u["inst"].(string)) || u["req"].(float64) != 8 || u["hosts"].(float64) != 2 {
 		t.Fatalf("report %s", raw)
@@ -1278,5 +1281,44 @@ func TestADecoyReportCarriesThePathAsWrittenOnlyForADecoyPathAndMarksWhatABrowse
 	}
 	if got := h.sh.Stats().DecoyBrowser; got != 1 {
 		t.Errorf("decoy_browser is %d", got)
+	}
+	// A report says in a few fixed words how the request was put together, never a value of a header.
+	if by["45.4.0.3"]["hdr_sig"] != "sf:xsite" || by["45.4.0.2"]["hdr_sig"] != nil {
+		t.Errorf("hdr_sig: %v, %v", by["45.4.0.3"]["hdr_sig"], by["45.4.0.2"]["hdr_sig"])
+	}
+	// A canary in a credential header of a request a browser assembled: refused, nobody quarantined, and reported with
+	// the mark and without what ties addresses together.
+	canary := h.sh.MintCanary("45.4.0.9", "env")
+	viaBrowser := map[string]string{"Authorization": "Bearer " + canary, "Origin": "https://app.example.com", "Accept": "application/json", "Accept-Language": "ko",
+		"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty", "Cookie": "sid=zz-not-reported"}
+	if got := get("45.4.0.4", "/api/me", viaBrowser); got != 403 {
+		t.Fatalf("a canary a browser sent: %d", got)
+	}
+	if got := get("45.4.0.4", "/account", nil); got != 299 {
+		t.Errorf("the visitor is quarantined: %d", got)
+	}
+	if got := get("45.4.0.5", "/api/me", map[string]string{"Authorization": "Bearer " + canary}); got != 403 {
+		t.Fatalf("a canary a tool sent: %d", got)
+	}
+	if got := get("45.4.0.5", "/account", nil); got != 403 {
+		t.Errorf("the tool is not quarantined: %d", got)
+	}
+	var seen, trip []map[string]any
+	for _, e := range dlpDrainEvents(h) {
+		if e["kind"] == "canary_seen" {
+			seen = append(seen, e)
+		} else if e["kind"] == "canary_trip" {
+			trip = append(trip, e)
+		}
+	}
+	if len(seen) != 1 || seen[0]["ip"] != "45.4.0.4" {
+		t.Fatalf("canary_seen: %v", seen)
+	}
+	raw, _ := json.Marshal(seen[0]["detail"])
+	if string(raw) != `{"browser":true,"hdr_sig":"ac:json|al|sf","narrow":true,"path":"/api/me","ua":"","where":"browser"}` {
+		t.Errorf("canary_seen detail: %s", raw)
+	}
+	if len(trip) != 1 || trip[0]["ip"] != "45.4.0.5" || trip[0]["detail"].(map[string]any)["browser"] != nil {
+		t.Errorf("canary_trip: %v", trip)
 	}
 }

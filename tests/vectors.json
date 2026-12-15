@@ -3996,5 +3996,79 @@
     "last_modified": "Sat, 11 May 2024 21:00:17 GMT"
    }
   ]
- }
+ },
+ "header_shape": [
+  {
+   "headers": {},
+   "want": ""
+  },
+  {
+   "headers": {
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": "ko-KR,ko;q=0.9",
+    "sec-fetch-site": "none",
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-dest": "document",
+    "sec-ch-ua": "\"Chromium\";v=\"150\""
+   },
+   "want": "ac:html|al|sf|ch"
+  },
+  {
+   "headers": {
+    "accept": "image/avif,image/webp,*/*",
+    "accept-language": "en",
+    "sec-fetch-site": "same-origin",
+    "sec-fetch-dest": "image"
+   },
+   "want": "ac:any|al|sf:xsite"
+  },
+  {
+   "headers": {
+    "accept": "*/*",
+    "sec-fetch-site": "Cross-Site",
+    "sec-fetch-mode": "cors"
+   },
+   "want": "ac:any|sf:xsite"
+  },
+  {
+   "headers": {
+    "accept": "application/json, text/plain",
+    "sec-fetch-mode": "cors"
+   },
+   "want": "ac:json|sf"
+  },
+  {
+   "headers": {
+    "accept": "application/xml",
+    "sec-ch-ua-mobile": "?0"
+   },
+   "want": "ac:other|ch"
+  },
+  {
+   "headers": {
+    "accept": "*/*",
+    "user-agent": "curl/8.5.0"
+   },
+   "want": "ac:any"
+  },
+  {
+   "headers": {
+    "user-agent": "python-requests/2.32",
+    "authorization": "Bearer abc",
+    "cookie": "sid=1",
+    "x-api-key": "k",
+    "origin": "https://app.example.com",
+    "upgrade-insecure-requests": "1"
+   },
+   "want": ""
+  },
+  {
+   "headers": {
+    "accept": "TEXT/HTML",
+    "accept-language": "",
+    "sec-fetch-dest": " Script "
+   },
+   "want": "ac:html|al|sf:xsite"
+  }
+ ]
 }

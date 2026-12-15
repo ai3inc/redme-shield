@@ -730,6 +730,28 @@ class TestDecoyReport(PolicyCase):
         self.assertNotIn("browser", by["45.4.0.2"])
         self.assertEqual([by["45.4.0.3"]["browser"], by["45.4.0.3"]["narrow"]], [True, True])
         self.assertEqual(h.s.stats()["decoy_browser"], 1)
+        # A report says in a few fixed words how the request was put together, never a value of a header.
+        self.assertEqual(by["45.4.0.3"]["hdr_sig"], "sf:xsite")
+        self.assertNotIn("hdr_sig", by["45.4.0.2"])
+        # A canary in a credential header of a request a browser assembled: refused, nobody quarantined, and reported
+        # with the mark and without what ties addresses together.
+        canary = h.s.mint_canary("45.4.0.9", "env")
+        via_browser = {"authorization": "Bearer " + canary, "origin": "https://app.example.com", "accept": "application/json", "accept-language": "ko",
+                       "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", "cookie": "sid=zz-not-reported"}
+        self.assertEqual(status(ask("/api/me", "45.4.0.4", via_browser)), 403)
+        self.assertIsNone(ask("/account", "45.4.0.4"), "the visitor is not quarantined")
+        self.assertEqual(status(ask("/api/me", "45.4.0.5", {"authorization": "Bearer " + canary})), 403)
+        self.assertEqual(status(ask("/account", "45.4.0.5")), 403)
+        sent = []
+        while not h.s._q.empty():
+            sent.append(h.s._q.get_nowait())
+        seen = [e for e in sent if e["kind"] == "canary_seen"]
+        self.assertEqual(len(seen), 1, str(sent)[:600])
+        self.assertEqual(seen[0]["ip"], "45.4.0.4")
+        self.assertEqual(seen[0]["detail"], {"path": "/api/me", "where": "browser", "ua": "", "narrow": True, "browser": True, "hdr_sig": "ac:json|al|sf"})
+        self.assertNotIn(canary, json.dumps(seen))
+        self.assertNotIn("zz-not-reported", json.dumps(seen))
+        self.assertEqual([(e["ip"], e["detail"].get("browser")) for e in sent if e["kind"] == "canary_trip"], [("45.4.0.5", None)])
         # A browser marker is any of the three headers; a request from a tool carries none.
         for i, hdr in enumerate(({"origin": "https://forum.example"}, {"upgrade-insecure-requests": "1"})):
             ip = f"45.4.1.{i + 1}"
@@ -753,7 +775,8 @@ class TestUsage(PolicyCase):
         self.assertTrue(h.s._usage_flush())
         self.assertEqual(len(h.usage), 1)
         u = h.usage[0]
-        self.assertEqual(sorted(u), ["fleet", "from", "hosts", "inst", "policy_rejected", "req", "to"])
+        self.assertEqual(sorted(u), ["dlp_local", "fleet", "from", "hosts", "inst", "policy_rejected", "req", "to"])
+        self.assertEqual(u["dlp_local"], "off", "what the operator allows the response check to do here")
         self.assertRegex(u["inst"], r"^[0-9a-f]{32}$")
         self.assertEqual(u["req"], 8, "requests on allow_paths are not counted")
         self.assertEqual(u["hosts"], 2)

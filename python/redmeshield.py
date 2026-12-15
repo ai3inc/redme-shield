@@ -138,6 +138,34 @@ def _first_value(v) -> str:
     return v[0] if isinstance(v, (list, tuple)) and v and isinstance(v[0], str) else ""
 
 
+_PAGE_PART_DESTS = frozenset(("image", "img", "script", "style", "font", "audio", "video", "track", "embed", "object"))
+
+
+def _header_shape(hdr: dict) -> str:
+    """A few words that say how a request was put together, for a report: the kind of Accept it carries (`ac:html`,
+    `ac:json`, `ac:any`, `ac:other`), whether it has Accept-Language (`al`), fetch metadata of a browser (`sf`, or
+    `sf:xsite` for a request from another site or for a part of a page: an image, a script) and client hints (`ch`).
+    The words come from this fixed list, joined by `|`. No value of a header is part of it."""
+    bits = []
+    ac = str(hdr.get("accept") or "")[:512].lower()
+    if "text/html" in ac:
+        bits.append("ac:html")
+    elif "application/json" in ac:
+        bits.append("ac:json")
+    elif "*/*" in ac:
+        bits.append("ac:any")
+    elif ac:
+        bits.append("ac:other")
+    if "accept-language" in hdr:
+        bits.append("al")
+    if "sec-fetch-site" in hdr or "sec-fetch-dest" in hdr or "sec-fetch-mode" in hdr or "sec-fetch-user" in hdr:
+        xsite = str(hdr.get("sec-fetch-site") or "").strip().lower() == "cross-site" or str(hdr.get("sec-fetch-dest") or "").strip().lower() in _PAGE_PART_DESTS
+        bits.append("sf:xsite" if xsite else "sf")
+    if "sec-ch-ua" in hdr or "sec-ch-ua-mobile" in hdr or "sec-ch-ua-platform" in hdr:
+        bits.append("ch")
+    return "|".join(bits)
+
+
 def _sent_by_browser(hdr: dict, page_load: bool = True) -> bool:
     """True when the request was assembled by a web browser: it carries Sec-Fetch-Site or Origin in the form a browser
     writes them, or (`page_load`) Upgrade-Insecure-Requests: 1, which a browser sends with a page load, also to
@@ -4631,9 +4659,20 @@ class Shield:
                     # Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
                     self._cv["canary_seen"] += 1
                     self._seen("canary_seen", sa, pl, canary[1])
-                    # Reported to the rule server only when it ties two addresses together and no browser assembled the
-                    # request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
-                    if tie and tie.get("orig") and canary[1] != "browser" and not _sent_by_browser(hdr):
+                    if canary[1] == "browser":
+                        # A canary in a credential header of a request a browser assembled: reported with that mark,
+                        # and without what ties addresses together (a visitor is not part of anything).
+                        if self.cloud_enabled:
+                            detail = {"path": shape_path(pl, self._path_words), "where": "browser", "ua": ua[:160], "narrow": True, "browser": True}
+                            if tag in ("d", "p"):
+                                detail["kind"] = "dlp"
+                            sig = _header_shape(hdr)
+                            if sig:
+                                detail["hdr_sig"] = sig
+                            self._auto_event("canary_seen", sa, detail)
+                    elif tie and tie.get("orig") and not _sent_by_browser(hdr):
+                        # Otherwise reported to the rule server only when it ties two addresses together and no
+                        # browser assembled the request (a page can make a visitor's browser send a canary).
                         self._auto_event("canary_seen", sa, {"path": shape_path(pl, self._path_words), "where": canary[1], "narrow": narrow, **tie})
             self._count("canary", pl, hdr, test, enforce)
             if enforce:
@@ -4672,7 +4711,7 @@ class Shield:
                 if sig in ua_l:
                     if self._may_act("ua", a, sa, sc, ssc, pl, req, test):
                         if not test:
-                            self._record_probe("ua_block", method, host, pl, q, 403, sa, ua)
+                            self._record_probe("ua_block", method, host, pl, q, 403, sa, ua, _header_shape(hdr) if self.cloud_enabled else "")
                         self._count("ua", pl, hdr, test, enforce)
                         if enforce:
                             if not test:
@@ -4728,8 +4767,11 @@ class Shield:
                     cb = self._callback(pl, q) if self._chain is not None else None
                     if cb:
                         detail["cb"] = cb
+                    sig = _header_shape(hdr) if self.cloud_enabled else ""
+                    if sig:
+                        detail["hdr_sig"] = sig
                     self._auto_event("decoy_hit", sa, detail)
-                    self._record_probe("decoy_hit", method, host, pl, q, 200, sa, ua)
+                    self._record_probe("decoy_hit", method, host, pl, q, 200, sa, ua, sig)
                 self._count("decoy", pl, hdr, test, deceive)
                 if deceive:
                     if not test:
@@ -4827,7 +4869,7 @@ class Shield:
         }
 
     def _record_probe(self, stage: str, method: str, host: str, path: str, query: str,
-                      status_code: int, client_ip: str | None, ua: str) -> None:
+                      status_code: int, client_ip: str | None, ua: str, sig: str = "") -> None:
         if not self.cloud_enabled:
             return
         now = int(time.time())
@@ -4850,6 +4892,8 @@ class Shield:
                 "host": (host or "")[:120], "path": p_clean, "query_keys": _scrub_query_keys(query),
                 "status_code": int(status_code or 0), "ua": (ua or "")[:180],
             }
+            if sig:
+                self._pending_probes[same]["hdr_sig"] = sig
 
     # ---- cloud link ----------------------------------------------------------------------------------------------
 
@@ -5553,7 +5597,8 @@ class Shield:
         now = int(time.time())
         u["next_at"] = time.monotonic() + _USAGE_EVERY_S
         total = self._c["requests"] - u["skipped"]
-        doc: dict = {"inst": u["inst"], "from": u["from"], "to": now, "req": max(0, total - u["base"]), "hosts": len(u["hosts"])}
+        # `dlp_local`: what the operator allows the response check to do here (off, detect or swap).
+        doc: dict = {"inst": u["inst"], "from": u["from"], "to": now, "req": max(0, total - u["base"]), "hosts": len(u["hosts"]), "dlp_local": self._dlp_cap}
         u["from"], u["base"], u["hosts"], u["seen"] = now, total, set(), set()
         extra = False
         for name in self._pol["enabled"]:
@@ -5891,7 +5936,7 @@ class ShieldMiddleware:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
             try:
-                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""))
+                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""), _header_shape(headers))
             except Exception:
                 pass
 
@@ -6228,7 +6273,7 @@ class ShieldWSGIMiddleware:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
             try:
-                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""))
+                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""), _header_shape(headers))
             except Exception:
                 pass
         return resp
