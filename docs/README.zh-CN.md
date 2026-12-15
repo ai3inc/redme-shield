@@ -92,6 +92,7 @@ bundle add redme-shield
 bundle exec redme-shield init
 ```
 ```ruby
+require 'redme_shield'                    # 普通的 config.ru 需要这一行
 use RedmeShield::Middleware               # Sinatra 等 Rack 应用(Rails 无需其他操作)
 ```
 
@@ -118,6 +119,8 @@ Python 用 `python -m redme_shield selftest`，Go 用 `go run github.com/ai3inc/
 4. **要撤回时**，把 `REDME_SHIELD_MODE` 改回 `observe`。紧急时用 `REDME_SHIELD_DISABLED=1`，所有请求都会放行。
 
 你也可以把已登录的客户、支付回调和办公室地址排除在拦截之外。见[不误伤正常用户](guide.zh-CN.md#3-不误伤正常用户)。
+
+如果是网页让访客的浏览器去请求诱饵路径(其他网站上的链接或图片)，访客不会被拦截：浏览器拿到诱饵，请求会被上报，不拦截任何人。见[如何识别浏览器请求及其局限](guide.zh-CN.md#免费版能做什么)。
 
 ## 免费版做不到的事
 
@@ -149,7 +152,7 @@ Python 用 `python -m redme_shield selftest`，Go 用 `go run github.com/ai3inc/
 | **举报攻击者** | 没有 | 没有 | 可提交给 AWS、Cloudflare 与运营商的签名证据报告 |
 | | [安装](#安装) | [**开始使用 Shield Pro**](https://redme.ai/zh/open-source#brain-upgrade) | [**开始使用 Shield Ultra**](https://redme.ai/zh/open-source#brain-upgrade) |
 
-付费之前，你可以先免费连接 Shield 试用（最多 2 个域名）。不加 `--offline` 运行 `init`，在浏览器里批准一次即可。你的代码保持不变。
+付费之前，你可以先免费连接 Shield 试用（最多 2 个域名）。不加 `--offline` 运行 `init`，在浏览器里批准一次即可。你的代码保持不变。已连接的引擎只应用规则服务器签过名的规则更新(从 6.4.1 起为默认)。
 
 ## 了解更多
 

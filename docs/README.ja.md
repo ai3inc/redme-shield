@@ -92,6 +92,7 @@ bundle add redme-shield
 bundle exec redme-shield init
 ```
 ```ruby
+require 'redme_shield'                    # 素の config.ru にはこの行が必要です
 use RedmeShield::Middleware               # Sinatra などの Rack アプリ(Rails は追加の作業が不要です)
 ```
 
@@ -118,6 +119,8 @@ Python は `python -m redme_shield selftest`、Go は `go run github.com/ai3inc/
 4. **元に戻すには** `REDME_SHIELD_MODE=observe` に変えます。緊急時は `REDME_SHIELD_DISABLED=1` ですべて通します。
 
 ログイン中の顧客、決済の Webhook、オフィスのアドレスを遮断の対象から外すこともできます。[誤ったユーザーをブロックしない](guide.ja.md#3-誤ったユーザーをブロックしない)を見てください。
+
+Web ページが訪問者のブラウザーにおとりのパスをリクエストさせた場合(ほかのサイトのリンクや画像)、訪問者はブロックしません。ブラウザーはおとりを受け取り、リクエストは報告され、誰もブロックされません。[ブラウザーのリクエストの見分け方と、その限界](guide.ja.md#無料版でできること)を見てください。
 
 ## 無料版でできないこと
 
@@ -149,7 +152,7 @@ Python は `python -m redme_shield selftest`、Go は `go run github.com/ai3inc/
 | **攻撃者の通報** | なし | なし | AWS・Cloudflare・ISP に提出できる署名付き証拠レポート |
 | | [インストール](#インストール) | [**Shield Pro を始める**](https://redme.ai/ja/open-source#brain-upgrade) | [**Shield Ultra を始める**](https://redme.ai/ja/open-source#brain-upgrade) |
 
-お支払いの前に、Shield を無料で連携して試せます(2ドメインまで)。`--offline` を付けずに `init` を実行し、ブラウザで一度承認するだけです。コードはそのままです。
+お支払いの前に、Shield を無料で連携して試せます(2ドメインまで)。`--offline` を付けずに `init` を実行し、ブラウザで一度承認するだけです。コードはそのままです。連携したエンジンは、ルールサーバーが署名したルール更新だけを適用します(6.4.1 からの既定)。
 
 ## もっと詳しく
 

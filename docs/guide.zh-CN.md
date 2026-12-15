@@ -144,7 +144,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # 或:init --offline
 ```
 
-Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加一行 `use RedmeShield::Middleware` 即可。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
+Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
 
 ### 在自己的机器上验证
 
@@ -189,7 +189,7 @@ npx redme-shield scan --app my-service     # 检查 lockfile 以及 Dockerfile �
 
 Redme Shield 会留意对 33 个路径的请求，这些路径都出现在常见的扫描器词表里，例如 `/.env`、`/.git/config`、`/.aws/credentials`、`/id_rsa` 和 `/backup.sql`。
 
-- **诱饵。** 对这些路径的第一次请求会得到一份诱饵：一个假文件，里面放着带签名的假值(金丝雀)。此后，来自同一地址的请求会在拦截期内被拒绝(设置和日志里把拦截叫作隔离，即 quarantine)。
+- **诱饵。** 对这些路径的第一次请求会得到一份诱饵：一个假文件，里面放着带签名的假值(金丝雀)。此后，来自同一地址的请求会在拦截期内被拒绝(设置和日志里把拦截叫作隔离，即 quarantine)。从 6.4.1 起有一种情况不同：由浏览器组装的请求。这种请求带有浏览器写法的 `Sec-Fetch-Site`、`Origin` 或 `Upgrade-Insecure-Requests: 1`，而其他网站上的页面可以让访客的浏览器请求任意路径(一个链接或一张图片就够了)。这样的请求会拿到诱饵并被上报(带 `browser` 标记)，但不会拦截任何人。这个例外也有边界：不带这些请求头的浏览器请求，会和工具的请求一样处理，它的地址会被拦截。旧版浏览器、部分应用内浏览器、明文 http 页面上的图片、邮件客户端加载的图片都属于这种情况。
 - **金丝雀回传。** 如果某个工具把金丝雀放在凭据请求头(Bearer 或 Basic 凭据、`X-Api-Key` 等)里发了回来，它的地址会被拦截。如果金丝雀出现在 URL、其他请求头或浏览器发出的请求里，只会拒绝这一次请求，并上报为 `canary_seen`，不会拦截任何人，因为其他网站上的页面可以让访客的浏览器发出这样的请求。Cookie 里的金丝雀只上报。金丝雀用由你的种子(`REDME_SHIELD_SEED`)派生的密钥签名，所以每个工作进程都能识别它们，重启之后也一样。引擎从不读取请求体，所以请求体里的金丝雀看不到。
 - **已知爬虫直接放行。** 搜索引擎、链接预览抓取器和 AI 爬虫是按它们的来源地址识别的(依据各运营方公布的地址段；反向 DNS 验证需要你主动开启)。它们永远不会被拒绝、拦截，也不会拿到诱饵。仅凭爬虫的 `User-Agent` 得不到任何优待。详情与限制见[第 4 节](#4-搜索引擎链接预览和-ai-爬虫直接放行)。
 - **设计上就很安全。** 回环地址和私有(RFC 1918)地址永远不会被拦截，任何内部错误都会直接放行到你的应用。每个请求增加的时间以微秒计([实测](#实测开销))。
@@ -404,6 +404,7 @@ Python(`python -m redme_shield doctor`)和 Go(`go run …/cmd/redme-shield@lates
 - 密钥是否只在 `.env` 里而不在环境变量中(以及如何加载该文件)
 - 你的代理设置，并给出需要添加的那一行配置
 - 时钟偏差，以及规则服务器是否可以访问
+- 响应检查、后续页面和共享隔离当前的设置；如果在没有已连接工作区的情况下打开了其中一项，会给出警告(从 6.4.2 起)
 - 一次自检，以及在这台机器上测得的开销
 
 它不会打印任何密钥，不会打开端口，也不会发送遥测数据。对于 QA 流量，请设置 `REDME_SHIELD_TEST_TOKEN`，并发送请求头 `x-redme-shield-test: <token>`。规则照常响应，但不会拦截、统计或上报任何东西。
@@ -499,7 +500,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 
 ### 响应检查
 
-设置 `REDME_SHIELD_DLP=detect` 后，引擎会统计文本响应中看起来像 API 密钥、私钥或数据库密码的值，控制台显示种类、数量和路径的形状。它按形状统计，所以本来就要公开的值(公开密钥的 ID、网页上有意放的密钥)也会被统计。`swap` 还会把工作区指定的种类(默认是私钥块)替换成长度相同的虚构值。前一两周请先用 `detect`。
+设置 `REDME_SHIELD_DLP=detect` 后，引擎会统计文本响应中看起来像 API 密钥、私钥或数据库密码的值，控制台显示种类、数量和路径的形状。它按形状统计，所以本来就要公开的值(公开密钥的 ID、网页上有意放的密钥)也会被统计。`swap` 还会把工作区指定的种类(默认是私钥块)替换成长度相同的虚构值。前一两周请先用 `detect`。响应检查只有在已连接工作区的策略下才会工作。引擎没有连接，或者工作区没有下发响应规则时，什么都不会检查。从 6.4.2 起，引擎会用一行日志(`dlp_unpaired`、`dlp_no_policy`)说明这一点，`doctor` 也会显示。
 
 - **在哪里生效。** 只检查经过中间件的响应：`middleware()`(Express、Connect、Fastify、Koa、`node:http`)、`ShieldMiddleware`(ASGI：FastAPI、Starlette)、`ShieldWSGIMiddleware`(Flask 等 WSGI 应用)、`Middleware()`(Go `net/http`、Gin、Echo)。自己调用 `decideRequest()` 的接法(Next.js `proxy.js`、Hono 示例)和 Fiber **不适用**。
 - **不检查的内容。** 应用自己压缩过的响应(见下)、`HEAD`、`206`、`304`、下载(`Content-Disposition: attachment`)、静态文件扩展名、出现二进制字节之后的内容、UTF-16/32，以及用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除的路径。

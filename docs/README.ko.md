@@ -92,6 +92,7 @@ bundle add redme-shield
 bundle exec redme-shield init
 ```
 ```ruby
+require 'redme_shield'                    # 일반 config.ru 에는 이 줄이 필요합니다
 use RedmeShield::Middleware               # Sinatra 등 모든 Rack 앱 (Rails는 더 할 일이 없습니다)
 ```
 
@@ -118,6 +119,8 @@ Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/red
 4. **되돌리려면** `REDME_SHIELD_MODE=observe`로 바꾸세요. 급할 때는 `REDME_SHIELD_DISABLED=1`이면 전부 통과합니다.
 
 로그인한 고객, 결제 웹훅, 사무실 주소를 차단에서 뺄 수도 있습니다. [엉뚱한 사용자를 막지 않기](guide.ko.md#3-엉뚱한-사용자를-막지-않기)를 보세요.
+
+웹 페이지가 방문자의 브라우저로 미끼 경로를 요청하게 만든 경우(다른 사이트의 링크나 이미지)에는 방문자를 막지 않습니다. 브라우저는 미끼를 받고, 요청은 보고되며, 아무도 차단되지 않습니다. [브라우저 요청을 구분하는 방법과 그 한계](guide.ko.md#무료-버전이-하는-일)를 보세요.
 
 ## 무료 버전이 하지 않는 일
 
@@ -149,7 +152,7 @@ Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/red
 | **공격자 신고** | 없음 | 없음 | AWS·Cloudflare·통신사에 낼 서명된 증거 리포트 |
 | | [설치](#설치) | [**Shield Pro 시작하기**](https://redme.ai/open-source#brain-upgrade) | [**Shield Ultra 시작하기**](https://redme.ai/open-source#brain-upgrade) |
 
-결제하기 전에 Shield를 무료로 연결해 볼 수 있습니다(도메인 2개까지). `--offline` 없이 `init`을 실행하고 브라우저에서 한 번 승인하면 됩니다. 코드는 그대로 둡니다.
+결제하기 전에 Shield를 무료로 연결해 볼 수 있습니다(도메인 2개까지). `--offline` 없이 `init`을 실행하고 브라우저에서 한 번 승인하면 됩니다. 코드는 그대로 둡니다. 연결된 엔진은 규칙 서버가 서명한 규칙 갱신만 적용합니다(6.4.1부터 기본값).
 
 ## 더 보기
 

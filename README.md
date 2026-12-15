@@ -92,6 +92,7 @@ bundle add redme-shield
 bundle exec redme-shield init
 ```
 ```ruby
+require 'redme_shield'                    # a plain config.ru needs this line
 use RedmeShield::Middleware               # Sinatra and any Rack app (Rails needs nothing more)
 ```
 
@@ -118,6 +119,8 @@ Python: `python -m redme_shield selftest`. Go: `go run github.com/ai3inc/redme-s
 4. **To undo it,** set `REDME_SHIELD_MODE=observe`. In an emergency, `REDME_SHIELD_DISABLED=1` lets everything through.
 
 You can also exempt signed-in customers, payment webhooks and your office address. See [Never block the wrong caller](docs/guide.md#3-never-block-the-wrong-caller).
+
+A visitor is not blocked for a decoy path that a web page made their browser ask for (a link or an image on another site): the browser gets the decoy, the request is reported, and nobody is blocked. [How a browser request is told apart, and where that ends](docs/guide.md#what-the-free-version-does).
 
 ## What the free version does not do
 
@@ -149,7 +152,7 @@ Shield Pro and Shield Ultra cover the new attacks, data leaks and shared blockin
 | **Reporting attackers** | No | No | Signed evidence reports for AWS, Cloudflare and ISPs |
 | | [Install](#install) | [**Get Shield Pro**](https://redme.ai/en/open-source#brain-upgrade) | [**Get Shield Ultra**](https://redme.ai/en/open-source#brain-upgrade) |
 
-You can connect Shield for free before you pay (up to 2 domains). Run `init` without `--offline` and approve it once in the browser. Your code stays the same.
+You can connect Shield for free before you pay (up to 2 domains). Run `init` without `--offline` and approve it once in the browser. Your code stays the same. A connected engine applies a rule update only when the rule server signed it (the default since 6.4.1).
 
 ## Learn more
 

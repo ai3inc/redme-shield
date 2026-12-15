@@ -144,7 +144,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # or: init --offline
 ```
 
-Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `use RedmeShield::Middleware`. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
+Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `require 'redme_shield'` and `use RedmeShield::Middleware`. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
 
 ### See it work on your machine
 
@@ -189,7 +189,7 @@ npx redme-shield scan --app my-service     # checks lockfiles and Dockerfile roo
 
 Redme Shield watches for requests to 33 paths that common scanner wordlists include, such as `/.env`, `/.git/config`, `/.aws/credentials`, `/id_rsa` and `/backup.sql`.
 
-- **Decoys.** The first request to one of these paths gets a decoy: a fake file that holds a signed fake value (a "canary"). After that, requests from the same address are refused for the block period (called quarantine in the settings and logs).
+- **Decoys.** The first request to one of these paths gets a decoy: a fake file that holds a signed fake value (a "canary"). After that, requests from the same address are refused for the block period (called quarantine in the settings and logs). One case is different since 6.4.1: a request that a browser assembled. It carries `Sec-Fetch-Site`, `Origin` or `Upgrade-Insecure-Requests: 1` in the form a browser writes them, and a page on another site can make a visitor's browser ask for any path (a link or an image is enough). Such a request gets the decoy and is reported (marked `browser`), and nobody is blocked for it. Where that ends: a browser request that carries none of these headers is handled like a tool's, and its address is blocked. That is an old browser, some in-app views, an image on a plain-http page, and an image that a mail client loads.
 - **Canary replay.** If a tool sends a canary back in a credential header (Bearer or Basic credentials, `X-Api-Key` …), its address is blocked. A canary that comes back in the URL, in another header or in a browser request is refused for that one request and reported as `canary_seen`. Nobody is blocked, because a page on another site can make a visitor's browser send such a request. A canary in a cookie is only reported. Canaries are signed with a key derived from your seed (`REDME_SHIELD_SEED`), so every worker recognises them, also after a restart. Request bodies are never read, so a canary inside a body is not seen.
 - **Known crawlers pass.** Search engines, link-preview fetchers and AI crawlers are recognised by the address they come from (the ranges their operators publish; a reverse-DNS check is opt-in). They are never refused, blocked or given a decoy. A crawler `User-Agent` alone earns nothing. Details and limits: [section 4](#4-search-engines-link-previews-and-ai-crawlers-are-let-through).
 - **Safe by design.** Loopback and private (RFC 1918) addresses are never blocked, and any internal error falls straight through to your app. The extra time per request is measured in microseconds ([measured](#measured-overhead)).
@@ -404,6 +404,7 @@ The same command exists in Python (`python -m redme_shield doctor`) and Go (`go 
 - whether the keys are only in `.env` and not in the environment (and how to load the file)
 - your proxy settings, with the exact line to add
 - clock skew and whether the rule server is reachable
+- what the response check, follow-up pages and shared quarantine are set to, and a warning when one is switched on without a connected workspace (from 6.4.2)
 - a self-test, and the overhead measured on that machine
 
 It never prints a secret, opens no port, and sends no telemetry. For QA traffic, set `REDME_SHIELD_TEST_TOKEN` and send `x-redme-shield-test: <token>`. Rules respond normally, but nothing is blocked, counted or reported.
@@ -499,7 +500,7 @@ When one server of a workspace quarantines an address, the others refuse it too,
 
 ### Response check
 
-With `REDME_SHIELD_DLP=detect` the engine counts values in your text responses that look like an API key, a private key or a database password, and the console shows the kind, the count and the shape of the path. It counts by shape, so a value that is meant to be public (a public key id, a key a web page carries on purpose) is counted too. With `swap` it also replaces the kinds the workspace marks for it (by default a private key block) with a made-up value of the same length. Start with `detect` for a week or two.
+With `REDME_SHIELD_DLP=detect` the engine counts values in your text responses that look like an API key, a private key or a database password, and the console shows the kind, the count and the shape of the path. It counts by shape, so a value that is meant to be public (a public key id, a key a web page carries on purpose) is counted too. With `swap` it also replaces the kinds the workspace marks for it (by default a private key block) with a made-up value of the same length. Start with `detect` for a week or two. The check works only with the policy of a connected workspace. On an engine that is not connected, or when the workspace sends no response rules, nothing is looked at; from 6.4.2 the engine says so in one log line (`dlp_unpaired`, `dlp_no_policy`) and `doctor` shows it.
 
 - **Where it works.** Only responses that pass through the middleware: `middleware()` (Express, Connect, Fastify, Koa, `node:http`), `ShieldMiddleware` (ASGI: FastAPI, Starlette), `ShieldWSGIMiddleware` (Flask and other WSGI apps), `Middleware()` (Go `net/http`, Gin, Echo). It does **not** apply where you call `decideRequest()` yourself (the Next.js `proxy.js` and Hono examples) or with Fiber.
 - **What it does not look at.** A response your app compressed (see below), `HEAD`, `206`, `304`, downloads (`Content-Disposition: attachment`), static file extensions, anything after a binary byte, UTF-16/32, and paths you exclude with `REDME_SHIELD_DLP_ALLOW_PATHS`.

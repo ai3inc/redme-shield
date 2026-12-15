@@ -144,7 +144,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # 또는: init --offline
 ```
 
-Laravel과 Rails는 더 할 일이 없습니다. 패키지가 Shield를 맨 앞에 넣습니다. WordPress와 일반 PHP는 `init`이 `wp-config.php`나 `index.php`에 추가할 두 줄을 알려 줍니다. Sinatra 같은 Rack 앱은 `use RedmeShield::Middleware` 한 줄을 추가하세요. PHP에서는 앱이 직접 제공하는 경로(실제 파일, 라우트, WordPress 고유 경로)에 미끼를 쓰지 않습니다. PHP는 요청 사이에 아무것도 기억하지 못하므로, Shield는 기억해야 할 내용을 전용 폴더에 보관합니다. 자세한 내용, 한계, 측정값: [PHP](php.md) · [Ruby](ruby.md) (영문).
+Laravel과 Rails는 더 할 일이 없습니다. 패키지가 Shield를 맨 앞에 넣습니다. WordPress와 일반 PHP는 `init`이 `wp-config.php`나 `index.php`에 추가할 두 줄을 알려 줍니다. Sinatra 같은 Rack 앱은 `require 'redme_shield'`와 `use RedmeShield::Middleware` 두 줄을 추가하세요. PHP에서는 앱이 직접 제공하는 경로(실제 파일, 라우트, WordPress 고유 경로)에 미끼를 쓰지 않습니다. PHP는 요청 사이에 아무것도 기억하지 못하므로, Shield는 기억해야 할 내용을 전용 폴더에 보관합니다. 자세한 내용, 한계, 측정값: [PHP](php.md) · [Ruby](ruby.md) (영문).
 
 ### 내 컴퓨터에서 확인하기
 
@@ -189,7 +189,7 @@ npx redme-shield scan --app my-service     # lockfile 과 Dockerfile 의 root �
 
 Redme Shield는 흔한 스캐너 단어 목록에 들어 있는 경로 33개로 오는 요청을 지켜봅니다. `/.env`, `/.git/config`, `/.aws/credentials`, `/id_rsa`, `/backup.sql` 같은 경로입니다.
 
-- **미끼.** 이 경로로 처음 온 요청에는 미끼를 돌려줍니다. 서명된 가짜 값(카나리)이 든 가짜 파일입니다. 그 뒤로 같은 주소의 요청은 차단 기간 동안 거절합니다(설정과 로그에서는 이 차단을 격리, quarantine이라 부릅니다).
+- **미끼.** 이 경로로 처음 온 요청에는 미끼를 돌려줍니다. 서명된 가짜 값(카나리)이 든 가짜 파일입니다. 그 뒤로 같은 주소의 요청은 차단 기간 동안 거절합니다(설정과 로그에서는 이 차단을 격리, quarantine이라 부릅니다). 6.4.1부터 한 가지 경우는 다릅니다. 브라우저가 만든 요청입니다. 이런 요청에는 브라우저가 쓰는 형식의 `Sec-Fetch-Site`, `Origin` 또는 `Upgrade-Insecure-Requests: 1` 헤더가 있고, 다른 사이트의 페이지는 방문자의 브라우저가 어떤 경로든 요청하게 만들 수 있습니다(링크나 이미지 하나면 됩니다). 이런 요청에는 미끼를 주고 보고하지만(`browser` 표시), 아무도 차단하지 않습니다. 이 예외가 닿지 않는 곳도 있습니다. 이 헤더가 하나도 없는 브라우저 요청은 도구의 요청과 똑같이 처리해 그 주소를 차단합니다. 오래된 브라우저, 일부 인앱 브라우저, 평문 http 페이지의 이미지, 메일 프로그램이 불러오는 이미지가 그렇습니다.
 - **카나리 재사용.** 도구가 자격 증명 헤더(Bearer·Basic 인증, `X-Api-Key` 등)에 카나리를 실어 다시 보내면 그 주소를 차단합니다. 카나리가 URL, 다른 헤더, 브라우저 요청으로 돌아오면 그 요청만 거절하고 `canary_seen`으로 보고합니다. 아무도 차단하지 않습니다. 다른 사이트의 페이지가 방문자의 브라우저로 그런 요청을 보내게 할 수 있기 때문입니다. 쿠키에 든 카나리는 보고만 합니다. 카나리는 시드(`REDME_SHIELD_SEED`)에서 만든 키로 서명하므로, 모든 워커가 재시작 뒤에도 알아봅니다. 요청 본문은 읽지 않으므로 본문 안의 카나리는 보지 못합니다.
 - **알려진 크롤러는 통과.** 검색엔진, 링크 미리보기, AI 크롤러를 출발 주소로 알아봅니다(운영사가 공개한 대역, 역방향 DNS 확인은 선택). 이들은 거절·차단되거나 미끼를 받지 않습니다. 크롤러 `User-Agent` 만으로는 아무 혜택이 없습니다. 자세한 내용과 한계는 [4번](#4-검색엔진링크-미리보기ai-크롤러는-통과시킵니다)에 있습니다.
 - **안전하게 설계.** 루프백과 사설(RFC 1918) 주소는 차단하지 않고, 내부 오류는 그대로 앱으로 통과시킵니다. 요청당 추가 시간은 µs 단위입니다([실측](#실측-오버헤드)).
@@ -404,6 +404,7 @@ npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워�
 - 키가 `.env`에만 있고 환경 변수에는 없는지(파일을 읽게 하는 방법과 함께)
 - 프록시 설정(추가할 줄 포함)
 - 시계 오차와 규칙 서버 도달 여부
+- 응답 검사, 후속 페이지, 공유 격리가 지금 어떻게 설정되어 있는지, 그리고 연결된 워크스페이스 없이 켜져 있으면 경고(6.4.2부터)
 - 자가 시험, 그리고 그 장비에서 잰 오버헤드
 
 비밀 값은 출력하지 않고, 포트를 열지 않으며, 텔레메트리를 보내지 않습니다. QA 트래픽은 `REDME_SHIELD_TEST_TOKEN`을 설정한 뒤 `x-redme-shield-test: <토큰>` 헤더를 붙이세요. 규칙은 평소대로 응답하되 차단·통계·보고에서 빠집니다.
@@ -499,7 +500,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 
 ### 응답 검사
 
-`REDME_SHIELD_DLP=detect` 로 켜면 엔진이 텍스트 응답에서 API 키, 개인 키, DB 비밀번호처럼 보이는 값을 세고, 콘솔에 종류·건수·경로의 모양이 보입니다. 모양으로 세기 때문에 원래 공개하려던 값(공개 키 ID, 웹 페이지에 일부러 넣은 키)도 함께 셉니다. `swap` 은 여기에 더해 워크스페이스가 지정한 종류(기본은 개인 키 블록)를 같은 길이의 가짜 값으로 바꿉니다. 처음 1~2주는 `detect` 로 시작하세요.
+`REDME_SHIELD_DLP=detect` 로 켜면 엔진이 텍스트 응답에서 API 키, 개인 키, DB 비밀번호처럼 보이는 값을 세고, 콘솔에 종류·건수·경로의 모양이 보입니다. 모양으로 세기 때문에 원래 공개하려던 값(공개 키 ID, 웹 페이지에 일부러 넣은 키)도 함께 셉니다. `swap` 은 여기에 더해 워크스페이스가 지정한 종류(기본은 개인 키 블록)를 같은 길이의 가짜 값으로 바꿉니다. 처음 1~2주는 `detect` 로 시작하세요. 응답 검사는 연결된 워크스페이스의 정책이 있어야 동작합니다. 연결되지 않은 엔진이거나 워크스페이스가 응답 규칙을 보내지 않으면 아무것도 검사하지 않습니다. 6.4.2부터는 엔진이 이 사실을 로그 한 줄(`dlp_unpaired`, `dlp_no_policy`)로 알리고 `doctor` 에도 보입니다.
 
 - **동작하는 곳.** 미들웨어를 지나는 응답만 봅니다: `middleware()`(Express, Connect, Fastify, Koa, `node:http`), `ShieldMiddleware`(ASGI: FastAPI, Starlette), `ShieldWSGIMiddleware`(Flask 등 WSGI 앱), `Middleware()`(Go `net/http`, Gin, Echo). `decideRequest()` 를 직접 부르는 연결(Next.js `proxy.js`, Hono 예시)과 Fiber 에는 **적용되지 않습니다.**
 - **보지 않는 것.** 앱이 압축한 응답(아래), `HEAD`, `206`, `304`, 내려받기(`Content-Disposition: attachment`), 정적 파일 확장자, 이진 바이트가 나온 뒤, UTF-16/32, `REDME_SHIELD_DLP_ALLOW_PATHS` 로 뺀 경로.
