@@ -9500,8 +9500,8 @@ func (s *Shield) policyTell(fresh [][2]string, unsigned bool, over []string) {
 }
 
 // policyAccept takes plan and policy from a rules document. Only a document whose response signature was verified
-// can add, change or confirm them. An unsigned one leaves what is in force untouched; when unsigned lists are
-// allowed, an allowed 304 still confirms that same policy.
+// can add, change or confirm them. An unsigned policy body may mean the server's policy changed, so it does not
+// confirm the old one. A document without policy data, when unsigned lists are allowed, leaves it confirmable by 304.
 func (s *Shield) policyAccept(doc []byte, signed bool) {
 	p := &s.pol
 	if !p.on {
@@ -9510,7 +9510,7 @@ func (s *Shield) policyAccept(doc []byte, signed bool) {
 	p.mu.Lock()
 	r := InspectPolicy(doc, signed, time.Now().Unix(), p.rev, append([]string{}, p.enabled...))
 	if r.State == "unsigned" || (r.State == "none" && !signed) {
-		p.confirmable = !s.requireSigned
+		p.confirmable = r.State == "none" && !s.requireSigned
 		p.mu.Unlock()
 		s.policyTell(nil, r.State == "unsigned", nil)
 		return

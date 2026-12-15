@@ -705,6 +705,38 @@ func TestPolicyUnsignedCompatibilityModeKeepsThePolicyConfirmable(t *testing.T) 
 	if policyGet(h.sh, "45.1.2.3", nil) != 299 {
 		t.Fatal("the policy must still have a bounded lifetime when no later 304 confirms it")
 	}
+	h.notModified = false
+	h.sign = false
+	h.doc = fleetDoc(7, "45.1.2.9")
+	if !h.sh.RefreshNow() {
+		t.Fatal("the allowed unsigned document was not accepted")
+	}
+	if h.sh.pol.confirmable {
+		t.Fatal("an unsigned policy body must not confirm the policy already in force")
+	}
+	// ... so a "not modified" answer after it does not make the old policy live longer.
+	h.notModified = true
+	h.sh.pol.mu.Lock()
+	h.sh.pol.okAt = h.sh.pol.okAt.Add(-10 * time.Second)
+	before := h.sh.pol.okAt
+	h.sh.pol.mu.Unlock()
+	if !h.sh.RefreshNow() {
+		t.Fatal("the not-modified answer was not accepted")
+	}
+	h.sh.pol.mu.Lock()
+	aged := h.sh.pol.okAt.Equal(before)
+	h.sh.pol.mu.Unlock()
+	if !aged {
+		t.Fatal("a not-modified answer after an unsigned policy body made the old policy live longer")
+	}
+	h.doc = map[string]any{"version": "plain-2", "seq": 2002}
+	h.notModified = false
+	if !h.sh.RefreshNow() {
+		t.Fatal("the allowed unsigned document was not accepted")
+	}
+	if !h.sh.pol.confirmable {
+		t.Fatal("a later document without policy data restores allowed 304 confirmation")
+	}
 }
 
 func TestPolicyNotModifiedConfirmsThePolicyInForce(t *testing.T) {

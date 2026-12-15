@@ -434,6 +434,21 @@ class TestExpiryAndRollback(PolicyCase):
         h.s._cloud["lists_ok"] = time.monotonic()
         h.s._expire_lists_if_stale()
         self.assertIsNone(get(h.s, "45.1.2.3"), "the policy still has a bounded lifetime when no later 304 confirms it")
+        h.not_modified = False
+        h.sign = False
+        h.doc = fleet_doc(7, ["45.1.2.9"])
+        self.assertTrue(h.s.refresh_now())
+        self.assertFalse(h.s._pol["confirmable"], "an unsigned policy body is a change, not confirmation of the old policy")
+        # ... so a "not modified" answer after it does not make the old policy live longer.
+        h.not_modified = True
+        h.s._pol["ok_at"] -= 10.0
+        before = h.s._pol["ok_at"]
+        self.assertTrue(h.s.refresh_now())
+        self.assertEqual(h.s._pol["ok_at"], before, "the old policy keeps its age")
+        h.doc = {"version": "plain-2", "seq": 2002}
+        h.not_modified = False
+        self.assertTrue(h.s.refresh_now())
+        self.assertTrue(h.s._pol["confirmable"], "a later document without policy data restores allowed 304 confirmation")
         h.restore()
 
     def test_not_modified_confirms_the_policy_in_force(self):

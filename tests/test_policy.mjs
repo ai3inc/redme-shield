@@ -835,6 +835,19 @@ test('requireSignedLists: false — an allowed 304 confirms the policy in force 
     assert.ok(h.s._cloud.listsOk > listsOk, 'the rules are confirmed');
     assert.ok(h.s._pol.okAt > okAt, 'the allowed unsigned answer confirms the policy in force, as in Python and Go');
     assert.equal(h.s._pol.confirmable, true, 'compatibility mode leaves the policy confirmable');
+    h.notModified = false;
+    h.doc = fleetDoc(7, ['45.1.2.9']);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.s._pol.confirmable, false, 'an unsigned policy body does not confirm the old policy');
+    // ... so a "not modified" answer after it does not make the old policy live longer.
+    h.notModified = true;
+    const before = (h.s._pol.okAt -= 10_000);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.s._pol.okAt, before, 'the old policy keeps its age');
+    h.doc = { version: 'plain-2', seq: 2002 };
+    h.notModified = false;
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.s._pol.confirmable, true, 'a later document without policy data restores allowed 304 confirmation');
     // A signed document confirms the policy again.
     h.notModified = false;
     h.sign = true;
