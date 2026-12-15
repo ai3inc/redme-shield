@@ -3787,7 +3787,7 @@ export class Shield {
         if (dec === this._forbidden) {
           const h = { ...(dec.headers || {}), 'Content-Type': dec.contentType, 'Content-Length': Buffer.byteLength(dec.body), Connection: 'close' };
           const lines = [`HTTP/1.1 ${dec.status} Forbidden`, ...Object.entries(h).map(([k, v]) => `${k}: ${v}`)];
-          socket.end(`${lines.join('\r\n')}\r\n\r\n${req.method === 'HEAD' ? '' : dec.body}`);
+          socket.end(`${lines.join('\r\n')}\r\n\r\n${req.method === 'HEAD' ? '' : dec.body}`, () => socket.destroy());
           return;
         }
         // A successful HTTP upgrade is not a page in which a decoy or maze can be served. Anything other than a

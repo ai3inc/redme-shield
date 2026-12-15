@@ -284,6 +284,7 @@ test('the WebSocket upgrade adapter refuses a quarantined address and passes the
     assert.equal(s._quarantineIp('203.0.113.77'), true);
     assert.match(await handshake('203.0.113.77'), /^HTTP\/1\.1 403 /);
     assert.equal(applicationCalls, 1, 'a refused handshake never reaches the application');
+    assert.equal(server._connections, 0, 'the refused handshake socket is closed, not left open');
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
