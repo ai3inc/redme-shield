@@ -98,7 +98,7 @@ use RedmeShield::Middleware               # Sinatra and any Rack app (Rails need
 
 More: [Ruby](docs/ruby.md).
 
-Flask, Django, Next.js, Fastify, Koa, Gin, Fiber and others: see [Adding it to your framework](docs/guide.md#add-it-to-your-framework).
+Flask, Django, Next.js, Fastify, Koa, Gin, Fiber and others: see [Adding it to your framework](docs/guide.md#add-it-to-your-framework). A Node.js server with its own `upgrade` listener (WebSocket) needs one more line, shown there.
 
 The engine reads its settings from environment variables, not from the `.env` file itself. If your app does not load `.env`, start it with `node --env-file=.env app.js` (Node.js 20.6+) or [the equivalent for your stack](docs/guide.md#30-second-quickstart).
 

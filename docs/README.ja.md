@@ -98,7 +98,7 @@ use RedmeShield::Middleware               # Sinatra などの Rack アプリ(Rai
 
 詳しくは [Ruby](ruby.md)(英語)。
 
-Flask、Django、Next.js、Fastify、Koa、Gin、Fiber などは、[フレームワーク別の追加方法](guide.ja.md#フレームワークに組み込む)を見てください。
+Flask、Django、Next.js、Fastify、Koa、Gin、Fiber などは、[フレームワーク別の追加方法](guide.ja.md#フレームワークに組み込む)を見てください。独自の `upgrade` リスナーを持つ Node.js サーバー(WebSocket)には、もう 1 行必要です。同じ場所にあります。
 
 Shield は設定を環境変数から読みます。アプリが `.env` ファイルを自分で読まない場合は、`node --env-file=.env app.js`(Node.js 20.6 以降)で起動するか、[言語ごとの方法](guide.ja.md#30秒クイックスタート)に従ってください。
 

@@ -98,7 +98,7 @@ use RedmeShield::Middleware               # Sinatra 등 모든 Rack 앱 (Rails�
 
 자세히: [Ruby](ruby.md) (영문).
 
-Flask, Django, Next.js, Fastify, Koa, Gin, Fiber 등은 [프레임워크별 추가 방법](guide.ko.md#프레임워크에-장착하기)에 있습니다.
+Flask, Django, Next.js, Fastify, Koa, Gin, Fiber 등은 [프레임워크별 추가 방법](guide.ko.md#프레임워크에-장착하기)에 있습니다. `upgrade` 리스너를 따로 둔 Node.js 서버(WebSocket)는 한 줄이 더 필요하며, 같은 곳에 나와 있습니다.
 
 Shield는 설정을 환경 변수에서 읽습니다. 앱이 `.env` 파일을 스스로 읽지 않는다면 `node --env-file=.env app.js`(Node.js 20.6 이상)로 실행하거나 [언어별 방법](guide.ko.md#30초-빠른-시작)을 따르세요.
 

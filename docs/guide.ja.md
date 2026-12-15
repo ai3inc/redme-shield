@@ -103,6 +103,14 @@ export function proxy(request) {
 }
 ```
 
+**WebSocket (Node.js、6.4.2 から)。** Node.js のサーバーは、WebSocket のハンドシェイクを `upgrade` リスナーに渡すため、Express や Connect のミドルウェアを通りません。リスナーを `upgradeMiddleware()` で包むと、HTTP と同じアドレスの判定が適用され、ブロックまたは隔離されたアドレスは、ハンドシェイクのコードが動く前に拒否されます。このアダプターは拒否だけを行います。このチャネルでは、おとりも後続ページも返しません。ハンドシェイクの認証とセッションの権限の確認は、これまでどおりアプリケーションの役割です。
+
+```js
+// A WebSocket handshake arrives at the server's `upgrade` event, not at the middleware above.
+const guard = shield.shield.upgradeMiddleware();          // `shield` is what redmeShield() returned
+server.on('upgrade', (req, socket, head) => guard(req, socket, head, handleUpgrade));
+```
+
 ```python
 # FastAPI / Starlette / ASGI
 from redmeshield import ShieldMiddleware
@@ -144,7 +152,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # または: init --offline
 ```
 
-Laravel と Rails は追加の作業が不要です。パッケージが Shield を先頭に入れます。WordPress と素の PHP では、`init` が `wp-config.php` または `index.php` に追加する 2 行を表示します。Sinatra などの Rack アプリには `require 'redme_shield'` と `use RedmeShield::Middleware` の 2 行を追加してください。PHP では、アプリ自身が提供するパス(実在するファイル、ルート、WordPress 固有のパス)にデコイを使いません。PHP はリクエストの間に何も覚えていられないため、Shield は覚えておく必要のある内容を専用のフォルダに保存します。詳細・制限・計測値: [PHP](php.md) · [Ruby](ruby.md)(英語)。
+Laravel と Rails は追加の作業が不要です。パッケージが Shield を先頭に入れます。WordPress と素の PHP では、`init` が `wp-config.php` または `index.php` に追加する 2 行を表示します。Sinatra などの Rack アプリには `require 'redme_shield'` と `use RedmeShield::Middleware` の 2 行を追加してください。 Ruby の `close` は、すでにキューにある報告が送られるように、短く限られた時間だけ待ちます(6.4.2 から)。接続が止まっていても、終了が際限なく延びることはありません。PHP では、アプリ自身が提供するパス(実在するファイル、ルート、WordPress 固有のパス)にデコイを使いません。PHP はリクエストの間に何も覚えていられないため、Shield は覚えておく必要のある内容を専用のフォルダに保存します。詳細・制限・計測値: [PHP](php.md) · [Ruby](ruby.md)(英語)。
 
 ### 手元のマシンで確かめる
 

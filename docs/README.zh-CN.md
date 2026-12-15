@@ -98,7 +98,7 @@ use RedmeShield::Middleware               # Sinatra 等 Rack 应用(Rails 无需
 
 详见 [Ruby](ruby.md)(英文)。
 
-Flask、Django、Next.js、Fastify、Koa、Gin、Fiber 等框架，请看[各框架的添加方法](guide.zh-CN.md#接入你的框架)。
+Flask、Django、Next.js、Fastify、Koa、Gin、Fiber 等框架，请看[各框架的添加方法](guide.zh-CN.md#接入你的框架)。自己注册了 `upgrade` 监听器的 Node.js 服务器(WebSocket)还需要多加一行，同样见那里。
 
 Shield 从环境变量读取设置。如果你的应用不会自己读取 `.env` 文件，请用 `node --env-file=.env app.js`(Node.js 20.6 及以上)启动，或按[各语言的做法](guide.zh-CN.md#30-秒快速开始)操作。
 

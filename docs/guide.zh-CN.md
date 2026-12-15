@@ -103,6 +103,14 @@ export function proxy(request) {
 }
 ```
 
+**WebSocket(Node.js，从 6.4.2 起)。** Node.js 服务器把 WebSocket 握手交给 `upgrade` 监听器，Express 或 Connect 中间件看不到它。用 `upgradeMiddleware()` 包住这个监听器，就会应用与 HTTP 相同的地址判定：被拦截或隔离的地址会在你的握手代码运行之前被拒绝。这个适配器只做拒绝，不会在这个通道上返回诱饵或后续页面；握手的认证和会话权限仍然由你的应用负责。
+
+```js
+// A WebSocket handshake arrives at the server's `upgrade` event, not at the middleware above.
+const guard = shield.shield.upgradeMiddleware();          // `shield` is what redmeShield() returned
+server.on('upgrade', (req, socket, head) => guard(req, socket, head, handleUpgrade));
+```
+
 ```python
 # FastAPI / Starlette / ASGI
 from redmeshield import ShieldMiddleware
@@ -144,7 +152,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # 或:init --offline
 ```
 
-Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
+Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。 Ruby 的 `close` 会给已经排队的上报留出一段很短且有上限的时间发出去(从 6.4.2 起)；即使连接卡住，关闭也不会无限期拖延。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
 
 ### 在自己的机器上验证
 

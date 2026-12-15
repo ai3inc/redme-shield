@@ -103,6 +103,14 @@ export function proxy(request) {
 }
 ```
 
+**WebSocket (Node.js, from 6.4.2).** A Node.js server hands a WebSocket handshake to its `upgrade` listener, and Express or Connect middleware never sees it. Wrap the listener with `upgradeMiddleware()` and the same address decisions apply as for HTTP: a blocked or quarantined address is refused before your handshake code runs. The adapter only refuses. It serves no decoy and no follow-up page on this channel, and checking the handshake's credentials and the session's rights stays the job of your application.
+
+```js
+// A WebSocket handshake arrives at the server's `upgrade` event, not at the middleware above.
+const guard = shield.shield.upgradeMiddleware();          // `shield` is what redmeShield() returned
+server.on('upgrade', (req, socket, head) => guard(req, socket, head, handleUpgrade));
+```
+
 ```python
 # FastAPI / Starlette / ASGI
 from redmeshield import ShieldMiddleware
@@ -144,7 +152,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # or: init --offline
 ```
 
-Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `require 'redme_shield'` and `use RedmeShield::Middleware`. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
+Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `require 'redme_shield'` and `use RedmeShield::Middleware`. In Ruby, `close` gives reports that are already queued a short, limited time to leave (from 6.4.2); a connection that hangs cannot keep the shutdown open. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
 
 ### See it work on your machine
 
