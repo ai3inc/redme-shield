@@ -32,7 +32,8 @@ python3 bench/wheel_check.py --no-isolation            # wheel and sdist allow-l
 python3 tools/gen_crawlers.py --check                 # the three engines embed the same crawler snapshot
 ```
 
-No test opens a network connection or needs a credential.
+No test needs a credential or reaches another machine. One Node.js test (the WebSocket handshake adapter) opens a
+listening socket on the loopback address for a moment; no other test opens a network connection.
 
 ## Releases
 
