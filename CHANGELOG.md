@@ -4,6 +4,27 @@
 
 Upgrade is recommended for every install. Nothing has to be configured. Ordinary requests are answered as in 6.4.1.
 
+### When you upgrade
+
+- An engine that is not connected: nothing changes for requests and responses. If `REDME_SHIELD_DLP` is set on
+  such an engine, one new line appears in the log at start (`dlp_unpaired`).
+- A connected engine sends three more things, all listed in SECURITY.md: a report for a canary that a browser
+  sent in a credential header, the word list `hdr_sig` in reports it already made, and `dlp_local` in the usage
+  report. `REDME_SHIELD_USAGE=0` stops the usage report, as before.
+- With `REDME_SHIELD_DLP=swap`: a value written in two pieces with a pause between them is replaced within
+  narrower bounds than in 6.4.1. A value written in one piece is handled as before, except for the password of an
+  address with a list of hosts, which is now found.
+- IPv6: when several /64s next to each other are quarantined, the quarantine widens to their /56 or /48 (see
+  below). Where a provider gives each customer one /64 out of a shared /56 or /48, neighbours of probing customers
+  are refused for that time too. `REDME_SHIELD_QUARANTINE_WIDEN=56` or `off` limits how far it goes.
+- PHP: a state folder (`REDME_SHIELD_STATE_DIR`) inside the document root is no longer used. The engine keeps its
+  state in the default folder and does not read the old one, so quarantines that were running end with the upgrade.
+  Set a folder outside the document root.
+- Ruby with a shared state folder: during a rolling upgrade a 6.4.1 worker does not see the IPv6 entries and the
+  entries naming a forwarded client that 6.4.2 workers write (see below).
+- Node.js with WebSocket: `upgradeMiddleware()` does nothing until you put it in front of your `upgrade` listener,
+  and Socket.IO needs `io.engine.use(...)` instead. The guide shows both.
+
 ### Fixed (all five engines)
 
 - **An IPv6 client is quarantined together with its /64.** A client on IPv6 usually holds a whole /64 and can use
@@ -46,10 +67,17 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 - **Rule updates** (paired installs): an answer whose body is not a rules document (`null`, a number, a list)
   confirms nothing, and whether a "not modified" answer was signed is judged from that answer alone. When unsigned
   lists are allowed, an unsigned answer no longer stops a later "not modified" answer from confirming the policy
-  already in force.
+  already in force, unless that unsigned answer held plan or policy data: the policy on the rule server may then
+  have changed, and the one in force is confirmed again only by a signed answer or after an answer without policy
+  data.
 - **Reports to the rule server:** of the 20 reports a burst may send, the last 5 are kept for a returned canary, so
   a flood of decoy hits cannot keep that report from being sent.
 - **Paths in `onEvent` and `stats().recent`** show `?` in place of a control character.
+- **Several credentials in one `Authorization` header** (several lines, or one line divided by commas): the
+  request counts as a page load only if every credential is a Basic one. Before, the Node.js, Python, PHP and Ruby
+  engines looked at how the joined value began and the Go engine at the line that held the canary, so the same
+  request could quarantine its sender on one engine and not on another. Node.js's `http` module passes on only
+  the first `Authorization` line of a request.
 
 ### Fixed (the response check: Node.js, Python, Go)
 
@@ -67,6 +95,25 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 - **Go: the wait for the second piece of a value** never writes to the response while the handler may be setting
   headers. A first piece that is held as a whole goes out with the handler's next `Write`, `Flush` or return, and
   whether the response is looked at is decided from the headers of that moment.
+- **After a pause, less text is changed.** When a value is written in two pieces and the wait for the second
+  one ends, what follows of the value is replaced (6.4.1). For a private key block this now happens in whole lines
+  of base64 characters only, each when its line end has been seen. The sentence after an example key in
+  documentation, an example cut short with dots, a row of `x`, a hash, and the END line are no longer changed. The
+  first line of a key block counts as begun only with 32 characters that hold small letters, capitals and digits.
+  When a second pause falls inside a line of which fewer than 24 characters have been read, that one line goes out
+  as written. **What this costs:** a real key is replaced a little less often when a response pauses more than
+  once inside it. A key whose first line holds no digit in what had been written (about one key in a thousand at 40
+  characters) is not taken as begun, and each further pause near the start of a line lets one line through. In a
+  test that cuts a key in up to eight places with a pause after each, 45% of the lines of the key went out as
+  written, against 40% in 6.4.1. With a single pause the share is the same as in 6.4.1: the part written before the
+  pause.
+- **Addresses.** A list of hosts (`mongodb://a:27017,b:27017`), several addresses in a row and an IPv6 host with a
+  port are no longer taken for the start of a password. In an address with a list of hosts, the password ends at
+  the `@` before the first host: before, a user name further on in the list could make the range too long, and
+  the password went out as written. A password with an `@` in it is replaced up to the host, as before.
+- **Limits.** What follows a prefixed value is replaced as far as the longest value of its rule goes (it was 512
+  bytes for every rule, so the end of a longer value could go out as written). A key block is followed as far as a
+  whole block is looked at (8 KiB; it was 16 KiB).
 
 ### Fixed (one engine)
 
@@ -94,15 +141,54 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   reads a response signature that is not plain text as invalid, and notes that a WSGI server cannot tell
   `X_Forwarded_For` from `X-Forwarded-For`.
 - **Node.js:** `upgradeMiddleware()` applies the same client-address decisions to a Node `upgrade` listener, so an
-  address already refused over HTTP can be refused during a WebSocket handshake too. `REDME_SHIELD_DISABLED=1`
-  remains pure pass-through. A rule that names an unknown kind of decoy gets the default decoy. `util.inspect` and
-  `JSON.stringify` of an engine show no key material. `npx redme-shield scan` sends a key to the address that is set
-  in the same place as the key (the environment, or `.env`), as `doctor` does; `--url` decides otherwise.
+  address already refused over HTTP can be refused during a WebSocket handshake too. A refused handshake closes its
+  socket. `REDME_SHIELD_DISABLED=1` remains pure pass-through. A rule that names an unknown kind of decoy gets the
+  default decoy. `util.inspect` and `JSON.stringify` of an engine show no key material. `npx redme-shield scan` sends
+  a key to the address that is set in the same place as the key (the environment, or `.env`), as `doctor` does;
+  `--url` decides otherwise.
 - **Ruby:** `close` gives already queued event and probe reports a bounded grace period to leave before its cloud
-  thread stops. A stalled transport cannot keep shutdown open indefinitely.
+  thread stops. A stalled transport cannot keep shutdown open indefinitely: `close` gives up after 4 seconds. With
+  nothing queued it returns at once, and otherwise as soon as what was queued has left. It starts no rule update,
+  a second `close` does nothing, and a forked worker does not wait for anything of its parent's.
 - **Go:** a single IPv6 address in a block list is taken from global unicast space only, as ranges already were.
   `MaskIPs` also applies to the log line about an undeclared proxy. `CallbackHost` with an empty suffix finds
   nothing. The command line takes content, mode and owner of `.env` from the same open file.
+
+### Reports of a connected engine (Node.js, Python, Go)
+
+What is sent is listed in SECURITY.md, "What Leaves Your Server". New in this release:
+
+- A canary in a credential header of a request a browser assembled was refused without a report. It is now reported
+  (`canary_seen`, marked `browser`). Nobody is quarantined for it, as before.
+- Reports of decoy hits, and the probe reports of Node.js and Python, carry `hdr_sig`: a few words from a fixed
+  list that say how the request was put together (`ac:html`, `al`, `sf`, `sf:xsite`, `ch` …). No value of a header.
+- The usage report carries `dlp_local`: `off`, `detect` or `swap`, what you allow the response check to do here.
+
+### Said out loud (Node.js, Python, Go)
+
+- **The response check switched on, but nothing to work with.** `REDME_SHIELD_DLP=detect` or `swap` on an engine
+  that is not connected did nothing and said nothing. The engine now writes one line at start (`dlp_unpaired`), and
+  one line when it is connected but the workspace sends no response rules (`dlp_no_policy`). No request and no
+  response is handled differently.
+- **`doctor` shows the optional features** (Node.js, Python and Go command lines): the response check, follow-up
+  pages and shared quarantine, each with what it is set to here and, when the rule server was asked, whether the
+  workspace sends what it needs. A feature switched on without a connected workspace is a warning.
+
+### Documentation and tests
+
+- The Ruby example in the README has the `require 'redme_shield'` line that a plain `config.ru` needs.
+- The guide shows how to put `upgradeMiddleware()` in front of a `ws` server, what it does not do (no decoy on that
+  channel; the handshake's credentials stay the application's job), and what Socket.IO needs instead. Without one of
+  the two, a quarantined address can still open a WebSocket, as before this release.
+- README and guide say what a request made by a browser gets on a decoy path, and where that ends (6.4.1), and
+  describe the changes of this release: the /64 of an IPv6 client, `burst: quarantine` and browsers,
+  `clientIpHeader` with declared proxy ranges, which responses the response check leaves out, and the validators of
+  a changed response.
+- The PHP page: `REDME_SHIELD_TRUST_PROXY=0`, the two places for DNS lookups, a state directory inside the document
+  root, the `doctor` lines about `intl` and `mbstring`, and what PHP's built-in server does with a decoy path when
+  it runs without a router script.
+- Tests that depended on how busy the machine is no longer measure the clock: the inventory collector (its test
+  counts the work done in one turn of the event loop), the report budget, and DNS verification of crawlers.
 
 ## 6.4.1 — fixes
 

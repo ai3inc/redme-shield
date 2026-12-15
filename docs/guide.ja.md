@@ -105,7 +105,7 @@ export function proxy(request) {
 
 **WebSocket (Node.js)。** Node.js のサーバーは、WebSocket のハンドシェイクを `upgrade` リスナーに渡すため、Express や Connect のミドルウェアを通りません。下の 2 つのどちらかを入れない限り、ブロックまたは隔離されたアドレスでも WebSocket を開けます。`ws` を `{ server }` で取り付けた場合と Socket.IO がそうで、6.4.2 より前も同じでした。
 
-`ws` では、ハンドシェイクの前に `upgradeMiddleware()`(6.4.2 から)を置きます。HTTP と同じアドレスの判定が適用され、ブロックまたは隔離されたアドレスは 403 を受け取り、ハンドシェイクのコードは動きません。それ以外の接続は、そのまま渡されます。このアダプターは拒否だけを行います。このチャネルでは、おとりも後続ページも返しません(おとりのパスへのハンドシェイクはアプリケーションに渡し、そのアドレスはそれ以降隔離されます)。ハンドシェイクの認証とセッションの権限の確認は、これまでどおりアプリケーションの役割です。
+`ws` では、ハンドシェイクの前に `upgradeMiddleware()`(6.4.2 から)を置きます。HTTP と同じアドレスの判定が適用され、ブロックまたは隔離されたアドレスは 403 を受け取ってソケットが閉じられ、ハンドシェイクのコードは動きません。それ以外の接続は、そのまま渡されます。このアダプターは拒否だけを行います。このチャネルでは、おとりも後続ページも返しません(おとりのパスへのハンドシェイクはアプリケーションに渡し、そのアドレスはそれ以降隔離されます)。ハンドシェイクの認証とセッションの権限の確認は、これまでどおりアプリケーションの役割です。
 
 ```js
 // ws: create it with noServer and let the adapter decide before the handshake
@@ -165,7 +165,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # または: init --offline
 ```
 
-Laravel と Rails は追加の作業が不要です。パッケージが Shield を先頭に入れます。WordPress と素の PHP では、`init` が `wp-config.php` または `index.php` に追加する 2 行を表示します。Sinatra などの Rack アプリには `require 'redme_shield'` と `use RedmeShield::Middleware` の 2 行を追加してください。 Ruby の `close` は、すでにキューにある報告が送られるように、短く限られた時間だけ待ちます(6.4.2 から)。接続が止まっていても、終了が際限なく延びることはありません。PHP では、アプリ自身が提供するパス(実在するファイル、ルート、WordPress 固有のパス)にデコイを使いません。PHP はリクエストの間に何も覚えていられないため、Shield は覚えておく必要のある内容を専用のフォルダに保存します。詳細・制限・計測値: [PHP](php.md) · [Ruby](ruby.md)(英語)。
+Laravel と Rails は追加の作業が不要です。パッケージが Shield を先頭に入れます。WordPress と素の PHP では、`init` が `wp-config.php` または `index.php` に追加する 2 行を表示します。Sinatra などの Rack アプリには `require 'redme_shield'` と `use RedmeShield::Middleware` の 2 行を追加してください。 Ruby の `close` は、すでにキューにある報告を送ってから終わります(6.4.2 から)。キューが空ならすぐに、そうでなければ送り終わりしだい戻り、接続が止まっていても、遅くとも 4 秒後には戻ります。PHP では、アプリ自身が提供するパス(実在するファイル、ルート、WordPress 固有のパス)にデコイを使いません。PHP はリクエストの間に何も覚えていられないため、Shield は覚えておく必要のある内容を専用のフォルダに保存します。詳細・制限・計測値: [PHP](php.md) · [Ruby](ruby.md)(英語)。
 
 ### 手元のマシンで確かめる
 

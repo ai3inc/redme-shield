@@ -105,7 +105,7 @@ export function proxy(request) {
 
 **WebSocket (Node.js).** A Node.js server hands a WebSocket handshake to its `upgrade` listener, and Express or Connect middleware never sees it. Unless you add one of the two pieces below, a blocked or quarantined address can still open a WebSocket: that is so for `ws` attached with `{ server }` and for Socket.IO, and it was so before 6.4.2.
 
-For `ws`, put `upgradeMiddleware()` (from 6.4.2) in front of the handshake. The same address decisions apply as for HTTP: a blocked or quarantined address gets a 403 and your handshake code does not run; every other connection is handed on unchanged. The adapter only refuses. It serves no decoy and no follow-up page on this channel (a handshake for a decoy path is handed to your application, and the address is quarantined from then on), and checking the handshake's credentials and the session's rights stays the job of your application.
+For `ws`, put `upgradeMiddleware()` (from 6.4.2) in front of the handshake. The same address decisions apply as for HTTP: a blocked or quarantined address gets a 403, its socket is closed, and your handshake code does not run; every other connection is handed on unchanged. The adapter only refuses. It serves no decoy and no follow-up page on this channel (a handshake for a decoy path is handed to your application, and the address is quarantined from then on), and checking the handshake's credentials and the session's rights stays the job of your application.
 
 ```js
 // ws: create it with noServer and let the adapter decide before the handshake
@@ -165,7 +165,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # or: init --offline
 ```
 
-Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `require 'redme_shield'` and `use RedmeShield::Middleware`. In Ruby, `close` gives reports that are already queued a short, limited time to leave (from 6.4.2); a connection that hangs cannot keep the shutdown open. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
+Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `require 'redme_shield'` and `use RedmeShield::Middleware`. In Ruby, `close` lets reports that are already queued leave (from 6.4.2): it returns at once when nothing is queued, as soon as they have left otherwise, and after 4 seconds at the latest when the connection hangs. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
 
 ### See it work on your machine
 

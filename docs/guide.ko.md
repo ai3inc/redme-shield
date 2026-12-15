@@ -105,7 +105,7 @@ export function proxy(request) {
 
 **WebSocket (Node.js).** Node.js 서버는 WebSocket 핸드셰이크를 `upgrade` 리스너로 넘기기 때문에 Express·Connect 미들웨어를 거치지 않습니다. 아래 둘 중 하나를 넣지 않으면 차단되거나 격리된 주소도 WebSocket 을 열 수 있습니다. `ws` 를 `{ server }` 로 붙인 경우와 Socket.IO 가 그렇고, 6.4.2 이전에도 그랬습니다.
 
-`ws` 는 핸드셰이크 앞에 `upgradeMiddleware()`(6.4.2부터)를 둡니다. HTTP와 같은 주소 판정이 적용되어, 차단되거나 격리된 주소는 403 을 받고 핸드셰이크 코드는 실행되지 않습니다. 그 밖의 연결은 그대로 넘어갑니다. 이 어댑터는 거절만 합니다. 이 채널에서는 미끼도 후속 페이지도 내주지 않으며(미끼 경로로 온 핸드셰이크는 애플리케이션으로 넘기고, 그 주소는 그때부터 격리됩니다), 핸드셰이크의 인증과 세션 권한 확인은 그대로 애플리케이션의 몫입니다.
+`ws` 는 핸드셰이크 앞에 `upgradeMiddleware()`(6.4.2부터)를 둡니다. HTTP와 같은 주소 판정이 적용되어, 차단되거나 격리된 주소는 403 을 받고 그 소켓은 닫히며, 핸드셰이크 코드는 실행되지 않습니다. 그 밖의 연결은 그대로 넘어갑니다. 이 어댑터는 거절만 합니다. 이 채널에서는 미끼도 후속 페이지도 내주지 않으며(미끼 경로로 온 핸드셰이크는 애플리케이션으로 넘기고, 그 주소는 그때부터 격리됩니다), 핸드셰이크의 인증과 세션 권한 확인은 그대로 애플리케이션의 몫입니다.
 
 ```js
 // ws: create it with noServer and let the adapter decide before the handshake
@@ -165,7 +165,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # 또는: init --offline
 ```
 
-Laravel과 Rails는 더 할 일이 없습니다. 패키지가 Shield를 맨 앞에 넣습니다. WordPress와 일반 PHP는 `init`이 `wp-config.php`나 `index.php`에 추가할 두 줄을 알려 줍니다. Sinatra 같은 Rack 앱은 `require 'redme_shield'`와 `use RedmeShield::Middleware` 두 줄을 추가하세요. Ruby의 `close`는 이미 대기 중인 보고가 나갈 수 있도록 짧고 한정된 시간을 줍니다(6.4.2부터). 연결이 멈춰 있어도 종료가 끝없이 늘어지지 않습니다. PHP에서는 앱이 직접 제공하는 경로(실제 파일, 라우트, WordPress 고유 경로)에 미끼를 쓰지 않습니다. PHP는 요청 사이에 아무것도 기억하지 못하므로, Shield는 기억해야 할 내용을 전용 폴더에 보관합니다. 자세한 내용, 한계, 측정값: [PHP](php.md) · [Ruby](ruby.md) (영문).
+Laravel과 Rails는 더 할 일이 없습니다. 패키지가 Shield를 맨 앞에 넣습니다. WordPress와 일반 PHP는 `init`이 `wp-config.php`나 `index.php`에 추가할 두 줄을 알려 줍니다. Sinatra 같은 Rack 앱은 `require 'redme_shield'`와 `use RedmeShield::Middleware` 두 줄을 추가하세요. Ruby의 `close`는 이미 대기 중인 보고를 내보낸 뒤 끝납니다(6.4.2부터). 대기 중인 것이 없으면 곧바로, 있으면 다 나가는 대로 돌아오고, 연결이 멈춰 있어도 늦어도 4초 뒤에는 돌아옵니다. PHP에서는 앱이 직접 제공하는 경로(실제 파일, 라우트, WordPress 고유 경로)에 미끼를 쓰지 않습니다. PHP는 요청 사이에 아무것도 기억하지 못하므로, Shield는 기억해야 할 내용을 전용 폴더에 보관합니다. 자세한 내용, 한계, 측정값: [PHP](php.md) · [Ruby](ruby.md) (영문).
 
 ### 내 컴퓨터에서 확인하기
 

@@ -105,7 +105,7 @@ export function proxy(request) {
 
 **WebSocket(Node.js)。** Node.js 服务器把 WebSocket 握手交给 `upgrade` 监听器，Express 或 Connect 中间件看不到它。如果不加下面两种做法之一，被拦截或隔离的地址仍然可以打开 WebSocket：用 `{ server }` 挂载的 `ws` 和 Socket.IO 都是这样，6.4.2 之前也是如此。
 
-对于 `ws`，在握手之前放上 `upgradeMiddleware()`(从 6.4.2 起)。它应用与 HTTP 相同的地址判定：被拦截或隔离的地址得到 403，你的握手代码不会运行；其他连接原样交给你。这个适配器只做拒绝，不会在这个通道上返回诱饵或后续页面(指向诱饵路径的握手会交给你的应用，该地址从此被隔离)；握手的认证和会话权限仍然由你的应用负责。
+对于 `ws`，在握手之前放上 `upgradeMiddleware()`(从 6.4.2 起)。它应用与 HTTP 相同的地址判定：被拦截或隔离的地址得到 403，其套接字随即关闭，你的握手代码不会运行；其他连接原样交给你。这个适配器只做拒绝，不会在这个通道上返回诱饵或后续页面(指向诱饵路径的握手会交给你的应用，该地址从此被隔离)；握手的认证和会话权限仍然由你的应用负责。
 
 ```js
 // ws: create it with noServer and let the adapter decide before the handshake
@@ -165,7 +165,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # 或:init --offline
 ```
 
-Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。 Ruby 的 `close` 会给已经排队的上报留出一段很短且有上限的时间发出去(从 6.4.2 起)；即使连接卡住，关闭也不会无限期拖延。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
+Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。 Ruby 的 `close` 会先把已经排队的上报发出去再结束(从 6.4.2 起)：没有排队的内容时立即返回，有的话发完就返回；即使连接卡住，最迟 4 秒后也会返回。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
 
 ### 在自己的机器上验证
 
