@@ -6669,8 +6669,9 @@ var (
 )
 
 const (
-	dlpPEMLine = 24 // a line of a key block shorter than this counts only as the last one
-	dlpPEMOpen = 80 // a line longer than any line of a key block is replaced before its end has been seen
+	dlpPEMLine = 24  // a line of a key block shorter than this counts only as the last one
+	dlpPEMOpen = 80  // a line longer than any line of a key block is replaced before its end has been seen
+	dlpPEMWait = 120 // more bytes than this never wait for the next piece
 )
 
 // dlpPEMGo reads key material that follows a first part that went out (see dlpEngine.release). Only lines of base64
@@ -6796,6 +6797,12 @@ scan:
 		}
 	} else if ss >= 0 && !final {
 		ct.waitAt, ct.last, esc = ss, true, false
+	}
+	// What waits is never more than a line and a half: beyond that it is not a line of a key block.
+	if ct.waitAt >= 0 && lim-ct.waitAt > dlpPEMWait {
+		at := ct.waitAt
+		ct.waitAt, ct.stop = -1, true
+		return at, ranges
 	}
 	ct.ln, ct.skip, ct.esc, ct.pad = ln+cnt, skip, esc, pad
 	if ct.waitAt >= 0 {

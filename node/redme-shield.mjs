@@ -1098,6 +1098,7 @@ function dlpUriAt(buf, colon, j) {
 // continuation is over.
 const DLP_PEM_LINE = 24;
 const DLP_PEM_OPEN = 80;
+const DLP_PEM_WAIT = 120;
 function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false) {
   let ln = ct.ln;
   let skip = ct.skip;
@@ -1151,6 +1152,8 @@ function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false) {
     if (ln + cnt >= DLP_PEM_OPEN) ranges.push(rs, esc ? lim - 1 : lim);
     else if (!final) { ct.waitAt = rs < lim ? rs : lim; esc = false; pad = false; cnt = 0; }
   } else if (ss >= 0 && !final) { ct.waitAt = ss; ct.last = true; esc = false; }
+  // What waits is never more than a line and a half: beyond that it is not a line of a key block.
+  if (ct.waitAt >= 0 && lim - ct.waitAt > DLP_PEM_WAIT) { const at = ct.waitAt; ct.waitAt = -1; ct.stop = true; return at; }
   ct.ln = ln + cnt;
   ct.skip = skip;
   ct.esc = esc;

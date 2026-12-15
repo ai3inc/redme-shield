@@ -1150,6 +1150,7 @@ def _dlp_run_rx(table: bytes):
 _DLP_GOES_ON = _dlp_run_rx(bytes(1 if 33 <= c < 127 and chr(c) not in "\"'<>\\`@,;&(){}[]" else 0 for c in range(256)))
 _DLP_PEM_LINE = 24
 _DLP_PEM_OPEN = 80
+_DLP_PEM_WAIT = 120
 _DLP_DIGIT_RX = re.compile(rb"[0-9]")
 _DLP_PORT_RX = re.compile(rb"[0-9]{1,5}[^A-Za-z0-9]")
 _DLP_B64_RUN_RX = re.compile(rb"[A-Za-z0-9+/]*")
@@ -1510,6 +1511,12 @@ def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: li
         ct.wait_at = ss
         ct.last = True
         esc = False
+    # What waits is never more than a line and a half: beyond that it is not a line of a key block.
+    if ct.wait_at >= 0 and lim - ct.wait_at > _DLP_PEM_WAIT:
+        at = ct.wait_at
+        ct.wait_at = -1
+        ct.stop = True
+        return at
     ct.ln = ln + cnt
     ct.skip = skip
     ct.esc = esc
