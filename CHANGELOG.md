@@ -5,6 +5,11 @@
 An install that is not paired with a workspace behaves exactly as in 6.3.1: the same decisions, the same responses, and
 no call to any server. Everything below needs a paired workspace, and most of it needs a paid plan.
 
+For a paired install: shared quarantine, the request totals and the canary reports are **on** (the first and the last
+when the plan includes them; each has an off switch below). The response check, environment values in it and follow-up
+pages are **off** until you switch them on. A paired engine that gets no policy from the rule server answers requests
+exactly as 6.3.1 does; what it sends differs in four ways, listed under "What a paired engine now sends".
+
 ### Added (Node.js, Python and Go)
 
 - **Block once, on every server.** When one server of a workspace quarantines an address, the other servers of the
@@ -14,9 +19,17 @@ no call to any server. Everything below needs a paired workspace, and most of it
 - **Response check** (off by default). With `REDME_SHIELD_DLP=detect` the engine counts values in your text responses
   that look like an API key, a private key or a database password. With `REDME_SHIELD_DLP=swap` it also replaces the
   kinds the workspace marks for it with a made-up value of the same length, and recognises that value if someone
-  sends it back. The response is never held back as a whole: a stream leaves as it is written. Paths that show a
-  user their own key can be excluded (`REDME_SHIELD_DLP_ALLOW_PATHS`). What one response may cost has a fixed ceiling
-  (2 ms and 1 MiB unless you raise it locally with `dlpLimits`, at most 10 ms and 4 MiB).
+  sends it back. The response is never collected as a whole and its bytes arrive in order; only the last few bytes of
+  a piece can wait for the next piece (at most 100 ms; with WSGI until the next piece), so where a piece ends can
+  move. Paths that show a user their own key can be excluded (`REDME_SHIELD_DLP_ALLOW_PATHS`); a service that hands
+  private keys to its users must exclude those paths before using `swap`. One response gets at most 2 ms of processor
+  time and 1 MiB (you can raise both locally with `dlpLimits`, up to 10 ms and 4 MiB): the time is read inside a
+  piece too, and what lies past the limit goes out unchecked. A response your app compressed is not looked at
+  (`stats().dlp.skipped.encoded` counts them). An engine in `observe` mode counts and replaces nothing.
+- **Environment values in the response check** (off by default). `REDME_SHIELD_DLP_ENV=NAME1,NAME2` also looks for
+  the values of the variables you name. They must be named one by one (`=1` is not accepted), a variable whose name
+  says the value is public is left out, and a value found this way is only counted unless you also set
+  `REDME_SHIELD_DLP_ENV_SWAP=1`.
 - **Follow-up pages** (off by default). With `REDME_SHIELD_MAZE=on`, a client that took a decoy and follows the link
   in it gets further made-up pages instead of the plain refusal, so an automated tool spends more requests and time.
   Only a quarantined address with a signed link gets them, they never call your application, and they are limited in
@@ -42,24 +55,37 @@ no call to any server. Everything below needs a paired workspace, and most of it
 
 ### What a paired engine now sends
 
-- With a rule update: the header `x-shield-caps`, the names of the features this engine understands.
-- With a decoy, canary or quarantine report: whether the quarantine named the address alone (`narrow`), and for a
-  returned canary its kind and the mark of the address it was given to.
-- New reports: request totals (`POST /v1/usage`), a response-check finding (kind, rule name, count, status and the
-  shape of the path — never the value, the path or the address the response went to), and steps through follow-up
-  pages (address, marks and counts).
-- Never sent: request or response bodies, header values, site names, or a value the response check found.
+Compared with 6.3.1, a paired engine that gets no policy differs in these four ways:
+
+- the version number in its `User-Agent`;
+- with a rule update, the header `x-shield-caps`: the names of the features this engine understands;
+- with a decoy, canary or quarantine report, whether the quarantine named the address alone (`narrow`);
+- every five minutes, the request totals (`POST /v1/usage`).
+
+With the features in force it also sends: for a returned canary its kind and the mark of the address it was given to;
+a response-check finding (kind, rule name, count, status and the shape of the path — never the value, the path or the
+address the response went to); steps through follow-up pages (address, marks and counts); and the call-back host
+named in an attack request. The new reports carry no request or response body, no header value, no site name and no
+value the response check found. (`POST /v1/probes` sends the request host, as it did before 6.4.0.) The full table is
+in SECURITY.md.
 
 ### Fixed
 
 - Go: a rule update in which a field arrives in another form than the engine expects (a list sent as an object, for
   instance) is applied, and only that field is left out, as in the other engines. Before, the Go engine refused such
-  an update as a whole and kept the rules it had.
+  an update as a whole. **For a paired Go install this is the first release that applies the rules of its workspace**
+  (block lists, learned decoys, `User-Agent` rules): start it with `REDME_SHIELD_MODE=observe` if you want to see what
+  it would refuse first.
 
 ### Not in this release
 
 - PHP and Ruby: the engines are those of 6.3.1 with the new version number. They do not announce the features above,
   so a rule server sends them the same rules as before.
+
+### Documentation
+
+- The guide (four languages) has a section on these features: how to switch each on, what it does not see, what it
+  costs. SECURITY.md lists everything a paired engine sends.
 
 ### Packages
 

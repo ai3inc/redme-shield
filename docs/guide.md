@@ -475,6 +475,66 @@ What a connected engine sends to the cloud, and what it never sends, is listed i
 
 ---
 
+## Features for paid plans (6.4.0, Node.js, Python and Go)
+
+These need a connected workspace, and each needs a plan that includes it ([plan comparison](../README.md#compare-plans)). The PHP and Ruby engines do not have them yet. An engine that is not connected behaves as before.
+
+| Feature | Default when connected | Switch |
+| :--- | :--- | :--- |
+| Block once, on every server | on, if the plan includes it | `REDME_SHIELD_FLEET=off` |
+| Request totals for the console | on | `REDME_SHIELD_USAGE=0` |
+| Who a returned canary was given to | on, if the plan includes it | `REDME_SHIELD_CHAIN=off` |
+| Response check | **off** | `REDME_SHIELD_DLP=detect` or `swap` |
+| Environment values in the response check | **off** | `REDME_SHIELD_DLP_ENV=NAME1,NAME2` |
+| Follow-up pages | **off** | `REDME_SHIELD_MAZE=observe` or `on` |
+| Everything the rule server sends besides block lists | on | `REDME_SHIELD_POLICY=off` |
+
+What to look for comes from the rule server as plain data (fixed kinds, numbers, short literal text), is accepted only with a valid response signature, and is checked before use. The rule server can lower a setting of yours, never raise it.
+
+**Go: this release is the first that applies the rules of a connected workspace.** Up to 6.3.1 the Go engine did not apply a rule update from the rule server (block lists, learned decoys, `User-Agent` rules); it ran on its built-in rules. If you run a connected Go engine, start 6.4.0 with `REDME_SHIELD_MODE=observe`, look at what it would refuse, then enforce.
+
+### Block once, on every server
+
+When one server of a workspace quarantines an address, the others refuse it too, usually within a minute, until that quarantine ends. Only addresses quarantined by address alone are shared, and only addresses of rented servers; an address of a phone network or a home line is not. Known crawlers, your allow-list, `isProtected` callers, private addresses and QA-token requests are never refused this way, and neither is a request that arrives through a proxy you have not declared.
+
+### Response check
+
+With `REDME_SHIELD_DLP=detect` the engine counts values in your text responses that look like an API key, a private key or a database password, and the console shows the kind, the count and the shape of the path. It counts by shape, so a value that is meant to be public (a public key id, a key a web page carries on purpose) is counted too. With `swap` it also replaces the kinds the workspace marks for it (by default a private key block) with a made-up value of the same length. Start with `detect` for a week or two.
+
+- **Where it works.** Only responses that pass through the middleware: `middleware()` (Express, Connect, Fastify, Koa, `node:http`), `ShieldMiddleware` (ASGI: FastAPI, Starlette), `ShieldWSGIMiddleware` (Flask and other WSGI apps), `Middleware()` (Go `net/http`, Gin, Echo). It does **not** apply where you call `decideRequest()` yourself (the Next.js `proxy.js` and Hono examples) or with Fiber.
+- **What it does not look at.** A response your app compressed (see below), `HEAD`, `206`, `304`, downloads (`Content-Disposition: attachment`), static file extensions, anything after a binary byte, UTF-16/32, upgraded connections, and paths you exclude with `REDME_SHIELD_DLP_ALLOW_PATHS`.
+- **Compression.** If a compression middleware runs after Shield, the response is already compressed when Shield sees it and nothing is looked at. Mount compression *before* Shield (outside it), or let your proxy compress. `stats().dlp.skipped.encoded` counts the responses skipped for this reason.
+- **Only the first part of a large response.** One response gets at most 2 ms of processor time and 1 MiB. On Node.js and Python 2 ms is roughly the first 100 KB of text (more for plain markup on Node.js); the rest goes out unchecked. You can raise both (`REDME_SHIELD_DLP_BUDGET_US` up to 10000, `REDME_SHIELD_DLP_MAX_SCAN` up to 4194304).
+- **Cost.** Each text response costs extra processor time: about 0.07 ms (Node.js), 0.2 ms (Python) and 0.03 ms (Go) for 16 KB, and about 0.3 ms, 1.8 ms and 0.2 ms for 100 KB, measured on one test machine. A process that is already at full load serves fewer large text responses (in that test, 100 KB pages: about half as many with Go, a quarter with Express, a tenth to a sixth with FastAPI and Flask). With the check off there is no cost.
+- **Streams.** The bytes are the same, but where one piece ends can move: a piece that ends with the first letters of something that might be a key is held back until the next piece, for at most 100 ms (with WSGI: until the next piece arrives). Server-sent events are not affected.
+- **`swap` changes responses.** If your service hands a private key to its user (a service-account file, an SSH key you generate, a key shown in documentation), exclude those paths with `REDME_SHIELD_DLP_ALLOW_PATHS` first, or the user gets a key that does not work. A response in which a value was replaced gets `Cache-Control: private, no-store` (`dlpNoStore: false` keeps yours; an app that sends its headers before the body keeps its own). With `REDME_SHIELD_MODE=observe` nothing is replaced, only counted.
+- **Environment values.** `REDME_SHIELD_DLP_ENV=STRIPE_SECRET_KEY,DATABASE_PASSWORD` also looks for the values of the variables you name. Name them one by one: `=1` is not accepted, because many variables with `KEY` in their name hold public keys. A variable whose name says it is public or not a secret (`PUBLIC`, `PUBLISHABLE`, `SITE_KEY`, `ANON`, `CLIENT_ID`, a name starting with `VITE_`, `REACT_APP_` or `GATSBY_`, a name part `ID`, `NAME`, `REALM`, `PATH` or `URL`), or whose value starts with `pk_`, is left out even if you name it. Such a value is counted; it is replaced only if you also set `REDME_SHIELD_DLP_ENV_SWAP=1`. **Do not name a variable whose value is sent to browsers** (a maps, search, Firebase or Mapbox key and other public keys): the engine cannot tell from the name that it is public. A name that is not set in the environment (a typo, different letter case) is skipped without a message; `stats().dlp.envValues` shows how many values are looked for, and that number includes the engine's own key.
+
+### Follow-up pages
+
+With `REDME_SHIELD_MAZE=on`, a client that took a decoy and follows the link in it gets further made-up pages instead of the plain refusal. This makes an automated tool spend more requests, tokens and time on your decoys. `observe` only counts the requests that would have been answered. Only a quarantined address with a link signed for it gets a page; known crawlers, your allow-list, `isProtected` callers and private addresses never do, and following a link quarantines nobody. Pages are text with links back into the pages, never call your application, and carry no script.
+
+| Limit | Default | Highest you can set (`mazeLimits`) |
+| :--- | :--- | :--- |
+| Slow downloads at once | 8 | 64 |
+| Pages per address per minute | 30 | 120 |
+| Pages per process per minute | 600 | 6000 |
+| Bytes per page | 65536 | 262144 |
+| Slow download: duration, speed | 20 s, 512 B/s | 60 s, 2048 B/s |
+| Pages per decoy link | 400 | 2000 |
+| Pages per process per second | 100 | fixed |
+| How long a link is valid | 24 hours | fixed |
+
+Over a limit the answer is the ordinary refusal. The slow download is written only by the Node.js middleware, Go `net/http` and the ASGI middleware; with WSGI, and where you call `decideRequest()` yourself, such a link gets an ordinary page.
+
+### Who a returned canary was given to
+
+When a canary comes back from another address, the report says which address it had been given to (as a keyed mark, not the address) and what kind of canary it is. If the attacker's tool touches one of the traps directly, the console can show the real server behind the changing addresses. When a request that a rule already acted on names a call-back host in a known attack form, that host name is reported.
+
+Everything a connected engine sends is listed in [SECURITY.md](../SECURITY.md#what-leaves-your-server).
+
+---
+
 ## Run the checks, and links
 
 ```bash
