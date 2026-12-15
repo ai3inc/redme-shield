@@ -800,7 +800,9 @@ test('text without a value comes out unchanged however it is cut and wherever th
     '{"delta":-12345}', '- milk', '$ ls -la', 'zz-test-plan', 'zz-', 'zz-testing', 'ZZKY', 'ZZKYoto', 'zzm_', 'zzdb://localhost:5432/app',
     'zzcache://cache-1:6379', 'zzdb://app:${DB_PASSWORD}@db/x', 'zzdb://app:password@db/x', 'order 5500 0000 0000 0004 1234', '2024 1215 0930 1122',
     '4111', '1111 1111', 'data: {"t":"-"}\n\n', '-----BEGIN', '-----BEGIN PRIVATE KEY-----\nis the first line', 'PRIVATE KEY-----', '-----END PRIVATE KEY-----',
-    'Qw3rTy', 'Qw3rTy-zz', 'Qw3rTy-zz-violin', 'eyJhbGciOi', '\\n', '"', ',', '.', '\n', '키 머리 줄', 'sk-learn', 'token', 's', 'z'];
+    'Qw3rTy', 'Qw3rTy-zz', 'Qw3rTy-zz-violin', 'eyJhbGciOi', '\\n', '"', ',', '.', '\n', '키 머리 줄', 'sk-learn', 'token', 's', 'z',
+    'zzdb://db1.internal:27017,db2.internal:27017,db3.internal:27017/app', 'zzcache://10.0.0.1:6379,zzcache://10.0.0.2:6379', 'zzdb://mq1:5672;zzdb://mq2:5672',
+    'zzdb://[2001:db8::1]:5432/app', 'url(zzdb://db:3306)}.cls-a1B2c3{color:red}'];
   // Words are divided as in text: glued together, the ones above would add up to something that is a value in all but length.
   const seps = [' ', ' ', ' ', '\n', ', ', '": "', '. ', '/', '\t', '='];
   const policy = { ...V.policy, budget_us: 50000, rules: V.policy.rules.map((r) => (r.act === 'detect' ? { ...r, act: r.kind === 'luhn_card' ? 'mask' : 'swap' } : r)) };
@@ -968,4 +970,62 @@ test('HTTP/2: a response arrives whole whatever its last byte is, and a value in
     }
     assert.equal(h.s.stats().dlp.partial, 0, 'nothing was released on the timer');
   } finally { h.restore(); }
+});
+
+// The same, with a rule set of the kind a workspace uses (key formats their issuers document) and the text of
+// documentation and configuration: example keys cut short, rows of x, hashes, lists of hosts, IPv6 hosts. Pieces are
+// of any size here, and the wait ends after some of them only, so that a first part can be long enough to count as
+// the start of a value. Run twice: with a private key block replaced and everything else only counted, and with
+// every rule set to replace.
+for (const how of ['a key block is replaced, the rest is counted', 'every rule replaces']) test(`documentation and configuration text comes out unchanged (${how})`, () => {
+  const D = JSON.parse(fs.readFileSync(new URL('./dlp_sample_rules.json', import.meta.url), 'utf8'));
+  const rules = how === 'every rule replaces' ? D.policy.rules.map((r) => ({ ...r, act: r.kind === 'luhn_card' ? 'mask' : 'swap' })) : D.policy.rules;
+  const policy = { ...D.policy, rules, budget_us: 50000 };
+  let seed = Number(process.env.REDME_SHIELD_TEST_SEED) || 0x51ed270;
+  const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+  const pick = (a) => a[rnd(a.length)];
+  const heads = ['-----BEGIN PRIVATE KEY-----', '-----BEGIN RSA PRIVATE KEY-----', '-----BEGIN EC PRIVATE KEY-----', '-----BEGIN OPENSSH PRIVATE KEY-----'];
+  const line = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj';
+  // what stands on the line after the first line of an example: in place of key material, or after a part of it
+  const instead = ['x'.repeat(64), '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08', 'ThisLineIsOnlyAPlaceholderForTheKeyMaterialYouGet',
+    '/etc/ssl/private/server/example/keys/service/key.pem', 'https://example.com/docs/keys/how-to-make-a-key', 'REPLACE_ME', 'and then the lines of the key', '<your key here>', '...'];
+  const cutShort = ['... (truncated)', '...', ' (example)', '<the rest of your key>', '", "note": "example only"'];
+  const schemes = ['postgres', 'postgresql', 'mysql', 'mongodb', 'mongodb+srv', 'redis', 'rediss', 'amqp'];
+  const hosts = ['localhost', '127.0.0.1', 'db1.internal', 'cache-1', '[2001:db8::1]', '[::1]', 'mq1'];
+  const ports = ['5432', '3306', '27017', '6379', '5672'];
+  const address = () => {
+    const s = pick(schemes);
+    const one = () => `${pick(hosts)}:${pick(ports)}`;
+    return pick([`${s}://${one()}/app`, `${s}://${one()},${one()},${one()}/app?replicaSet=rs0`, `${s}://${one()},${s}://${one()}`, `${s}://${one()};${s}://${one()}`,
+      `${s}://${Array.from({ length: 7 }, one).join(',')},ro@${pick(hosts)}/app`, `${s}://${one()},ro@${pick(hosts)}/app`,
+      `${s}://user:password@${one()}/db`, `${s}://app:\${DB_PASSWORD}@${one()}`, `url(${s}://${one()})}.cls-a1B2c3{color:red}`, `${s}://USER:PASSWORD@HOST:${pick(ports)}/DB`]);
+  };
+  const words = ['Save', 'it', 'as', 'key.pem', 'and', 'run', 'chmod', '600', 'The', 'file', 'starts', 'with', 'Done', 'export', 'DATABASE_URL=', 'API_KEY=', 'sk-', 'sk-proj-', 'ghp_',
+    'AKIA', 'xoxb-', 'glpat-', 'sk-learn', 'state-of-the-art', '- milk', '4111 1111', '2024 1215 0930 1122', '-----', '-----END PRIVATE KEY-----', '```', '키 파일 예시'];
+  const seps = [' ', ' ', ' ', '\n', '\n', ', ', '": "', '. ', '\t', '\\n'];
+  const part = () => {
+    const k = rnd(10);
+    if (k < 1) return `${pick(heads)}${pick(['\n', '\\n', '\r\n'])}${line.slice(0, 32 + rnd(33))}${pick(cutShort)}`;
+    if (k < 2) return `${pick(heads)}${pick(['\n', '\\n', '\r\n'])}${pick(instead)}`;
+    if (k < 3) return `${pick(heads)}${pick([' ', '\n', ', ', '. '])}`;
+    if (k < 5) return address();
+    return pick(words);
+  };
+  const scan = (parts, releaseAfter) => local._dlpTry(policy, parts, { mode: 'swap', ip: V.ip, env: V.env, clock: () => 0, releaseAfter });
+  let checked = 0;
+  const texts = Number(process.env.REDME_SHIELD_TEST_TEXTS) || 4000;
+  for (let t = 0; t < texts; t++) {
+    let text = '';
+    for (let w = 3 + rnd(10); w > 0; w--) text += part() + pick(seps);
+    const whole = Buffer.from(text);
+    if (!Buffer.concat(scan([whole], []).out).equals(whole)) continue; // the parts happened to add up to a value
+    const parts = [];
+    const release = [];
+    const small = rnd(3) === 0;
+    for (let at = 0; at < whole.length;) { const n = 1 + rnd(small ? 6 : 60); parts.push(Buffer.from(whole.subarray(at, at + n))); at += n; if (rnd(3) === 0) release.push(parts.length - 1); }
+    const res = scan(parts, release);
+    assert.equal(Buffer.concat(res.out).toString('latin1'), whole.toString('latin1'), `changed: ${JSON.stringify(parts.map((p) => p.toString()))} wait ended after ${JSON.stringify(release)}`);
+    checked++;
+  }
+  assert.ok(checked > texts * (how === 'every rule replaces' ? 0.5 : 0.9), `only ${checked} texts were checked`);
 });

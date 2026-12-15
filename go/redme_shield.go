@@ -6652,10 +6652,10 @@ var (
 	dlpPEMEnd        = []byte("-----END ")
 	dlpPEMLabel      = []byte("PRIVATE KEY")
 	dlpPEMHeadEnd    = []byte("PRIVATE KEY-----")
-	// Bytes a value can go on with after a piece of it was let go (see dlpEngine.release): [a key block, an address].
-	// A key block goes on over line ends. (A prefixed value goes on in the characters its rule names, a card number
-	// never goes on, a value from the environment is known.)
-	dlpGoesOn = func() [2]*[256]uint8 {
+	// Bytes a value can go on with after a piece of it was let go (see dlpEngine.release). (A prefixed value goes on in
+	// the characters its rule names, a key block has rules of its own (dlpPEMGo), a card number never goes on, a value
+	// from the environment is known.)
+	dlpGoesOn = func() *[256]uint8 {
 		const ends = "\"'<>\\`@,;&(){}[]"
 		other := &[256]uint8{}
 		for c := 33; c < 127; c++ {
@@ -6664,9 +6664,145 @@ var (
 		for i := 0; i < len(ends); i++ {
 			other[ends[i]] = 0
 		}
-		return [2]*[256]uint8{dlpTable(dlpAlphabets["b64"] + "=\r\n\\"), other}
+		return other
 	}()
 )
+
+const (
+	dlpPEMLine = 24 // a line of a key block shorter than this counts only as the last one
+	dlpPEMOpen = 80 // a line longer than any line of a key block is replaced before its end has been seen
+)
+
+// dlpPEMGo reads key material that follows a first part that went out (see dlpEngine.release). Only lines of base64
+// characters are replaced, and a line counts only when its end has been seen: a line end (CR, LF, or the two
+// characters \n, \r of a key inside a JSON string). A line shorter than dlpPEMLine characters counts only as the last
+// one, with the END line after it. A space, a hyphen, a dot or any other character ends the continuation, and the
+// line it stands on stays as written: the sentence after an example key, an example cut short, and the END line are
+// not key material. A line whose end is not in the piece waits for the next piece (ct.waitAt; ct.last when it is a
+// short line that has ended), unless it is longer than any line of a key block (dlpPEMOpen): then it is replaced as
+// it comes. dry reads bytes that have gone out already: nothing waits. Positions of the bytes to replace are added
+// to ranges in pairs. Returns how many bytes of buf were read as key material; ct.stop says that the continuation
+// is over.
+func dlpPEMGo(ct *dlpCont, buf []byte, from, lim int, final, dry bool, ranges []int) (int, []int) {
+	ln, skip, esc, pad := ct.ln, ct.skip, ct.esc, ct.pad
+	rs, cnt := -1, 0 // where the line being read starts in this piece (-1: nothing of it has been read)
+	ss, se := -1, -1 // a short line that has ended, and where it ended
+	stopAt := -1
+	ct.waitAt, ct.stop, ct.last = -1, false, false
+scan:
+	for j := from; j < lim; j++ {
+		b := buf[j]
+		end := -1 // this byte ends a line: where the line's characters end
+		switch {
+		case esc:
+			esc = false
+			switch {
+			case b == 'n' || b == 'r':
+				end = from
+				if j > from {
+					end = j - 1
+				}
+			case b == '/' && !pad && ss < 0:
+				if rs < 0 {
+					rs = j + 1
+					if j > from {
+						rs = j - 1
+					}
+				}
+				cnt++
+				continue
+			default:
+				stopAt = from
+				if j > from {
+					stopAt = j - 1
+				}
+				break scan
+			}
+		case b == '\\':
+			esc = true
+			continue
+		case b == '\n' || b == '\r':
+			end = j
+		}
+		if end >= 0 {
+			if rs >= 0 && !skip {
+				if ln+cnt >= dlpPEMLine {
+					ranges = append(ranges, rs, end)
+				} else {
+					ss, se = rs, end
+				}
+			}
+			rs, cnt, ln, skip, pad = -1, 0, 0, false, false
+			continue
+		}
+		if ss >= 0 {
+			// after a short line only the END line can follow
+			if b == '-' {
+				ranges = append(ranges, ss, se)
+				ss = -1
+			}
+			stopAt = j
+			break
+		}
+		if dlpB64[b] == 1 && !pad {
+			if rs < 0 {
+				rs = j
+			}
+			cnt++
+			continue
+		}
+		if b == '=' {
+			if rs < 0 {
+				rs = j
+			}
+			pad = true
+			continue
+		}
+		stopAt = j
+		break
+	}
+	if stopAt >= 0 {
+		// not key material: the line stays as written, and the rules look at it again
+		ct.stop = true
+		if rs >= 0 && rs < stopAt {
+			stopAt = rs
+		}
+		if ss >= 0 && ss < stopAt {
+			return ss, ranges
+		}
+		return stopAt, ranges
+	}
+	open := lim
+	if esc {
+		open = lim - 1
+	}
+	if lim < len(buf) {
+		// the longest key that is followed has been read
+		ct.stop = true
+		if rs >= 0 && !skip && rs < lim {
+			return rs, ranges
+		}
+		return lim, ranges
+	}
+	if rs >= 0 && !skip && !dry {
+		if ln+cnt >= dlpPEMOpen {
+			ranges = append(ranges, rs, open)
+		} else if !final {
+			ct.waitAt = rs
+			if rs > lim {
+				ct.waitAt = lim
+			}
+			esc, pad, cnt = false, false, 0
+		}
+	} else if ss >= 0 && !final {
+		ct.waitAt, ct.last, esc = ss, true, false
+	}
+	ct.ln, ct.skip, ct.esc, ct.pad = ln+cnt, skip, esc, pad
+	if ct.waitAt >= 0 {
+		return ct.waitAt, ranges
+	}
+	return lim, ranges
+}
 
 func dlpWordSet(words string) map[string]struct{} {
 	m := map[string]struct{}{}
@@ -7101,6 +7237,14 @@ type dlpCont struct {
 	rest  []byte      // a value from the environment is known: only its own remaining bytes are replaced (nil for the others)
 	at    int         // where in rest the next byte is
 	esc   bool        // the byte before is a backslash: the next byte stays (a line end inside a JSON string)
+	// a key block (see dlpPEMGo)
+	pem    bool
+	ln     int  // characters of the line being read that earlier pieces held
+	skip   bool // the line being read began to go out as written: the rest of it does too
+	pad    bool // padding was read on this line
+	waitAt int  // where a line that has only just begun starts: it waits for the next piece
+	stop   bool
+	last   bool // what waits is a short line that has ended
 }
 
 // dlpEngine is a policy section made ready for use. It is only ever reached through a pointer.
@@ -7153,6 +7297,7 @@ type dlpState struct {
 	mnext   int
 	digits  [20]uint8
 	sizes   [8]uint8
+	ranges  []int // where the rest of a key block is replaced in the piece at hand (kept to be used again)
 }
 
 func (s *Shield) dlpBuild(v *DLPSection, mode string, vault *dlpVault) *dlpEngine {
@@ -7359,7 +7504,7 @@ func (e *dlpEngine) uri(st *dlpState, buf []byte, i, n int, final bool, ent *dlp
 	if stop > n {
 		stop = n
 	}
-	j, colon, at := s, -1, -1
+	j, colon, last := s, -1, -1
 	for ; j < stop; j++ {
 		b := buf[j]
 		if dlpURIEnd[b] == 1 {
@@ -7370,32 +7515,108 @@ func (e *dlpEngine) uri(st *dlpState, buf []byte, i, n int, final bool, ent *dlp
 				colon = j
 			}
 		} else if b == '@' {
-			at = j
+			last = j
 		}
 	}
 	if j == n && j-s < dlpURISpan && !final {
 		return dlpNeed
 	}
-	if at < 0 || colon < 0 || colon > at || at+1 >= j {
+	if last < 0 || colon < 0 || colon > last {
 		return dlpNo
 	}
-	ln := at - colon - 1
-	if ln < 8 || ln > 128 {
-		return dlpNo
+	// The password ends at the @ that has a host after it. In a list of hosts a later @ belongs to another host, so the
+	// first such @ is tried first; a password can hold an @ itself, so the last @ is tried after it.
+	at := dlpURIAt(buf, colon, j)
+	if at >= 0 && at != last && !dlpPassword(buf, colon, at, j, dlpURISpan) {
+		at = -1
 	}
-	switch buf[colon+1] {
-	case '$', '{', '%', '[', '*', '(': // a placeholder: $VAR {x} %s [x] *** (x)
-		return dlpNo
-	}
-	classes := uint8(0)
-	for k := colon + 1; k < at; k++ {
-		classes |= dlpClass[buf[k]]
-	}
-	if ln < 16 && (classes == 1 || classes == 2 || classes == 4 || classes == 8) { // a plain word
+	if at < 0 {
+		at = last
+		if !dlpPassword(buf, colon, at, j, 128) {
+			return dlpNo
+		}
+	} else if at == last && !dlpPassword(buf, colon, at, j, dlpURISpan) {
 		return dlpNo
 	}
 	st.ms, st.me, st.mnext = colon+1, at, at
 	return dlpHit
+}
+
+// dlpPassword: the bytes between colon and at read like a password: 8 to max bytes, no placeholder, no plain word, and
+// something after the @.
+func dlpPassword(buf []byte, colon, at, j, max int) bool {
+	ln := at - colon - 1
+	if at+1 >= j || ln < 8 || ln > max {
+		return false
+	}
+	switch buf[colon+1] {
+	case '$', '{', '%', '[', '*', '(': // a placeholder: $VAR {x} %s [x] *** (x)
+		return false
+	}
+	if ln > 128 {
+		// so long, it may be a list of hosts with a user name at its end: a port is one to five digits and then
+		// anything but a letter or a digit
+		d := colon + 1
+		for d < at && d-colon <= 6 && buf[d] >= '0' && buf[d] <= '9' {
+			d++
+		}
+		if d > colon+1 && d-colon <= 6 && dlpAlnum[buf[d]] == 0 {
+			return false
+		}
+	}
+	if ln < 16 {
+		classes := uint8(0)
+		for k := colon + 1; k < at; k++ {
+			classes |= dlpClass[buf[k]]
+		}
+		if classes == 1 || classes == 2 || classes == 4 || classes == 8 { // a plain word
+			return false
+		}
+	}
+	return true
+}
+
+// dlpURIAt: the @ that ends the user name and password of an address: the first one after colon with a host after it
+// (a name, or an address in brackets) and then the end of the address, a port, or the next host of a list. -1 when
+// there is none.
+func dlpURIAt(buf []byte, colon, j int) int {
+	for p := colon + 1; p < j; p++ {
+		if buf[p] != '@' {
+			continue
+		}
+		q := p + 1
+		if q < j && buf[q] == '[' {
+			q++
+			for q < j && q-p <= 49 && buf[q] != ']' && buf[q] != '@' {
+				q++
+			}
+			if q >= j || buf[q] != ']' {
+				continue
+			}
+			q++
+		} else {
+			for q < j && (dlpAlnum[buf[q]] == 1 || buf[q] == '.' || buf[q] == '_' || buf[q] == '-') {
+				q++
+			}
+			if q == p+1 {
+				continue
+			}
+		}
+		if q == j || buf[q] == ',' || buf[q] == ';' {
+			return p
+		}
+		if buf[q] != ':' {
+			continue
+		}
+		r := q + 1
+		for r < j && r-q <= 5 && buf[r] >= '0' && buf[r] <= '9' {
+			r++
+		}
+		if r > q+1 && (r == j || (dlpAlnum[buf[r]] == 0 && buf[r] != '@')) {
+			return p
+		}
+	}
+	return -1
 }
 
 func (e *dlpEngine) pem(st *dlpState, buf []byte, i, n int, final bool, ent *dlpEnt) int {
@@ -7754,7 +7975,46 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 	st.held = nil
 	// The first part of a value went out when the wait for the rest ended (see release). What follows of that value is
 	// replaced here, so that the two parts do not add up to the value.
-	if ct := st.cont; ct != nil {
+	from := 0    // bytes read as the rest of a key block: the rules below do not look at them again
+	waitAt := -1 // a line of a key block that has only just begun waits for the next piece
+	if ct := st.cont; ct != nil && ct.pem {
+		lim := len(buf)
+		if ct.left < lim {
+			lim = ct.left
+		}
+		var ranges []int
+		from, ranges = dlpPEMGo(ct, buf, 0, lim, final, false, st.ranges[:0])
+		if len(ranges) > 0 {
+			if !own {
+				buf = append([]byte(nil), buf...)
+				own = true
+			}
+			var fill []byte
+			if !ct.mask {
+				fill = e.filler(ct.rule, from, ct.alpha)
+			}
+			for r := 0; r < len(ranges); r += 2 {
+				for k := ranges[r]; k < ranges[r+1]; k++ {
+					if buf[k] == '\\' {
+						k++
+					} else if dlpB64[buf[k]] == 1 {
+						if fill != nil {
+							buf[k] = fill[k]
+						} else {
+							buf[k] = '*'
+						}
+					}
+				}
+			}
+			st.changed = true
+		}
+		st.ranges = ranges[:0]
+		ct.left -= from
+		waitAt = ct.waitAt
+		if ct.stop || ct.left <= 0 {
+			st.cont, waitAt = nil, -1
+		}
+	} else if ct != nil {
 		lim := len(buf)
 		if ct.left < lim {
 			lim = ct.left
@@ -7815,9 +8075,12 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 		}
 		asEnd, st.done, st.why = true, true, "size"
 	}
+	if waitAt >= 0 && !st.done {
+		n = waitAt
+	}
 	hold := -1
 	check, looked := 16384, 0
-	for i := dlpSkip(buf, 0, n, &e.first, &e.pair, st.tail[3]); i < n; i = dlpSkip(buf, i+1, n, &e.first, &e.pair, st.tail[3]) {
+	for i := dlpSkip(buf, from, n, &e.first, &e.pair, st.tail[3]); i < n; i = dlpSkip(buf, i+1, n, &e.first, &e.pair, st.tail[3]) {
 		b := buf[i]
 		f := e.first[b]
 		if f == 4 {
@@ -7934,6 +8197,9 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 	}
 	if st.done || hold < 0 {
 		hold = len(buf)
+		if !st.done && waitAt >= 0 {
+			hold = waitAt
+		}
 	}
 	if hold < len(buf) {
 		st.carry = append([]byte(nil), buf[hold:]...)
@@ -7969,6 +8235,14 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 			rule = e.luhn
 		}
 	}
+	// The first characters of a line of a key block waited and go out as written: the rest of that line does too.
+	if held == nil && st.cont != nil && st.cont.pem {
+		if st.cont.last {
+			st.cont = nil
+		} else {
+			st.cont.skip = true
+		}
+	}
 	// Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
 	if rule == nil || !e.swap || rule.Act == "detect" || st.done || held.typ == dlpTCard {
 		for k := len(c) - 4; k < len(c); k++ {
@@ -7988,20 +8262,33 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 	// What follows is replaced only when what waited is the start of a value beyond doubt: a piece that merely ends
 	// with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
 	if !st.done && dlpStarted(held, c) {
-		ct := &dlpCont{rule: rule, ok: dlpGoesOn[1], alpha: dlpB62, mask: rule.Act == "mask", have: len(c), left: 512,
+		if held.typ == dlpTPEM {
+			// What waited is read once more the way what follows will be read: when it already ends in something that
+			// is not key material (a sentence, the END line), nothing follows.
+			// A key block is followed as far as a whole one is looked at, no further.
+			ct := &dlpCont{pem: true, rule: rule, alpha: dlpAlphabets["b64"], mask: rule.Act == "mask", left: dlpPEMMax - len(c), waitAt: -1}
+			dlpPEMGo(ct, c, bytes.Index(c, dlpPEMHeadEnd)+len(dlpPEMHeadEnd), len(c), false, true, nil)
+			if !ct.stop && !ct.last && ct.left > 0 {
+				st.cont = ct
+			}
+			return out
+		}
+		ct := &dlpCont{rule: rule, ok: dlpGoesOn, alpha: dlpB62, mask: rule.Act == "mask", have: len(c), left: dlpURISpan,
 			esc: len(c) > 0 && c[len(c)-1] == '\\' && !(len(c) > 1 && c[len(c)-2] == '\\')}
 		if held.alpha != "" {
 			ct.alpha = held.alpha
 		}
 		switch held.typ {
-		case dlpTPEM:
-			ct.ok, ct.alpha, ct.left = dlpGoesOn[0], dlpAlphabets["b64"], 16384
 		case dlpTPrefix, dlpTFixed:
 			// a prefixed value goes on in the characters its rule names, nothing else
 			if held.set != nil {
 				ct.ok = held.set
 			}
 			ct.min = rule.Min
+			// as far as the longest value of the rule goes, no further
+			if ct.left = rule.Max - len(c); ct.left < 0 {
+				ct.left = 0
+			}
 		case dlpTVault:
 			ct.rest, ct.at, ct.left = held.a, len(c), len(held.a)-len(c)
 		}
@@ -8011,7 +8298,7 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 }
 
 // dlpStarted: the bytes that waited are the start of a value of this kind beyond doubt, not text that mentions one or
-// begins like one: a key block with its first line, a line end and 32 characters of key material; a prefixed value with
+// begins like one: a key block with its first line, a line end and 32 characters of key material (small letters, capitals and digits among them); a prefixed value with
 // its prefix and eight characters of more than one kind; a value the operator named with twelve characters (and not all
 // of it); an address with eight characters of a password that is no plain word, port number or placeholder. A card
 // number is never taken as begun: its check digit comes last.
@@ -8037,11 +8324,13 @@ func dlpStarted(held *dlpEnt, c []byte) bool {
 		if j == body {
 			return false
 		}
-		k := j
-		for k < len(c) && k-j < 32 && dlpB64[c[k]] == 1 {
+		// key material mixes small letters, capitals and digits; a row of x, a hash in hex, a path or words do not
+		k, classes := j, uint8(0)
+		for k < len(c) && k-j < 128 && dlpB64[c[k]] == 1 {
+			classes |= dlpClass[c[k]] & 7
 			k++
 		}
-		return k-j >= 32
+		return k-j >= 32 && classes == 7
 	case dlpTVault:
 		return len(c) >= 12 && len(c) < len(held.a)
 	case dlpTPrefix, dlpTFixed:
@@ -8056,7 +8345,8 @@ func dlpStarted(held *dlpEnt, c []byte) bool {
 		return classes != 0 && classes&(classes-1) != 0
 	case dlpTURI:
 		at := bytes.Index(c, []byte("://"))
-		if at < 0 {
+		// a host in brackets is an IPv6 address: the colons in it divide numbers, not a user name from a password
+		if at < 0 || (at+3 < len(c) && c[at+3] == '[') {
 			return false
 		}
 		colon := bytes.IndexByte(c[at+3:], ':')
@@ -8074,6 +8364,14 @@ func dlpStarted(held *dlpEnt, c []byte) bool {
 		}
 		switch c[colon+1] {
 		case '$', '{', '%', '[', '*', '(':
+			return false
+		}
+		// a port: one to five digits and then anything but a letter or a digit (the next host of a list of hosts)
+		d := colon + 1
+		for d < len(c) && d-colon <= 6 && c[d] >= '0' && c[d] <= '9' {
+			d++
+		}
+		if d > colon+1 && d-colon <= 6 && d < len(c) && dlpAlnum[c[d]] == 0 {
 			return false
 		}
 		classes := uint8(0)

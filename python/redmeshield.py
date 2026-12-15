@@ -1145,13 +1145,17 @@ def _dlp_run_rx(table: bytes):
     return re.compile(b"[" + re.escape(bytes(c for c in range(256) if table[c])) + b"]*")
 
 
-# Bytes a value can go on with after a piece of it was let go (see _DlpEngine.release): [a key block, an address].
-# A key block goes on over line ends; a prefixed value goes on in the characters its rule names (the rule's own set).
-_DLP_GOES_ON = (
-    _dlp_run_rx(_dlp_table(_DLP_ALPHABETS["b64"] + b"=\r\n\\")),
-    _dlp_run_rx(bytes(1 if 33 <= c < 127 and chr(c) not in "\"'<>\\`@,;&(){}[]" else 0 for c in range(256))),
-)
+# Bytes a value can go on with after a piece of it was let go (see _DlpEngine.release). A prefixed value goes on in
+# the characters its rule names (the rule's own set); a key block has rules of its own (_dlp_pem_go).
+_DLP_GOES_ON = _dlp_run_rx(bytes(1 if 33 <= c < 127 and chr(c) not in "\"'<>\\`@,;&(){}[]" else 0 for c in range(256)))
+_DLP_PEM_LINE = 24
+_DLP_PEM_OPEN = 80
 _DLP_DIGIT_RX = re.compile(rb"[0-9]")
+_DLP_PORT_RX = re.compile(rb"[0-9]{1,5}[^A-Za-z0-9]")
+_DLP_B64_RUN_RX = re.compile(rb"[A-Za-z0-9+/]*")
+# The @ that ends the user name and password of an address: one with a host after it (a name, or an address in
+# brackets) and then the end of the address, a port, or the next host of a list.
+_DLP_URI_AT_RX = re.compile(rb"@(?:\[[^\]@]{0,48}\]|[A-Za-z0-9._-]+)(?:\Z|[,;]|:[0-9]{1,5}(?![A-Za-z0-9@]))")
 _DLP_LETTER_RX = re.compile(rb"[A-Za-z]")
 _DLP_LOWER_RX = re.compile(rb"[a-z]")
 _DLP_UPPER_RX = re.compile(rb"[A-Z]")
@@ -1381,7 +1385,7 @@ _DLP_CARD_ENT = _DlpEnt(b"", "card", None)   # what is held when the candidate i
 class _DlpCont:
     """What a value that was let go before it was whole needs from the piece that follows (see _DlpEngine.release)."""
 
-    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at", "esc")
+    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at", "esc", "pem", "ln", "skip", "pad", "wait_at", "stop", "last")
 
     def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int, rest=None, esc: bool = False):
         self.rule = rule
@@ -1394,6 +1398,123 @@ class _DlpCont:
         self.rest = rest        # a value the operator named is known: the value itself, of which `at` bytes have gone out
         self.at = length
         self.esc = esc          # the last byte that went out was a backslash: the byte after it stays
+        # a key block (see _dlp_pem_go)
+        self.pem = False
+        self.ln = 0             # characters of the line being read that earlier pieces held
+        self.skip = False       # the line being read began to go out as written: the rest of it does too
+        self.pad = False        # padding was read on this line
+        self.wait_at = -1       # where a line that has only just begun starts: it waits for the next piece
+        self.stop = False
+        self.last = False       # what waits is a short line that has ended
+
+
+def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: list, dry: bool = False) -> int:
+    """Key material that follows a first part that went out (see _DlpEngine.release). Only lines of base64 characters
+    are replaced, and a line counts only when its end has been seen: a line end (CR, LF, or the two characters \\n, \\r
+    of a key inside a JSON string). A line shorter than _DLP_PEM_LINE characters counts only as the last one, with the
+    END line after it. A space, a hyphen, a dot or any other character ends the continuation, and the line it stands
+    on stays as written: the sentence after an example key, an example cut short, and the END line are not key
+    material. A line whose end is not in the piece waits for the next piece (`ct.wait_at`; `ct.last` when it is a
+    short line that has ended), unless it is longer than any line of a key block (_DLP_PEM_OPEN): then it is replaced
+    as it comes. `dry` reads bytes that have gone out already: nothing waits. Positions of the bytes to replace are
+    added to `ranges` in pairs. Returns how many bytes of `buf` were read as key material; `ct.stop` says that the
+    continuation is over."""
+    ln, skip, esc, pad = ct.ln, ct.skip, ct.esc, ct.pad
+    rs = -1        # where the line being read starts in this piece, -1 when nothing of it has been read
+    cnt = 0
+    ss = se = -1   # a short line that has ended, and where it ended
+    stop_at = -1
+    ct.wait_at = -1
+    ct.stop = False
+    ct.last = False
+    b64 = _DLP_B64
+    j = frm
+    while j < lim:
+        b = buf[j]
+        end = -1   # this byte ends a line: where the line's characters end
+        if esc:
+            esc = False
+            if b == 110 or b == 114:
+                end = j - 1 if j > frm else frm
+            elif b == 47 and not pad and ss < 0:
+                if rs < 0:
+                    rs = j - 1 if j > frm else j + 1
+                cnt += 1
+                j += 1
+                continue
+            else:
+                stop_at = j - 1 if j > frm else frm
+                break
+        elif b == 92:
+            esc = True
+            j += 1
+            continue
+        elif b == 10 or b == 13:
+            end = j
+        if end >= 0:
+            if rs >= 0 and not skip:
+                if ln + cnt >= _DLP_PEM_LINE:
+                    ranges.append(rs)
+                    ranges.append(end)
+                else:
+                    ss, se = rs, end
+            rs = -1
+            cnt = 0
+            ln = 0
+            skip = False
+            pad = False
+            j += 1
+            continue
+        if ss >= 0:
+            # after a short line only the END line can follow
+            if b == 45:
+                ranges.append(ss)
+                ranges.append(se)
+                ss = -1
+            stop_at = j
+            break
+        if b64[b] and not pad:
+            if rs < 0:
+                rs = j
+            cnt += 1
+            j += 1
+            continue
+        if b == 61:
+            if rs < 0:
+                rs = j
+            pad = True
+            j += 1
+            continue
+        stop_at = j
+        break
+    if stop_at >= 0:
+        # not key material: the line stays as written, and the rules look at it again
+        ct.stop = True
+        if 0 <= rs < stop_at:
+            stop_at = rs
+        return ss if 0 <= ss < stop_at else stop_at
+    if lim < len(buf):
+        # the longest key that is followed has been read
+        ct.stop = True
+        return min(rs, lim) if rs >= 0 and not skip else lim
+    if rs >= 0 and not skip and not dry:
+        if ln + cnt >= _DLP_PEM_OPEN:
+            ranges.append(rs)
+            ranges.append(lim - 1 if esc else lim)
+        elif not final:
+            ct.wait_at = rs if rs < lim else lim
+            esc = False
+            pad = False
+            cnt = 0
+    elif ss >= 0 and not final:
+        ct.wait_at = ss
+        ct.last = True
+        esc = False
+    ct.ln = ln + cnt
+    ct.skip = skip
+    ct.esc = esc
+    ct.pad = pad
+    return ct.wait_at if ct.wait_at >= 0 else lim
 
 
 class _DlpState:
@@ -1559,21 +1680,43 @@ class _DlpEngine:
         if j == n and j - s < _DLP_URI_SPAN and not final:
             return _DLP_NEED
         colon = buf.find(b":", s, j)
-        at = buf.rfind(b"@", s, j)
-        if at < 0 or colon < 0 or colon > at or at + 1 >= j:
+        last = buf.rfind(b"@", s, j)
+        if last < 0 or colon < 0 or colon > last:
             return _DLP_NO
+        # The password ends at the @ that has a host after it. In a list of hosts a later @ belongs to another host,
+        # so the first such @ is tried first; a password can hold an @ itself, so the last @ is tried after it.
+        m = _DLP_URI_AT_RX.search(buf, colon + 1, j)
+        at = m.start() if m is not None else -1
+        if at >= 0 and at != last and not self._password(buf, colon, at, j, _DLP_URI_SPAN):
+            at = -1
+        if at < 0:
+            at = last
+            if not self._password(buf, colon, at, j, 128):
+                return _DLP_NO
+        elif at == last and not self._password(buf, colon, at, j, _DLP_URI_SPAN):
+            return _DLP_NO
+        st.m = (colon + 1, at, at)
+        return _DLP_HIT
+
+    @staticmethod
+    def _password(buf, colon: int, at: int, j: int, most: int) -> bool:
+        """Whether the bytes between `colon` and `at` read like a password: 8 to `most` bytes, no placeholder, no plain
+        word, and something after the @."""
         ln = at - colon - 1
-        if ln < 8 or ln > 128:
-            return _DLP_NO
+        if at + 1 >= j or ln < 8 or ln > most:
+            return False
         if buf[colon + 1] in (36, 123, 37, 91, 42, 40):   # a placeholder: $VAR {x} %s [x] *** (x)
-            return _DLP_NO
+            return False
+        # so long, it may be a list of hosts with a user name at its end: a port is one to five digits and then
+        # anything but a letter or a digit
+        if ln > 128 and _DLP_PORT_RX.match(buf, colon + 1, at + 1):
+            return False
         if ln < 16:
             classes = ((1 if _DLP_LOWER_RX.search(buf, colon + 1, at) else 0) | (2 if _DLP_UPPER_RX.search(buf, colon + 1, at) else 0)
                        | (4 if _DLP_DIGIT_RX.search(buf, colon + 1, at) else 0) | (8 if _DLP_OTHER_RX.search(buf, colon + 1, at) else 0))
             if classes in (1, 2, 4, 8):                   # a plain word
-                return _DLP_NO
-        st.m = (colon + 1, at, at)
-        return _DLP_HIT
+                return False
+        return True
 
     def _pem(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
         r = self._anchor(buf, i, n, final, ent.a)
@@ -1797,7 +1940,32 @@ class _DlpEngine:
             # The first part of a value went out when the wait for the rest ended (see release). What follows of that
             # value is replaced here, so that the two parts do not add up to the value.
             cont = st.cont
-            if cont is not None:
+            frm = 0        # bytes read as the rest of a key block: the rules below do not look at them again
+            wait_at = -1   # a line of a key block that has only just begun waits for the next piece
+            if cont is not None and cont.pem:
+                ranges: list = []
+                frm = _dlp_pem_go(cont, buf, 0, min(len(buf), cont.left), final, ranges)
+                if ranges:
+                    if not isinstance(buf, bytearray):
+                        buf = bytearray(buf)
+                    fill = None if cont.mask else self._filler(cont.rule, frm, cont.alpha)
+                    b64 = _DLP_B64
+                    for r in range(0, len(ranges), 2):
+                        k = ranges[r]
+                        e = ranges[r + 1]
+                        while k < e:
+                            if buf[k] == 92:
+                                k += 1
+                            elif b64[buf[k]]:
+                                buf[k] = _DLP_STAR if fill is None else fill[k]
+                            k += 1
+                    st.changed = True
+                cont.left -= frm
+                wait_at = cont.wait_at
+                if cont.stop or cont.left <= 0:
+                    st.cont = None
+                    wait_at = -1
+            elif cont is not None:
                 lim = min(len(buf), cont.left)
                 rest = cont.rest
                 if rest is not None:
@@ -1838,8 +2006,10 @@ class _DlpEngine:
                 as_end = True
                 st.done = True
                 st.why = "size"
+            if wait_at >= 0 and not st.done:
+                n = wait_at
             hold = -1
-            pos = 0
+            pos = frm
             check = 16384
             looked = 0
             maxlen = self._maxlen
@@ -1930,7 +2100,7 @@ class _DlpEngine:
                 st.done = True
                 st.why = "budget"
             if st.done or hold < 0:
-                hold = total
+                hold = wait_at if wait_at >= 0 and not st.done else total
             if hold < total:
                 st.carry = bytes(buf[hold:])
             if hold == total and buf is chunk:
@@ -1949,7 +2119,7 @@ class _DlpEngine:
     @staticmethod
     def _started(held, c: bytes) -> bool:
         """Whether what waited (`c`) is the start of a value beyond doubt, not text that mentions one or begins like one:
-        a key block with its first line, a line end and 32 characters of key material; a prefixed value with its prefix
+        a key block with its first line, a line end and 32 characters of key material (small letters, capitals and digits among them); a prefixed value with its prefix
         and eight characters of more than one kind; a value the operator named with twelve characters; an address with
         eight characters of a password that is no plain word, port number or placeholder. A card number is never taken
         as begun: its check digit comes last."""
@@ -1971,10 +2141,9 @@ class _DlpEngine:
                     break
             if j == body:
                 return False
-            k = j
-            while k < n and k - j < 32 and _DLP_B64[c[k]]:
-                k += 1
-            return k - j >= 32
+            # key material mixes small letters, capitals and digits; a row of x, a hash in hex, a path or words do not
+            k = _DLP_B64_RUN_RX.match(c, j, min(n, j + 128)).end()
+            return k - j >= 32 and _DLP_LOWER_RX.search(c, j, k) is not None and _DLP_UPPER_RX.search(c, j, k) is not None and _DLP_DIGIT_RX.search(c, j, k) is not None
         if typ == "vault":
             return 12 <= len(c) < len(held.a)
         if typ == "prefix" or typ == "fixed":
@@ -1985,12 +2154,16 @@ class _DlpEngine:
             return ((1 if _DLP_LOWER_RX.search(c, a) else 0) + (1 if _DLP_UPPER_RX.search(c, a) else 0) + (1 if _DLP_DIGIT_RX.search(c, a) else 0)) >= 2
         if typ == "uri":
             at = c.find(b"://")
-            colon = -1 if at < 0 else c.find(b":", at + 3)
+            # a host in brackets is an IPv6 address: the colons in it divide numbers, not a user name from a password
+            colon = -1 if at < 0 or c[at + 3:at + 4] == b"[" else c.find(b":", at + 3)
             # with the @ in what waited, the password was whole and has been looked at
             if colon < 0 or c.find(b"@", colon) >= 0:
                 return False
             ln = len(c) - colon - 1
             if ln < 8 or c[colon + 1] in (36, 123, 37, 91, 42, 40):   # a placeholder: $VAR {x} %s [x] *** (x)
+                return False
+            # a port: one to five digits and then anything but a letter or a digit (the next host of a list of hosts)
+            if _DLP_PORT_RX.match(c, colon + 1):
                 return False
             if ln < 16:
                 classes = ((1 if _DLP_LOWER_RX.search(c, colon + 1) else 0) | (2 if _DLP_UPPER_RX.search(c, colon + 1) else 0)
@@ -2012,6 +2185,12 @@ class _DlpEngine:
         st.partial += 1
         try:
             rule = (held.rule or self._luhn) if held is not None else None
+            # The first characters of a line of a key block waited and go out as written: the rest of that line does too.
+            if held is None and st.cont is not None and st.cont.pem:
+                if st.cont.last:
+                    st.cont = None
+                else:
+                    st.cont.skip = True
             # Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
             if rule is None or not self.swap or rule["act"] == "detect" or st.done or held.type == "card":
                 st.tail = (st.tail + c[-4:])[-4:]
@@ -2027,12 +2206,23 @@ class _DlpEngine:
             # ends with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
             if not st.done and self._started(held, waited):
                 typ = held.type
+                if typ == "pem":
+                    # What waited is read once more the way what follows will be read: when it already ends in
+                    # something that is not key material (a sentence, the END line), nothing follows.
+                    # A key block is followed as far as a whole one is looked at, no further.
+                    ct = _DlpCont(rule, None, _DLP_ALPHABETS["b64"], rule["act"] == "mask", len(c), 0, _DLP_PEM_MAX - len(c))
+                    ct.pem = True
+                    _dlp_pem_go(ct, waited, waited.find(b"PRIVATE KEY-----") + 16, len(waited), False, [], True)
+                    if not ct.stop and not ct.last and ct.left > 0:
+                        st.cont = ct
+                    return out
                 # a prefixed value goes on in the characters its rule names, nothing else
-                st.cont = _DlpCont(rule, _DLP_GOES_ON[0] if typ == "pem" else held.run if (typ == "prefix" or typ == "fixed") and held.run is not None else _DLP_GOES_ON[1],
-                                   _DLP_ALPHABETS["b64"] if typ == "pem" else (held.alpha or _DLP_ALPHABETS["b62"]),
+                st.cont = _DlpCont(rule, held.run if (typ == "prefix" or typ == "fixed") and held.run is not None else _DLP_GOES_ON,
+                                   held.alpha or _DLP_ALPHABETS["b62"],
                                    rule["act"] == "mask", len(c),
                                    (rule.get("min") or 0) if typ in ("prefix", "fixed") else 0,
-                                   16384 if typ == "pem" else len(held.a) - len(c) if typ == "vault" else 512,
+                                   # as far as the longest value of the rule goes, no further
+                                   len(held.a) - len(c) if typ == "vault" else _DLP_URI_SPAN if typ == "uri" else max(0, (rule.get("max") or 0) - len(c)),
                                    held.a if typ == "vault" else None,
                                    len(waited) > 0 and waited[-1] == 92 and not (len(waited) > 1 and waited[-2] == 92))
             return out

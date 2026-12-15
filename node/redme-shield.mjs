@@ -888,15 +888,13 @@ const DLP_CLASS = (() => { const t = new Uint8Array(256).fill(8); for (let c = 9
 const DLP_URI_END = (() => { const t = new Uint8Array(256); for (let c = 0; c <= 32; c++) t[c] = 1; for (let c = 127; c < 256; c++) t[c] = 1; for (const ch of '"\'<>\\`/?#') t[ch.charCodeAt(0)] = 1; return t; })();
 // Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
 const DLP_NOT_BEFORE_CARD = (() => { const t = dlpTable(DLP_ALPHABETS.b62 + '.-_/=+#%&'); for (let c = 128; c < 256; c++) t[c] = 1; return t; })();
-// Bytes a value can go on with after a piece of it was let go (see DlpEngine.release): [a key block, a card number,
-// anything else]. A key block goes on over line ends, a card number over digits, spaces and dashes.
+// Bytes a value can go on with after a piece of it was let go (see DlpEngine.release). A key block has rules of its
+// own (dlpPemGo), and a card number is never followed.
 const DLP_GOES_ON = (() => {
-  const pem = dlpTable(`${DLP_ALPHABETS.b64}=\r\n\\`);
-  const card = dlpTable('0123456789 -');
   const other = new Uint8Array(256);
   for (let c = 33; c < 127; c++) other[c] = 1;
   for (const ch of '"\'<>\\`@,;&(){}[]') other[ch.charCodeAt(0)] = 0;
-  return [pem, card, other];
+  return other;
 })();
 // Bytes that mean the content is not text: control characters, and bytes that never occur in UTF-8.
 const DLP_BINARY = (() => { const t = new Uint8Array(256); for (let c = 0; c < 32; c++) if (c !== 9 && c !== 10 && c !== 12 && c !== 13 && c !== 27) t[c] = 1; t[0xc0] = 1; t[0xc1] = 1; for (let c = 0xf5; c < 256; c++) t[c] = 1; return t; })();
@@ -1062,6 +1060,104 @@ const DLP_PEM_BEGIN = Buffer.from('-----BEGIN ');
 const DLP_PEM_END = Buffer.from('-----END ');
 const DLP_PEM_LABEL = Buffer.from('PRIVATE KEY');
 
+// The @ that ends the user name and password of an address: the first one after `colon` with a host after it (a
+// name, or an address in brackets) and then the end of the address, a port, or the next host of a list. -1 when
+// there is none.
+const DLP_HOST = dlpTable(`${DLP_ALPHABETS.b62}._-`);
+function dlpUriAt(buf, colon, j) {
+  for (let p = colon + 1; p < j; p++) {
+    if (buf[p] !== 64) continue;
+    let q = p + 1;
+    if (q < j && buf[q] === 91) {
+      q++;
+      while (q < j && q - p <= 49 && buf[q] !== 93 && buf[q] !== 64) q++;
+      if (q >= j || buf[q] !== 93) continue;
+      q++;
+    } else {
+      while (q < j && DLP_HOST[buf[q]]) q++;
+      if (q === p + 1) continue;
+    }
+    if (q === j || buf[q] === 44 || buf[q] === 59) return p;
+    if (buf[q] !== 58) continue;
+    let r = q + 1;
+    while (r < j && r - q <= 5 && buf[r] >= 48 && buf[r] <= 57) r++;
+    if (r > q + 1 && (r === j || (!DLP_ALNUM[buf[r]] && buf[r] !== 64))) return p;
+  }
+  return -1;
+}
+
+// Key material that follows a first part that went out (see DlpEngine.release). Only lines of base64 characters are
+// replaced, and a line counts only when its end has been seen: a line end (CR, LF, or the two characters \n, \r of a
+// key inside a JSON string). A line shorter than DLP_PEM_LINE characters counts only as the last one, with the END
+// line after it. A space, a hyphen, a dot or any other character ends the continuation, and the line it stands on
+// stays as written: the sentence after an example key, an example cut short, and the END line are not key
+// material. A line whose end is not in the piece waits for the next piece (`ct.waitAt`; `ct.last` when it is a short
+// line that has ended), unless it is longer than any line of a key block (DLP_PEM_OPEN): then it is replaced as it
+// comes. `dry` reads bytes that have gone out already: nothing waits. Positions of the bytes to replace are added to
+// `ranges` in pairs. Returns how many bytes of `buf` were read as key material; `ct.stop` says that the
+// continuation is over.
+const DLP_PEM_LINE = 24;
+const DLP_PEM_OPEN = 80;
+function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false) {
+  let ln = ct.ln;
+  let skip = ct.skip;
+  let esc = ct.esc;
+  let pad = ct.pad;
+  let rs = -1;        // where the line being read starts in this piece, -1 when nothing of it has been read
+  let cnt = 0;
+  let ss = -1;        // a short line that has ended, and where it ended
+  let se = -1;
+  let stopAt = -1;
+  ct.waitAt = -1;
+  ct.stop = false;
+  ct.last = false;
+  for (let j = from; j < lim; j++) {
+    const b = buf[j];
+    let end = -1;     // this byte ends a line: where the line's characters end
+    if (esc) {
+      esc = false;
+      if (b === 110 || b === 114) end = j > from ? j - 1 : from;
+      else if (b === 47 && !pad && ss < 0) { if (rs < 0) rs = j > from ? j - 1 : j + 1; cnt++; continue; }
+      else { stopAt = j > from ? j - 1 : from; break; }
+    } else if (b === 92) { esc = true; continue; } else if (b === 10 || b === 13) end = j;
+    if (end >= 0) {
+      if (rs >= 0 && !skip) { if (ln + cnt >= DLP_PEM_LINE) ranges.push(rs, end); else { ss = rs; se = end; } }
+      rs = -1; cnt = 0; ln = 0; skip = false; pad = false;
+      continue;
+    }
+    if (ss >= 0) {
+      // after a short line only the END line can follow
+      if (b === 45) { ranges.push(ss, se); ss = -1; }
+      stopAt = j;
+      break;
+    }
+    if (DLP_B64[b] && !pad) { if (rs < 0) rs = j; cnt++; continue; }
+    if (b === 61) { if (rs < 0) rs = j; pad = true; continue; }
+    stopAt = j;
+    break;
+  }
+  if (stopAt >= 0) {
+    // not key material: the line stays as written, and the rules look at it again
+    ct.stop = true;
+    if (rs >= 0 && rs < stopAt) stopAt = rs;
+    return ss >= 0 && ss < stopAt ? ss : stopAt;
+  }
+  if (lim < buf.length) {
+    // the longest key that is followed has been read
+    ct.stop = true;
+    return rs >= 0 && !skip ? Math.min(rs, lim) : lim;
+  }
+  if (rs >= 0 && !skip && !dry) {
+    if (ln + cnt >= DLP_PEM_OPEN) ranges.push(rs, esc ? lim - 1 : lim);
+    else if (!final) { ct.waitAt = rs < lim ? rs : lim; esc = false; pad = false; cnt = 0; }
+  } else if (ss >= 0 && !final) { ct.waitAt = ss; ct.last = true; esc = false; }
+  ct.ln = ln + cnt;
+  ct.skip = skip;
+  ct.esc = esc;
+  ct.pad = pad;
+  return ct.waitAt >= 0 ? ct.waitAt : lim;
+}
+
 // A policy section made ready for use. Everything that could hold a secret is in private fields.
 class DlpEngine {
   #first = new Uint8Array(256);  // 1: a rule starts with this byte, 2: a digit (card numbers), 4: not text
@@ -1180,23 +1276,44 @@ class DlpEngine {
     const stop = Math.min(n, s + DLP_URI_SPAN);
     let j = s;
     let colon = -1;
-    let at = -1;
+    let last = -1;
     for (; j < stop; j++) {
       const b = buf[j];
       if (DLP_URI_END[b]) break;
-      if (b === 58) { if (colon < 0) colon = j; } else if (b === 64) at = j;
+      if (b === 58) { if (colon < 0) colon = j; } else if (b === 64) last = j;
     }
     if (j === n && j - s < DLP_URI_SPAN && !final) return DLP_NEED;
-    if (at < 0 || colon < 0 || colon > at || at + 1 >= j) return DLP_NO;
-    const len = at - colon - 1;
-    if (len < 8 || len > 128) return DLP_NO;
-    const f = buf[colon + 1];
-    if (f === 36 || f === 123 || f === 37 || f === 91 || f === 42 || f === 40) return DLP_NO; // a placeholder: $VAR {x} %s [x] *** (x)
-    let classes = 0;
-    for (let k = colon + 1; k < at; k++) classes |= DLP_CLASS[buf[k]];
-    if (len < 16 && (classes === 1 || classes === 2 || classes === 4 || classes === 8)) return DLP_NO; // a plain word
+    if (last < 0 || colon < 0 || colon > last) return DLP_NO;
+    // The password ends at the @ that has a host after it. In a list of hosts a later @ belongs to another host, so
+    // the first such @ is tried first; a password can hold an @ itself, so the last @ is tried after it.
+    let at = dlpUriAt(buf, colon, j);
+    if (at >= 0 && at !== last && !DlpEngine.#password(buf, colon, at, j, DLP_URI_SPAN)) at = -1;
+    if (at < 0) { at = last; if (!DlpEngine.#password(buf, colon, at, j, 128)) return DLP_NO; }
+    else if (at === last && !DlpEngine.#password(buf, colon, at, j, DLP_URI_SPAN)) return DLP_NO;
     const m = this.#m; m.s = colon + 1; m.e = at; m.next = at;
     return DLP_HIT;
+  }
+
+  // True when the bytes between `colon` and `at` read like a password: 8 to `max` bytes, no placeholder, no plain
+  // word, and something after the @.
+  static #password(buf, colon, at, j, max) {
+    const len = at - colon - 1;
+    if (at + 1 >= j || len < 8 || len > max) return false;
+    const f = buf[colon + 1];
+    if (f === 36 || f === 123 || f === 37 || f === 91 || f === 42 || f === 40) return false; // a placeholder: $VAR {x} %s [x] *** (x)
+    if (len > 128) {
+      // so long, it may be a list of hosts with a user name at its end: a port is one to five digits and then
+      // anything but a letter or a digit
+      let d = colon + 1;
+      while (d < at && d - colon <= 6 && buf[d] >= 48 && buf[d] <= 57) d++;
+      if (d > colon + 1 && d - colon <= 6 && !DLP_ALNUM[buf[d]]) return false;
+    }
+    if (len < 16) {
+      let classes = 0;
+      for (let k = colon + 1; k < at; k++) classes |= DLP_CLASS[buf[k]];
+      if (classes === 1 || classes === 2 || classes === 4 || classes === 8) return false; // a plain word
+    }
+    return true;
   }
 
   #pem(st, buf, i, n, final, ent) {
@@ -1370,7 +1487,27 @@ class DlpEngine {
       st.held = null;
       // The first part of a value went out when the wait for the rest ended (see release). What follows of that
       // value is replaced here, so that the two parts do not add up to the value.
-      if (st.cont) {
+      let from = 0;     // bytes read as the rest of a key block: the rules below do not look at them again
+      let waitAt = -1;  // a line of a key block that has only just begun waits for the next piece
+      if (st.cont && st.cont.pem) {
+        const ct = st.cont;
+        const ranges = [];
+        from = dlpPemGo(ct, buf, 0, Math.min(buf.length, ct.left), final, ranges);
+        if (ranges.length) {
+          if (!own) { buf = Buffer.from(buf); own = true; }
+          const fill = ct.mask ? null : this.#filler(ct.rule, from, ct.alpha);
+          for (let r = 0; r < ranges.length; r += 2) {
+            for (let k = ranges[r]; k < ranges[r + 1]; k++) {
+              if (buf[k] === 92) k++;
+              else if (DLP_B64[buf[k]]) buf[k] = fill ? fill[k] : 42;
+            }
+          }
+          st.changed = true;
+        }
+        ct.left -= from;
+        waitAt = ct.waitAt;
+        if (ct.stop || ct.left <= 0) { st.cont = null; waitAt = -1; }
+      } else if (st.cont) {
         const ct = st.cont;
         const lim = Math.min(buf.length, ct.left);
         let j = 0;
@@ -1398,6 +1535,7 @@ class DlpEngine {
       let asEnd = final;
       // Past the size limit the rest of the response is not looked at.
       if (st.scanned + n > this.maxScan) { n = Math.max(0, this.maxScan - st.scanned); asEnd = true; st.done = true; st.why = 'size'; }
+      if (waitAt >= 0 && !st.done) n = waitAt;
       const first = this.#first;
       const byFirst = this.#byFirst;
       const pair = this.#pair;
@@ -1407,7 +1545,7 @@ class DlpEngine {
       let hold = -1;
       let check = 16384;
       let looked = 0;
-      for (let i = dlpSkip(buf, 0, n, first, pair, st.tail[3]); i < n; i = dlpSkip(buf, i + 1, n, first, pair, st.tail[3])) {
+      for (let i = dlpSkip(buf, from, n, first, pair, st.tail[3]); i < n; i = dlpSkip(buf, i + 1, n, first, pair, st.tail[3])) {
         const b = buf[i];
         let f = first[b];
         if (f === 4) { st.done = true; st.why = 'binary'; break; }
@@ -1462,7 +1600,7 @@ class DlpEngine {
       st.scanned += n;
       st.spent += st.clock() - t0;
       if (!st.done && st.spent > this.budgetMs) { st.done = true; st.why = 'budget'; }
-      if (st.done || hold < 0) hold = buf.length;
+      if (st.done || hold < 0) hold = !st.done && waitAt >= 0 ? waitAt : buf.length;
       if (hold < buf.length) st.carry = own ? buf.subarray(hold) : Buffer.from(buf.subarray(hold));
       const out = hold === buf.length ? buf : buf.subarray(0, hold);
       for (let k = Math.max(0, hold - 4); k < hold; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = buf[k]; }
@@ -1484,6 +1622,8 @@ class DlpEngine {
     if (!c || !c.length) return c;
     st.partial++;
     const rule = held ? (held.rule || this.#luhn) : null;
+    // The first characters of a line of a key block waited and go out as written: the rest of that line does too.
+    if (!held && st.cont && st.cont.pem) { if (st.cont.last) st.cont = null; else st.cont.skip = true; }
     // Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
     if (!rule || !this.swap || rule.act === 'detect' || st.done || held.type === 'card') {
       for (let k = Math.max(0, c.length - 4); k < c.length; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = c[k]; }
@@ -1497,15 +1637,25 @@ class DlpEngine {
     // with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
     if (!st.done && DlpEngine.#started(held, c)) {
       const type = held.type;
+      if (type === 'pem') {
+        // What waited is read once more the way what follows will be read: when it already ends in something that
+        // is not key material (a sentence, the END line), nothing follows.
+        // A key block is followed as far as a whole one is looked at, no further.
+        const ct = { pem: true, rule, alpha: DLP_ALPHABETS.b64, mask: rule.act === 'mask', left: DLP_PEM_MAX - c.length, ln: 0, skip: false, esc: false, pad: false, waitAt: -1, stop: false, last: false };
+        dlpPemGo(ct, c, c.indexOf(DLP_PEM_HEAD_END) + 16, c.length, false, [], true);
+        if (!ct.stop && !ct.last && ct.left > 0) st.cont = ct;
+        return out;
+      }
       st.cont = {
         rule,
         // a prefixed value goes on in the characters its rule names, nothing else
-        ok: type === 'pem' ? DLP_GOES_ON[0] : (type === 'prefix' || type === 'fixed') && held.set ? held.set : DLP_GOES_ON[2],
-        alpha: type === 'pem' ? DLP_ALPHABETS.b64 : (held.alpha || DLP_ALPHABETS.b62),
-        mask: type === 'card' || rule.act === 'mask',
+        ok: (type === 'prefix' || type === 'fixed') && held.set ? held.set : DLP_GOES_ON,
+        alpha: held.alpha || DLP_ALPHABETS.b62,
+        mask: rule.act === 'mask',
         len: c.length,
         min: type === 'prefix' || type === 'fixed' ? (rule.min || 0) : 0,
-        left: type === 'pem' ? 16384 : type === 'vault' ? held.a.length - c.length : 512,
+        // as far as the longest value of the rule goes, no further
+        left: type === 'vault' ? held.a.length - c.length : type === 'uri' ? DLP_URI_SPAN : Math.max(0, (rule.max || 0) - c.length),
         rest: type === 'vault' ? held.a : null,
         esc: c.length > 0 && c[c.length - 1] === 92 && !(c.length > 1 && c[c.length - 2] === 92),
         at: c.length,
@@ -1515,7 +1665,7 @@ class DlpEngine {
   }
 
   // True when the bytes that waited are the start of a value of this kind beyond doubt, not text that mentions
-  // one or begins like one: a key block with its first line, a line end and 32 characters of key material; a
+  // one or begins like one: a key block with its first line, a line end and 32 characters of key material (small letters, capitals and digits among them); a
   // prefixed value with its prefix and eight characters of more than one kind; a value the operator named with twelve characters; an
   // address with eight characters of a password that is no plain word, port number or placeholder. A card number
   // is never taken as begun: its check digit comes last.
@@ -1533,9 +1683,11 @@ class DlpEngine {
         else break;
       }
       if (j === body) return false;
+      // key material mixes small letters, capitals and digits; a row of x, a hash in hex, a path or words do not
       let k = j;
-      while (k < c.length && k - j < 32 && DLP_B64[c[k]]) k++;
-      return k - j >= 32;
+      let classes = 0;
+      while (k < c.length && k - j < 128 && DLP_B64[c[k]]) classes |= DLP_CLASS[c[k++]] & 7;
+      return k - j >= 32 && classes === 7;
     }
     if (type === 'vault') return c.length >= 12 && c.length < held.a.length;
     if (type === 'prefix' || type === 'fixed') {
@@ -1547,11 +1699,16 @@ class DlpEngine {
     }
     if (type === 'uri') {
       const at = c.indexOf('://');
-      const colon = at < 0 ? -1 : c.indexOf(58, at + 3);
+      // a host in brackets is an IPv6 address: the colons in it divide numbers, not a user name from a password
+      const colon = at < 0 || c[at + 3] === 91 ? -1 : c.indexOf(58, at + 3);
       // with the @ in what waited, the password was whole and has been looked at
       if (colon < 0 || c.indexOf(64, colon) >= 0) return false;
       const len = c.length - colon - 1;
       if (len < 8) return false;
+      // a port: one to five digits and then anything but a letter or a digit (the next host of a list of hosts)
+      let d = colon + 1;
+      while (d < c.length && d - colon <= 6 && c[d] >= 48 && c[d] <= 57) d++;
+      if (d > colon + 1 && d - colon <= 6 && d < c.length && !DLP_ALNUM[c[d]]) return false;
       const f = c[colon + 1];
       if (f === 36 || f === 123 || f === 37 || f === 91 || f === 42 || f === 40) return false;
       let classes = 0;

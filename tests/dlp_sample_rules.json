@@ -1,0 +1,182 @@
+{
+ "note": "A representative rule set for the tests of the response check, written for this repository from key formats their issuers document. Two ways to use it: as it is (a private key block is replaced, everything else is only counted), and with every rule set to replace (a card number: mask). The salt is made up.",
+ "policy": {
+  "mode": "swap",
+  "ct": [
+   "text/",
+   "application/json"
+  ],
+  "max_scan": 1048576,
+  "budget_us": 2000,
+  "salt": "zzsample",
+  "rules": [
+   {
+    "id": "s01",
+    "kind": "pem_block",
+    "class": "private_key",
+    "act": "swap"
+   },
+   {
+    "id": "s02",
+    "kind": "uri_password",
+    "class": "connection_string",
+    "schemes": [
+     "postgres",
+     "postgresql",
+     "mysql",
+     "mongodb",
+     "mongodb+srv",
+     "redis",
+     "amqp"
+    ],
+    "act": "detect"
+   },
+   {
+    "id": "s03",
+    "kind": "fixed_token",
+    "class": "source_host_token",
+    "anchor": "ghp_",
+    "charset": "b62",
+    "len": 40,
+    "act": "detect"
+   },
+   {
+    "id": "s04",
+    "kind": "prefix_token",
+    "class": "source_host_token",
+    "anchor": "github_pat_",
+    "charset": "alnum_dash_us",
+    "min": 50,
+    "max": 120,
+    "act": "detect"
+   },
+   {
+    "id": "s05",
+    "kind": "prefix_token",
+    "class": "source_host_token",
+    "anchor": "glpat-",
+    "charset": "alnum_dash_us",
+    "min": 26,
+    "max": 60,
+    "act": "detect"
+   },
+   {
+    "id": "s06",
+    "kind": "fixed_token",
+    "class": "cloud_key_id",
+    "anchor": "AKIA",
+    "charset": "b32upper",
+    "len": 20,
+    "act": "detect"
+   },
+   {
+    "id": "s07",
+    "kind": "fixed_token",
+    "class": "browser_key",
+    "anchor": "AIza",
+    "charset": "alnum_dash_us",
+    "len": 39,
+    "act": "detect"
+   },
+   {
+    "id": "s08",
+    "kind": "prefix_token",
+    "class": "model_api_key",
+    "anchor": "sk-proj-",
+    "charset": "b64url",
+    "min": 48,
+    "max": 220,
+    "act": "detect"
+   },
+   {
+    "id": "s09",
+    "kind": "prefix_token",
+    "class": "model_api_key",
+    "anchor": "sk-ant-api03-",
+    "charset": "b64url",
+    "min": 80,
+    "max": 140,
+    "act": "detect"
+   },
+   {
+    "id": "s10",
+    "kind": "prefix_token",
+    "class": "payment_key",
+    "anchor": "rk_live_",
+    "charset": "b62",
+    "min": 24,
+    "max": 120,
+    "act": "detect"
+   },
+   {
+    "id": "s11",
+    "kind": "prefix_token",
+    "class": "payment_key",
+    "anchor": "sk_live_",
+    "charset": "b62",
+    "min": 24,
+    "max": 120,
+    "act": "detect"
+   },
+   {
+    "id": "s12",
+    "kind": "prefix_token",
+    "class": "chat_token",
+    "anchor": "xoxb-",
+    "charset": "alnum_dash_us",
+    "min": 40,
+    "max": 90,
+    "act": "detect"
+   },
+   {
+    "id": "s13",
+    "kind": "fixed_token",
+    "class": "registry_token",
+    "anchor": "npm_",
+    "charset": "b62",
+    "len": 40,
+    "act": "detect"
+   },
+   {
+    "id": "s14",
+    "kind": "prefix_token",
+    "class": "registry_token",
+    "anchor": "pypi-AgEIcHlwaS5vcmc",
+    "charset": "b64url",
+    "min": 60,
+    "max": 400,
+    "act": "detect"
+   },
+   {
+    "id": "s15",
+    "kind": "fixed_token",
+    "class": "platform_token",
+    "anchor": "dop_v1_",
+    "charset": "hex",
+    "len": 71,
+    "act": "detect"
+   },
+   {
+    "id": "s16",
+    "kind": "fixed_token",
+    "class": "platform_token",
+    "anchor": "shpat_",
+    "charset": "hex",
+    "len": 38,
+    "act": "detect"
+   },
+   {
+    "id": "s17",
+    "kind": "luhn_card",
+    "class": "card_number",
+    "act": "detect"
+   },
+   {
+    "id": "s18",
+    "kind": "vault",
+    "class": "named_value",
+    "act": "detect"
+   }
+  ]
+ }
+}

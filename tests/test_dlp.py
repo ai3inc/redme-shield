@@ -682,41 +682,53 @@ class TestResponses(Paired):
             self.assertEqual(r["partial"], 1)
             return r["out"], b"".join(r["out"])
 
-        # At most 512 bytes of the rest are replaced; the value itself is longer than that.
+        # The rest is replaced as far as the longest value of the rule goes (200 bytes with the 20 that went out); the
+        # text here is longer than that.
         rest = b"A1" * 400
         _, got = out_of([b"a=zz-test-Ab3dEf6hIj9k", rest])
         self.assertEqual(len(got), 22 + len(rest))
         self.assertEqual(got[:22], b"a=zz-test-Ab3dEf6hIj9k")
-        self.assertEqual(got[22 + 512:], rest[512:])
-        self.assertGreater(sum(1 for a, b in zip(got[22:22 + 512], rest) if a != b), 400)
+        self.assertEqual(got[22 + 180:], rest[180:])
+        self.assertGreater(sum(1 for a, b in zip(got[22:22 + 180], rest) if a != b), 140)
         # A key block: line ends and backslashes inside the rest stay, the end line is not touched.
-        body = b"MIIEvAIBADANBgkq\r\nhkiG9w0BAQEF\\nAASCBKYwggSi\n"
+        line = b"MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC7zzTESTzzAbCd"
+        body = b"BKYwggSiAgEAAoIBAQC7zzTESTzzAbCd\r\n" + line + b"\\n" + line + b"\nQkLm\n"
         end = b"-----END PRIVATE KEY-----\n"
         _, got = out_of([b"-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC", body + end])
         rest_out = got[len(b"-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC"):]
         self.assertEqual(len(rest_out), len(body + end))
         self.assertTrue(rest_out.endswith(end))
         kept = [k for k, b in enumerate(body) if b in (10, 13, 92)]
-        self.assertEqual(len(kept), 4)
+        self.assertEqual(len(kept), 5)
         for k in kept:
             self.assertEqual(rest_out[k], body[k], k)
         self.assertGreater(sum(1 for k, b in enumerate(body) if k not in kept and rest_out[k] != b), 0.8 * (len(body) - len(kept)))
         # In a JSON string a line end is a backslash and a letter: both stay, also where the cut is between them (the
         # rest then starts with the letter) - but not after a backslash that is itself escaped.
         head = b'{"k":"-----BEGIN PRIVATE KEY-----\\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSi'
-        rest = b'nAgEAAoIBAQC7zzTEST\\nzzMIIEvAIBADA\\nQkLm-----END PRIVATE KEY-----\\n"}'
+        rest = b"n" + line + b"\\n" + line + b'\\nQkLm\\n-----END PRIVATE KEY-----\\n"}'
         _, got = out_of([head + b"\\", rest])
         part = rest[:rest.index(b"-")]
         rest_out = got[len(head) + 1:]
         self.assertEqual(len(rest_out), len(rest))
         self.assertEqual(rest_out[len(part):], rest[len(part):])
         kept = {k for k, b in enumerate(part) if b == 92 or k == 0 or part[k - 1] == 92}
-        self.assertEqual(len(kept), 5)
+        self.assertEqual(len(kept), 7)
         for k in kept:
             self.assertEqual(rest_out[k], part[k], k)
         self.assertGreater(sum(1 for k in range(len(part)) if k not in kept and rest_out[k] != part[k]), 0.8 * (len(part) - len(kept)))
+        # A backslash that is itself escaped is not a line end and not key material: nothing follows it.
         _, got = out_of([head + b"\\\\", rest])
-        self.assertNotEqual(got[len(head) + 2], rest[0], "after an escaped backslash the next character is not part of an escape")
+        self.assertEqual(got, head + b"\\\\" + rest)
+        # Key material goes on only in whole lines: a sentence after an example key, the END line and a short line
+        # that is not the last one stay as written.
+        first = b"-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC"
+        for rest, cut in ((b"BKYwggSi\nSave it as key.pem.\n", 8), (b"BKYwggSi\nDone\nand more\n", 8), (b"BKYwggSi... (truncated)\n", 0), (b"\nAPI_KEY=AbCd\n", 0)):
+            _, got = out_of([first, rest])
+            self.assertEqual(got[len(first) + cut:], rest[cut:], rest)
+            self.assertEqual(got[len(first):len(first) + cut] != rest[:cut], cut > 0, rest)
+        _, got = out_of([first + b"BKYwggSi\n-----", b"END PRIVATE KEY-----\n"])
+        self.assertEqual(got, first + b"BKYwggSi\n-----END PRIVATE KEY-----\n")
         # A value that is only masked is masked in the rest too, whole.
         _, got = out_of([b"zzm_AbCdEfGh01", b"23456789AbCdEf and on"])
         self.assertEqual(got, b"zzm_AbCdEfGh01" + b"*" * 14 + b" and on")
