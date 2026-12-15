@@ -165,7 +165,7 @@ bundle add redme-shield
 bundle exec redme-shield init               # 或:init --offline
 ```
 
-Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。 Ruby 的 `close` 会先把已经排队的上报发出去再结束(从 6.4.2 起)：没有排队的内容时立即返回，有的话发完就返回；即使连接卡住，最迟 4 秒后也会返回。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
+Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。 Ruby 的 `close` 会先把已经排队的上报发出去再结束(从 6.4.2 起)：没有排队的内容时立即返回，有的话发完就返回；即使连接卡住，约 4 秒后也会返回(仍在处理的请求让进程繁忙时约 5 秒)。调用 `close` 之后，仍在处理的请求新排入的上报不再等待。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
 
 ### 在自己的机器上验证
 
@@ -306,7 +306,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 不需要配置就已内置的限制：
 
-- 拦截只针对单个地址，保存在内存中，默认持续 30 分钟。对 IPv6 客户端，拦截的是该地址所在的 /64(从 6.4.2 起)，如果同一片邻近地址持续探测，范围还会扩大：一个 /56 里已有 8 个被拦截的 /64 时，下一次命中会拦截整个 /56；一个 /48 里已有 64 个时，下一次命中会拦截整个 /48，持续时间同样是拦截期。拿到整个 /56 或 /48 的客户端因此会被整体拦下。代价是：如果服务商把同一个 /56 或 /48 按每个客户一个 /64 分给多个客户(部分主机商和接入网络)，那些探测者旁边的客户在这段时间里也会被拒绝。`REDME_SHIELD_QUARANTINE_WIDEN=56` 最多扩大到 /56，`off` 最多到 /64(代码里是 `quarantineWiden`，默认 `48`)；`stats()` 里的 `quarantineWide`(Python、Go、Ruby 为 `quarantine_wide`)显示当前有多少个扩大的拦截，扩大时会写一行日志(`quarantine_widened`)。允许列表里的地址、已知爬虫和 `isProtected` 的调用方在扩大的范围内照常通过，由浏览器组装的请求不计入这个数量。一个 IPv4 /24 里同时最多拦截 64 个地址，和以前一样。
+- 拦截只针对单个地址，保存在内存中，默认持续 30 分钟。对 IPv6 客户端，拦截的是该地址所在的 /64(从 6.4.2 起)，如果同一片邻近地址持续探测，范围还会扩大：一个 /56 里已有 8 个被拦截的 /64 时，下一次命中会拦截整个 /56，持续一个拦截期。拿到整个 /56 的客户端因此会被整体拦下。代价是：如果服务商把同一个 /56 按每个客户一个 /64 分给多个客户(部分主机商和接入网络)，这个 /56 里的其他客户(最多 256 个 /64)在这段时间里也会被拒绝。拿到整个 /48 的客户端会按 /56 逐个被拦截；一个 /48 里已有 64 个被拦截的 /64 时，再来的 /64 不会被拦截。扩大到哪一步由 `REDME_SHIELD_QUARANTINE_WIDEN`(代码里是 `quarantineWiden`)决定：默认是 `56`，`off` 最多到 /64。`48` 在一个 /48 里已有 64 个被拦截的 /64 时还会拦截整个 /48，可以补上上面的缺口；但只要有 65 个不带浏览器标记的请求(来自同一个 /48 里 65 个不同的位置，各一个)，这个 /48 的全部 65,536 个 /64 就会被拒绝一个拦截期。这样的请求也会来自没有做错任何事的人(明文 http 页面里的图片、邮件程序加载的图片、旧浏览器)，第三方也可以故意引发，所以只有在客户端无法选择 Shield 看到的地址时才使用 `48`。`stats()` 里的 `quarantineWide`(Python、Go、Ruby 为 `quarantine_wide`)显示当前有多少个扩大的拦截，扩大时会写一行日志(`quarantine_widened`)。允许列表里的地址、已知爬虫和 `isProtected` 的调用方在扩大的范围内照常通过，由浏览器组装的请求不计入这个数量。一个 IPv4 /24 里同时最多拦截 64 个地址，和以前一样。
 - 私有网段，以及比 /20 更大的网段，永远不会被拦截。
 - 拒绝时返回的是普通的 `403 Forbidden`(`text/plain`，可以用 `blockResponse` 修改)，从不说明原因。
 - 云端下发的规则如果宽泛到会命中普通流量，会在本地被丢弃。
@@ -529,7 +529,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 - **大响应只看前面一部分。** 每个响应最多使用 2 ms 的 CPU 时间、最多检查 1 MiB。在 Node.js 和 Python 上，2 ms 大约是前 100 KB 文本(Node.js 上简单的标记会更多)，其余部分不经检查直接发出。两者都可以调高(`REDME_SHIELD_DLP_BUDGET_US` 最大 10000，`REDME_SHIELD_DLP_MAX_SCAN` 最大 4194304)。
 - **开销。** 每个文本响应都会多用一些 CPU 时间。在一台测试机上测得：16 KB 约 0.07 ms(Node.js)、0.2 ms(Python)、0.03 ms(Go)，100 KB 约 0.3 ms、1.8 ms、0.2 ms。已经满负荷的进程能处理的大文本响应会变少(同一测试中的 100 KB 页面：Go 约一半，Express 约四分之一，FastAPI 和 Flask 为十分之一到六分之一)。关闭检查则没有开销。
 - **流式响应。** 字节不变，但每一段结束的位置可能改变：如果一段以某个可能是密钥的值的开头几个字符结束，这个尾部会保留到下一段，最多 100 ms(WSGI 则等到下一段到来)。Server-Sent Events 不受影响。使用 `swap` 时，如果这段等待在私钥块中间结束，前一部分已经原样发出，密钥余下的部分按行替换：只替换由 base64 字符组成的行，并且在看到行尾之后才替换(如果等待在一行中间再次结束，只有已经读到这一行的 24 个字符时才替换)。示例密钥后面的句子、用省略号截短的示例以及 END 行保持原样(从 6.4.2 起)。
-- **`swap` 会改变响应。** 如果你的服务会把私钥交给用户(服务账号文件、你生成的 SSH 密钥、文档里展示的密钥)，请先用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除这些路径，否则用户拿到的是不能用的密钥。被替换过值的响应会加上 `Cache-Control: private, no-store`(`dlpNoStore: false` 保留你原来的；先发送响应头再发送正文的应用保留自己的响应头)。从 6.4.2 起，这样的响应还会去掉 `ETag`、`Content-MD5`、`Digest`、`Content-Digest` 和 `Repr-Digest`，因为它们是根据应用写出的正文计算的。已经发出的响应头无法收回(流式响应、出现在后面分段里的值、直接传给 `writeHead(status, { ETag })` 的响应头)，所以不要在可能含有密钥的响应上附带根据正文计算的校验值。在 `REDME_SHIELD_MODE=observe` 下不替换，只统计。
+- **`swap` 会改变响应。** 如果你的服务会把私钥交给用户(服务账号文件、你生成的 SSH 密钥、文档里展示的密钥)，请先用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除这些路径，否则用户拿到的是不能用的密钥。从 6.4.2 起，这也包括以前的版本不当作密钥的短密钥(Ed25519、X25519、X448、Ed448)。被替换过值的响应会加上 `Cache-Control: private, no-store`(`dlpNoStore: false` 保留你原来的；先发送响应头再发送正文的应用保留自己的响应头)。从 6.4.2 起，这样的响应还会去掉 `ETag`、`Content-MD5`、`Digest`、`Content-Digest` 和 `Repr-Digest`，因为它们是根据应用写出的正文计算的。已经发出的响应头无法收回(流式响应、出现在后面分段里的值、直接传给 `writeHead(status, { ETag })` 的响应头)，所以不要在可能含有密钥的响应上附带根据正文计算的校验值。在 `REDME_SHIELD_MODE=observe` 下不替换，只统计。
 - **环境变量的值。** `REDME_SHIELD_DLP_ENV=STRIPE_SECRET_KEY,DATABASE_PASSWORD` 会同时查找你写出名称的变量的值。名称要逐个写出，不接受 `=1`，因为名称里带 `KEY` 的变量很多是公开密钥。名称表明它是公开值或不是机密的变量(`PUBLIC`、`PUBLISHABLE`、`SITE_KEY`、`ANON`、`CLIENT_ID`，以 `VITE_`、`REACT_APP_`、`GATSBY_` 开头的名称，名称中的一段是 `ID`、`NAME`、`REALM`、`PATH`、`URL`)，以及值以 `pk_` 开头的变量，即使写了也不会纳入。这样找到的值只统计；只有同时设置 `REDME_SHIELD_DLP_ENV_SWAP=1` 才会替换。**不要写出其值会发送到浏览器的变量**(地图、搜索、Firebase、Mapbox 的密钥等公开密钥)：引擎无法仅凭名称判断它是否公开。写出的名称如果在环境中不存在(拼写错误、大小写不同)，会被跳过且没有提示；正在查找的值的数量显示在 `stats().dlp.envValues`，这个数字包含引擎自己的密钥。
 
 ### 后续页面
