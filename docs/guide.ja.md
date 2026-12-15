@@ -103,12 +103,25 @@ export function proxy(request) {
 }
 ```
 
-**WebSocket (Node.js、6.4.2 から)。** Node.js のサーバーは、WebSocket のハンドシェイクを `upgrade` リスナーに渡すため、Express や Connect のミドルウェアを通りません。リスナーを `upgradeMiddleware()` で包むと、HTTP と同じアドレスの判定が適用され、ブロックまたは隔離されたアドレスは、ハンドシェイクのコードが動く前に拒否されます。このアダプターは拒否だけを行います。このチャネルでは、おとりも後続ページも返しません。ハンドシェイクの認証とセッションの権限の確認は、これまでどおりアプリケーションの役割です。
+**WebSocket (Node.js)。** Node.js のサーバーは、WebSocket のハンドシェイクを `upgrade` リスナーに渡すため、Express や Connect のミドルウェアを通りません。下の 2 つのどちらかを入れない限り、ブロックまたは隔離されたアドレスでも WebSocket を開けます。`ws` を `{ server }` で取り付けた場合と Socket.IO がそうで、6.4.2 より前も同じでした。
+
+`ws` では、ハンドシェイクの前に `upgradeMiddleware()`(6.4.2 から)を置きます。HTTP と同じアドレスの判定が適用され、ブロックまたは隔離されたアドレスは 403 を受け取り、ハンドシェイクのコードは動きません。それ以外の接続は、そのまま渡されます。このアダプターは拒否だけを行います。このチャネルでは、おとりも後続ページも返しません(おとりのパスへのハンドシェイクはアプリケーションに渡し、そのアドレスはそれ以降隔離されます)。ハンドシェイクの認証とセッションの権限の確認は、これまでどおりアプリケーションの役割です。
 
 ```js
-// A WebSocket handshake arrives at the server's `upgrade` event, not at the middleware above.
+// ws: create it with noServer and let the adapter decide before the handshake
+const wss = new WebSocketServer({ noServer: true });
 const guard = shield.shield.upgradeMiddleware();          // `shield` is what redmeShield() returned
-server.on('upgrade', (req, socket, head) => guard(req, socket, head, handleUpgrade));
+server.on('upgrade', (req, socket, head) => guard(req, socket, head, (rq, sk, hd) => {
+  wss.handleUpgrade(rq, sk, hd, (ws) => wss.emit('connection', ws, rq));
+}));
+```
+
+Socket.IO は、この方法では包めません。ロングポーリングでも接続し、そのリクエストも Express のミドルウェアを通りません。エンジンにミドルウェアを直接渡してください。ブロックされたアドレスのポーリングは 403 になり、WebSocket のハンドシェイクは拒否され、ほかの接続はこれまでどおり動きます。
+
+```js
+// Socket.IO: it attaches its own listeners, so give it the middleware itself
+const io = new Server(server);
+io.engine.use(shield);
 ```
 
 ```python
@@ -293,7 +306,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 設定しなくても働く制限:
 
-- ブロックは 1 つのアドレスに適用され、メモリ上に保持され、既定では 30 分続きます。
+- ブロックは 1 つのアドレスに適用され、メモリ上に保持され、既定では 30 分続きます。IPv6 のクライアントでは、そのアドレスの /64 に適用されます(6.4.2 から)。1 つの /48 で同時にブロックする /64 は最大 64 個です(IPv4 の /24 1 つにつきアドレス 64 個までと同じです)。この数を超えると、同じ /48 のほかの /64 は、先のブロックのどれかが終わるまでブロックされません。
 - プライベート範囲と、/20 より広いネットワークは、ブロックしません。
 - 拒否の応答は、素の `403 Forbidden`(`text/plain`。`blockResponse` で変更できます)です。理由は示しません。
 - クラウドから配信されるルールのうち、通常のトラフィックに当たるほど範囲が広いものは、ローカルで破棄します。

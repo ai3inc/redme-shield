@@ -103,12 +103,25 @@ export function proxy(request) {
 }
 ```
 
-**WebSocket(Node.js，从 6.4.2 起)。** Node.js 服务器把 WebSocket 握手交给 `upgrade` 监听器，Express 或 Connect 中间件看不到它。用 `upgradeMiddleware()` 包住这个监听器，就会应用与 HTTP 相同的地址判定：被拦截或隔离的地址会在你的握手代码运行之前被拒绝。这个适配器只做拒绝，不会在这个通道上返回诱饵或后续页面；握手的认证和会话权限仍然由你的应用负责。
+**WebSocket(Node.js)。** Node.js 服务器把 WebSocket 握手交给 `upgrade` 监听器，Express 或 Connect 中间件看不到它。如果不加下面两种做法之一，被拦截或隔离的地址仍然可以打开 WebSocket：用 `{ server }` 挂载的 `ws` 和 Socket.IO 都是这样，6.4.2 之前也是如此。
+
+对于 `ws`，在握手之前放上 `upgradeMiddleware()`(从 6.4.2 起)。它应用与 HTTP 相同的地址判定：被拦截或隔离的地址得到 403，你的握手代码不会运行；其他连接原样交给你。这个适配器只做拒绝，不会在这个通道上返回诱饵或后续页面(指向诱饵路径的握手会交给你的应用，该地址从此被隔离)；握手的认证和会话权限仍然由你的应用负责。
 
 ```js
-// A WebSocket handshake arrives at the server's `upgrade` event, not at the middleware above.
+// ws: create it with noServer and let the adapter decide before the handshake
+const wss = new WebSocketServer({ noServer: true });
 const guard = shield.shield.upgradeMiddleware();          // `shield` is what redmeShield() returned
-server.on('upgrade', (req, socket, head) => guard(req, socket, head, handleUpgrade));
+server.on('upgrade', (req, socket, head) => guard(req, socket, head, (rq, sk, hd) => {
+  wss.handleUpgrade(rq, sk, hd, (ws) => wss.emit('connection', ws, rq));
+}));
+```
+
+Socket.IO 不能这样包装，而且它还会用长轮询连接，这些请求同样不经过你的 Express 中间件。请把中间件直接交给它的引擎：被拦截地址的轮询请求得到 403，它的 WebSocket 握手被拒绝，其他连接照常工作。
+
+```js
+// Socket.IO: it attaches its own listeners, so give it the middleware itself
+const io = new Server(server);
+io.engine.use(shield);
 ```
 
 ```python
@@ -293,7 +306,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 不需要配置就已内置的限制：
 
-- 拦截只针对单个地址，保存在内存中，默认持续 30 分钟。
+- 拦截只针对单个地址，保存在内存中，默认持续 30 分钟。对 IPv6 客户端，拦截的是该地址所在的 /64(从 6.4.2 起)。同一个 /48 里同时最多拦截 64 个 /64(与一个 IPv4 /24 里最多 64 个地址相同)；超过这个数量后，同一 /48 里的其他 /64 要等前面的某个拦截结束才会被拦截。
 - 私有网段，以及比 /20 更大的网段，永远不会被拦截。
 - 拒绝时返回的是普通的 `403 Forbidden`(`text/plain`，可以用 `blockResponse` 修改)，从不说明原因。
 - 云端下发的规则如果宽泛到会命中普通流量，会在本地被丢弃。

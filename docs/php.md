@@ -207,8 +207,9 @@ The file store:
   name is derived from the installation seed (so another user of the machine cannot work out the name and create
   the directory first); the Laravel integration uses `storage/framework/redme-shield`. Keep it outside the web root:
   from 6.4.2 a state directory inside the document root is not used (the web server could serve what is kept in
-  it, the installation seed included). Quarantine is then not kept between requests, one line is logged
-  (`state_dir_in_root`), and `doctor` reports it.
+  it, the installation seed included). Quarantine is then not kept between requests (a prober is not refused on its next request), one
+  line is logged (`state_dir_in_root`), and `doctor` reports it. If yours lies under the web root, move it outside
+  before you upgrade.
 - It must be a real directory owned by the PHP user with mode `0700`, which keeps other users out of everything in it;
   the value files are `0600`. A symbolic link, another owner, or a directory other users can enter is refused.
 - The command line never creates it: the web server's first request does, as the PHP user. `doctor` and `tick` look

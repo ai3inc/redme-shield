@@ -103,12 +103,25 @@ export function proxy(request) {
 }
 ```
 
-**WebSocket (Node.js, from 6.4.2).** A Node.js server hands a WebSocket handshake to its `upgrade` listener, and Express or Connect middleware never sees it. Wrap the listener with `upgradeMiddleware()` and the same address decisions apply as for HTTP: a blocked or quarantined address is refused before your handshake code runs. The adapter only refuses. It serves no decoy and no follow-up page on this channel, and checking the handshake's credentials and the session's rights stays the job of your application.
+**WebSocket (Node.js).** A Node.js server hands a WebSocket handshake to its `upgrade` listener, and Express or Connect middleware never sees it. Unless you add one of the two pieces below, a blocked or quarantined address can still open a WebSocket: that is so for `ws` attached with `{ server }` and for Socket.IO, and it was so before 6.4.2.
+
+For `ws`, put `upgradeMiddleware()` (from 6.4.2) in front of the handshake. The same address decisions apply as for HTTP: a blocked or quarantined address gets a 403 and your handshake code does not run; every other connection is handed on unchanged. The adapter only refuses. It serves no decoy and no follow-up page on this channel (a handshake for a decoy path is handed to your application, and the address is quarantined from then on), and checking the handshake's credentials and the session's rights stays the job of your application.
 
 ```js
-// A WebSocket handshake arrives at the server's `upgrade` event, not at the middleware above.
+// ws: create it with noServer and let the adapter decide before the handshake
+const wss = new WebSocketServer({ noServer: true });
 const guard = shield.shield.upgradeMiddleware();          // `shield` is what redmeShield() returned
-server.on('upgrade', (req, socket, head) => guard(req, socket, head, handleUpgrade));
+server.on('upgrade', (req, socket, head) => guard(req, socket, head, (rq, sk, hd) => {
+  wss.handleUpgrade(rq, sk, hd, (ws) => wss.emit('connection', ws, rq));
+}));
+```
+
+Socket.IO cannot be wrapped that way, and it also connects by long polling, which does not pass your Express middleware either. Give its engine the middleware: polling requests from a blocked address get a 403, its WebSocket handshake is refused, and other connections work as before.
+
+```js
+// Socket.IO: it attaches its own listeners, so give it the middleware itself
+const io = new Server(server);
+io.engine.use(shield);
 ```
 
 ```python
@@ -293,7 +306,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 Built-in limits you do not have to configure:
 
-- A block applies to one address, is held in memory, and lasts 30 minutes by default.
+- A block applies to one address, is held in memory, and lasts 30 minutes by default. For an IPv6 client it applies to the /64 of the address (from 6.4.2). At most 64 such networks of one /48 are blocked at a time, as at most 64 addresses of one IPv4 /24 are; past that number, a further /64 of the same /48 is not blocked until one of the blocks ends.
 - Private ranges and networks broader than a /20 are never blocked.
 - A refusal is a plain `403 Forbidden` (`text/plain`; change it with `blockResponse`). It never says why.
 - Rules pushed from the cloud that are broad enough to hit ordinary traffic are dropped locally.

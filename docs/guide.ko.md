@@ -103,12 +103,25 @@ export function proxy(request) {
 }
 ```
 
-**WebSocket (Node.js, 6.4.2부터).** Node.js 서버는 WebSocket 핸드셰이크를 `upgrade` 리스너로 넘기기 때문에 Express·Connect 미들웨어를 거치지 않습니다. 리스너를 `upgradeMiddleware()`로 감싸면 HTTP와 같은 주소 판정이 적용되어, 차단되거나 격리된 주소는 핸드셰이크 코드가 실행되기 전에 거절됩니다. 이 어댑터는 거절만 합니다. 이 채널에서는 미끼도 후속 페이지도 내주지 않으며, 핸드셰이크의 인증과 세션 권한 확인은 그대로 애플리케이션의 몫입니다.
+**WebSocket (Node.js).** Node.js 서버는 WebSocket 핸드셰이크를 `upgrade` 리스너로 넘기기 때문에 Express·Connect 미들웨어를 거치지 않습니다. 아래 둘 중 하나를 넣지 않으면 차단되거나 격리된 주소도 WebSocket 을 열 수 있습니다. `ws` 를 `{ server }` 로 붙인 경우와 Socket.IO 가 그렇고, 6.4.2 이전에도 그랬습니다.
+
+`ws` 는 핸드셰이크 앞에 `upgradeMiddleware()`(6.4.2부터)를 둡니다. HTTP와 같은 주소 판정이 적용되어, 차단되거나 격리된 주소는 403 을 받고 핸드셰이크 코드는 실행되지 않습니다. 그 밖의 연결은 그대로 넘어갑니다. 이 어댑터는 거절만 합니다. 이 채널에서는 미끼도 후속 페이지도 내주지 않으며(미끼 경로로 온 핸드셰이크는 애플리케이션으로 넘기고, 그 주소는 그때부터 격리됩니다), 핸드셰이크의 인증과 세션 권한 확인은 그대로 애플리케이션의 몫입니다.
 
 ```js
-// A WebSocket handshake arrives at the server's `upgrade` event, not at the middleware above.
+// ws: create it with noServer and let the adapter decide before the handshake
+const wss = new WebSocketServer({ noServer: true });
 const guard = shield.shield.upgradeMiddleware();          // `shield` is what redmeShield() returned
-server.on('upgrade', (req, socket, head) => guard(req, socket, head, handleUpgrade));
+server.on('upgrade', (req, socket, head) => guard(req, socket, head, (rq, sk, hd) => {
+  wss.handleUpgrade(rq, sk, hd, (ws) => wss.emit('connection', ws, rq));
+}));
+```
+
+Socket.IO 는 이 방법으로 감쌀 수 없고, 롱 폴링으로도 연결하는데 이 요청 역시 Express 미들웨어를 거치지 않습니다. 엔진에 미들웨어를 직접 넣으세요. 차단된 주소의 폴링 요청은 403 을 받고 WebSocket 핸드셰이크는 거절되며, 다른 연결은 전과 같이 동작합니다.
+
+```js
+// Socket.IO: it attaches its own listeners, so give it the middleware itself
+const io = new Server(server);
+io.engine.use(shield);
 ```
 
 ```python
@@ -293,7 +306,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 따로 설정하지 않아도 적용되는 한계입니다.
 
-- 차단은 주소 하나 단위이고, 메모리에 보관하며, 기본 30분입니다.
+- 차단은 주소 하나 단위이고, 메모리에 보관하며, 기본 30분입니다. IPv6 클라이언트는 그 주소의 /64 단위로 차단합니다(6.4.2부터). /48 하나에서 동시에 차단하는 /64 는 최대 64개이고(IPv4 /24 하나에서 주소 64개까지인 것과 같습니다), 이 수를 넘으면 같은 /48 의 다른 /64 는 앞선 차단 중 하나가 끝날 때까지 차단되지 않습니다.
 - 사설 대역과 /20보다 넓은 대역은 차단하지 않습니다.
 - 거절 응답은 평범한 `403 Forbidden`(`text/plain`, `blockResponse`로 변경 가능)이고 사유를 알려 주지 않습니다.
 - 클라우드가 내려보낸 규칙 중 일반 트래픽까지 걸릴 만큼 넓은 것은 로컬에서 버립니다.
