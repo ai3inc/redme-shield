@@ -1778,7 +1778,7 @@ test('quarantine: the next fresh /64 of a /48 that holds 64 (at most 8 in each /
     $store = new MemoryStore();
     $now = 1000000.0;
     $events = [];
-    $mk = wide_engines($store, $now, $events);
+    $mk = wide_engines($store, $now, $events, ['quarantineWiden' => '48']);
     $fill($mk);
     $doc = wide_doc($store, '2001:db8:5::/48');
     T::eq([count(wide_names($doc, '/64')), wide_names($doc, '/56'), wide_names($doc, '/48')], [64, [], []], '8 /56s of 8 /64s: 64 entries, nothing wider yet');
@@ -1796,7 +1796,7 @@ test('quarantine: the next fresh /64 of a /48 that holds 64 (at most 8 in each /
     T::eq($mk()->stats()['quarantineWide'], ['56' => 0, '48' => 1]);
     // A fresh /64 of a /56 that holds eight takes the /56 step first; one /56 adds at most 8 to the count of its /48.
     $store = new MemoryStore();
-    $mk = wide_engines($store, $now, $events);
+    $mk = wide_engines($store, $now, $events, ['quarantineWiden' => '48']);
     $fill($mk);
     T::eq(wide_decoy($mk(), '2001:db8:5:108::1'), 200);
     T::eq([wide_names(wide_doc($store, '2001:db8:5::/48'), '/56'), wide_names(wide_doc($store, '2001:db8:5::/48'), '/48')], [['2001:db8:5:100::/56'], []], 'a fresh /64 of a full /56: the /56');
@@ -1895,7 +1895,7 @@ test('quarantine: lifting the quarantine of one address inside a /56 or /48 entr
     $store = new MemoryStore();
     $now = 1000000.0;
     $events = [];
-    $mk = wide_engines($store, $now, $events);
+    $mk = wide_engines($store, $now, $events, ['quarantineWiden' => '48']);
     foreach (['200', '400'] as $s56) {
         for ($i = 0; $i < 9; $i++) {
             wide_decoy($mk(), sprintf('2001:db8:1:%s::%x', dechex(hexdec($s56) + $i), 1));
@@ -1909,7 +1909,7 @@ test('quarantine: lifting the quarantine of one address inside a /56 or /48 entr
     T::eq($mk()->stats()['quarantineWide'], ['56' => 1, '48' => 0]);
     // The /48 entry, too.
     $store = new MemoryStore();
-    $mk = wide_engines($store, $now, $events);
+    $mk = wide_engines($store, $now, $events, ['quarantineWiden' => '48']);
     for ($s = 1; $s <= 8; $s++) {
         for ($k = 0; $k < 8; $k++) {
             wide_decoy($mk(), sprintf('2001:db8:5:%x::1', ($s << 8) | $k));
@@ -2078,7 +2078,7 @@ test('quarantine: the entries of a /56 or a /48 are not counted towards the 64 /
     $t0 = 1000000.0;
     $now = $t0;
     $events = [];
-    $mk = wide_engines($store, $now, $events);
+    $mk = wide_engines($store, $now, $events, ['quarantineWiden' => '48']);
     for ($i = 0; $i < 9; $i++) {
         wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
     }
@@ -2136,7 +2136,7 @@ test('quarantine: escalation counts strikes per /64, whatever a /56 or a /48 hol
     T::eq($mk()->stats()['quarantineWide'], ['56' => 1, '48' => 0]);
 });
 
-test('quarantineWiden: 48 is the default, "56" and "off" come from an option or the environment, anything else is the default and is said once', static function () {
+test('quarantineWiden: 56 is the default, "48" and "off" come from an option or the environment, anything else is the default and is said once', static function () {
     $run = static function (array $opts) {
         $store = new MemoryStore();
         $now = 1000000.0;
@@ -2164,14 +2164,14 @@ test('quarantineWiden: 48 is the default, "56" and "off" come from an option or 
             return $c === 'bad_quarantine_widen';
         })))];
     };
-    T::eq($run([]), [true, true, []], 'default');
+    T::eq($run([]), [true, false, []], 'default');
     T::eq($run(['quarantineWiden' => '48']), [true, true, []], '48');
     T::eq($run(['quarantineWiden' => '56']), [true, false, []], '56');
     T::eq($run(['quarantineWiden' => 56]), [true, false, []], '56 as a number');
     T::eq($run(['quarantineWiden' => 'off']), [false, false, []], 'off');
     T::eq($run(['quarantineWiden' => ' OFF ']), [false, false, []], 'off in capitals');
-    T::eq($run(['quarantineWiden' => '64']), [true, true, ['bad_quarantine_widen']], 'an unknown value is the default, and said');
-    foreach (['56' => [true, false, []], 'off' => [false, false, []], '48' => [true, true, []], 'wide' => [true, true, ['bad_quarantine_widen']]] as $value => $want) {
+    T::eq($run(['quarantineWiden' => '64']), [true, false, ['bad_quarantine_widen']], 'an unknown value is the default, and said');
+    foreach (['56' => [true, false, []], 'off' => [false, false, []], '48' => [true, true, []], 'wide' => [true, false, ['bad_quarantine_widen']]] as $value => $want) {
         with_env(['REDME_SHIELD_QUARANTINE_WIDEN' => $value], static function () use ($run, $value, $want) {
             T::eq($run([]), $want, "REDME_SHIELD_QUARANTINE_WIDEN={$value}");
         });
@@ -2181,13 +2181,29 @@ test('quarantineWiden: 48 is the default, "56" and "off" come from an option or 
     });
 });
 
+test('quarantine: one decoy hit from each of 65 /56s of one /48 leaves the rest of that /48 alone, unless quarantineWiden is 48', static function () {
+    $run = static function (array $opts) {
+        $store = new MemoryStore();
+        $now = 1000000.0;
+        $events = [];
+        $mk = wide_engines($store, $now, $events, $opts);
+        for ($s = 0; $s < 65; $s++) {
+            T::eq(wide_decoy($mk(), sprintf('2001:db8:7:%x::1', ($s << 8) | 1)), 200);
+        }
+        return [$mk()->blocked(['ip' => '2001:db8:7:c809::5']), $mk()->blocked(['ip' => '2001:db8:7:301::7'])];
+    };
+    T::eq($run([]), [false, true], 'default: an address of the /48 that took no decoy passes, a /64 that did is held');
+    T::eq($run(['quarantineWiden' => '56']), [false, true], '56');
+    T::eq($run(['quarantineWiden' => '48']), [true, true], '48: the whole /48 is held');
+});
+
 test('quarantine: a wide entry is said in the log once a minute, in plain words and without an address', static function () {
     // (The log lines are read from the engine's log events: the test run silences the log itself.)
     $store = new MemoryStore();
     $now = 1000000.0;
     $logs = [];
     $mk = static function () use ($store, &$now, &$logs) {
-        return sh(['store' => $store, 'clock' => static function () use (&$now) {
+        return sh(['quarantineWiden' => '48', 'store' => $store, 'clock' => static function () use (&$now) {
             return $now;
         }, 'onEvent' => static function ($e) use (&$logs) {
             if (($e['type'] ?? '') === 'log') {
@@ -2754,11 +2770,11 @@ test('CLI doctor: the quarantine widening setting is named when it is not the de
             return implode("\n", $out);
         };
         T::ok(strpos($run(''), 'REDME_SHIELD_QUARANTINE_WIDEN') === false, 'nothing is said about the default');
-        T::ok(strpos($run("REDME_SHIELD_QUARANTINE_WIDEN=48\n"), 'REDME_SHIELD_QUARANTINE_WIDEN') === false, 'nor about 48 written out');
-        $text = $run("REDME_SHIELD_QUARANTINE_WIDEN=56\n");
-        T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=56: a /56 is quarantined as one') !== false, $text);
+        T::ok(strpos($run("REDME_SHIELD_QUARANTINE_WIDEN=56\n"), 'REDME_SHIELD_QUARANTINE_WIDEN') === false, 'nor about 56 written out');
+        $text = $run("REDME_SHIELD_QUARANTINE_WIDEN=48\n");
+        T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=48: once 64 IPv6 /64s of one /48 are quarantined, the whole /48 is quarantined') !== false, $text);
         $text = $run("REDME_SHIELD_QUARANTINE_WIDEN=off\n");
-        T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=off: IPv6 clients are quarantined by their /64 only') !== false, $text);
+        T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=off: every IPv6 /64 is quarantined on its own') !== false, $text);
         $text = $run("REDME_SHIELD_QUARANTINE_WIDEN=wide\n");
         T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=wide is not one of 48, 56 or off') !== false, $text);
     } finally {

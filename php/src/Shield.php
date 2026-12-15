@@ -152,8 +152,8 @@ final class Shield
     private $burstThreshold;
     private $uaScope;
     private $escalate;
-    /** '48' (a /56 and then a /48 are quarantined once enough of their /64s are), '56' (only the /56 step) or 'off'. */
-    private $widen = '48';
+    /** '56' (a /56 is quarantined once enough of its /64s are; the default), '48' (a /48 as well) or 'off'. */
+    private $widen = '56';
     private $maskIps;
     private $sbomEnabled;
     private $realPath;
@@ -255,7 +255,7 @@ final class Shield
         $this->uaScope = $pick($opts['quarantineScope'] ?? null, 'REDME_SHIELD_QUARANTINE_SCOPE', ['ip', 'ip+ua'], 'ip') === 'ip+ua';
         $this->escalate = ($opts['quarantineEscalate'] ?? null) === true || self::flag(self::env('REDME_SHIELD_QUARANTINE_ESCALATE'));
         $widenRaw = strtolower(trim((string) ($opts['quarantineWiden'] ?? self::env('REDME_SHIELD_QUARANTINE_WIDEN') ?? '')));
-        $this->widen = in_array($widenRaw, ['48', '56', 'off'], true) ? $widenRaw : '48';
+        $this->widen = in_array($widenRaw, ['48', '56', 'off'], true) ? $widenRaw : '56';
         $this->maskIps = ($opts['maskIps'] ?? null) === true || self::flag(self::env('REDME_SHIELD_MASK_IPS'));
 
         // Paths the application really serves (see PRESETS and isRealPath()).
@@ -279,7 +279,7 @@ final class Shield
             $this->log('warn', 'bad_mode', 'Unknown mode "' . substr((string) $opts['mode'], 0, 20) . '" (expected "observe" or "enforce"); running in enforce mode.');
         }
         if ($widenRaw !== '' && $this->widen !== $widenRaw) {
-            $this->log('warn', 'bad_quarantine_widen', 'Unknown quarantineWiden "' . substr((string) preg_replace('/[^\x20-\x7e]/', ' ', $widenRaw), 0, 20) . '" (expected "48", "56" or "off"); using "48".');
+            $this->log('warn', 'bad_quarantine_widen', 'Unknown quarantineWiden "' . substr((string) preg_replace('/[^\x20-\x7e]/', ' ', $widenRaw), 0, 20) . '" (expected "48", "56" or "off"); using "56".');
         }
         // Settings that are only safe when the origin cannot be reached except through the declared proxy.
         if ($this->clientIpHeader !== '' && !$this->tpHasRanges) {
@@ -995,7 +995,7 @@ final class Shield
             if ($made) {
                 $this->log('warn', 'quarantine_widened', substr($held, -3) === '/56'
                     ? 'A whole IPv6 /56 network is now quarantined: ' . self::QUARANTINE_WIDE_56_AFTER . ' of its /64 networks were quarantined, so one client holding more than a /64 was at work. REDME_SHIELD_QUARANTINE_WIDEN=off keeps quarantine to /64 networks.'
-                    : 'A whole IPv6 /48 network is now quarantined: ' . self::QUARANTINE_PER_SUBNET . ' of its /64 networks were quarantined, so one client holding more than a /64 was at work. REDME_SHIELD_QUARANTINE_WIDEN=56 stops at /56 networks, off keeps quarantine to /64 networks.', 60000);
+                    : 'A whole IPv6 /48 network is now quarantined: ' . self::QUARANTINE_PER_SUBNET . ' of its /64 networks were quarantined, so one client holding more than a /64 was at work. REDME_SHIELD_QUARANTINE_WIDEN is 48; 56, the default, stops at /56 networks.', 60000);
             }
         }
         return $fresh && !$capped;

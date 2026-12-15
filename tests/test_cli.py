@@ -302,8 +302,8 @@ class CliDoctor(unittest.TestCase):
             self.assertEqual(code, 0, out)
             return [c for c in json.loads(out)["checks"] if c["area"] == "quarantine"]
         self.assertEqual(rows(None), [], "nothing is said about the default")
-        self.assertEqual(rows("48"), [])
-        for value in ("56", "off", " OFF "):
+        self.assertEqual(rows("56"), [])
+        for value in ("48", "off", " OFF "):
             r = rows(value)
             self.assertEqual([c["level"] for c in r], ["info"], value)
             self.assertIn(f"REDME_SHIELD_QUARANTINE_WIDEN={value.strip().lower()}", r[0]["msg"])

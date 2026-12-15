@@ -591,12 +591,12 @@ module RedmeShield
       end
       add.call('info', 'rollback', 'One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.')
       widen = RedmeShield.utf8(get.call('REDME_SHIELD_QUARANTINE_WIDEN')).strip.downcase
-      if widen == '56'
-        add.call('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=56: an IPv6 client that holds more than a /64 is quarantined as a /56 once 8 of its /64s are, but never as a /48; the 65th /64 of a /48 is not quarantined.')
+      if widen == '48'
+        add.call('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=48: once 64 IPv6 /64s of one /48 are quarantined, the whole /48 is quarantined for the time of a quarantine, and every other client of that /48 is refused with it. The default (56) stops at the /56.')
       elsif widen == 'off'
-        add.call('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=off: an IPv6 client is quarantined by its /64 only, never as a /56 or a /48; the 65th /64 of a /48 is not quarantined.')
-      elsif !widen.empty? && widen != '48'
-        add.call('warn', 'quarantine', "REDME_SHIELD_QUARANTINE_WIDEN=#{widen.gsub(/[^\x20-\x7e]/, '?')[0, 20]} is not one of 48, 56 or off; the default (48) is used.", 'Set it to 48, 56 or off, or remove it.')
+        add.call('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=off: every IPv6 /64 is quarantined on its own, at most 64 in one /48. The default (56) quarantines the whole /56 once 8 of its /64s are quarantined.')
+      elsif !widen.empty? && widen != '56'
+        add.call('warn', 'quarantine', "REDME_SHIELD_QUARANTINE_WIDEN=#{widen.gsub(/[^\x20-\x7e]/, '?')[0, 20]} is not one of 48, 56 or off; the default (56) is used.", 'Set it to 48, 56 or off, or remove it.')
       end
       dir = get.call('REDME_SHIELD_STATE_DIR')
       if dir.empty?

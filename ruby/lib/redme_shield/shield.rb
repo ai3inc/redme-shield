@@ -143,9 +143,9 @@ module RedmeShield
       # How far the quarantine of an IPv6 client reaches beyond its /64: '48' (a /56 once 8 of its /64s are quarantined,
       # a /48 once 64 are), '56' (the /56 only) or 'off' (never beyond the /64).
       widen = RedmeShield.utf8(opts.key?(:quarantine_widen) && !opts[:quarantine_widen].nil? ? opts[:quarantine_widen] : env['REDME_SHIELD_QUARANTINE_WIDEN']).strip.downcase
-      @widen = %w[48 56 off].include?(widen) ? widen : '48'
+      @widen = %w[48 56 off].include?(widen) ? widen : '56'
       if !widen.empty? && !%w[48 56 off].include?(widen)
-        log('warn', 'bad_quarantine_widen', %(quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN is "#{widen.gsub(/[^\x20-\x7e]/, '?')[0, 20]}", which is none of 48, 56 and off. The default, 48, is used.))
+        log('warn', 'bad_quarantine_widen', %(quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN is "#{widen.gsub(/[^\x20-\x7e]/, '?')[0, 20]}", which is none of 48, 56 and off. The default, 56, is used.))
       end
       @escalate = opts[:quarantine_escalate] == true || RedmeShield.env_flag(env['REDME_SHIELD_QUARANTINE_ESCALATE'])
       @mask_ips = opts[:mask_ips] == true || RedmeShield.env_flag(env['REDME_SHIELD_MASK_IPS'])
@@ -602,7 +602,7 @@ module RedmeShield
     # At most once a minute, in plain words and without an address.
     def log_widened(step)
       what = step == '56' ? "#{QUARANTINE_WIDE_56_AFTER} quarantined /64 networks lie in one IPv6 /56, so the whole /56" : "#{MAX_PER_SUBNET} quarantined /64 networks lie in one IPv6 /48, so the whole /48"
-      log('warn', 'quarantine_widened', "A client that holds more than one IPv6 /64 is being quarantined: #{what} is now quarantined (for the time of a quarantine; repeated hits from inside it renew it). Set quarantine_widen (REDME_SHIELD_QUARANTINE_WIDEN) to \"56\" or \"off\" to narrow this.", 60_000)
+      log('warn', 'quarantine_widened', "A client that holds more than one IPv6 /64 is being quarantined: #{what} is now quarantined (for the time of a quarantine; repeated hits from inside it renew it). quarantine_widen (REDME_SHIELD_QUARANTINE_WIDEN) decides how far this goes: \"56\" (the default), \"48\" or \"off\".", 60_000)
     end
 
     # The name a forwarded client goes by inside the name of a scoped quarantine.

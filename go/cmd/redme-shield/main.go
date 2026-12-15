@@ -1496,14 +1496,14 @@ func cmdDoctor(e *env, o options, cwd string) int {
 		add("info", "mode", msg, "")
 	}
 	// How far a quarantine of an IPv6 client reaches when the client holds more than a /64: named when it is not the default.
-	if w := strings.ToLower(strings.TrimSpace(get("REDME_SHIELD_QUARANTINE_WIDEN"))); w != "" && w != "48" {
+	if w := strings.ToLower(strings.TrimSpace(get("REDME_SHIELD_QUARANTINE_WIDEN"))); w != "" && w != "56" {
 		switch w {
-		case "56":
-			add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=56: an IPv6 client is quarantined by its /64, and by its whole /56 once 8 of the /64s of that /56 are quarantined. At 64 quarantined /64s in a /48 the next one is not quarantined (the default, 48, quarantines the whole /48 then).", "")
+		case "48":
+			add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=48: once 64 IPv6 /64s of one /48 are quarantined, the whole /48 is quarantined for the time of a quarantine, and every other client of that /48 is refused with it. The default (56) stops at the /56.", "")
 		case "off":
-			add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=off: an IPv6 client is quarantined by its /64 only, at most 64 /64s in a /48. A client that holds a /56 or a /48 gets past that by using another /64 (the default, 48, quarantines the /56 and the /48 as a whole).", "")
+			add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=off: every IPv6 /64 is quarantined on its own, at most 64 in one /48. The default (56) quarantines the whole /56 once 8 of its /64s are quarantined.", "")
 		default:
-			add("warn", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN="+printable(get("REDME_SHIELD_QUARANTINE_WIDEN"), 20)+" is not one of 48, 56 or off: the default (48) is in effect.", "Set it to 48, 56 or off, or remove it.")
+			add("warn", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN="+printable(get("REDME_SHIELD_QUARANTINE_WIDEN"), 20)+" is not one of 48, 56 or off: the default (56) is in effect.", "Set it to 48, 56 or off, or remove it.")
 		}
 	}
 	add("info", "rollback", "One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.", "")

@@ -1314,7 +1314,7 @@ class EngineTest < Minitest::Test
 
   def test_the_65th_64_of_one_48_quarantines_the_whole_48_when_no_56_holds_more_than_8
     events = []
-    s = shield(on_event: ->(e) { events << e })
+    s = shield(quarantine_widen: '48', on_event: ->(e) { events << e })
     (0..7).each { |j| (1..8).each { |k| assert_equal 200, hit(s, '/.env', v6(5, (j * 0x100) + k)) } }
     assert_equal NO_WIDE, s.stats[:quarantine_wide]
     assert_equal 64, s.instance_variable_get(:@q_sub)['2001:db8:5::/48']
@@ -1328,7 +1328,7 @@ class EngineTest < Minitest::Test
     assert_equal 1, wide_logs(events).size
     assert_match(%r{/48}, wide_logs(events)[0][:message])
     # One /56 adds at most 8 to the count of its /48 (it is quarantined as a whole from the 9th /64 on).
-    t = shield
+    t = shield(quarantine_widen: '48')
     (0..40).each { |i| hit(t, '/.env', v6(7, 0x200 + i)) }
     assert_equal 8, t.instance_variable_get(:@q_sub)['2001:db8:7::/48']
     assert_equal 8, t.instance_variable_get(:@q_sub)['2001:db8:7:200::/56']
@@ -1369,8 +1369,26 @@ class EngineTest < Minitest::Test
     assert_equal({ '56' => 1, '48' => 0 }, t.stats[:quarantine_wide])
   end
 
-  def test_quarantine_widen_56_stops_at_the_56_and_off_never_goes_beyond_the_64
-    o = shield(quarantine_widen: '56')
+  def test_one_decoy_hit_from_each_of_65_56s_of_one_48_leaves_the_rest_of_it_alone_unless_widen_is_48
+    run = lambda do |**opts|
+      s = shield(**opts)
+      (0...65).each { |r| assert_equal 200, hit(s, '/.env', v6(7, (r * 0x100) + 1)) }
+      s
+    end
+    [{}, { quarantine_widen: '56' }].each do |opts|
+      s = run.call(**opts)
+      assert_equal 'pass', hit(s, '/', v6(7, 0xc809, 5)), 'an address of the /48 that took no decoy passes'
+      assert_equal 403, hit(s, '/', v6(7, 0x301, 7)), 'a /64 that did is refused'
+      assert_equal({ '56' => 0, '48' => 0 }, s.stats[:quarantine_wide])
+    end
+    w = run.call(quarantine_widen: '48')
+    assert_equal 403, hit(w, '/', v6(7, 0xc809, 5)), 'with 48 the whole /48 is refused'
+    assert_equal({ '56' => 0, '48' => 1 }, w.stats[:quarantine_wide])
+  end
+
+  def test_by_default_the_widening_stops_at_the_56_and_off_never_goes_beyond_the_64
+    assert_equal '56', shield.instance_variable_get(:@widen)
+    o = shield
     take_a_56(o, 1)
     assert_equal 403, hit(o, '/', v6(1, 0x2ff))
     assert_equal({ '56' => 1, '48' => 0 }, o.stats[:quarantine_wide])
@@ -1529,7 +1547,7 @@ class EngineTest < Minitest::Test
   end
 
   def test_lifting_one_address_inside_a_wide_entry_lifts_it
-    s = shield
+    s = shield(quarantine_widen: '48')
     take_a_56(s, 1)
     assert_equal 403, hit(s, '/', v6(1, 0x2f0))
     s.unquarantine(v6(1, 0x2aa, 0x99))
@@ -1538,7 +1556,7 @@ class EngineTest < Minitest::Test
     assert_equal 'pass', hit(s, '/', v6(1, 0x2ab))
     assert_equal 403, hit(s, '/', v6(1, 0x200, 5)), 'the /64s that were quarantined by themselves are not lifted with it'
     # The same for a /48.
-    t = shield
+    t = shield(quarantine_widen: '48')
     (0..7).each { |j| (1..8).each { |k| hit(t, '/.env', v6(5, (j * 0x100) + k)) } }
     hit(t, '/.env', v6(5, 0x901))
     assert_equal 403, hit(t, '/', '2001:db8:5:ffff::1')
@@ -1547,7 +1565,7 @@ class EngineTest < Minitest::Test
     assert_equal 'pass', hit(t, '/', '2001:db8:5:ffff::2')
     assert_equal 'pass', hit(t, '/', v6(5, 0xa00))
     # Control: lifting an address of another /48 changes nothing.
-    u = shield
+    u = shield(quarantine_widen: '48')
     take_a_56(u, 1)
     u.unquarantine(v6(2, 0x2f0))
     assert_equal({ '56' => 1, '48' => 0 }, u.stats[:quarantine_wide])
@@ -1602,11 +1620,11 @@ class EngineTest < Minitest::Test
   def test_a_wide_entry_is_shared_between_workers_through_state_dir_and_lifting_it_removes_the_file
     Dir.mktmpdir('rms-wide') do |dir|
       q = File.join(dir, 'q')
-      a = shield(state_dir: dir)
-      early = shield(state_dir: dir)
+      a = shield(quarantine_widen: '48', state_dir: dir)
+      early = shield(quarantine_widen: '48', state_dir: dir)
       assert_equal 'pass', hit(early, '/', v6(1, 0x2f0))
       (0..7).each { |i| a.quarantine_ip(v6(1, 0x200 + i)) }
-      c = shield(state_dir: dir)
+      c = shield(quarantine_widen: '48', state_dir: dir)
       calls = 0
       orig = RedmeShield::Net.method(:quarantine_wider)
       RedmeShield::Net.define_singleton_method(:quarantine_wider) { |key| calls += 1; orig.call(key) }
@@ -1621,7 +1639,7 @@ class EngineTest < Minitest::Test
       assert_equal 10, Dir.children(q).size, '8 /64s, the /56 and the note that one exists'
       assert File.exist?(File.join(q, 'wide'))
       assert_equal 0o600, File.stat(File.join(q, 'wide')).mode & 0o777
-      b = shield(state_dir: dir)
+      b = shield(quarantine_widen: '48', state_dir: dir)
       assert_equal 403, hit(b, '/', v6(1, 0x2f0)), 'a worker that has not seen it takes it from the folder'
       assert_equal 403, hit(b, '/', v6(1, 0x2f1, 5))
       assert_equal 'pass', hit(b, '/', v6(1, 0x300)), 'control: another /56'
@@ -1634,15 +1652,15 @@ class EngineTest < Minitest::Test
       assert File.exist?(ss.path('2001:db8:1:200::/56'))
       a.unquarantine(v6(1, 0x2f0))
       refute File.exist?(ss.path('2001:db8:1:200::/56'))
-      assert_equal 'pass', hit(shield(state_dir: dir), '/', v6(1, 0x2f0))
+      assert_equal 'pass', hit(shield(quarantine_widen: '48', state_dir: dir), '/', v6(1, 0x2f0))
       sleep 1.1
       assert_equal 'pass', hit(b, '/', v6(1, 0x2f0))
       # A /48 is shared the same way.
       Dir.mktmpdir('rms-wide48') do |dir2|
-        x = shield(state_dir: dir2)
+        x = shield(quarantine_widen: '48', state_dir: dir2)
         (0..7).each { |j| (1..8).each { |k| x.quarantine_ip(v6(5, (j * 0x100) + k)) } }
         x.quarantine_ip(v6(5, 0x901))
-        y = shield(state_dir: dir2)
+        y = shield(quarantine_widen: '48', state_dir: dir2)
         assert_equal 403, hit(y, '/', '2001:db8:5:ffff::1')
         assert_equal 'pass', hit(y, '/', '2001:db8:6:ffff::1')
       end
@@ -1676,20 +1694,20 @@ class EngineTest < Minitest::Test
         rc = RedmeShield::CLI.new(out: out, transport: ->(*) { { status: 0, headers: {}, body: '', error: 'network' } }, sleeper: ->(_s) {}).run(%w[doctor --offline], dir)
         [rc, out.string]
       end
-      [nil, '48', ' 48 '].each do |v|
+      [nil, '56', ' 56 '].each do |v|
         rc, text = run.call(v)
         assert_equal 0, rc, text
         refute_includes text, 'QUARANTINE_WIDEN', v.inspect
       end
-      rc, text = run.call('56')
+      rc, text = run.call('48')
       assert_equal 0, rc, text
-      assert_match(/REDME_SHIELD_QUARANTINE_WIDEN=56: .*never as a \/48/, text)
+      assert_match(/REDME_SHIELD_QUARANTINE_WIDEN=48: .*the whole \/48 is quarantined/, text)
       rc, text = run.call('off')
       assert_equal 0, rc, text
-      assert_match(/REDME_SHIELD_QUARANTINE_WIDEN=off: .*\/64 only/, text)
+      assert_match(/REDME_SHIELD_QUARANTINE_WIDEN=off: .*on its own/, text)
       rc, text = run.call('sideways')
       assert_equal 0, rc, text
-      assert_match(/QUARANTINE_WIDEN=sideways is not one of 48, 56 or off; the default \(48\) is used/, text)
+      assert_match(/QUARANTINE_WIDEN=sideways is not one of 48, 56 or off; the default \(56\) is used/, text)
     end
   end
 

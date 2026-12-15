@@ -175,9 +175,9 @@ func TestEightQuarantinedSlash64sOfASlash56QuarantineTheWholeSlash56(t *testing.
 	}
 }
 
-func TestSixtyFourSlash64sOfASlash48QuarantineTheWholeSlash48(t *testing.T) {
+func TestSixtyFourSlash64sOfASlash48QuarantineTheWholeSlash48WhenWidenIs48(t *testing.T) {
 	var ev toldEvents
-	sh := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true, OnEvent: ev.add})
+	sh := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true, QuarantineWiden: "48", OnEvent: ev.add})
 	// Eight /64s in each of eight /56s: no /56 holds more than eight.
 	for i := 0; i < 64; i++ {
 		a := spreadSlash64(3, i)
@@ -253,7 +253,7 @@ func TestQuarantineWidenSwitchesTheStepsOff(t *testing.T) {
 		widen string
 		want  result
 	}{
-		{"", result{true, true, true, true}},
+		{"", result{true, false, true, false}},
 		{"48", result{true, true, true, true}},
 		{"56", result{true, false, true, false}},
 		{"off", result{false, false, false, false}},
@@ -275,6 +275,32 @@ func TestQuarantineWidenSwitchesTheStepsOff(t *testing.T) {
 	get(sh, wideAddr(7, 0, 64, 1), "/.env", nil)
 	if get(sh, wideAddr(7, 0, 64, 1), "/", nil) != 200 {
 		t.Error("with \"off\" the 65th /64 of a /48 was quarantined")
+	}
+}
+
+// One decoy request from each of 65 /56s of one /48: by default the rest of that /48 is left alone.
+func TestOneHitFromEachOf65Slash56sLeavesTheRestOfTheSlash48AloneUnlessWidenIs48(t *testing.T) {
+	run := func(widen string) (sh *Shield, other, hit int) {
+		sh = NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true, QuarantineWiden: widen})
+		for hi := 0; hi < 65; hi++ {
+			if c := get(sh, wideAddr(7, hi, 1, 1), "/.env", nil); c != 200 {
+				t.Fatalf("widen %q: decoy %d answered with %d", widen, hi, c)
+			}
+		}
+		return sh, get(sh, wideAddr(7, 200, 9, 5), "/", nil), get(sh, wideAddr(7, 3, 1, 7), "/", nil)
+	}
+	for _, widen := range []string{"", "56"} {
+		sh, other, hit := run(widen)
+		if other != 200 || hit != 403 {
+			t.Errorf("widen %q: an address of the /48 that took no decoy got %d (want 200), a /64 that did got %d (want 403)", widen, other, hit)
+		}
+		if st := sh.Stats(); st.QuarantineWide.Slash56 != 0 || st.QuarantineWide.Slash48 != 0 {
+			t.Errorf("widen %q: wide quarantines %+v, want none", widen, st.QuarantineWide)
+		}
+	}
+	sh, other, _ := run("48")
+	if st := sh.Stats(); other != 403 || st.QuarantineWide.Slash48 != 1 {
+		t.Errorf("widen \"48\": an address of the /48 got %d (want 403), wide quarantines %+v", other, st.QuarantineWide)
 	}
 }
 
@@ -392,7 +418,7 @@ func TestAnAllowedAddressAKnownCrawlerAndAProtectedCallerPassInsideAWideQuaranti
 	allowed, crawler := wideAddr(1, 2, 90, 9), wideAddr(1, 2, 91, 9)
 	allowed48, crawler48 := wideAddr(3, 0x70, 1, 9), wideAddr(3, 0x71, 1, 9)
 	sh := NewWithOptions(Options{
-		Seed: quarantineTestSeed, NoTrustProxy: true,
+		Seed: quarantineTestSeed, NoTrustProxy: true, QuarantineWiden: "48",
 		AllowIPs:          []string{allowed, allowed48},
 		AllowCrawlerCIDRs: []string{crawler, crawler48},
 		IsProtected:       func(r *http.Request) bool { return r.Header.Get("X-Staff") != "" },
@@ -439,7 +465,7 @@ func TestAnAllowedAddressAKnownCrawlerAndAProtectedCallerPassInsideAWideQuaranti
 }
 
 func TestUnquarantineOfOneAddressInsideAWideQuarantineLiftsIt(t *testing.T) {
-	sh := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true})
+	sh := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true, QuarantineWiden: "48"})
 	// Eight /64s in each of eight /56s, and a ninth in the first /56: that /56 is quarantined as a whole. Then the
 	// next /64, in a /56 of its own, quarantines the /48.
 	for i := 0; i < 64; i++ {

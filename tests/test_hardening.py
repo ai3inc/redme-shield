@@ -1378,10 +1378,27 @@ class TestQuarantineNames(unittest.TestCase):
         _decoy(s, "2001:db8:8::5")
         self.assertTrue(s.blocked(ip="2001:db8:8::5"), "another /48")
 
-    def test_at_most_64_networks_of_one_48_when_only_the_56_step_is_taken(self):
-        # `56`: the /56 step is taken (see TestQuarantineWiden), the /48 step is not: the 65th /64 of a /48 whose
-        # /56s hold 8 each is not quarantined.
-        s = Shield(seed="unit-test-seed-0123456789", quarantine_widen="56")
+    def test_one_hit_from_each_of_65_56s_of_one_48_leaves_the_rest_of_it_alone_unless_widen_is_48(self):
+        def run(**kw):
+            s = Shield(seed="unit-test-seed-0123456789", **kw)
+            for r in range(65):
+                self.assertEqual(_decoy(s, f"2001:db8:7:{r * 0x100 + 1:x}::1"), 200)
+            return s
+        for kw in ({}, {"quarantine_widen": "56"}):
+            s = run(**kw)
+            self.assertEqual(_decoy(s, "2001:db8:7:c809::5", "/login"), "pass", "an address of the /48 that took no decoy passes")
+            self.assertEqual(_decoy(s, "2001:db8:7:301::7", "/login"), 403, "a /64 that did is refused")
+            self.assertEqual(s._wide_quarantine, {})
+            self.assertEqual(len(s._local_quarantine), 64, "the 65th /64 is not quarantined")
+        s = run(quarantine_widen="48")
+        self.assertEqual(_decoy(s, "2001:db8:7:c809::5", "/login"), 403, "with 48 the whole /48 is refused")
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:7::/48"])
+
+    def test_at_most_64_networks_of_one_48_by_default_where_only_the_56_step_is_taken(self):
+        # The default (`56`): the /56 step is taken (see TestQuarantineWiden), the /48 step is not: the 65th /64 of a
+        # /48 whose /56s hold 8 each is not quarantined.
+        s = Shield(seed="unit-test-seed-0123456789")
+        self.assertEqual(s._widen, "56")
         for i in range(64):
             self.assertEqual(_decoy(s, _spread(i)), 200)
             self.assertTrue(s.blocked(ip=_spread(i, 9)))
@@ -1568,7 +1585,7 @@ class TestQuarantineWiden(unittest.TestCase):
         self.assertEqual(s.stats()["quarantine"]["ips"], 8)
 
     def test_a_56_of_eight_and_a_48_of_sixty_four_are_counted_without_the_wide_entries(self):
-        s = Shield(seed=self.SEED)
+        s = Shield(seed=self.SEED, quarantine_widen="48")
         for r in range(8):
             for j in range(20):
                 self.assertEqual(_decoy(s, _in56(r, j, 5)), 200 if j <= 8 else 403, (r, j))
@@ -1586,7 +1603,7 @@ class TestQuarantineWiden(unittest.TestCase):
         self.assertEqual(_decoy(s, "2001:db9:1::1", "/login"), "pass", "another /32")
 
     def test_a_client_that_holds_a_whole_48_is_quarantined_as_a_whole(self):
-        s = Shield(seed=self.SEED)
+        s = Shield(seed=self.SEED, quarantine_widen="48")
         for i in range(64):
             self.assertEqual(_decoy(s, _spread(i)), 200)
         self.assertEqual(s._wide_quarantine, {}, "no /56 holds more than 8")
@@ -1631,15 +1648,15 @@ class TestQuarantineWiden(unittest.TestCase):
     def test_the_option_and_the_environment_variable(self):
         def widen(**kw):
             return Shield(seed=self.SEED, **kw)._widen
-        self.assertEqual(widen(), "48")
+        self.assertEqual(widen(), "56")
         for v in ("48", "56", "off"):
             self.assertEqual(widen(quarantine_widen=v), v)
         self.assertEqual(widen(quarantine_widen=" OFF "), "off")
         self.assertEqual(widen(quarantine_widen=56), "56")
-        for v in ("56", "off"):
+        for v in ("48", "off"):
             with mock.patch.dict(os.environ, {"REDME_SHIELD_QUARANTINE_WIDEN": v}):
                 self.assertEqual(widen(), v)
-                self.assertEqual(widen(quarantine_widen="48"), "48", "the option comes before the environment")
+                self.assertEqual(widen(quarantine_widen="56"), "56", "the option comes before the environment")
         with mock.patch.dict(os.environ, {"REDME_SHIELD_QUARANTINE_WIDEN": "off"}):
             s = Shield(seed=self.SEED)
             for j in range(12):
@@ -1649,7 +1666,7 @@ class TestQuarantineWiden(unittest.TestCase):
         ev = []
         with mock.patch.dict(os.environ, {"REDME_SHIELD_QUARANTINE_WIDEN": "wide\x1b[2J"}):
             s = Shield(seed=self.SEED, on_event=ev.append)
-        self.assertEqual(s._widen, "48")
+        self.assertEqual(s._widen, "56")
         w = _widened(ev, "bad_quarantine_widen")
         self.assertEqual([(e["level"]) for e in w], ["warn"])
         self.assertNotIn("\x1b", w[0]["message"])
@@ -1703,7 +1720,7 @@ class TestQuarantineWiden(unittest.TestCase):
 
     def test_a_wide_48_runs_out_and_is_renewed_the_same_way(self):
         with _Later() as clock:
-            s = Shield(seed=self.SEED)
+            s = Shield(seed=self.SEED, quarantine_widen="48")
             ttl = s.quarantine_ttl
             for i in range(64):
                 _decoy(s, _spread(i))
@@ -1717,7 +1734,7 @@ class TestQuarantineWiden(unittest.TestCase):
             self.assertEqual(s.stats()["quarantine_wide"], {"56": 0, "48": 0})
 
     def test_allow_listed_crawler_and_protected_callers_pass_inside_a_wide_quarantine(self):
-        s = Shield(seed=self.SEED, allow_ips=[_in56(2, 50, 7)], allow_crawler_cidrs=["2001:db8:1:260::/64"],
+        s = Shield(seed=self.SEED, quarantine_widen="48", allow_ips=[_in56(2, 50, 7)], allow_crawler_cidrs=["2001:db8:1:260::/64"],
                    is_protected=lambda req: req == "vip")
         for j in range(9):
             _decoy(s, _in56(2, j))
@@ -1734,7 +1751,7 @@ class TestQuarantineWiden(unittest.TestCase):
         self.assertEqual(s.stats()["protected_hits"], 1)
         self.assertEqual((dict(s._q_sub), dict(s._wide_quarantine)), before, "none of that moved a count or an entry")
         # the same inside a wide /48
-        t = Shield(seed=self.SEED, allow_ips=["2001:db8:7:4242::7"], allow_crawler_cidrs=["2001:db8:7:4343::/64"])
+        t = Shield(seed=self.SEED, quarantine_widen="48", allow_ips=["2001:db8:7:4242::7"], allow_crawler_cidrs=["2001:db8:7:4343::/64"])
         for i in range(64):
             _decoy(t, _spread(i))
         _decoy(t, "2001:db8:7:ffff::5")
@@ -1744,7 +1761,7 @@ class TestQuarantineWiden(unittest.TestCase):
         self.assertEqual(_decoy(t, "2001:db8:7:4242::8", "/login"), 403)
 
     def test_lifting_one_address_lifts_the_wide_quarantine_it_is_in(self):
-        s = Shield(seed=self.SEED)
+        s = Shield(seed=self.SEED, quarantine_widen="48")
         for r in (2, 3):
             for j in range(9):
                 _decoy(s, _in56(r, j))
@@ -1757,7 +1774,7 @@ class TestQuarantineWiden(unittest.TestCase):
         self.assertTrue(s.blocked(ip=_in56(3, 151)))
         self.assertTrue(s.blocked(ip=_in56(2, 1)), "the /64s that were quarantined on their own run out by themselves")
         # a /48
-        t = Shield(seed=self.SEED)
+        t = Shield(seed=self.SEED, quarantine_widen="48")
         for i in range(64):
             _decoy(t, _spread(i))
         _decoy(t, "2001:db8:7:ffff::5")
@@ -1832,7 +1849,7 @@ class TestQuarantineWiden(unittest.TestCase):
         for mask in (False, True):
             with _Later() as clock:
                 ev = []
-                s = Shield(seed=self.SEED, on_event=ev.append, mask_ips=mask)
+                s = Shield(seed=self.SEED, quarantine_widen="48", on_event=ev.append, mask_ips=mask)
                 for j in range(9):
                     _decoy(s, _in56(2, j))
                 w = _widened(ev)

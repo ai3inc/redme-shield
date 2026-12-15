@@ -79,7 +79,7 @@ func TestAnIPv6QuarantineNamesTheSlash64(t *testing.T) {
 
 	// Where the /48 is not quarantined as a whole (QuarantineWiden "56" or "off"), at most 64 quarantined /64s per /48:
 	// the 65th is not quarantined. Eight /64s in each of eight /56s, so that no /56 is quarantined as a whole either.
-	for _, widen := range []string{"56", "off"} {
+	for _, widen := range []string{"", "56", "off"} {
 		capped := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true, QuarantineWiden: widen})
 		for i := 0; i < 64; i++ {
 			get(capped, spreadSlash64(5, i), "/.env", nil)

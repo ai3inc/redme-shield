@@ -65,7 +65,7 @@ const CANARY_MAX_CHECKS = 8; // candidates verified per request, over all header
 const CANARY_MAX_HEADERS = 64;
 const CANARY_MAX_PREFIXES = 256; // places per request where the canary prefix stands without a canary after it
 const QUARANTINE_WIDE_56_AFTER = 8;  // quarantined /64s of one /56 after which the whole /56 is quarantined
-const QUARANTINE_PER_SUBNET = 64;    // quarantines of one IPv4 /24, or of /64s in one IPv6 /48, at which the next one is not set (a /48 is quarantined whole instead)
+const QUARANTINE_PER_SUBNET = 64;    // quarantines of one IPv4 /24, or of /64s in one IPv6 /48, at which the next one is not set (with quarantineWiden '48' the /48 is quarantined whole instead)
 const CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/;
 const CANARY_STUFFED = '000000000000';   // stands for the nonce when a request was filled with look-alike tokens
 const BASIC_RX = /^basic /i;
@@ -2483,11 +2483,11 @@ export class Shield {
     this._uaScope = pick(opts.quarantineScope, 'REDME_SHIELD_QUARANTINE_SCOPE', ['ip', 'ip+ua'], 'ip') === 'ip+ua';
     this._escalate = opts.quarantineEscalate === true || envFlag(process.env.REDME_SHIELD_QUARANTINE_ESCALATE);
     {
-      // How far a quarantine widens for a client that holds more than one IPv6 /64: '48' (to the /56, then to the /48),
-      // '56' (to the /56 only) or 'off'.
+      // How far a quarantine widens for a client that holds more than one IPv6 /64: '56' (to the /56 only, the
+      // default), '48' (to the /56, then to the /48) or 'off'.
       const raw = String(opts.quarantineWiden ?? process.env.REDME_SHIELD_QUARANTINE_WIDEN ?? '').trim().toLowerCase();
-      this._widen = ['48', '56', 'off'].includes(raw) ? raw : '48';
-      if (raw && this._widen !== raw) this._log('warn', 'bad_quarantine_widen', `quarantineWiden / REDME_SHIELD_QUARANTINE_WIDEN is "${raw.replace(/[^\x20-\x7e]/g, '?').slice(0, 20)}", which is none of 48, 56 and off. The default, 48, is used.`);
+      this._widen = ['48', '56', 'off'].includes(raw) ? raw : '56';
+      if (raw && this._widen !== raw) this._log('warn', 'bad_quarantine_widen', `quarantineWiden / REDME_SHIELD_QUARANTINE_WIDEN is "${raw.replace(/[^\x20-\x7e]/g, '?').slice(0, 20)}", which is none of 48, 56 and off. The default, 56, is used.`);
     }
     this._maskIps = opts.maskIps === true || envFlag(process.env.REDME_SHIELD_MASK_IPS);
     this._strikes = new Map();
@@ -2850,8 +2850,8 @@ export class Shield {
     const fresh = !this._qHit(this._quarantine, name);
     if (fresh) {
       // At most 64 quarantines in one IPv4 /24, and 64 quarantined /64s in one IPv6 /48. A client of IPv6 holds a
-      // /64 at the least: at 8 quarantined /64s of one /56 the /56 is quarantined instead, and (unless the widening
-      // stops at the /56) at 64 in one /48 the /48.
+      // /64 at the least: at 8 quarantined /64s of one /56 the /56 is quarantined instead, and (only when the
+      // widening is set to go as far as the /48) at 64 in one /48 the /48.
       const sub = quarantineSubnet(name);
       if (sub) {
         const at56 = () => (wide === null ? 0 : this._qSub56.get(wide[0]) || 0);
@@ -2878,7 +2878,7 @@ export class Shield {
       this._warned.delete('quarantine_widened');
       this._log('warn', 'quarantine_widened', bits === 56
         ? `${QUARANTINE_WIDE_56_AFTER} quarantined IPv6 /64 networks lie in one /56, so that whole /56 is now quarantined: one client holds many /64s. quarantineWiden: 'off' (REDME_SHIELD_QUARANTINE_WIDEN) keeps every /64 apart.`
-        : `${QUARANTINE_PER_SUBNET} quarantined IPv6 /64 networks lie in one /48, so that whole /48 is now quarantined: one client holds many /64s. quarantineWiden: '56' or 'off' (REDME_SHIELD_QUARANTINE_WIDEN) keeps it from going this far.`);
+        : `${QUARANTINE_PER_SUBNET} quarantined IPv6 /64 networks lie in one /48, so that whole /48 is now quarantined: one client holds many /64s. quarantineWiden: '48' (REDME_SHIELD_QUARANTINE_WIDEN) is set; '56', the default, does not go this far.`);
     }
     return true;
   }

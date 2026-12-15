@@ -597,12 +597,12 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
         add("info", "mode", f"mode={printable(mode, 20)}, mirage={printable(mirage, 20)}" + (" — nothing is refused; read shield.stats().observe before switching to enforce." if mode == "observe" else ""))
     add("info", "rollback", "One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.")
     widen = get("REDME_SHIELD_QUARANTINE_WIDEN").strip().lower()
-    if widen == "56":
-        add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=56: an IPv6 client that holds many /64 networks is quarantined as a whole /56, but never as a whole /48; once 64 /64 networks of one /48 are quarantined, the next ones are not.", "Unset it to quarantine a whole /48 as well (the default).")
+    if widen == "48":
+        add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=48: once 64 IPv6 /64s of one /48 are quarantined, the whole /48 is quarantined for the time of a quarantine, and every other client of that /48 is refused with it. The default (56) stops at the /56.", "Unset it to stop at the /56 (the default).")
     elif widen == "off":
-        add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=off: an IPv6 client is quarantined by its /64 only, whatever number of /64 networks it uses; at most 64 /64 networks per /48 are quarantined.", "Unset it to quarantine a whole /56 or /48 once a client is seen to hold many /64 networks (the default).")
-    elif widen and widen != "48":
-        add("warn", "quarantine", f"REDME_SHIELD_QUARANTINE_WIDEN={printable(widen, 20)} is not 48, 56 or off; the engine uses the default (48).", "Set it to 48, 56 or off.")
+        add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=off: every IPv6 /64 is quarantined on its own, at most 64 in one /48. The default (56) quarantines the whole /56 once 8 of its /64s are quarantined.", "Unset it to quarantine a whole /56 once a client is seen to hold many /64 networks (the default).")
+    elif widen and widen != "56":
+        add("warn", "quarantine", f"REDME_SHIELD_QUARANTINE_WIDEN={printable(widen, 20)} is not 48, 56 or off; the engine uses the default (56).", "Set it to 48, 56 or off.")
 
     # 4. Client address trust
     hops, proxies, hdr = get("REDME_SHIELD_TRUST_PROXY_HOPS"), get("REDME_SHIELD_TRUSTED_PROXIES"), get("REDME_SHIELD_CLIENT_IP_HEADER")

@@ -830,8 +830,9 @@ test('IPv6: with the widening off, at most 64 quarantined /64s in one /48', () =
   assert.equal(ask('2001:db8:8::2').status, 403, 'a /64 of another /48 is');
 });
 
-test('IPv6: with the widening stopped at the /56, the 65th /64 of a /48 is not quarantined', () => {
-  const s = new Shield({ seed: SEED_642, quarantineWiden: '56' });
+test('IPv6: by default the widening stops at the /56, and the 65th /64 of a /48 is not quarantined', () => {
+  const s = new Shield({ seed: SEED_642 });
+  assert.equal(s._widen, '56');
   const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
   for (let k = 0; k < 8; k++) {
     for (let j = 0; j < 8; j++) {
@@ -852,9 +853,28 @@ test('IPv6: with the widening stopped at the /56, the 65th /64 of a /48 is not q
   assert.equal(t.decideRequest({ path: '/account', clientIp: v6(0, 200) }).status, 403);
 });
 
-test('IPv6: the 65th /64 of a /48 quarantines the whole /48', () => {
+test('IPv6: one decoy hit from each of 65 /56s of one /48 leaves the rest of that /48 alone, unless the widening is set to 48', () => {
+  const run = (opts) => {
+    const s = new Shield({ seed: SEED_642, ...opts });
+    for (let k = 0; k < 65; k++) assert.equal(s.decideRequest({ path: '/.env', clientIp: v6(k, 1) }).status, 200);
+    return { s, other: s.decideRequest({ path: '/account', clientIp: v6(200, 9, 5) }), hit: s.decideRequest({ path: '/account', clientIp: v6(3, 1, 7) }) };
+  };
+  for (const opts of [{}, { quarantineWiden: '56' }]) {
+    const r = run(opts);
+    assert.equal(r.other, null, 'an address of the /48 that took no decoy passes');
+    assert.equal(r.hit.status, 403, 'a /64 that did is refused');
+    assert.equal(r.s._qWide.size, 0);
+    assert.deepEqual(r.s.stats().quarantineWide, { 56: 0, 48: 0 });
+    assert.equal(r.s._quarantine.size, 64, 'the 65th /64 is not quarantined');
+  }
+  const wide = run({ quarantineWiden: '48' });
+  assert.equal(wide.other.status, 403, 'with 48 the whole /48 is refused');
+  assert.deepEqual([...wide.s._qWide.keys()], ['2001:db8:7::/48']);
+});
+
+test('IPv6: with the widening set to 48, the 65th /64 of a /48 quarantines the whole /48', () => {
   const ev = [];
-  const s = new Shield({ seed: SEED_642, onEvent: (e) => ev.push(e) });
+  const s = new Shield({ seed: SEED_642, quarantineWiden: '48', onEvent: (e) => ev.push(e) });
   const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
   // 64 /64s, no /56 holding more than eight of them.
   for (let k = 0; k < 8; k++) {
@@ -910,8 +930,8 @@ test('IPv6: eight quarantined /64s of one /56 quarantine the whole /56', () => {
   assert.equal(s._quarantine.size, 8);
 });
 
-test('IPv6: one /56 adds at most eight to the count of its /48, so the /48 is quarantined at the 65th /64 that counts', () => {
-  const s = new Shield({ seed: SEED_642 });
+test('IPv6: one /56 adds at most eight to the count of its /48, so (with the widening set to 48) the /48 is quarantined at the 65th /64 that counts', () => {
+  const s = new Shield({ seed: SEED_642, quarantineWiden: '48' });
   const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
   for (let j = 0; j <= 8; j++) ask(v6(0, j), '/.env'); // one /56 quarantined whole
   for (let j = 9; j < 60; j++) assert.equal(ask(v6(0, j), '/.env').status, 403); // refused: the /56 holds them, none is counted
@@ -968,7 +988,7 @@ test('IPv6: a quarantine of a whole /56 or /48 runs out after its time, and only
   s._qWide.set('2001:db8:7:300::/56', performance.now() - 1);
   assert.deepEqual(s.stats().quarantineWide, { 56: 0, 48: 0 });
   // The /48 too.
-  const t = new Shield({ seed: SEED_642 });
+  const t = new Shield({ seed: SEED_642, quarantineWiden: '48' });
   for (let k = 0; k < 8; k++) for (let j = 0; j < 8; j++) t.decideRequest({ path: '/.env', clientIp: v6(k, j) });
   t.decideRequest({ path: '/.env', clientIp: v6(8, 0) });
   assert.deepEqual([...t._qWide.keys()], ['2001:db8:7::/48']);
@@ -1051,7 +1071,7 @@ test('IPv6: observe mode records the quarantine as it did and refuses nothing', 
 test('IPv6: an allow-listed address, a known crawler and an address the isProtected hook vouches for pass inside a quarantined /56 and /48', () => {
   const ALLOWED = v6(0, 0x10, 5);
   const CRAWLER = v6(0, 0x20, 6);
-  const mk = (extra = {}) => new Shield({ seed: SEED_642, allowIps: [ALLOWED], allowCrawlerCidrs: [`${v6(0, 0x20, 0).replace(/::0$/, '::')}/64`], isProtected: (req) => req.vip === true, ...extra });
+  const mk = (extra = {}) => new Shield({ seed: SEED_642, quarantineWiden: '48', allowIps: [ALLOWED], allowCrawlerCidrs: [`${v6(0, 0x20, 0).replace(/::0$/, '::')}/64`], isProtected: (req) => req.vip === true, ...extra });
   for (const kind of ['56', '48']) {
     const s = mk();
     const ev = [];
@@ -1091,7 +1111,7 @@ test('IPv6: lifting the quarantine of one address lifts the /56 and the /48 it l
   assert.equal(ask(v6(0, 0xaa)), null, 'another address of it passes');
   assert.equal(ask(v6(1, 0)), null);
   // Called on its own, for an address in a /48 that is quarantined whole.
-  const t = new Shield({ seed: SEED_642 });
+  const t = new Shield({ seed: SEED_642, quarantineWiden: '48' });
   for (let k = 0; k < 8; k++) for (let j = 0; j < 8; j++) t.decideRequest({ path: '/.env', clientIp: v6(k, j) });
   t.decideRequest({ path: '/.env', clientIp: v6(8, 0) });
   for (let j = 0; j <= 8; j++) t.decideRequest({ path: '/.env', clientIp: `2001:db8:8:${(0x300 + j).toString(16)}::1` });
@@ -1129,20 +1149,21 @@ test('quarantineWiden: the environment variable, the option over it, and an unkn
     for (let j = 0; j <= 8; j++) s.decideRequest({ path: '/.env', clientIp: v6(0, j) });
     return { wide: s._qWide.size, tracked: s._quarantine.size, widen: s._widen, logs };
   };
-  assert.deepEqual(run({}), { wide: 1, tracked: 8, widen: '48', logs: ['quarantine_widened'] });
+  assert.deepEqual(run({}), { wide: 1, tracked: 8, widen: '56', logs: ['quarantine_widened'] });
   try {
     process.env.REDME_SHIELD_QUARANTINE_WIDEN = 'off';
     assert.deepEqual(run({}), { wide: 0, tracked: 9, widen: 'off', logs: [] });
     assert.deepEqual(run({ quarantineWiden: '56' }), { wide: 1, tracked: 8, widen: '56', logs: ['quarantine_widened'] }, 'the option wins');
-    process.env.REDME_SHIELD_QUARANTINE_WIDEN = ' 56 ';
-    assert.equal(run({}).widen, '56');
+    process.env.REDME_SHIELD_QUARANTINE_WIDEN = ' 48 ';
+    assert.equal(run({}).widen, '48');
     process.env.REDME_SHIELD_QUARANTINE_WIDEN = 'wide\u001b[2J';
     const r = run({});
-    assert.deepEqual(r, { wide: 1, tracked: 8, widen: '48', logs: ['bad_quarantine_widen', 'quarantine_widened'] }, 'the default, and one warning');
+    assert.deepEqual(r, { wide: 1, tracked: 8, widen: '56', logs: ['bad_quarantine_widen', 'quarantine_widened'] }, 'the default, and one warning');
   } finally { delete process.env.REDME_SHIELD_QUARANTINE_WIDEN; }
   assert.equal(run({ quarantineWiden: 'sideways' }).logs[0], 'bad_quarantine_widen');
   assert.equal(run({ quarantineWiden: 'OFF' }).widen, 'off');
-  assert.equal(run({ quarantineWiden: undefined }).widen, '48');
+  assert.equal(run({ quarantineWiden: undefined }).widen, '56');
+  assert.equal(run({ quarantineWiden: '48' }).widen, '48');
 });
 
 test('a widened quarantine is logged once a minute, without any address', () => {
@@ -1161,7 +1182,7 @@ test('a widened quarantine is logged once a minute, without any address', () => 
   assert.equal(lines.length, 2);
   assert.ok(s.stats().warnings.includes('quarantine_widened'));
   // The step to the /48 is named as such.
-  const t = mk();
+  const t = new Shield({ seed: SEED_642, quarantineWiden: '48', maskIps: false, onEvent: (e) => { if (e.type === 'log' && e.code === 'quarantine_widened') lines.push(e.message); } });
   t._qWideLogged = -Infinity;
   for (let k = 0; k < 8; k++) for (let j = 0; j < 8; j++) t.decideRequest({ path: '/.env', clientIp: v6(k, j) });
   t._qWideLogged = -Infinity;

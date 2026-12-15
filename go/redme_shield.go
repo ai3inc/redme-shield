@@ -77,7 +77,7 @@ const (
 
 	// Live quarantines of one IPv6 /56 after which the next /64 of it is quarantined as the whole /56, and live
 	// quarantines of one IPv4 /24 or IPv6 /48 after which the next one is not told apart (for IPv6: the whole /48 is
-	// quarantined, unless Options.QuarantineWiden says otherwise).
+	// quarantined when Options.QuarantineWiden is "48").
 	quarantineWide56After = 8
 	quarantinePerSubnet   = 64
 	// Most wide quarantines (a /56 or a /48 each) held at once.
@@ -1753,7 +1753,7 @@ type Options struct {
 	BurstThreshold     int    // 404/401 answers per address per minute that count as a burst (default 120)
 	QuarantineScope    string // "ip" (default) or "ip+ua"
 	QuarantineEscalate bool   // first offence 2 min, second 10 min, then QuarantineTTL
-	QuarantineWiden    string // an IPv6 client that holds more than a /64: "48" (default) also quarantines its /56 after 8 /64s and its /48 after 64, "56" only the /56, "off" neither (also REDME_SHIELD_QUARANTINE_WIDEN)
+	QuarantineWiden    string // an IPv6 client that holds more than a /64: "56" (default) also quarantines its /56 after 8 /64s, "48" its /48 after 64 as well, "off" neither (also REDME_SHIELD_QUARANTINE_WIDEN)
 	MaskIPs            bool   // mask the last part of addresses in events, Stats().Recent and the summary line
 	// Known crawlers (search engines, link previews, AI crawlers) are recognised by source address only — a
 	// User-Agent or a forwarded claim never counts. Default: a request from a published crawler range is never
@@ -2263,14 +2263,14 @@ func NewWithOptions(o Options) *Shield {
 	sh.uaScope = pick(o.QuarantineScope, []string{"ip", "ip+ua"}, "ip") == "ip+ua"
 	sh.escalate, sh.maskIPs = o.QuarantineEscalate, o.MaskIPs
 	switch w := strings.ToLower(strings.TrimSpace(o.QuarantineWiden)); w {
-	case "", "48":
-		sh.widen56, sh.widen48 = true, true
-	case "56":
+	case "", "56":
 		sh.widen56 = true
+	case "48":
+		sh.widen56, sh.widen48 = true, true
 	case "off":
 	default:
-		sh.widen56, sh.widen48 = true, true
-		sh.logOnce("warn", "bad_quarantine_widen", fmt.Sprintf("Unknown QuarantineWiden %q (expected \"48\", \"56\" or \"off\"); using \"48\".", printable(o.QuarantineWiden, 20)))
+		sh.widen56 = true
+		sh.logOnce("warn", "bad_quarantine_widen", fmt.Sprintf("Unknown QuarantineWiden %q (expected \"48\", \"56\" or \"off\"); using \"56\".", printable(o.QuarantineWiden, 20)))
 	}
 	if seed != "" && !sh.seeded {
 		sh.logOnce("warn", "seed_short", "REDME_SHIELD_SEED is shorter than 16 characters and was ignored.")
@@ -3269,7 +3269,7 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 	}
 	// An IPv6 client that holds more than a /64 (a provider hands out /56s and /48s) is named by that network once
 	// enough of its /64s were quarantined: 8 live ones in a /56 quarantine the whole /56, 64 in a /48 the whole /48
-	// (unless QuarantineWiden says otherwise). A wide quarantine is looked at only while one exists; the /64 entries
+	// (the /48 only when QuarantineWiden is "48"). A wide quarantine is looked at only while one exists; the /64 entries
 	// it replaces are left to run out.
 	p56, p48, wide := qWideNames(a)
 	if wide && len(s.qWide) > 0 {
@@ -3346,7 +3346,7 @@ func (s *Shield) tellWidened(step string, now time.Time) {
 		s.emitLog("warn", "quarantine_widened", fmt.Sprintf("%d networks (/64) of one IPv6 /56 were quarantined, so the whole /56 is now quarantined for the quarantine time. A client that holds a /56 is not stopped by moving to another /64. Set QuarantineWiden (REDME_SHIELD_QUARANTINE_WIDEN) to \"off\" to quarantine single /64 networks only.", quarantineWide56After))
 		return
 	}
-	s.emitLog("warn", "quarantine_widened", fmt.Sprintf("%d networks (/64) of one IPv6 /48 were quarantined, so the whole /48 is now quarantined for the quarantine time. A client that holds a /48 is not stopped by moving to another /64. Set QuarantineWiden (REDME_SHIELD_QUARANTINE_WIDEN) to \"56\" or \"off\" to keep to quarantining /64 networks (at most %d per /48) instead.", quarantinePerSubnet, quarantinePerSubnet))
+	s.emitLog("warn", "quarantine_widened", fmt.Sprintf("%d networks (/64) of one IPv6 /48 were quarantined, so the whole /48 is now quarantined for the quarantine time. A client that holds a /48 is not stopped by moving to another /64. QuarantineWiden (REDME_SHIELD_QUARANTINE_WIDEN) is \"48\"; \"56\", the default, does not go this far.", quarantinePerSubnet))
 }
 
 // ipRule reports why (if at all) this address would be refused, regardless of mode: "quarantine", "blocklist" or "".

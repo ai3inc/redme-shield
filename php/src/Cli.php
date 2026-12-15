@@ -1152,13 +1152,13 @@ final class Cli
         }
         // Quarantine of IPv6 networks wider than a /64 (see quarantineWiden): said when it is not the default.
         $widen = strtolower($get('REDME_SHIELD_QUARANTINE_WIDEN'));
-        if ($widen !== '' && $widen !== '48') {
-            if ($widen === '56') {
-                $add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=56: a /56 is quarantined as one once 8 of its /64s are, but a /48 is not (the 65th /64 of a /48 is not quarantined). The default (48) also quarantines the /48.');
+        if ($widen !== '' && $widen !== '56') {
+            if ($widen === '48') {
+                $add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=48: once 64 IPv6 /64s of one /48 are quarantined, the whole /48 is quarantined for the time of a quarantine, and every other client of that /48 is refused with it. The default (56) stops at the /56.');
             } elseif ($widen === 'off') {
-                $add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=off: IPv6 clients are quarantined by their /64 only (at most 64 /64s of a /48). The default (48) quarantines a whole /56 or /48 once enough of its /64s are.');
+                $add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=off: every IPv6 /64 is quarantined on its own, at most 64 in one /48. The default (56) quarantines the whole /56 once 8 of its /64s are quarantined.');
             } else {
-                $add('warn', 'quarantine', "REDME_SHIELD_QUARANTINE_WIDEN={$widen} is not one of 48, 56 or off: the engine uses the default (48).", 'Set it to 48, 56 or off, or remove it.');
+                $add('warn', 'quarantine', "REDME_SHIELD_QUARANTINE_WIDEN={$widen} is not one of 48, 56 or off: the engine uses the default (56).", 'Set it to 48, 56 or off, or remove it.');
             }
         }
         $add('info', 'rollback', 'One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through). PHP reads settings on every request: no restart needed (with a cached Laravel config: php artisan config:cache).');

@@ -89,9 +89,10 @@ export interface ShieldOptions {
   quarantineEscalate?: boolean;
   /**
    * A client in global unicast IPv6 space is quarantined under its /64. A client that holds more than one /64 gets
-   * the next ones too: `"48"` (default) quarantines the whole /56 once 8 of its /64s are quarantined and the whole /48
-   * once 64 are; `"56"` does the first step only (the 65th /64 of a /48 is then not quarantined); `"off"` neither
-   * (also `REDME_SHIELD_QUARANTINE_WIDEN`). An unknown value means the default.
+   * the next ones too: `"56"` (default) quarantines the whole /56 once 8 of its /64s are quarantined (the 65th /64 of
+   * a /48 is then not quarantined); `"48"` also quarantines the whole /48 once 64 of its /64s are, which can refuse
+   * every other client of that /48 for the time of a quarantine; `"off"` neither (also
+   * `REDME_SHIELD_QUARANTINE_WIDEN`). An unknown value means the default.
    */
   quarantineWiden?: '48' | '56' | 'off';
   /** Mask the last part of addresses in `onEvent`, `stats().recent` and the summary log line. */

@@ -3163,10 +3163,10 @@ class Shield:
         self._burst_threshold = max(10, min(100000, int(burst_threshold or 120)))
         self._ua_scope = _pick(quarantine_scope, "REDME_SHIELD_QUARANTINE_SCOPE", ("ip", "ip+ua"), "ip") == "ip+ua"
         self._escalate = bool(quarantine_escalate) or _env_flag("REDME_SHIELD_QUARANTINE_ESCALATE")
-        # How far a quarantine of an IPv6 client grows when it holds more than one /64: "48" (default) to its /56 and
-        # then its /48, "56" to its /56 only, "off" not at all. Any other value is the default, and is said once.
+        # How far a quarantine of an IPv6 client grows when it holds more than one /64: "56" (default) to its /56
+        # only, "48" to its /56 and then its /48, "off" not at all. Any other value is the default, and is said once.
         widen_raw = str(quarantine_widen if quarantine_widen is not None else (os.environ.get("REDME_SHIELD_QUARANTINE_WIDEN") or "")).strip().lower()
-        self._widen = widen_raw if widen_raw in ("48", "56", "off") else "48"
+        self._widen = widen_raw if widen_raw in ("48", "56", "off") else "56"
         self._bad_widen = widen_raw if widen_raw and widen_raw not in ("48", "56", "off") else None
         self._mask_ips = bool(mask_ips) or _env_flag("REDME_SHIELD_MASK_IPS")
         self._strikes: dict[str, int] = {}
@@ -3422,7 +3422,7 @@ class Shield:
         if self._bad_mode is not None:
             self._log("warn", "bad_mode", f'Unknown mode "{str(self._bad_mode)[:20]}" (expected "observe" or "enforce"); running in enforce mode.')
         if self._bad_widen is not None:
-            self._log("warn", "bad_quarantine_widen", f'Unknown quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN "{_cli_printable(self._bad_widen, 20)}" (expected "48", "56" or "off"); using "48".')
+            self._log("warn", "bad_quarantine_widen", f'Unknown quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN "{_cli_printable(self._bad_widen, 20)}" (expected "48", "56" or "off"); using "56".')
         # Settings that are only safe when the origin cannot be reached except through the declared proxy: say so
         # once at start, also when they were given in code (doctor only sees environment variables).
         if self.client_ip_header and not self._tp_has_ranges:
@@ -3764,7 +3764,7 @@ class Shield:
         if step == "56":
             self._log("warn", "quarantine_widened", f"A whole IPv6 /56 network is quarantined now: {_Q_WIDE_56_AFTER} of its /64 networks were already quarantined, so one client seems to hold the whole /56. Set quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN to \"off\" to keep quarantines to single /64 networks.", 60.0)
         elif step == "48":
-            self._log("warn", "quarantine_widened", f"A whole IPv6 /48 network is quarantined now: {_Q_SUB_MAX} of its /64 networks were already quarantined, so one client seems to hold the whole /48. Set quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN to \"56\" or \"off\" to quarantine less.", 60.0)
+            self._log("warn", "quarantine_widened", f"A whole IPv6 /48 network is quarantined now: {_Q_SUB_MAX} of its /64 networks were already quarantined, so one client seems to hold the whole /48. quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN is \"48\"; \"56\", the default, does not go this far.", 60.0)
         return fresh
 
     def _q_store(self, qa: str, a, now_m: float, ttl: float) -> tuple:

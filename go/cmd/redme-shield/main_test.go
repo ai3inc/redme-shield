@@ -1017,13 +1017,13 @@ func TestDoctorNamesHowFarAQuarantineOfAnIPv6ClientReachesWhenItIsNotTheDefault(
 		return rows
 	}
 	// The default says nothing: no setting, and the default written out.
-	for _, c := range []string{"", "REDME_SHIELD_QUARANTINE_WIDEN=48", "REDME_SHIELD_QUARANTINE_WIDEN=\" 48 \""} {
+	for _, c := range []string{"", "REDME_SHIELD_QUARANTINE_WIDEN=56", "REDME_SHIELD_QUARANTINE_WIDEN=\" 56 \""} {
 		if rows := quarantineRows(c); len(rows) != 0 {
 			t.Errorf("%q: %+v", c, rows)
 		}
 	}
 	for setting, want := range map[string]struct{ level, text string }{
-		"REDME_SHIELD_QUARANTINE_WIDEN=56":      {"info", "REDME_SHIELD_QUARANTINE_WIDEN=56"},
+		"REDME_SHIELD_QUARANTINE_WIDEN=48":      {"info", "REDME_SHIELD_QUARANTINE_WIDEN=48: once 64 IPv6 /64s of one /48 are quarantined, the whole /48 is quarantined"},
 		"REDME_SHIELD_QUARANTINE_WIDEN=OFF":     {"info", "REDME_SHIELD_QUARANTINE_WIDEN=off"},
 		"REDME_SHIELD_QUARANTINE_WIDEN=wide":    {"warn", "REDME_SHIELD_QUARANTINE_WIDEN=wide is not one of 48, 56 or off"},
 		"REDME_SHIELD_QUARANTINE_WIDEN=\x1b[2J": {"warn", "is not one of 48, 56 or off"},
