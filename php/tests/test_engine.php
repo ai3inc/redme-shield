@@ -96,7 +96,7 @@ test('file store: private directory, 0600 files, atomic writes, expiry, size cap
             T::ok(substr((string) $f, -4) !== '.tmp', 'no temporary file is left behind');
         }
         T::ok(count($files) >= 1);
-        $fs->set('q/gone', 1, 1);
+        $fs->set('q/gone', 1, 30);   // (not one second: an entry lives until the clock reaches its last second)
         T::eq($fs->get('q/gone'), 1);
         touch(array_values(array_filter($files, static function ($f) {
             return substr($f, -5) === '.json';
