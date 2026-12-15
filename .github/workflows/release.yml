@@ -1,0 +1,61 @@
+name: GitHub release
+
+# Started by hand: Actions -> "GitHub release" -> Run workflow, with the release tag typed as the input. It makes the
+# GitHub release for a tag that already exists on the main branch, with that version's section of CHANGELOG.md as the
+# text. Nothing is built or uploaded here: the packages are published from their own registries.
+#
+# Actions are pinned to a commit, not a tag. To update one, change the SHA and the version in the comment together.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, in the form vMAJOR.MINOR.PATCH (it must already exist and be on main)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Make the release
+    if: github.repository == 'ai3inc/redme-shield'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the tag name
+        run: |
+          printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::The input is not a release tag. Use the form vMAJOR.MINOR.PATCH."; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag must be on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::The tag is not on the main branch."; exit 1; }
+      - name: Take the notes from CHANGELOG.md
+        run: |
+          v="${TAG#v}"
+          awk -v v="$v" 'index($0, "## " v " ") == 1 || $0 == "## " v { on = 1; next } on && /^## / { exit } on { print }' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "::error::CHANGELOG.md has no section for $v."; exit 1; }
+          title="$(grep -m1 -E "^## $v( |$)" CHANGELOG.md | sed 's/^## //')"
+          printf '%s' "$title" > title.txt
+      - name: Make the release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$(cat title.txt)" --notes-file notes.md
+          else
+            gh release create "$TAG" --verify-tag --title "$(cat title.txt)" --notes-file notes.md
+          fi
