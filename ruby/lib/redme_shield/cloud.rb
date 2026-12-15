@@ -78,7 +78,8 @@ module RedmeShield
       return if !cip.empty? && Net.protected_ip?(cip) # loopback, private and link-local clients (local tests, health checks) are not reported
 
       p_clean = RedmeShield.shape_path(path, @path_words)
-      key = "#{now / 60}|#{cip}|#{stage}|#{method}|#{p_clean}|#{status_code}"
+      verb = RedmeShield.utf8(method)
+      key = "#{now / 60}|#{cip}|#{stage}|#{verb}|#{p_clean}|#{status_code}"
       @lock.synchronize do
         cur = @pending_probes[key]
         if cur
@@ -90,7 +91,7 @@ module RedmeShield
                       .select { |kv| (kv.index('=') || 0).positive? } # a bare `?value` is data, not a key name
                       .map { |kv| kv.split('=', 2)[0].strip.downcase[0, 32] }
                       .select { |k| /\A[a-z_][a-z0-9_.\[\]-]*\z/.match?(k) && k.count('0-9') <= 3 && !SENSITIVE_QKEY_RX.match?(k) }
-        @pending_probes[key] = { ts: now, n: 1, ip: cip, stage: stage, method: (method.to_s.empty? ? 'GET' : method.to_s)[0, 10],
+        @pending_probes[key] = { ts: now, n: 1, ip: cip, stage: stage, method: (verb.empty? ? 'GET' : verb)[0, 10],
                                  host: RedmeShield.utf8(host)[0, 120], path: p_clean, query_keys: q_keys, status_code: status_code.to_i, ua: RedmeShield.utf8(ua)[0, 180] }
       end
     end
@@ -190,7 +191,24 @@ module RedmeShield
         raise "HTTP_#{status}"
       end
       if status == 304
+        # Not modified. It confirms the rules in use only when it answers a version this engine asked about and,
+        # where rules documents are signed, carries a signature of its own (over the nonce, the status and an empty body).
+        if etag.to_s.empty?
+          cloud_fail('http', 'unexpected 304')
+          raise 'UNEXPECTED_304'
+        end
+        sig304 = hdr['x-shield-resp-sig'].to_s
+        ok304 = false
+        unless sig304.empty?
+          want = OpenSSL::HMAC.hexdigest('SHA256', @sec, "resp\n#{nonce}\n304\n#{OpenSSL::Digest::SHA256.hexdigest('')}")
+          ok304 = sig304.bytesize == want.bytesize && OpenSSL.fixed_length_secure_compare(sig304, want)
+          unless ok304
+            cloud_fail('http', 'bad response signature')
+            raise 'BAD_RESPONSE_SIGNATURE'
+          end
+        end
         cloud_ok
+        @last_304_signed = ok304
         return nil
       end
       unless status.between?(200, 299)
@@ -295,21 +313,41 @@ module RedmeShield
 
       cl = @cloud
       ok = false
+      unconfirmed = false
       begin
         got = signed_call('GET', '/v1/lists', '', @etag, probe: now_ms >= cl[:paused_until])
         if got
           doc, signed = got
-          raise 'UNSIGNED_LISTS_REJECTED' if @require_signed_lists && !signed
+          raise 'UNSIGNED_LISTS_REJECTED' if !signed && (@require_signed_lists || (@signed_sticky && cl[:saw_signed]))
 
+          if signed
+            cl[:saw_signed] = true
+            cl[:signed_at] = now_ms
+          end
           @lists = compile_lists(doc)
-          @etag = doc.is_a?(Hash) ? doc['version'].to_s : ''
+          # The version comes back in a request header: anything that is not a short printable token is not kept.
+          version = doc.is_a?(Hash) ? doc['version'] : nil
+          @etag = version.is_a?(String) && ETAG_RX.match?(version) ? version : ''
           cl[:signed_lists] = signed
           if @lists[:rejected].positive?
             log('info', 'rules_rejected', "#{@lists[:rejected]} rule(s) from the cloud were not applied locally: #{@lists[:rejected_ranges]} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, #{@lists[:rejected] - @lists[:rejected_ranges]} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.")
           end
+        else
+          # Not modified. Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules in
+          # use keep their age, and after an hour without a signed answer the whole document is asked for again.
+          must_sign = @require_signed_lists || (@signed_sticky && cl[:saw_signed])
+          if must_sign && !@last_304_signed
+            if now_ms - cl[:signed_at] > cl[:recheck_ms]
+              @etag = ''
+              cl[:recheck_ms] = (45 + (rand * 30)) * 60_000
+            end
+            unconfirmed = true
+          elsif @last_304_signed
+            cl[:signed_at] = now_ms
+          end
         end
-        cl[:lists_ok] = now_ms
-        if cl[:lists_expired]
+        cl[:lists_ok] = now_ms unless unconfirmed
+        if cl[:lists_expired] && !unconfirmed
           cl[:lists_expired] = false
           @lock.synchronize { @warned.delete('lists_expired') }
         end
@@ -317,7 +355,7 @@ module RedmeShield
         ok = true
       rescue StandardError => e
         @last_error = e.message.to_s[0, 120]
-        log('warn', 'unsigned_lists', 'require_signed_lists is on but the server response carried no valid signature; the update was not applied.') if @last_error == 'UNSIGNED_LISTS_REJECTED'
+        log('warn', 'unsigned_lists', 'The rule server answered without a valid signature although rules documents are signed (require_signed_lists, or an earlier signed answer); the update was not applied.') if @last_error == 'UNSIGNED_LISTS_REJECTED'
       end
       # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
       backoff = cl[:fails].positive? ? [300_000, @refresh_ms * (2**[cl[:fails], 6].min)].min : @refresh_ms

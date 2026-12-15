@@ -53,8 +53,15 @@ module RedmeShield
   MAX_RESP_BYTES = 4 * 1024 * 1024
   CANARY_SCAN_BYTES = 65_536
   CANARY_MAX_WINDOWS = 32
-  CANARY_MAX_CHECKS = 8
+  CANARY_MAX_CHECKS = 8 # candidates verified per request, over all headers, query and path together
   CANARY_MAX_HEADERS = 64
+  CANARY_MAX_PREFIXES = 256 # places per request where the canary prefix stands without a canary after it
+  CANARY_STUFFED = '000000000000' # stands for the nonce when a request was filled with look-alike tokens
+  MAX_QUARANTINE_MS = 86_400_000 # the longest any quarantine lasts, here and in a shared state directory
+  OFF_WORDS = %w[off 0 false no].freeze
+  # A path with a `.` or `..` segment, a doubled slash, a backslash or an encoded slash or dot (lower case).
+  UNSETTLED_PATH_RX = %r{/\.{1,2}(?:/|\z)|//|\\|%2f|%5c|%2e}
+  ETAG_RX = /\A[\x21-\x7e]{1,128}\z/
   CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/
   CDN_MARKER_HEADERS = %w[cf-ray cf-connecting-ip cdn-loop x-amz-cf-id x-vercel-id fastly-client-ip true-client-ip x-azure-fdid x-akamai-edgescape].freeze
 
@@ -78,7 +85,15 @@ module RedmeShield
     / /index.html /favicon.ico /robots.txt /sitemap.xml /manifest.json /api/ /static/ /assets/
     /_next/ /public/ /images/ /css/ /js/ /health /healthz /login /logout /signup /auth/
     /oauth/ /webhook /webhooks/ /graphql /.well-known/ /admin/ /app/ /docs/ /v1/ /v2/
+    /home /about /contact /pricing /blog/ /search /products/ /product/ /cart /checkout
+    /orders/ /account/ /accounts/ /profile /settings /dashboard /users/ /user/ /register
+    /password/ /media/ /uploads/ /files/ /download/ /img/ /fonts/ /dist/ /build/ /v3/
   ].freeze
+  # Folders nearly every application serves from. A path rule inside one of them must name at least four characters
+  # of what follows, so that a rule cannot cover a whole folder with one or two letters.
+  BENIGN_DIRS = BENIGN_PATHS.select { |p| p.length > 1 && p.end_with?('/') }.freeze
+  BENIGN_UAS_FOLDED = BENIGN_UAS.map { |u| u.gsub(/[0-9]+/, '0') }.freeze
+  BENIGN_PATHS_BARE = BENIGN_PATHS.to_h { |p| [p.length > 1 && p.end_with?('/') ? p[0..-2] : p, true] }.freeze
 
   NO_STORE = { 'cache-control' => 'private, no-store' }.freeze
   PATH_WORD_RX = /\A\.?[a-z][a-z0-9._-]{0,23}\z/
@@ -91,11 +106,36 @@ module RedmeShield
   def rule_too_broad?(kind, value)
     v = value.to_s.downcase
     case kind.to_s
-    when 'ua' then v.length < 4 || v.length > 128 || BENIGN_UAS.any? { |u| u.include?(v) }
-    when 'prefix' then v.length < 4 || v.length > 256 || !v.start_with?('/') || BENIGN_PATHS.any? { |p| p.start_with?(v) }
-    when 'decoy' then v.length < 2 || v.length > 256 || !v.start_with?('/') || BENIGN_PATHS.include?(v) || BENIGN_PATHS.include?("#{v}/")
+    when 'ua'
+      return true if v.length < 4 || v.length > 128 || BENIGN_UAS.any? { |u| u.include?(v) }
+
+      # The same test with every run of digits folded to one: a rule that names a browser by a version number
+      # (`chrome/14`) matches ordinary traffic as much as one that names the browser.
+      folded = v.gsub(/[0-9]+/, '0')
+      BENIGN_UAS_FOLDED.any? { |u| u.include?(folded) }
+    when 'prefix' then v.length < 4 || v.length > 256 || !v.start_with?('/') || BENIGN_PATHS.any? { |p| p.start_with?(v) } || under_benign_dir?(v)
+    when 'decoy'
+      return true if v.length < 2 || v.length > 256 || !v.start_with?('/')
+
+      bare = v.length > 1 && v.end_with?('/') ? v[0..-2] : v
+      BENIGN_PATHS.include?(v) || BENIGN_PATHS_BARE.key?(bare) || under_benign_dir?(v)
     else true
     end
+  end
+
+  def under_benign_dir?(v)
+    BENIGN_DIRS.each do |d|
+      next unless v.start_with?(d)
+
+      rest = v[d.length..]
+      # one level of a version or language folder (`/api/v1/`, `/docs/en/`) is still the same folder
+      cut = rest.index('/')
+      rest = rest[(cut + 1)..] if cut && cut <= 3
+      rest = rest.sub(%r{/+\z}, '')
+      # ... and so is a common route below it (`/api/login`, `/app/settings`)
+      return true if rest.length < 4 || BENIGN_PATHS_BARE.key?("/#{rest}")
+    end
+    false
   end
 
   # A copy that is valid UTF-8 whatever the bytes were (Rack hands over binary strings): invalid bytes become "?".
@@ -104,6 +144,15 @@ module RedmeShield
     return s if s.encoding == Encoding::UTF_8 && s.valid_encoding?
 
     s.dup.force_encoding(Encoding::UTF_8).scrub('?')
+  end
+
+  # A request string whose bytes cannot be read in the encoding it is tagged with (UTF-8 with an invalid byte) is
+  # looked at as binary, the form web servers hand over. Pattern matching, splitting and comparing raise on such a
+  # string, and an engine that fails open would let that request through unchecked: an invalid byte would switch
+  # every rule off. A string that is valid as it is stays as it is.
+  def bin(str)
+    s = str.is_a?(String) ? str : str.to_s
+    s.valid_encoding? ? s : s.b
   end
 
   # Length as the other engines count it (UTF-16 code units).
@@ -199,6 +248,7 @@ module RedmeShield
 
   # The same view of the path as the other engines: /%2eenv is /.env; a malformed escape leaves the path as it came.
   def decode_path(pathname)
+    pathname = bin(pathname)
     return pathname unless pathname.include?('%')
 
     p = pathname.length > MAX_PATH ? pathname[0, MAX_PATH] : pathname

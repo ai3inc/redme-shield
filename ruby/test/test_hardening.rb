@@ -35,7 +35,7 @@ class HardeningTest < Minitest::Test
     map = {
       'MAX_PATH' => RedmeShield::MAX_PATH, 'MAX_UA' => RedmeShield::MAX_UA, 'MAX_EMAIL' => RedmeShield::MAX_EMAIL, 'MAX_XFF' => RedmeShield::MAX_XFF,
       'MAX_RESP_BYTES' => RedmeShield::MAX_RESP_BYTES, 'CANARY_SCAN_BYTES' => RedmeShield::CANARY_SCAN_BYTES, 'CANARY_MAX_WINDOWS' => RedmeShield::CANARY_MAX_WINDOWS,
-      'CANARY_MAX_CHECKS' => RedmeShield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => RedmeShield::CANARY_MAX_HEADERS,
+      'CANARY_MAX_CHECKS' => RedmeShield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => RedmeShield::CANARY_MAX_HEADERS, 'CANARY_MAX_PREFIXES' => RedmeShield::CANARY_MAX_PREFIXES,
       'CRAWLER_MIN_V4' => c::MIN_V4, 'CRAWLER_MIN_V6' => c::MIN_V6, 'CRAWLER_MAX_BYTES' => c::MAX_BYTES, 'CRAWLER_MAX_ENTRIES' => c::MAX_ENTRIES,
       'CRAWLER_DNS_CACHE' => c::DNS_CACHE, 'CRAWLER_DNS_FLYING' => c::DNS_FLYING, 'CRAWLER_DNS_OK_MS' => c::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => c::DNS_NO_MS,
       'CRAWLER_DNS_ERR_MS' => c::DNS_ERR_MS, 'CRAWLER_GROW' => c::GROW, 'CRAWLER_GROW_ENTRIES' => c::GROW_ENTRIES, 'CRAWLER_GROW_V4' => c::GROW_V4,
@@ -197,7 +197,7 @@ class HardeningTest < Minitest::Test
       assert_equal 0, rc
       _, init = run.call(%w[init --offline])
       ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'].each { |want| assert_includes help, want }
-      assert help.start_with?("Redme Shield CLI v6.4.0 (Ruby) — open-source AI hacking shield\n")
+      assert help.start_with?("Redme Shield CLI v#{RedmeShield::SDK_VERSION} (Ruby) — open-source AI hacking shield\n")
       assert_includes help, "\n  Latest prices: https://redme.ai\n\n"
       assert help.rstrip.end_with?("\nCloud connection: see https://redme.ai"), 'the help ends with the pointer'
       [help, init].each { |text| refute_match(/Starter|15 domains|trial|Harness/, text) }
@@ -533,5 +533,161 @@ class HardeningTest < Minitest::Test
     assert_equal JSON.parse(File.read(File.join(ROOT, 'package.json'), encoding: 'UTF-8'))['version'], RedmeShield::SDK_VERSION, 'the engine and package.json'
     php = File.join(ROOT, 'php/src/Shield.php')
     assert_includes File.read(php, encoding: 'UTF-8'), "SDK_VERSION = '#{RedmeShield::SDK_VERSION}'" if File.file?(php)
+  end
+end
+
+# ---- the connection to the rule server: a time limit for the whole call and limits on what comes before the body -------
+
+require 'socket'
+
+# While a scenario runs, `TCPSocket.open` hands out the test's own end of an in-process socket pair: nothing listens,
+# nothing leaves the process, and the other end plays the server.
+module FakeTcp
+  class << self
+    attr_accessor :sock
+  end
+
+  def open(*args, **kw, &blk)
+    FakeTcp.sock || super
+  end
+end
+TCPSocket.singleton_class.prepend(FakeTcp)
+
+class HttpLimitsTest < Minitest::Test
+  # Runs one call of RedmeShield::Http.request against a scripted server. The block gets the server's end of the socket
+  # and a lambda that says when the call is over. Returns [result, seconds, client socket, bytes the server wrote].
+  def call_server(timeout_ms: 1000, max_bytes: 1 << 20, method: 'GET', body: '', &script)
+    a, b = UNIXSocket.pair
+    a.define_singleton_method(:setsockopt) { |*_x| 0 }
+    FakeTcp.sock = a
+    over = false
+    written = 0
+    writer = Struct.new(:io, :count) do
+      def write(str)
+        io.write(str)
+        count[0] += str.bytesize
+      end
+    end.new(b, [0])
+    server = Thread.new do
+      head = +''
+      head << b.readpartial(4096) until head.include?("\r\n\r\n")
+      script.call(writer, -> { over })
+    rescue StandardError
+      nil
+    end
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    res = nil
+    caller_thread = Thread.new { res = RedmeShield::Http.request(method, 'http://127.0.0.1:9/v1/lists', { 'x-test' => 'a' }, body, timeout_ms, max_bytes) }
+    finished = caller_thread.join(6)
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    written = writer.count[0]
+    flunk 'the call did not come back within 6 seconds' unless finished
+    [res, elapsed, a, written]
+  ensure
+    over = true
+    FakeTcp.sock = nil
+    caller_thread&.kill
+    server&.kill
+    [a, b].each { |io| io&.close unless io&.closed? }
+  end
+
+  def reply(status_line, headers, body = '')
+    "#{status_line}\r\n#{headers.map { |k, v| "#{k}: #{v}\r\n" }.join}\r\n#{body}"
+  end
+
+  def test_an_ordinary_answer_is_read_as_before_with_a_length_or_in_chunks
+    res, _, sock, = call_server { |w, _| w.write(reply('HTTP/1.1 200 OK', { 'Content-Type' => 'application/json', 'X-Shield-Resp-Sig' => 'abc', 'Content-Length' => 11 }, '{"ok":true}')) }
+    assert_equal [200, '{"ok":true}', 'abc', ''], [res[:status], res[:body], res[:headers]['x-shield-resp-sig'], res[:error]]
+    assert_equal Encoding::UTF_8, res[:body].encoding
+    assert sock.closed?, 'the connection is closed when the call is over'
+    res, = call_server { |w, _| w.write(reply('HTTP/1.1 200 OK', { 'Transfer-Encoding' => 'chunked' }, "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")) }
+    assert_equal [200, 'hello world'], [res[:status], res[:body]]
+    res, = call_server(method: 'POST', body: '{"a":1}') { |w, _| w.write(reply('HTTP/1.1 304 Not Modified', {})) }
+    assert_equal [304, ''], [res[:status], res[:body]]
+  end
+
+  def test_up_to_three_interim_responses_are_accepted_a_fourth_is_not
+    interim = "HTTP/1.1 100 Continue\r\n\r\n"
+    res, = call_server { |w, _| w.write((interim * 3) + reply('HTTP/1.1 200 OK', { 'Content-Length' => 2 }, 'ok')) }
+    assert_equal [200, 'ok'], [res[:status], res[:body]]
+    res, _, sock, = call_server { |w, _| w.write((interim * 4) + reply('HTTP/1.1 200 OK', { 'Content-Length' => 2 }, 'ok')) }
+    assert_equal [0, 'network: too many interim responses'], [res[:status], res[:error]]
+    assert sock.closed?, 'closed on a breach'
+  end
+
+  def test_at_most_a_hundred_header_lines_and_64_kib_of_head
+    many = ->(n) { Array.new(n) { |i| ["X-H#{i}", 'v'] }.to_h }
+    res, = call_server { |w, _| w.write(reply('HTTP/1.1 200 OK', many.call(99).merge('Content-Length' => 2), 'ok')) }
+    assert_equal [200, 'ok'], [res[:status], res[:body]], 'a hundred header lines'
+    res, _, sock, = call_server { |w, _| w.write(reply('HTTP/1.1 200 OK', many.call(100).merge('Content-Length' => 2), 'ok')) }
+    assert_equal [0, 'network: too many headers'], [res[:status], res[:error]], 'a hundred and one'
+    assert sock.closed?
+    big = ->(n) { Array.new(n) { |i| ["X-P#{i}", 'a' * 8000] }.to_h }
+    res, = call_server { |w, _| w.write(reply('HTTP/1.1 200 OK', big.call(7).merge('Content-Length' => 2), 'ok')) }
+    assert_equal [200, 'ok'], [res[:status], res[:body]], '56 KB of headers'
+    res, _, sock, = call_server { |w, _| w.write(reply('HTTP/1.1 200 OK', big.call(9).merge('Content-Length' => 2), 'ok')) }
+    assert_equal [0, 'network: header block too large'], [res[:status], res[:error]]
+    assert sock.closed?
+  end
+
+  def test_headers_that_never_end_stop_the_call_after_64_kib_and_do_not_fill_memory
+    res, secs, sock, written = call_server(timeout_ms: 5000) do |w, over|
+      w.write("HTTP/1.1 200 OK\r\n")
+      w.write("X-Pad: #{'a' * 8000}\r\n") until over.call
+    end
+    assert_equal [0, 'network: header block too large'], [res[:status], res[:error]]
+    assert_operator secs, :<, 2, 'it did not wait for the time limit'
+    assert_operator written, :<, 4 * 1024 * 1024, 'the server could not push more than the socket buffers hold'
+    assert sock.closed?
+    # One header line with no end of line is counted as well.
+    res, = call_server(timeout_ms: 5000) { |w, over| w.write("HTTP/1.1 200 OK\r\nX-Pad: #{'a' * 1000}") until over.call }
+    assert_equal [0, 'network: header block too large'], [res[:status], res[:error]]
+  end
+
+  def test_the_time_limit_covers_a_server_that_drips_interim_responses_or_header_bytes_or_the_body
+    drip = lambda do |text, pause|
+      lambda do |w, over|
+        w.write('HTTP/1.1 200 OK' + "\r\n") if text == :head_bytes
+        until over.call
+          w.write(text == :head_bytes ? 'X' : "HTTP/1.1 100 Continue\r\n\r\n")
+          sleep pause
+        end
+      end
+    end
+    # 100 Continue every 20 ms would stay under the limit of three for 60 ms; the limit is the time then.
+    [[:interim, 0.2], [:head_bytes, 0.05]].each do |what, pause|
+      res, secs, sock, = call_server(timeout_ms: 300, &drip.call(what, pause))
+      assert_equal 0, res[:status], what.to_s
+      assert_match(/\Anetwork: /, res[:error], what.to_s)
+      assert_operator secs, :<, 1.5, what.to_s
+      assert sock.closed?, what.to_s
+    end
+    res, secs, = call_server(timeout_ms: 300) do |w, over|
+      w.write(reply('HTTP/1.1 200 OK', { 'Content-Length' => 100 }, 'x'))
+      (w.write('y'); sleep 0.05) until over.call
+    end
+    assert_equal 0, res[:status]
+    assert_match(/\Anetwork: /, res[:error])
+    assert_operator secs, :<, 1.5
+  end
+
+  def test_the_body_limit_is_kept
+    res, = call_server(max_bytes: 10) { |w, _| w.write(reply('HTTP/1.1 200 OK', { 'Content-Length' => 20 }, 'a' * 20)) }
+    assert_equal [0, 'RESPONSE_TOO_LARGE'], [res[:status], res[:error]]
+    res, = call_server(max_bytes: 10) { |w, _| w.write(reply('HTTP/1.1 200 OK', { 'Transfer-Encoding' => 'chunked' }, "14\r\n#{'a' * 20}\r\n0\r\n\r\n")) }
+    assert_equal [0, 'RESPONSE_TOO_LARGE'], [res[:status], res[:error]]
+  end
+
+  def test_the_head_counter_sees_the_same_through_any_cut_of_the_bytes
+    text = ("HTTP/1.1 100 Continue\r\n\r\n" * 3) + "HTTP/1.1 200 OK\r\nA: b\nC: d\r\n\r\nbody that is no longer counted \r\n\r\n"
+    [1, 2, 5, 7, 1000].each do |cut|
+      head = RedmeShield::Http::Head.new
+      text.bytes.each_slice(cut) { |bytes| head.feed(bytes.pack('C*')) }
+      assert head.done?, "cut by #{cut}"
+    end
+    head = RedmeShield::Http::Head.new
+    head.feed("HTTP/1.1 100 Continue\r\n\r\n" * 3)
+    refute head.done?
+    assert_raises(RedmeShield::Http::Breach) { head.feed("HTTP/1.1 100 Continue\r\n\r\n") }
   end
 end

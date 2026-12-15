@@ -212,7 +212,7 @@ func envIgnored(envPath string) bool {
 	if err != nil {
 		return false
 	}
-	raw, err := os.ReadFile(filepath.Join(filepath.Dir(abs), ".gitignore"))
+	raw, _, err := readRegular(filepath.Join(filepath.Dir(abs), ".gitignore"), true, 0)
 	if err != nil {
 		return false
 	}
@@ -227,6 +227,56 @@ func envIgnored(envPath string) bool {
 
 // renameFile is os.Rename; tests replace it to see what happens where a rename is not possible.
 var renameFile = os.Rename
+
+// tempCreated is called with the name of the temporary file as soon as it exists; tests replace it to put something else
+// in its place at that moment.
+var tempCreated = func(string) {}
+
+// readRegular reads a regular file through one descriptor, so that what was checked is what is read: a pipe or a device
+// is refused without waiting for it, and a link is refused unless follow is set (where the system cannot say that at
+// open time, the file opened must be the one that was looked at). With limit above 0 a larger file is refused, however
+// it grew after it was looked at. The returned FileInfo is that of the file read.
+func readRegular(path string, follow bool, limit int64) ([]byte, os.FileInfo, error) {
+	flags := os.O_RDONLY | nonBlock
+	var lst os.FileInfo
+	if !follow {
+		flags |= noFollow
+		var err error
+		if lst, err = os.Lstat(path); err != nil {
+			return nil, nil, err
+		}
+		if !lst.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+		}
+	}
+	f, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !st.Mode().IsRegular() || (lst != nil && !os.SameFile(lst, st)) {
+		return nil, nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if limit > 0 && st.Size() > limit {
+		return nil, nil, fmt.Errorf("%s is larger than %d bytes", filepath.Base(path), limit)
+	}
+	var r io.Reader = f
+	if limit > 0 {
+		r = io.LimitReader(f, limit+1)
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	if limit > 0 && int64(len(raw)) > limit {
+		return nil, nil, fmt.Errorf("%s is larger than %d bytes", filepath.Base(path), limit)
+	}
+	return raw, st, nil
+}
 
 func randHex(n int) string {
 	b := make([]byte, n)
@@ -256,9 +306,26 @@ func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 			return false, exists && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)), err
 		}
 		defer os.Remove(tmp) // nothing left behind (a no-op once it was renamed)
+		tempCreated(tmp)
+		// Everything that is done to the temporary file is done through the descriptor it was created with: a name that
+		// was given to something else in the meantime (a link to another file) is not followed.
 		_, err = f.Write(data)
 		if err == nil {
 			_ = f.Sync()
+		}
+		kept := true
+		var tfi os.FileInfo
+		if err == nil && exists {
+			uid, gid, _, known := fileOwner(st)
+			if known {
+				if f.Chown(uid, gid) != nil {
+					_ = f.Chown(-1, gid)
+				}
+			}
+			_ = f.Chmod(st.Mode().Perm())
+		}
+		if err == nil {
+			tfi, err = f.Stat()
 		}
 		if cerr := f.Close(); err == nil {
 			err = cerr
@@ -266,16 +333,12 @@ func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 		if err != nil {
 			return false, false, err
 		}
-		kept := true
+		if now, e := os.Lstat(tmp); e != nil || !os.SameFile(now, tfi) {
+			return false, false, fmt.Errorf("the temporary file for %s was replaced while it was written", filepath.Base(dest))
+		}
 		if exists {
 			uid, gid, links, known := fileOwner(st)
 			if known {
-				if os.Chown(tmp, uid, gid) != nil {
-					_ = os.Chown(tmp, -1, gid)
-				}
-			}
-			_ = os.Chmod(tmp, st.Mode().Perm())
-			if tfi, e := os.Lstat(tmp); e == nil && known {
 				tu, tg, _, _ := fileOwner(tfi)
 				kept = tu == uid && tg == gid && links <= 1
 			}
@@ -307,15 +370,23 @@ func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 // rewriteInPlace writes data over an existing file without cutting it first: the bytes from the first one that
 // differs are written, the length is set, and a failure puts the old bytes back.
 func rewriteInPlace(dest string, data []byte) error {
-	orig, err := os.ReadFile(dest)
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(dest, os.O_WRONLY|noFollow, 0)
+	// One descriptor, opened without following a link, for what is read and what is written.
+	f, err := os.OpenFile(dest, os.O_RDWR|noFollow|nonBlock, 0)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", filepath.Base(dest))
+	}
+	orig, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
 	same := 0
 	for same < len(orig) && same < len(data) && orig[same] == data[same] {
 		same++
@@ -387,12 +458,12 @@ func upsertEnvFile(envPath string, pairs []kv) (state string, notes []string, er
 	text := ""
 	mode := os.FileMode(0o600)
 	if exists {
-		raw, rerr := os.ReadFile(envPath)
+		raw, rst, rerr := readRegular(envPath, false, 0)
 		if rerr != nil {
 			return "", nil, rerr
 		}
 		text = string(raw)
-		mode = st.Mode().Perm()
+		mode = rst.Mode().Perm()
 	}
 	if err = replaceFile(envPath, []byte(upsertEnvText(text, exists, pairs)), 0o600); err != nil {
 		return "", nil, err
@@ -411,7 +482,7 @@ func ensureSeed(envPath string) (state string, notes []string) {
 	if os.Getenv("REDME_SHIELD_SEED") != "" {
 		return "environment", nil
 	}
-	if raw, err := os.ReadFile(envPath); err == nil && seedRx.Match(raw) {
+	if raw, _, err := readRegular(envPath, true, 0); err == nil && seedRx.Match(raw) {
 		return "present", nil
 	}
 	b := make([]byte, 32)
@@ -442,11 +513,7 @@ func formatCloudTier(raw string) string {
 }
 
 func readSmall(path string, limit int64) (string, bool) {
-	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
-		return "", false
-	}
-	raw, err := os.ReadFile(path)
+	raw, _, err := readRegular(path, false, limit)
 	if err != nil {
 		return "", false
 	}
@@ -1093,24 +1160,22 @@ func readSettings(cwd string) (map[string]setting, os.FileMode, bool) {
 	var mode os.FileMode
 	hasFile := false
 	p := filepath.Join(cwd, ".env")
-	if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() && st.Size() <= 1024*1024 {
-		if raw, err := os.ReadFile(p); err == nil {
-			hasFile, mode = true, st.Mode().Perm()
-			for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-				eq := strings.Index(ln, "=")
-				if eq < 1 {
-					continue
-				}
-				k := exportRx.ReplaceAllString(strings.TrimSpace(ln[:eq]), "")
-				if !known[k] {
-					continue
-				}
-				v := strings.TrimSpace(ln[eq+1:])
-				if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-					v = v[1 : len(v)-1]
-				}
-				out[k] = setting{v, ".env"}
+	if raw, st, err := readRegular(p, false, 1024*1024); err == nil {
+		hasFile, mode = true, st.Mode().Perm()
+		for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+			eq := strings.Index(ln, "=")
+			if eq < 1 {
+				continue
 			}
+			k := exportRx.ReplaceAllString(strings.TrimSpace(ln[:eq]), "")
+			if !known[k] {
+				continue
+			}
+			v := strings.TrimSpace(ln[eq+1:])
+			if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+				v = v[1 : len(v)-1]
+			}
+			out[k] = setting{v, ".env"}
 		}
 	}
 	for _, k := range envKeys {

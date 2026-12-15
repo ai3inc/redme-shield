@@ -78,7 +78,11 @@ function ruleServer(opts = {}) {
     if (path === '/v1/lists') {
       srv.lists++;
       srv.listHeaders.push({ ...init.headers });
-      if (srv.notModified) return new Response(null, { status: 304 });
+      if (srv.notModified) {
+        const h304 = {};
+        if (srv.sign && srv.sign304 !== false) h304['x-shield-resp-sig'] = crypto.createHmac('sha256', SECRET).update(`resp\n${init.headers['x-shield-nonce']}\n304\n${crypto.createHash('sha256').update('').digest('hex')}`).digest('hex');
+        return new Response(null, { status: 304, headers: h304 });
+      }
       const body = JSON.stringify(srv.doc);
       const headers = {};
       if (srv.sign) headers['x-shield-resp-sig'] = crypto.createHmac('sha256', SECRET).update(`resp\n${init.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(body).digest('hex')}`).digest('hex');
@@ -183,6 +187,8 @@ test('shared quarantine: an address another server quarantined is refused like a
 test('shared quarantine: plan and policy in an unsigned response are ignored, the rest of the document is used', async () => {
   const h = ruleServer();
   try {
+    await settle();
+    h.s._cloud.sawSigned = false; // a rule server that has never signed an answer for this process
     h.sign = false;
     h.doc = { ...fleetDoc(1, ['45.1.2.3']), ip: ['45.7.7.7'] };
     assert.equal(await h.s.refreshNow(), true);
@@ -199,8 +205,10 @@ test('shared quarantine: plan and policy in an unsigned response are ignored, th
     h.doc = fleetDoc(2, ['45.1.2.3']);
     await h.s.refreshNow();
     h.sign = false;
-    h.doc = fleetDoc(3, ['45.1.2.9']);
-    await h.s.refreshNow();
+    h.doc = { ...fleetDoc(3, ['45.1.2.9']), ip: ['45.9.9.9'] };
+    assert.equal(await h.s.refreshNow(), false, 'after a signed answer an unsigned one is refused as a whole');
+    assert.equal(h.s.lastError, 'UNSIGNED_LISTS_REJECTED');
+    assert.equal(get(h.s, '45.9.9.9'), null);
     assert.equal(get(h.s, '45.1.2.3').status, 403);
     assert.equal(get(h.s, '45.1.2.9'), null);
     assert.equal(h.s.stats().cloud.policy.rev, 2);
@@ -346,7 +354,7 @@ test('rollback: a rules document older than the one in use is refused as a whole
     // An unsigned document cannot raise the mark.
     h.sign = false;
     h.doc = { version: 'e', seq: 9_000_000, ip: [] };
-    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(await h.s.refreshNow(), false);
     h.sign = true;
     h.doc = { version: 'f', seq: 501, ip: ['45.5.5.5'] };
     assert.equal(await h.s.refreshNow(), true);
@@ -623,4 +631,105 @@ test('doctor: shows the plan and the policy sections of a signed answer, says wh
     r = await ask({ ip: [], cidr: [] }, true);
     assert.deepEqual(r.rows, [], 'a rule server without plan or policy: the output is what it was');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('signed rule updates: once an answer was signed, an unsigned one is refused; requireSignedLists: false keeps the old behaviour', async () => {
+  let h = ruleServer();
+  try {
+    h.doc = { version: 'a', ip: ['45.7.7.7'] };
+    assert.equal(await h.s.refreshNow(), true);
+    h.sign = false;
+    h.doc = { version: 'b', ip: ['45.8.8.8'], dynamic_uas: ['chrome/'] };
+    assert.equal(await h.s.refreshNow(), false);
+    assert.equal(h.s.lastError, 'UNSIGNED_LISTS_REJECTED');
+    assert.equal(get(h.s, '45.7.7.7').status, 403, 'the signed rules stay in force');
+    assert.equal(get(h.s, '45.8.8.8'), null);
+    h.sign = true;
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(get(h.s, '45.8.8.8').status, 403);
+  } finally { h.restore(); }
+  h = ruleServer({ requireSignedLists: false });
+  try {
+    h.doc = { version: 'a', ip: ['45.7.7.7'] };
+    assert.equal(await h.s.refreshNow(), true);
+    h.sign = false;
+    h.doc = { version: 'b', ip: ['45.8.8.8'] };
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(get(h.s, '45.8.8.8').status, 403);
+  } finally { h.restore(); }
+});
+
+test('not modified: an unsigned answer does not confirm signed rules, and the whole document is asked for again after a while', async () => {
+  const h = ruleServer({ listsMaxStaleMs: 60_000 });
+  try {
+    h.doc = fleetDoc(4, ['45.1.2.3']);
+    assert.equal(await h.s.refreshNow(), true);
+    const okAt = (h.s._pol.okAt -= 50_000);
+    const listsOk = (h.s._cloud.listsOk -= 50_000);
+    h.notModified = true;
+    h.sign304 = false;
+    await h.s.refreshNow();
+    assert.equal(h.s._pol.okAt, okAt, 'the policy keeps its age');
+    assert.equal(h.s._cloud.listsOk, listsOk, 'the rules keep their age');
+    assert.equal(h.s.stats().cloud.consecutiveFailures, 0, 'the server answered: not a connection failure');
+    assert.ok(h.listHeaders.at(-1)['if-none-match'], 'the version is still sent');
+    // After the re-check time without a signed answer the engine asks for the document itself.
+    h.s._cloud.signedAt -= 2 * 3600_000;
+    await h.s.refreshNow();
+    h.notModified = false;
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.listHeaders.at(-1)['if-none-match'], undefined, 'asked without a version');
+    assert.ok(h.s._cloud.listsOk > listsOk);
+    // A signed "not modified" confirms.
+    h.notModified = true;
+    h.sign304 = true;
+    const before = (h.s._cloud.listsOk -= 10_000);
+    await h.s.refreshNow();
+    assert.ok(h.s._cloud.listsOk > before);
+  } finally { h.restore(); }
+});
+
+test('the version of a rules document goes back to the server only as a short printable token', async () => {
+  const h = ruleServer();
+  try {
+    for (const bad of ['v1\r\nx-injected: 1', 'vé', 'a b', 'x'.repeat(129), 7, null, '']) {
+      h.doc = { version: bad, ip: ['45.7.7.7'] };
+      assert.equal(await h.s.refreshNow(), true, String(bad));
+      h.doc = { version: 'next', ip: ['45.8.8.8'] };
+      assert.equal(await h.s.refreshNow(), true, `the update after ${JSON.stringify(bad)}`);
+      assert.equal(h.listHeaders.at(-1)['if-none-match'], undefined);
+      assert.equal(get(h.s, '45.8.8.8').status, 403);
+    }
+    await h.s.refreshNow();
+    assert.equal(h.listHeaders.at(-1)['if-none-match'], 'next');
+  } finally { h.restore(); }
+});
+
+test('a decoy report: the path as written only for a decoy path itself; a request a browser sent is marked and quarantines nobody', async () => {
+  const sent = [];
+  const h = ruleServer();
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(String(url)).pathname === '/v1/events') sent.push(JSON.parse(init.body));
+    return inner(url, init);
+  };
+  try {
+    h.doc = { version: 'p', dynamic_prefixes: ['/backup/'] };
+    assert.equal(await h.s.refreshNow(), true);
+    const ask = (path, ip, headers = {}) => h.s.decideRequest({ path, clientIp: ip, host: 'app.example.com', headers });
+    assert.equal(ask('/backup/jane.doe@example.com/reset/tok3nvalue99887766', '45.4.0.1').status, 200);
+    assert.equal(ask('/.env', '45.4.0.2').status, 200);
+    assert.equal(ask('/.env', '45.4.0.3', { 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'image' }).status, 200);
+    assert.equal(ask('/account', '45.4.0.3'), null, 'the visitor is not quarantined');
+    assert.equal(ask('/account', '45.4.0.2').status, 403);
+    await settle();
+    const hits = sent.filter((e) => e.kind === 'decoy_hit');
+    const by = Object.fromEntries(hits.map((e) => [e.ip, e.detail]));
+    assert.ok(by['45.4.0.1'] && by['45.4.0.2'] && by['45.4.0.3'], JSON.stringify(sent).slice(0, 400));
+    assert.ok(!JSON.stringify(by['45.4.0.1']).includes('jane') && !JSON.stringify(by['45.4.0.1']).includes('tok3n'), by['45.4.0.1'].path);
+    assert.equal(by['45.4.0.2'].path, '/.env');
+    assert.equal(by['45.4.0.2'].browser, undefined);
+    assert.deepEqual([by['45.4.0.3'].browser, by['45.4.0.3'].narrow], [true, true]);
+    assert.equal(h.s.stats().decoyBrowser, 1);
+  } finally { globalThis.fetch = inner; h.restore(); }
 });

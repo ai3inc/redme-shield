@@ -13,16 +13,22 @@ use RedmeShield\Store\StoreInterface;
 final class Lists
 {
     private const PAGE = 128;
+    /** The layout of the address pages: IPv4 and IPv6 entries are kept in separate tables (b<n> and c<n>). */
+    public const FMT = 2;
 
     /** @var array */
     public $meta;
     /** @var StoreInterface|null */
     private $store;
     private $pages = [];
+    /** @var array|null Folded copies of the benign User-Agents, and the folders and routes of BENIGN_PATHS (built once) */
+    private static $uasFolded = null;
+    private static $benignDirs = [];
+    private static $benignBare = [];
 
     public function __construct(array $meta = [], ?StoreInterface $store = null)
     {
-        $this->meta = $meta + ['gen' => '', 'version' => '', 'signed' => false, 'dd' => [], 'dp' => [], 'du' => [], 'notice' => '', 'rejected' => 0, 'first' => '', 'pages' => 0, 'eh' => 0, 'dm' => 0, 'ips' => 0];
+        $this->meta = $meta + ['gen' => '', 'version' => '', 'signed' => false, 'dd' => [], 'dp' => [], 'du' => [], 'notice' => '', 'rejected' => 0, 'fmt' => 0, 'first' => '', 'pages' => 0, 'first6' => '', 'pages6' => 0, 'eh' => 0, 'dm' => 0, 'ips' => 0];
         $this->store = $store;
     }
 
@@ -34,12 +40,21 @@ final class Lists
 
     public function hasAddresses(): bool
     {
-        return $this->meta['pages'] > 0;
+        return $this->meta['pages'] > 0 || $this->meta['pages6'] > 0;
     }
 
+    /**
+     * Whether an address is on the list. The two address families are looked up in tables of their own: an IPv4
+     * address only matches entries that were added as IPv4, an IPv6 address only entries added as IPv6, whatever
+     * range an entry spans. Pages of an older layout are not read.
+     */
     public function has(string $ip): bool
     {
-        if ($this->meta['pages'] <= 0 || $this->store === null) {
+        if ($this->store === null || (int) $this->meta['fmt'] !== self::FMT) {
+            return false;
+        }
+        $six = strpos($ip, ':') !== false;
+        if ((int) ($six ? $this->meta['pages6'] : $this->meta['pages']) <= 0) {
             return false;
         }
         $k16 = IpSet::key16($ip);
@@ -47,15 +62,16 @@ final class Lists
             return false;
         }
         $key = bin2hex($k16);
-        $page = self::floorIndex($this->meta['first'], 32, $key);
+        $page = self::floorIndex((string) ($six ? $this->meta['first6'] : $this->meta['first']), 32, $key);
         if ($page < 0) {
             return false;
         }
-        if (!isset($this->pages[$page])) {
-            $p = $this->store->get('lists/' . $this->meta['gen'] . '/b' . $page);
-            $this->pages[$page] = is_string($p) ? $p : '';
+        $slot = ($six ? 'c' : 'b') . $page;
+        if (!isset($this->pages[$slot])) {
+            $p = $this->store->get('lists/' . $this->meta['gen'] . '/' . $slot);
+            $this->pages[$slot] = is_string($p) ? $p : '';
         }
-        $rows = $this->pages[$page];
+        $rows = $this->pages[$slot];
         $at = self::floorIndex($rows, 64, $key);
         return $at >= 0 && strcmp($key, substr($rows, $at * 64 + 32, 32)) <= 0;
     }
@@ -96,15 +112,70 @@ final class Lists
         return is_string($s) && strpos($s, "\n" . $domain . "\n") !== false;
     }
 
+    private static function benign(): void
+    {
+        if (self::$uasFolded !== null) {
+            return;
+        }
+        $folded = [];
+        foreach (Shield::BENIGN_UAS as $u) {
+            $folded[] = (string) preg_replace('/[0-9]+/', '0', $u);
+        }
+        $dirs = [];
+        $bare = [];
+        foreach (Shield::BENIGN_PATHS as $p) {
+            $isDir = strlen($p) > 1 && substr($p, -1) === '/';
+            if ($isDir) {
+                $dirs[] = $p;
+            }
+            $bare[$isDir ? substr($p, 0, -1) : $p] = true;
+        }
+        self::$benignDirs = $dirs;
+        self::$benignBare = $bare;
+        self::$uasFolded = $folded;
+    }
+
+    // A path inside one of the folders nearly every application serves from must name at least four characters of
+    // what follows, so that a rule cannot cover a whole folder with one or two letters.
+    private static function underBenignDir(string $v): bool
+    {
+        foreach (self::$benignDirs as $d) {
+            if (strncmp($v, $d, strlen($d)) !== 0) {
+                continue;
+            }
+            $rest = (string) substr($v, strlen($d));
+            // one level of a version or language folder (`/api/v1/`, `/docs/en/`) is still the same folder
+            $cut = strpos($rest, '/');
+            if ($cut !== false && $cut <= 3) {
+                $rest = (string) substr($rest, $cut + 1);
+            }
+            $rest = rtrim($rest, '/');
+            // ... and so is a common route below it (`/api/login`, `/app/settings`)
+            if (strlen($rest) < 4 || isset(self::$benignBare['/' . $rest])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static function ruleIsTooBroad(string $kind, $value): bool
     {
         $v = strtolower(is_string($value) ? $value : '');
+        self::benign();
         if ($kind === 'ua') {
             if (strlen($v) < 4 || strlen($v) > 128) {
                 return true;
             }
             foreach (Shield::BENIGN_UAS as $u) {
                 if (strpos($u, $v) !== false) {
+                    return true;
+                }
+            }
+            // The same test with every run of digits folded to one: a rule that names a browser by a version number
+            // (`chrome/14`) matches ordinary traffic as much as one that names the browser.
+            $folded = (string) preg_replace('/[0-9]+/', '0', $v);
+            foreach (self::$uasFolded as $u) {
+                if (strpos($u, $folded) !== false) {
                     return true;
                 }
             }
@@ -119,10 +190,14 @@ final class Lists
                     return true;
                 }
             }
-            return false;
+            return self::underBenignDir($v);
         }
         if ($kind === 'decoy') {
-            return strlen($v) < 2 || strlen($v) > 256 || $v[0] !== '/' || in_array($v, Shield::BENIGN_PATHS, true) || in_array($v . '/', Shield::BENIGN_PATHS, true);
+            if (strlen($v) < 2 || strlen($v) > 256 || $v[0] !== '/') {
+                return true;
+            }
+            $bare = strlen($v) > 1 && substr($v, -1) === '/' ? substr($v, 0, -1) : $v;
+            return in_array($v, Shield::BENIGN_PATHS, true) || isset(self::$benignBare[$bare]) || self::underBenignDir($v);
         }
         return true;
     }
@@ -192,8 +267,53 @@ final class Lists
             }
             $du[] = strtolower($u);
         }
-        // Addresses and ranges as disjoint, sorted intervals of 16-byte keys, cut into pages.
-        $ranges = $set->ranges();
+        $gen = bin2hex(random_bytes(6));
+        $tables = self::tables($set, $store, $gen);
+        [$eh, $ehs] = self::shard(self::arr($doc, 'email_hash'), $store, $gen, 'e', static function ($x) {
+            return substr($x, 0, 2);
+        }, '/^[0-9a-f]{64}$/D');
+        [$dm, $dms] = self::shard(self::arr($doc, 'domain'), $store, $gen, 'd', static function ($x) {
+            return substr(sha1($x), 0, 2);
+        }, '/^[^\n]{1,253}$/D');
+        $meta = [
+            'gen' => $gen,
+            // The version goes back to the server in a request header: anything that is not a short printable token is no version.
+            'version' => is_string($doc['version'] ?? null) && preg_match(Shield::ETAG_RX, $doc['version']) === 1 ? $doc['version'] : '',
+            'signed' => false,
+            'dd' => $dd,
+            'dp' => $dp,
+            'du' => $du,
+            // One printable line only.
+            'notice' => trim(substr((string) preg_replace('/[^\x20-\x7e]/', ' ', is_scalar($doc['server_notice'] ?? null) ? (string) $doc['server_notice'] : ''), 0, 400)),
+            'rejected' => $rejected,
+            'rejectedRanges' => $rejectedRanges,
+            'fmt' => self::FMT,
+            'eh' => $eh,
+            'dm' => $dm,
+            'ehs' => $ehs,
+            'dms' => $dms,
+        ] + $tables;
+        if ($store !== null && !empty($prev['gen']) && $prev['gen'] !== $gen) {
+            self::drop($store, $prev);
+        }
+        return $meta;
+    }
+
+    /**
+     * Writes the addresses and ranges of $set as two tables, one per address family, each a list of disjoint, sorted
+     * intervals of 16-byte keys (IPv4 as ::ffff:a.b.c.d) cut into pages, and returns the fields of the meta document
+     * that describe them. The tables are never merged: whatever span an IPv6 range has, it cannot stand for IPv4
+     * addresses. Called by compile(); public so that the tests can feed it a set that did not pass compile()'s checks.
+     */
+    public static function tables(IpSet $set, ?StoreInterface $store, string $gen): array
+    {
+        [$first, $pages, $n4] = self::writeTable($set->ranges(4), $store, $gen, 'b');
+        [$first6, $pages6, $n6] = self::writeTable($set->ranges(6), $store, $gen, 'c');
+        return ['first' => $first, 'pages' => $pages, 'first6' => $first6, 'pages6' => $pages6, 'ips' => $n4 + $n6];
+    }
+
+    private static function writeTable(array $ranges, ?StoreInterface $store, string $gen, string $pre): array
+    {
         usort($ranges, static function ($x, $y) {
             return strcmp($x[0], $y[0]);
         });
@@ -208,7 +328,6 @@ final class Lists
                 $merged[] = $r;
             }
         }
-        $gen = bin2hex(random_bytes(6));
         $first = '';
         $pages = 0;
         if ($store !== null) {
@@ -217,40 +336,12 @@ final class Lists
                 foreach ($chunk as $r) {
                     $rows .= bin2hex($r[0]) . bin2hex($r[1]);
                 }
-                $store->set("lists/{$gen}/b{$i}", $rows, 0);
+                $store->set("lists/{$gen}/{$pre}{$i}", $rows, 0);
                 $first .= bin2hex($chunk[0][0]);
                 $pages++;
             }
         }
-        [$eh, $ehs] = self::shard(self::arr($doc, 'email_hash'), $store, $gen, 'e', static function ($x) {
-            return substr($x, 0, 2);
-        }, '/^[0-9a-f]{64}$/D');
-        [$dm, $dms] = self::shard(self::arr($doc, 'domain'), $store, $gen, 'd', static function ($x) {
-            return substr(sha1($x), 0, 2);
-        }, '/^[^\n]{1,253}$/D');
-        $meta = [
-            'gen' => $gen,
-            'version' => is_scalar($doc['version'] ?? null) ? (string) $doc['version'] : '',
-            'signed' => false,
-            'dd' => $dd,
-            'dp' => $dp,
-            'du' => $du,
-            // One printable line only.
-            'notice' => trim(substr((string) preg_replace('/[^\x20-\x7e]/', ' ', is_scalar($doc['server_notice'] ?? null) ? (string) $doc['server_notice'] : ''), 0, 400)),
-            'rejected' => $rejected,
-            'rejectedRanges' => $rejectedRanges,
-            'first' => $first,
-            'pages' => $pages,
-            'ips' => count($merged),
-            'eh' => $eh,
-            'dm' => $dm,
-            'ehs' => $ehs,
-            'dms' => $dms,
-        ];
-        if ($store !== null && !empty($prev['gen']) && $prev['gen'] !== $gen) {
-            self::drop($store, $prev);
-        }
-        return $meta;
+        return [$first, $pages, count($merged)];
     }
 
     public static function drop(StoreInterface $store, array $meta): void
@@ -261,6 +352,9 @@ final class Lists
         }
         for ($i = 0; $i < (int) ($meta['pages'] ?? 0); $i++) {
             $store->delete("lists/{$gen}/b{$i}");
+        }
+        for ($i = 0; $i < (int) ($meta['pages6'] ?? 0); $i++) {
+            $store->delete("lists/{$gen}/c{$i}");
         }
         foreach (['e' => 'ehs', 'd' => 'dms'] as $pre => $field) {
             foreach ((array) ($meta[$field] ?? []) as $sh) {

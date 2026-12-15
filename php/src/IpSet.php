@@ -4,7 +4,8 @@ namespace RedmeShield;
 
 /**
  * Address set: exact addresses in a hash, IPv4 ranges bucketed by prefix length (at most 33 hash lookups per query
- * however many ranges are loaded), IPv6 ranges in a short list.
+ * however many ranges are loaded), IPv6 ranges in a short list. An IPv4 address is only ever compared with entries
+ * that were added as IPv4, and an IPv6 address only with entries added as IPv6.
  */
 final class IpSet
 {
@@ -69,6 +70,10 @@ final class IpSet
             if ($bits > 128 || $bits < ($opts['minV6'] ?? 0)) {
                 return false;
             }
+            // A range of a block list lies in global unicast space (2000::/3): nothing else is a client on the internet.
+            if (!empty($opts['skipProtected']) && (ord($bin[0]) & 0xe0) !== 0x20) {
+                return false;
+            }
             $this->v6[] = [Ip::span($bin, $bits)[0], $bits];
         }
         $this->cidrCount++;
@@ -106,20 +111,38 @@ final class IpSet
         return false;
     }
 
-    /** Every member as an inclusive range of 16-byte keys (IPv4 as ::ffff:a.b.c.d), unsorted. */
-    public function ranges(): array
+    /**
+     * Every member of one family as an inclusive range of 16-byte keys (IPv4 as ::ffff:a.b.c.d), unsorted. $family 4
+     * or 6; the families are kept apart so that a range of one can never stand for addresses of the other.
+     */
+    public function ranges(int $family): array
     {
         $out = [];
-        foreach ($this->exact as $ip => $_) {
-            $k = self::key16((string) $ip);
-            if ($k !== null) {
-                $out[] = [$k, $k];
+        if ($family === 4) {
+            foreach ($this->exact as $ip => $_) {
+                $ip = (string) $ip;
+                if (strpos($ip, ':') === false) {
+                    $k = self::key16($ip);
+                    if ($k !== null) {
+                        $out[] = [$k, $k];
+                    }
+                }
             }
+            foreach ($this->v4 as $bits => $nets) {
+                foreach ($nets as $net => $_) {
+                    $s = Ip::span((string) $net, $bits);
+                    $out[] = ["\0\0\0\0\0\0\0\0\0\0\xff\xff" . $s[0], "\0\0\0\0\0\0\0\0\0\0\xff\xff" . $s[1]];
+                }
+            }
+            return $out;
         }
-        foreach ($this->v4 as $bits => $nets) {
-            foreach ($nets as $net => $_) {
-                $s = Ip::span((string) $net, $bits);
-                $out[] = ["\0\0\0\0\0\0\0\0\0\0\xff\xff" . $s[0], "\0\0\0\0\0\0\0\0\0\0\xff\xff" . $s[1]];
+        foreach ($this->exact as $ip => $_) {
+            $ip = (string) $ip;
+            if (strpos($ip, ':') !== false) {
+                $k = Ip::bin($ip);
+                if ($k !== null) {
+                    $out[] = [$k, $k];
+                }
             }
         }
         foreach ($this->v6 as $c) {

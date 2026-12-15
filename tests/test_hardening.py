@@ -116,6 +116,12 @@ def call(wsgi, step, bodies):
     if "canary_from" in step:
         tok = re.search(TOKEN_RX, bodies[step["canary_from"]]).group(0)
         where = step.get("canary_in")
+        # A request filled with look-alike tokens: the first 5 characters of the token and one hex digit repeated 32
+        # times, joined by spaces. In X-Pad (read before Authorization, so the order of the headers matters) or in the
+        # same header as the real one.
+        fakes = " ".join(tok[:5] + format(i, "x") * 32 for i in range(step.get("canary_stuff", 0)))
+        if fakes and step.get("canary_stuff_in") != "same":
+            env["HTTP_X_PAD"] = fakes
         if where == "basic":
             env["HTTP_AUTHORIZATION"] = "Basic " + base64.b64encode(f"ci:{tok}".encode()).decode()
         elif where == "cookie":
@@ -132,8 +138,17 @@ def call(wsgi, step, bodies):
             env["PATH_INFO"] = f"{step['path']}/{tok}.png"
         else:
             env["HTTP_AUTHORIZATION"] = "Bearer " + pad + " " + tok
+        if fakes and step.get("canary_stuff_in") == "same":
+            env["HTTP_AUTHORIZATION"] = f"Bearer {fakes} {tok}"
+        if step.get("canary_also") == "plain_header":
+            env["HTTP_X_REQUEST_NOTE"] = tok
+        if step.get("canary_also") == "query":
+            env["QUERY_STRING"] = f"next={tok}"
     if "canary_query_from" in step:
         env["QUERY_STRING"] = "q=" + pad + "&k=" + re.search(TOKEN_RX, bodies[step["canary_query_from"]]).group(0)
+    if step.get("canary_junk"):
+        # N headers `x-junk-<i>: 1` in front of every other header (the engine reads them in the order they were sent).
+        env = {**{f"HTTP_X_JUNK_{i}": "1" for i in range(step["canary_junk"])}, **env}
     cap = {}
     body = b"".join(wsgi(env, lambda st, hdrs, exc=None: cap.update(status=st, headers=dict(hdrs))))
     if body == b"APP-OK":
@@ -408,18 +423,193 @@ class TestCloudResilience(unittest.TestCase):
             self.assertFalse(s.refresh_now())
         self.assertEqual(s.stats()["cloud"]["state"], "degraded")
 
-    def test_stale_cache_file_is_ignored(self):
+
+def paired_shield(**kw):
+    """An engine that is paired (made-up credentials, nothing is sent anywhere) without its background threads."""
+    class _NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            pass
+
+    saved = rs.threading.Thread
+    rs.threading.Thread = _NoThread
+    try:
+        return Shield(url="https://rules.invalid", key_id="sk_test_000000000000", secret=kw.pop("secret", "shs_test"), **kw)
+    finally:
+        rs.threading.Thread = saved
+
+
+CACHE_MAGIC = b"redme-shield-cache 2 "
+
+
+def cache_blob(doc, signed=True, at=None, secret="shs_test"):
+    """A saved copy of the rules as the engine writes it: a MAC made with the pairing secret, a line end, then the
+    payload (whether the document was signed, when it was saved, the document)."""
+    payload = json.dumps({"signed": signed, "at": int(time.time()) if at is None else at, "doc": doc}, separators=(",", ":")).encode()
+    return CACHE_MAGIC + hmac.new(secret.encode(), b"redme-shield lists cache\n" + payload, hashlib.sha256).hexdigest().encode() + b"\n" + payload
+
+
+class TestListsCache(unittest.TestCase):
+    """The saved copy of the rules: written without following a link, tied to the pairing secret, read only by a paired
+    engine from a regular file that group and others cannot write."""
+
+    DOC = {"version": "v1", "ip": ["203.0.113.9"]}
+
+    def setUp(self):
+        import shutil
         import tempfile
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            tf.write('{"ip":["203.0.113.9"]}')
-            cpath = tf.name
+        self._opener = rs._OPENER
+        self.tmp = tempfile.mkdtemp(prefix="rms-cache-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "lists.json")
+
+    def tearDown(self):
+        rs._OPENER = self._opener
+
+    def put(self, blob, mode=0o600, path=None):
+        path = path or self.path
+        with open(path, "wb") as fh:
+            fh.write(blob)
+        os.chmod(path, mode)
+
+    def loads(self, **kw):
+        return paired_shield(cache_path=self.path, **kw).blocked(ip="203.0.113.9")
+
+    def test_a_paired_engine_writes_the_saved_copy_and_a_new_one_uses_it_until_it_is_stale(self):
+        def handler(req):
+            body = json.dumps(dict(self.DOC, ent={"plan": "pro"}, policy={"rev": 1}))
+            nonce = req.get_header("X-shield-nonce")
+            sig = hmac.new(b"shs_test", f"resp\n{nonce}\n200\n{hashlib.sha256(body.encode()).hexdigest()}".encode(), hashlib.sha256).hexdigest()
+            return 200, body, {"x-shield-resp-sig": sig}
+
+        s, op, _ = cloud_shield(handler, cache_path=self.path)
+        self.assertTrue(s.refresh_now(), s.last_error)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["lists.json"], "no temporary file is left behind")
+        st = os.lstat(self.path)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with open(self.path, "rb") as fh:
+            raw = fh.read()
+        self.assertTrue(raw.startswith(CACHE_MAGIC))
+        self.assertNotIn(b"policy", raw)
+        self.assertNotIn(b"pro", raw, "plan and policy are never kept on disk")
+        self.assertTrue(self.loads())
+        # The age is the one inside the MAC: touching the file does not make it younger or older.
+        old = time.time() - 3 * 86400
+        os.utime(self.path, (old, old))
+        self.assertTrue(self.loads(), "the modification time decides nothing")
+        self.put(cache_blob(self.DOC, at=int(old)))
+        self.assertFalse(self.loads(), "a cache nobody refreshed for days must not keep blocking")
+        self.put(cache_blob(self.DOC, at=int(time.time()) + 3 * 86400))
+        self.assertFalse(self.loads(), "a date far ahead is not believed")
+        self.put(cache_blob(self.DOC, at=True))
+        self.assertFalse(self.loads())
+
+    def test_an_engine_that_is_not_paired_never_reads_it(self):
+        self.put(cache_blob(self.DOC))
+        self.assertTrue(self.loads())
+        self.assertFalse(Shield(cache_path=self.path).blocked(ip="203.0.113.9"))
+        self.put(json.dumps(self.DOC).encode())  # a plain document, as older versions wrote it
+        self.assertFalse(Shield(cache_path=self.path).blocked(ip="203.0.113.9"))
+
+    def test_a_file_in_the_old_form_a_wrong_secret_or_a_changed_byte_is_ignored_without_an_error(self):
+        events = []
+        self.put(json.dumps(self.DOC).encode())
+        self.assertFalse(self.loads(on_event=events.append))
+        self.put(cache_blob(self.DOC, secret="shs_other"))
+        self.assertFalse(self.loads(on_event=events.append))
+        good = cache_blob(self.DOC)
+        for blob in (good.replace(b"203.0.113.9", b"203.0.113.8"), good[:-1], good + b" ", good[:len(CACHE_MAGIC) + 10], b"", CACHE_MAGIC, b"\xff" * 300,
+                     good.replace(b"redme-shield-cache 2", b"redme-shield-cache 1", 1)):
+            self.put(blob)
+            self.assertFalse(paired_shield(cache_path=self.path, on_event=events.append).blocked(ip="203.0.113.9"))
+            self.assertFalse(paired_shield(cache_path=self.path, on_event=events.append).blocked(ip="203.0.113.8"))
+        self.assertEqual([e for e in events if e.get("type") == "log" and e.get("level") == "error"], [])
+        self.put(good)
+        self.assertTrue(self.loads(), "and the right one is read")
+
+    def test_the_file_must_be_a_regular_file_that_group_and_others_cannot_write(self):
+        good = cache_blob(self.DOC)
+        for mode in (0o666, 0o662, 0o620, 0o602, 0o660):
+            self.put(good, mode)
+            self.assertFalse(self.loads(), f"mode {mode:o}")
+        for mode in (0o600, 0o644, 0o640, 0o400):
+            self.put(good, mode)
+            self.assertTrue(self.loads(), f"mode {mode:o}")
+        # A link is not followed, even to a good file.
+        os.unlink(self.path)
+        real = os.path.join(self.tmp, "real.json")
+        self.put(good, 0o600, real)
+        os.symlink(real, self.path)
+        self.assertFalse(self.loads())
+        os.unlink(self.path)
+        os.mkdir(self.path)
+        self.assertFalse(self.loads(), "a folder")
+
+    def test_with_require_signed_lists_only_a_copy_of_a_signed_document_is_used(self):
+        self.put(cache_blob(self.DOC, signed=False))
+        self.assertTrue(self.loads())
+        self.assertFalse(self.loads(require_signed_lists=True))
+        self.put(cache_blob(self.DOC, signed=True))
+        self.assertTrue(self.loads(require_signed_lists=True))
+        # Whether it was signed cannot be changed by whoever can write the file: it is inside what the MAC covers.
+        self.put(cache_blob(self.DOC, signed=False).replace(b'"signed":false', b'"signed":true'))
+        self.assertFalse(self.loads(require_signed_lists=True))
+        self.assertFalse(self.loads())
+
+    def test_an_unsigned_answer_is_kept_as_unsigned(self):
+        s, op, _ = cloud_shield(lambda req: (200, json.dumps(self.DOC), {}), cache_path=self.path)
+        self.assertTrue(s.refresh_now(), s.last_error)
+        self.assertTrue(self.loads())
+        self.assertFalse(self.loads(require_signed_lists=True))
+
+    def test_writing_never_follows_a_link_at_the_destination_or_at_the_old_temporary_name(self):
+        victim = os.path.join(self.tmp, "victim.txt")
+        with open(victim, "w") as fh:
+            fh.write("do not touch\n")
+        os.symlink(victim, self.path)                        # at the destination
+        os.symlink(victim, self.path + ".part")               # at the name the old code used for its temporary file
+        os.symlink(victim, self.path + ".tmp")
+        mode_before = os.stat(victim).st_mode
+        s, op, _ = cloud_shield(lambda req: (200, json.dumps(self.DOC), {}), cache_path=self.path)
+        self.assertTrue(s.refresh_now(), s.last_error)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "do not touch\n")
+        self.assertEqual(os.stat(victim).st_mode, mode_before)
+        self.assertFalse(os.path.islink(self.path), "the link was replaced, not written through")
+        self.assertTrue(os.path.isfile(self.path))
+        self.assertTrue(self.loads())
+        self.assertEqual(sorted(n for n in os.listdir(self.tmp) if n not in ("victim.txt", "lists.json")), ["lists.json.part", "lists.json.tmp"], "only the planted names remain")
+        # The temporary name is random and made exclusively without following a link: a name that is taken is never used.
+        rs_token = rs.secrets.token_hex
+        rs.secrets.token_hex = lambda n=32: "0" * (2 * n)
         try:
-            self.assertTrue(Shield(cache_path=cpath).blocked(ip="203.0.113.9"))
-            old = time.time() - 3 * 86400
-            os.utime(cpath, (old, old))
-            self.assertFalse(Shield(cache_path=cpath).blocked(ip="203.0.113.9"), "a cache nobody refreshed for days must not keep blocking")
+            planted = os.path.join(self.tmp, ".lists.json." + "0" * 16 + ".part")
+            os.symlink(victim, planted)
+            self.assertTrue(s.refresh_now(), "a failed cache write is not a failed update")
         finally:
-            os.unlink(cpath)
+            rs.secrets.token_hex = rs_token
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "do not touch\n")
+
+    def test_a_hard_linked_destination_is_replaced_not_written_into(self):
+        victim = os.path.join(self.tmp, "victim.txt")
+        with open(victim, "w") as fh:
+            fh.write("do not touch\n")
+        os.link(victim, self.path)
+        s, op, _ = cloud_shield(lambda req: (200, json.dumps(self.DOC), {}), cache_path=self.path)
+        self.assertTrue(s.refresh_now(), s.last_error)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "do not touch\n")
+        self.assertTrue(self.loads())
+
+    def test_a_cache_that_cannot_be_written_does_not_fail_the_update(self):
+        s, op, events = cloud_shield(lambda req: (200, json.dumps(self.DOC), {}), cache_path=os.path.join(self.tmp, "no-such-folder", "lists.json"))
+        self.assertTrue(s.refresh_now(), s.last_error)
+        self.assertTrue(s.blocked(ip="203.0.113.9"), "the rules received are in force")
+        self.assertEqual(s.stats()["cloud"]["consecutive_failures"], 0)
+        self.assertTrue(any(e.get("code") == "cache_write" for e in events))
 
 
 class TestASGI(unittest.TestCase):
@@ -442,6 +632,159 @@ class TestASGI(unittest.TestCase):
         start = next(m for m in sent if m["type"] == "http.response.start")
         body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
         return start["status"], body, dict(start.get("headers") or [])
+
+    @staticmethod
+    def _ws(mw, path, peer, headers=None):
+        """A WebSocket handshake through the middleware. Returns (messages sent to the server, receive calls, scopes the
+        application got)."""
+        import asyncio
+        sent, got, seen = [], [], []
+
+        async def app(scope, receive, send):
+            seen.append(scope)
+
+        async def app_send(msg):
+            sent.append(msg)
+
+        async def receive():
+            got.append(1)
+            return {"type": "websocket.connect"}
+
+        scope = {"type": "websocket", "path": path, "query_string": b"", "client": (peer, 40000), "subprotocols": [],
+                 "headers": [(k.encode(), v.encode()) for k, v in (headers or {}).items()]}
+        mw.app = app
+        asyncio.run(mw(scope, receive, app_send))
+        return sent, got, seen, scope
+
+    def test_a_websocket_gets_the_address_rules_a_refusal_closes_the_handshake_and_everything_else_reaches_the_application(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        mw = rs.ShieldMiddleware(None, shield=s)
+        closed = [{"type": "websocket.close", "code": 1008}]
+        # A scanner takes a decoy over http and is quarantined: its WebSocket connection is refused, as its http request is.
+        self.assertEqual(self._run(rs.ShieldMiddleware(None, shield=s), "/.env", "203.0.113.50")[0], 200)
+        sent, got, seen, _ = self._ws(mw, "/chat", "203.0.113.50")
+        self.assertEqual((sent, got, seen), (closed, [1], []), "refused: the connect message was awaited, the application never saw it")
+        # The same decision as for http: another address, a path that is not a decoy, passes untouched.
+        sent, got, seen, scope = self._ws(mw, "/chat", "203.0.113.51", {"host": "app.example.com"})
+        self.assertEqual((sent, got), ([], []))
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0], scope)
+        # A decoy path over WebSocket is not answered with a decoy: it reaches the application; the address is
+        # treated as for an http request (quarantined, since nothing says a browser sent it).
+        sent, got, seen, _ = self._ws(mw, "/.env", "203.0.113.52")
+        self.assertEqual((sent, got, len(seen)), ([], [], 1))
+        self.assertEqual(self._ws(mw, "/chat", "203.0.113.52")[0], closed)
+        # A browser handshake carries Origin: the decoy path quarantines nobody, as for http.
+        self.assertEqual(self._ws(mw, "/.env", "203.0.113.53", {"origin": "https://forum.example"})[0], [])
+        self.assertEqual(self._ws(mw, "/chat", "203.0.113.53")[0], [])
+        # A second path of the same address and the query string take the same route.
+        self.assertEqual(self._ws(mw, "/socket.io/", "203.0.113.50")[0], closed)
+        self.assertEqual(s.stats()["blocked"], 3)
+
+    def test_a_websocket_follows_the_client_address_the_http_path_would_use(self):
+        s = Shield(seed="unit-test-seed-0123456789", trusted_proxies=["private"], client_ip_header="x-real-ip")
+        mw = rs.ShieldMiddleware(None, shield=s)
+        self.assertEqual(self._run(rs.ShieldMiddleware(None, shield=s), "/.env", "10.0.0.7", {"x-real-ip": "198.51.100.77, 198.51.100.78"})[0], 200)
+        # the last value is the one that counts, for http and for a WebSocket
+        self.assertEqual(self._ws(mw, "/chat", "10.0.0.7", {"x-real-ip": "198.51.100.1, 198.51.100.78"})[0], [{"type": "websocket.close", "code": 1008}])
+        self.assertEqual(self._ws(mw, "/chat", "10.0.0.7", {"x-real-ip": "198.51.100.78, 198.51.100.1"})[0], [])
+        # a header line that is repeated is one list, the last line holds the last value
+        import asyncio
+        scope = {"type": "websocket", "path": "/chat", "query_string": b"", "client": ("10.0.0.7", 1),
+                 "headers": [(b"x-real-ip", b"198.51.100.1"), (b"x-real-ip", b"198.51.100.78")]}
+        sent = []
+
+        async def app_send(msg):
+            sent.append(msg)
+
+        async def receive():
+            return {"type": "websocket.connect"}
+
+        asyncio.run(mw(scope, receive, app_send))
+        self.assertEqual(sent, [{"type": "websocket.close", "code": 1008}])
+
+    def test_a_websocket_is_not_refused_when_the_engine_is_off_observing_protected_allowed_or_failing(self):
+        import asyncio
+        # off, or only observing
+        for kw in ({"disabled": True}, {"mode": "observe"}):
+            s = Shield(seed="unit-test-seed-0123456789", **kw)
+            s._quarantine_ip("203.0.113.60", 600)
+            self.assertEqual(self._ws(rs.ShieldMiddleware(None, shield=s), "/chat", "203.0.113.60")[0], [], kw)
+        # a caller the application vouches for, an address on the allow list, a path that is exempt
+        s = Shield(seed="unit-test-seed-0123456789", is_protected=lambda scope: any(k == b"x-verified" for k, _ in scope["headers"]),
+                   allow_ips=["203.0.113.62"], allow_paths=["/healthz"])
+        for ip in ("203.0.113.61", "203.0.113.62", "203.0.113.63"):
+            s._quarantine_ip(ip, 600)
+        mw = rs.ShieldMiddleware(None, shield=s)
+        self.assertEqual(self._ws(mw, "/chat", "203.0.113.61", {"x-verified": "1"})[0], [])
+        self.assertEqual(self._ws(mw, "/chat", "203.0.113.62")[0], [])
+        self.assertEqual(self._ws(mw, "/healthz", "203.0.113.63")[0], [])
+        self.assertEqual(self._ws(mw, "/healthz/../chat", "203.0.113.63")[0], [{"type": "websocket.close", "code": 1008}])
+        # whatever goes wrong while deciding, the application gets the connection
+        s = Shield(seed="unit-test-seed-0123456789")
+        s._quarantine_ip("203.0.113.64", 600)
+        mw = rs.ShieldMiddleware(None, shield=s)
+
+        def boom(*a, **k):
+            raise RuntimeError("induced")
+
+        s.decide_request = boom
+        sent, got, seen, _ = self._ws(mw, "/chat", "203.0.113.64")
+        self.assertEqual((sent, got, len(seen)), ([], [], 1))
+        del s.decide_request
+        s._resolve = boom
+        self.assertEqual(len(self._ws(mw, "/chat", "203.0.113.64")[2]), 1)
+        del s._resolve
+        # a scope with nothing in it
+        async def app(scope, receive, send):
+            seen.append(scope)
+
+        seen = []
+        asyncio.run(rs.ShieldMiddleware(app, shield=s)({"type": "websocket"}, None, None))
+        self.assertEqual(len(seen), 1)
+
+    def test_a_refused_websocket_never_raises_into_the_server(self):
+        import asyncio
+        s = Shield(seed="unit-test-seed-0123456789")
+        s._quarantine_ip("203.0.113.70", 600)
+        calls = []
+
+        async def app(scope, receive, send):
+            calls.append(scope)
+
+        mw = rs.ShieldMiddleware(app, shield=s)
+        scope = {"type": "websocket", "path": "/chat", "query_string": b"", "client": ("203.0.113.70", 1), "headers": []}
+
+        async def gone_receive():
+            raise ConnectionError("client went away")
+
+        async def gone_send(msg):
+            raise ConnectionError("client went away")
+
+        async def disconnect():
+            return {"type": "websocket.disconnect"}
+
+        sent = []
+
+        async def ok_send(msg):
+            sent.append(msg)
+
+        asyncio.run(mw(scope, gone_receive, ok_send))
+        asyncio.run(mw(scope, disconnect, ok_send))
+        self.assertEqual(sent, [], "nothing to answer when the client is already gone")
+
+        async def other():
+            return {"type": "http.request", "body": b""}
+
+        asyncio.run(mw(scope, other, ok_send))
+        self.assertEqual(sent, [{"type": "websocket.close", "code": 1008}], "whatever the first message is, it is answered with a close")
+        del sent[:]
+
+        async def connect():
+            return {"type": "websocket.connect"}
+
+        asyncio.run(mw(scope, connect, gone_send))
+        self.assertEqual(calls, [], "the application is not called after a refusal, whatever happens")
 
     def test_asgi_decoy_passthrough_scoped_quarantine_and_protected_hook(self):
         async def app(scope, receive, send):
@@ -700,6 +1043,68 @@ class TestEffectiveness(unittest.TestCase):
 
 
 class TestBoundsAndStats(unittest.TestCase):
+    def test_past_the_first_headers_only_those_that_hold_a_credential_are_still_looked_at(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        tok = s.mint_canary("203.0.113.77", "/.env")
+        junk = {f"x-junk-{i}": "1" for i in range(70)}
+        # a credential header behind 70 other headers is found, and is the one that proves who sent it
+        self.assertEqual(s._find_canary({**junk, "x-api-key": tok}, "", "/api")[1], "credential")
+        self.assertEqual(s._find_canary({**junk, "authorization": f"Bearer {tok}"}, "", "/api")[1], "credential")
+        # another header behind them is not looked at (it was only ever a weak sign); in front of them it is
+        self.assertIsNone(s._find_canary({**junk, "x-request-note": tok}, "", "/api"))
+        self.assertEqual(s._find_canary({"x-request-note": tok, **junk}, "", "/api")[1], "header")
+        # a request of 5000 headers costs the same few checks: only the credential-named ones past the first 64 are read
+        many = {f"x-junk-{i}": "1" for i in range(5000)}
+        many["x-secret-note"] = tok
+        self.assertEqual(s._find_canary(many, "", "/api")[1], "credential")
+
+    def test_the_table_of_issued_canaries_is_changed_under_the_lock_and_stays_bounded(self):
+        import threading
+        for chain in (False, True):
+            s = Shield(seed="unit-test-seed-0123456789")
+            if chain:
+                s._chain = {"oast": []}  # the second form of a canary, which names the address it was given to
+            for i in range(4096):
+                s._issued[f"n{i:011d}"] = "203.0.113.1"
+            done = threading.Event()
+
+            def mint():
+                s.mint_canary("203.0.113.77", "env")
+                done.set()
+
+            with s._lock:
+                t = threading.Thread(target=mint, daemon=True)
+                t.start()
+                self.assertFalse(done.wait(0.3), f"a canary was issued while the lock was held (chain={chain})")
+                self.assertEqual(len(s._issued), 4096)
+            t.join(5)
+            self.assertTrue(done.is_set())
+            self.assertEqual(len(s._issued), 4096, "the oldest entry made room")
+            self.assertNotIn("n00000000000", s._issued)
+        # Many threads at once: no error, and the table never grows past its bound.
+        s = Shield(seed="unit-test-seed-0123456789")
+        errors = []
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+
+        def work(k):
+            try:
+                for i in range(3000):
+                    s.mint_canary(f"203.0.{k}.{i % 250}", f"/p{i}")
+            except Exception as e:  # pragma: no cover - the point of the test
+                errors.append(repr(e))
+
+        try:
+            ts = [threading.Thread(target=work, args=(k,)) for k in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(60)
+        finally:
+            sys.setswitchinterval(old)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(s._issued), 4096)
+
     def test_stats_overhead_and_observe_summary(self):
         s = Shield(mode="observe", mirage_mode="observe")
         wsgi = ShieldWSGIMiddleware(_app, shield=s)

@@ -363,6 +363,399 @@ test('paired lists: 50,000 addresses and 10,000 ranges are found through one pag
     T::eq((new Lists($next, $store))->has('203.0.113.99'), true);
 });
 
+test('a block list takes IPv6 ranges of global unicast space only, and the two address families are looked up apart', static function () {
+    $opts = ['minV4' => 20, 'minV6' => 48, 'skipProtected' => true];
+    // Layer 1: what a block list takes in. Only 2000::/3 is a client on the internet.
+    $set = new IpSet();
+    foreach (['::2/48' => false, '::ffff:0:0/96' => false, '64:ff9b::/96' => false, 'fc00::/48' => false, '100::/64' => false, '4000::/48' => false, '2001:db8:5::/48' => true, '3fff:1::/48' => true, '198.51.100.0/24' => true] as $range => $taken) {
+        T::eq($set->add($range, $opts), $taken, $range);
+    }
+    T::eq($set->has('8.8.8.8'), false, 'not one IPv4 address matches');
+    T::eq($set->has('203.0.113.9'), false);
+    T::eq($set->has('2001:db8:5::1'), true);
+    T::eq($set->has('198.51.100.20'), true);
+    // The same through a rules document: the four ranges outside 2000::/3 are refused (and counted as such).
+    $store = new MemoryStore();
+    $meta = Lists::compile(['version' => 'v1', 'cidr' => ['::2/48', '::ffff:0:0/96', '64:ff9b::/96', 'fc00::/48', '2001:db8:5::/48', '198.51.100.0/24'], 'ip' => ['203.0.113.77', '2001:db8:9::7']], $store);
+    T::eq([$meta['rejected'], $meta['rejectedRanges']], [4, 4]);
+    $l = new Lists($meta, $store);
+    foreach (['8.8.8.8', '1.1.1.1', '203.0.113.9', '223.255.255.1', '2001:db8:6::1'] as $ip) {
+        T::eq($l->has($ip), false, $ip);
+    }
+    foreach (['2001:db8:5::1', '198.51.100.20', '203.0.113.77', '2001:db8:9::7'] as $ip) {
+        T::eq($l->has($ip), true, $ip);
+    }
+    // Layer 2, on its own: a range that got through anyway (here: a set that did not pass those checks) cannot stand
+    // for addresses of the other family, however wide it is.
+    $wide = new IpSet();
+    T::eq($wide->add('::2/48'), true, 'no check here');
+    T::eq($wide->add('::/1'), true);
+    T::eq($wide->add('198.51.100.0/24'), true);
+    T::eq($wide->add('2001:db8:5::/48'), true);
+    $rows = $wide->ranges(4);
+    T::eq(count($rows), 1, 'only the entry added as IPv4 is in the IPv4 table');
+    T::eq(bin2hex($rows[0][0]), '00000000000000000000ffffc6336400');
+    T::eq(count($wide->ranges(6)), 3, 'the three entries added as IPv6 are in the IPv6 table');
+    $store = new MemoryStore();
+    $l = new Lists(Lists::tables($wide, $store, 'g1') + ['gen' => 'g1', 'fmt' => Lists::FMT], $store);
+    foreach (['8.8.8.8', '1.1.1.1', '203.0.113.9', '223.255.255.1', '198.51.99.255', '198.51.101.0', '0.0.0.1'] as $ip) {
+        T::eq($l->has($ip), false, "{$ip} is not in any IPv4 entry");
+    }
+    T::eq($l->has('198.51.100.1'), true);
+    T::eq($l->has('198.51.100.255'), true);
+    T::eq($l->has('2001:db8:5::9'), true);
+    T::eq($l->has('a000::1'), false);
+    T::eq($l->has('::ffff:8.8.8.8'), true, 'an address written as IPv6 is an IPv6 address: only IPv6 entries are asked (::/1 is one)');
+    $v6only = new IpSet();
+    $v6only->add('::/1');
+    $store = new MemoryStore();
+    $l = new Lists(Lists::tables($v6only, $store, 'g2') + ['gen' => 'g2', 'fmt' => Lists::FMT], $store);
+    T::eq($l->has('8.8.8.8'), false, 'an IPv4 address never matches an IPv6 entry');
+    T::eq($l->has('::2'), true);
+    $v4only = new IpSet();
+    $v4only->add('0.0.0.0/0');
+    $store = new MemoryStore();
+    $l = new Lists(Lists::tables($v4only, $store, 'g3') + ['gen' => 'g3', 'fmt' => Lists::FMT], $store);
+    T::eq($l->has('8.8.8.8'), true);
+    T::eq($l->has('::ffff:8.8.8.8'), false, 'an IPv6 address never matches an IPv4 entry');
+    T::eq($l->has('2001:db8::1'), false);
+    // Pages of an older layout (no `fmt`) are not read.
+    $old = ['gen' => 'g3', 'pages' => 1, 'first' => $l->meta['first']];
+    T::eq((new Lists($old, $store))->has('8.8.8.8'), false);
+    // End to end, as the first bug report had it: one such range from the rule server and ordinary IPv4 visitors.
+    $s = new Shield(['store' => new MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'url' => 'https://rules.example', 'keyId' => 'sk_app_0123456789ab', 'secret' => 'shs_0123456789abcdef', 'transport' => static function () {
+        return ['status' => 200, 'headers' => [], 'body' => json_encode(['version' => 'v1', 'cidr' => ['::2/80', '::2/48']]), 'error' => ''];
+    }]);
+    T::eq($s->refreshNow(), true);
+    foreach (['8.8.8.8', '203.0.113.10', '198.51.100.7'] as $ip) {
+        T::eq(st($s->decideRequest(['path' => '/', 'clientIp' => $ip])), 'pass', $ip);
+    }
+    T::eq($s->stats()['cloud']['rejectedRules'], 2);
+});
+
+test('lists kept in the layout of an earlier release are fetched again, and not read meanwhile', static function () {
+    $store = new MemoryStore();
+    $calls = [];
+    $transport = static function ($method, $url, $headers) use (&$calls) {
+        $calls[] = $headers['if-none-match'] ?? null;
+        return ['status' => 200, 'headers' => [], 'body' => json_encode(['version' => 'v1', 'ip' => ['203.0.113.200']]), 'error' => ''];
+    };
+    $mk = static function () use ($store, $transport) {
+        return new Shield(['store' => $store, 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'url' => 'https://rules.example', 'keyId' => 'sk_app_0123456789ab', 'secret' => 'shs_0123456789abcdef', 'transport' => $transport]);
+    };
+    T::eq($mk()->refreshNow(), true);
+    $meta = $store->get('lists/meta');
+    unset($meta['fmt'], $meta['pages6']);
+    $store->set('lists/meta', $meta, 0);
+    T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => '203.0.113.200'])), 'pass', 'pages of an unknown layout are not trusted');
+    T::eq($mk()->refreshNow(), true);
+    T::eq($calls, [null, null], 'asked without a version');
+    T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => '203.0.113.200'])), 403);
+});
+
+/** A rule server for the tests: answers /v1/lists with ->doc, signed or not, or "not modified" (signed or not). */
+function rule_server(): stdClass
+{
+    $srv = new stdClass();
+    $srv->secret = 'shs_rule_server_secret';
+    $srv->sign = true;
+    $srv->sign304 = true;
+    $srv->notModified = false;
+    $srv->doc = ['version' => 'a'];
+    $srv->lists = [];  // the headers of every call for the lists
+    $srv->events = []; // the bodies of every event sent
+    $srv->store = new MemoryStore();
+    $srv->transport = static function ($method, $url, $headers, $body) use ($srv) {
+        $path = (string) parse_url($url, PHP_URL_PATH);
+        if ($path === '/v1/lists') {
+            $srv->lists[] = $headers;
+            if ($srv->notModified) {
+                $h = [];
+                if ($srv->sign && $srv->sign304) {
+                    $h['x-shield-resp-sig'] = hash_hmac('sha256', "resp\n{$headers['x-shield-nonce']}\n304\n" . hash('sha256', ''), $srv->secret);
+                }
+                return ['status' => 304, 'headers' => $h, 'body' => '', 'error' => ''];
+            }
+            $txt = (string) json_encode($srv->doc);
+            $h = [];
+            if ($srv->sign) {
+                $h['x-shield-resp-sig'] = hash_hmac('sha256', "resp\n{$headers['x-shield-nonce']}\n200\n" . hash('sha256', $txt), $srv->secret);
+            }
+            return ['status' => 200, 'headers' => $h, 'body' => $txt, 'error' => ''];
+        }
+        if ($path === '/v1/events') {
+            $srv->events[] = json_decode($body, true);
+        }
+        return ['status' => 200, 'headers' => [], 'body' => '{}', 'error' => ''];
+    };
+    // A new engine (one per request under PHP-FPM) on the same state.
+    $srv->make = static function (array $extra = []) use ($srv) {
+        return new Shield($extra + ['store' => $srv->store, 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'url' => 'https://rules.example', 'keyId' => 'sk_app_0123456789ab', 'secret' => $srv->secret, 'transport' => $srv->transport]);
+    };
+    return $srv;
+}
+
+test('signed rule updates: once an answer was signed, an unsigned one is refused; requireSignedLists: false keeps the old behaviour', static function () {
+    $srv = rule_server();
+    $s = ($srv->make)();
+    $srv->doc = ['version' => 'a', 'ip' => ['45.7.7.7']];
+    T::eq($s->refreshNow(), true);
+    $srv->sign = false;
+    $srv->doc = ['version' => 'b', 'ip' => ['45.8.8.8'], 'dynamic_uas' => ['chrome/']];
+    // The memory of the signed answer is in the state, not in the engine: the next request's engine has it too.
+    foreach ([$s, ($srv->make)()] as $e) {
+        T::eq($e->refreshNow(), false);
+        T::eq($e->lastError, 'UNSIGNED_LISTS_REJECTED');
+    }
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.7.7.7'])), 403, 'the signed rules stay in force');
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.8.8.8'])), 'pass');
+    $srv->sign = true;
+    T::eq(($srv->make)()->refreshNow(), true);
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.8.8.8'])), 403);
+
+    foreach ([['requireSignedLists' => false], 'env'] as $how) {
+        $srv = rule_server();
+        $run = static function () use ($srv, $how) {
+            $s = ($srv->make)($how === 'env' ? [] : $how);
+            $srv->doc = ['version' => 'a', 'ip' => ['45.7.7.7']];
+            T::eq($s->refreshNow(), true);
+            $srv->sign = false;
+            $srv->doc = ['version' => 'b', 'ip' => ['45.8.8.8']];
+            T::eq(($srv->make)($how === 'env' ? [] : $how)->refreshNow(), true, 'switched off: an unsigned update is taken after a signed one');
+            T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.8.8.8'])), 403);
+        };
+        if ($how === 'env') {
+            with_env(['REDME_SHIELD_REQUIRE_SIGNED_LISTS' => 'off'], $run);
+        } else {
+            $run();
+        }
+    }
+    // An installation that never saw a signed answer takes an unsigned one (the rule server need not sign).
+    $srv = rule_server();
+    $srv->sign = false;
+    $srv->doc = ['version' => 'a', 'ip' => ['45.7.7.7']];
+    T::eq(($srv->make)()->refreshNow(), true);
+    $srv->doc = ['version' => 'b', 'ip' => ['45.8.8.8']];
+    T::eq(($srv->make)()->refreshNow(), true);
+    // ... and requireSignedLists: true refuses it from the start.
+    $srv = rule_server();
+    $srv->sign = false;
+    T::eq(($srv->make)(['requireSignedLists' => true])->refreshNow(), false);
+});
+
+test('not modified: an unsigned answer does not confirm signed rules, and the whole document is asked for again after a while', static function () {
+    $now = 1800000000000.0;
+    $clock = static function () use (&$now) {
+        return $now;
+    };
+    $srv = rule_server();
+    $mk = static function () use ($srv, $clock) {
+        return ($srv->make)(['clock' => $clock]);
+    };
+    $srv->doc = ['version' => 'v4', 'ip' => ['45.1.2.3']];
+    T::eq($mk()->refreshNow(), true);
+    $now += 50000;
+    $srv->notModified = true;
+    $srv->sign304 = false;
+    $s = $mk();
+    T::eq($s->refreshNow(), true, 'the server answered');
+    $c = $s->stats()['cloud'];
+    T::eq($c['listsAgeS'], 50, 'the rules keep their age');
+    T::eq($c['consecutiveFailures'], 0, 'the server answered: not a connection failure');
+    T::eq(end($srv->lists)['if-none-match'], 'v4', 'the version is still sent');
+    // After the re-check time without a signed answer the engine asks for the document itself.
+    $now += 80 * 60000;
+    $mk()->refreshNow();
+    $srv->notModified = false;
+    T::eq($mk()->refreshNow(), true);
+    T::ok(!isset(end($srv->lists)['if-none-match']), 'asked without a version');
+    T::eq($mk()->stats()['cloud']['listsAgeS'], 0);
+    // A signed "not modified" confirms.
+    $srv->notModified = true;
+    $srv->sign304 = true;
+    $now += 10000;
+    $s = $mk();
+    T::eq($s->refreshNow(), true);
+    T::eq($s->stats()['cloud']['listsAgeS'], 0);
+    T::eq(end($srv->lists)['if-none-match'], 'v4');
+    // A "not modified" with a signature that is wrong is a failed call; one to a call that sent no version is too.
+    $now += 10000;
+    $badSig = $srv->transport;
+    $bad = ($srv->make)(['clock' => $clock, 'transport' => static function ($m, $u, $h, $b) use ($badSig) {
+        $r = $badSig($m, $u, $h, $b);
+        if ($r['status'] === 304) {
+            $r['headers']['x-shield-resp-sig'] = str_repeat('0', 64);
+        }
+        return $r;
+    }]);
+    T::eq($bad->refreshNow(), false);
+    T::eq($bad->lastError, 'BAD_RESPONSE_SIGNATURE');
+    T::eq($bad->stats()['cloud']['listsAgeS'], 10, 'nothing was confirmed');
+    $fresh = rule_server();
+    $fresh->notModified = true;
+    $e = ($fresh->make)();
+    T::eq($e->refreshNow(), false);
+    T::eq($e->lastError, 'UNEXPECTED_304');
+    T::eq($e->stats()['cloud']['consecutiveFailures'], 1);
+    // Where nothing was ever signed, "not modified" is taken as before (the rule server need not sign).
+    $plain = rule_server();
+    $plain->sign = false;
+    $plain->doc = ['version' => 'p', 'ip' => ['45.1.2.3']];
+    T::eq(($plain->make)(['clock' => $clock])->refreshNow(), true);
+    $now += 50000;
+    $plain->notModified = true;
+    $p = ($plain->make)(['clock' => $clock]);
+    T::eq($p->refreshNow(), true);
+    T::eq($p->stats()['cloud']['listsAgeS'], 0);
+});
+
+test('the version of a rules document goes back to the server only as a short printable token', static function () {
+    $srv = rule_server();
+    $s = ($srv->make)();
+    foreach (["v1\r\nx-injected: 1", 'vé', 'a b', str_repeat('x', 129), 7, null, ''] as $bad) {
+        $srv->doc = ['version' => $bad, 'ip' => ['45.7.7.7']];
+        T::eq(($srv->make)()->refreshNow(), true, var_export($bad, true));
+        $srv->doc = ['version' => 'next', 'ip' => ['45.8.8.8']];
+        T::eq(($srv->make)()->refreshNow(), true, 'the update after ' . json_encode($bad));
+        T::ok(!isset(end($srv->lists)['if-none-match']), 'asked without a version');
+        T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.8.8.8'])), 403);
+    }
+    ($srv->make)()->refreshNow();
+    T::eq(end($srv->lists)['if-none-match'], 'next');
+    // A version a release before this one stored (and that is no token) is not sent either.
+    $meta = $srv->store->get('lists/meta');
+    $meta['version'] = "x\r\ny";
+    $srv->store->set('lists/meta', $meta, 0);
+    ($srv->make)()->refreshNow();
+    T::ok(!isset(end($srv->lists)['if-none-match']));
+});
+
+test('a decoy report: the path as written only for a decoy path itself; a request a browser sent is marked and quarantines nobody', static function () {
+    $srv = rule_server();
+    $srv->doc = ['version' => 'p', 'dynamic_prefixes' => ['/backup/']];
+    $s = ($srv->make)();
+    T::eq($s->refreshNow(), true);
+    $ask = static function (string $path, string $ip, array $headers = []) use ($srv) {
+        return st(($srv->make)()->decideRequest(['path' => $path, 'clientIp' => $ip, 'host' => 'app.example.com', 'headers' => $headers]));
+    };
+    T::eq($ask('/backup/jane.doe@example.com/reset/tok3nvalue99887766', '45.4.0.1'), 200);
+    T::eq($ask('/.env', '45.4.0.2'), 200);
+    T::eq($ask('/.env', '45.4.0.3', ['sec-fetch-site' => 'cross-site', 'sec-fetch-dest' => 'image']), 200);
+    T::eq($ask('/account', '45.4.0.3'), 'pass', 'the visitor is not quarantined');
+    T::eq($ask('/account', '45.4.0.2'), 403);
+    T::eq($ask('/.git/config', '45.4.0.4', ['upgrade-insecure-requests' => '1']), 200, 'a page load also marks a browser');
+    T::eq($ask('/account', '45.4.0.4'), 'pass');
+    T::eq($ask('/.git/config', '45.4.0.5', ['origin' => 'https://forum.example']), 200);
+    T::eq($ask('/account', '45.4.0.5'), 'pass');
+    T::eq($ask('/.git/config', '45.4.0.6', ['upgrade-insecure-requests' => '']), 200, 'an empty header is no marker');
+    T::eq($ask('/account', '45.4.0.6'), 403);
+    $tick = ($srv->make)();
+    $tick->tick();
+    $by = [];
+    foreach ($srv->events as $e) {
+        if (($e['kind'] ?? '') === 'decoy_hit') {
+            $by[$e['ip']] = $e['detail'];
+        }
+    }
+    T::ok(isset($by['45.4.0.1'], $by['45.4.0.2'], $by['45.4.0.3']), json_encode($srv->events));
+    T::ok(strpos(json_encode($by['45.4.0.1']), 'jane') === false && strpos(json_encode($by['45.4.0.1']), 'tok3n') === false, $by['45.4.0.1']['path']);
+    T::eq($by['45.4.0.1']['path'], '/backup/~20/reset/~18', 'under a prefix rule: the shape of the path');
+    T::eq($by['45.4.0.2']['path'], '/.env');
+    T::ok(!isset($by['45.4.0.2']['browser']) && !isset($by['45.4.0.2']['narrow']));
+    T::eq([$by['45.4.0.3']['browser'], $by['45.4.0.3']['narrow']], [true, true]);
+    T::eq($tick->stats()['decoyBrowser'], 3);
+    $rows = array_values(array_filter($tick->stats()['recent'], static function ($r) {
+        return $r['type'] === 'decoy_hit' && $r['ip'] === '45.4.0.3';
+    }));
+    T::eq($rows[0]['rule'], 'env (browser)', 'the local log says so too');
+});
+
+test('a request filled with look-alike canaries: eight of them, or the prefix hundreds of times, count as a canary', static function () {
+    $s = sh();
+    $p = $s->prefix();
+    $fake = static function (int $n) use ($p) {
+        $out = [];
+        for ($i = 0; $i < $n; $i++) {
+            $out[] = $p . '_' . str_repeat(dechex($i), 32);
+        }
+        return implode(' ', $out);
+    };
+    $ask = static function (Shield $e, string $ip, array $h) {
+        return st($e->decideRequest(['path' => '/api/billing', 'clientIp' => $ip, 'headers' => $h]));
+    };
+    T::eq($ask($s, '198.51.100.31', ['authorization' => 'Bearer ' . $fake(7)]), 'pass', 'seven are within the budget');
+    T::eq($s->blocked(['ip' => '198.51.100.31']), false);
+    T::eq($ask($s, '198.51.100.32', ['authorization' => 'Bearer ' . $fake(8)]), 403, 'eight');
+    T::eq($s->blocked(['ip' => '198.51.100.32']), true, 'in a credential header: quarantine, as for a canary');
+    T::eq($ask($s, '198.51.100.33', ['x-pad' => $fake(8), 'authorization' => 'Bearer something']), 403, 'in a header that is no credential: refused');
+    T::eq($s->blocked(['ip' => '198.51.100.33']), false, 'and nobody is quarantined for it');
+    $s2 = sh();
+    T::eq($ask($s2, '198.51.100.34', ['x-pad' => $fake(8), 'authorization' => 'Bearer ' . str_repeat('y', 30) . $p . '_x']), 403);
+    T::eq($s2->blocked(['ip' => '198.51.100.34']), true, 'the budget is one for the whole request: the credential header is a canary too');
+    $s3 = sh();
+    T::eq($ask($s3, '198.51.100.35', ['authorization' => 'Bearer ' . str_repeat($p . '_ ', 255)]), 'pass', '255 places where only the prefix stands');
+    T::eq($ask($s3, '198.51.100.36', ['authorization' => 'Bearer ' . str_repeat($p . '_ ', 256)]), 403, '256');
+    T::eq($s3->blocked(['ip' => '198.51.100.36']), true);
+    // A value longer than the scan limit is cut before it is looked at.
+    T::eq($ask($s3, '198.51.100.37', ['x-note' => str_repeat('a', 70000) . $fake(8)]), 'pass');
+    // verifyCanary keeps its own, plain budget.
+    T::eq($s3->verifyCanary(str_repeat($p . '_ ', 40) . $s3->mintCanary('203.0.113.9')), false, 'a hit behind more than 32 places is not found');
+    T::eq($s3->verifyCanary(str_repeat($p . '_ ', 5) . $s3->mintCanary('203.0.113.9')), true);
+});
+
+test('headers past the first 64: only those with a credential in their name are still searched for a canary', static function () {
+    $junk = static function (int $n) {
+        $h = [];
+        for ($i = 0; $i < $n; $i++) {
+            $h["x-junk-{$i}"] = '1';
+        }
+        return $h;
+    };
+    foreach ([63, 64, 70, 500] as $n) {
+        $s = sh();
+        $tok = $s->mintCanary('203.0.113.9');
+        T::eq(st($s->decideRequest(['path' => '/api', 'clientIp' => '198.51.100.40', 'headers' => $junk($n) + ['authorization' => "Bearer {$tok}"]])), 403, "{$n} headers in front: the credential header is still looked at");
+        T::eq($s->blocked(['ip' => '198.51.100.40']), true, 'and it is a canary in a credential header: quarantine');
+        foreach (['x-api-key', 'x-auth-token', 'proxy-authorization', 'x-client-secret'] as $name) {
+            $t = sh();
+            $tk = $t->mintCanary('203.0.113.9');
+            T::eq(st($t->decideRequest(['path' => '/api', 'clientIp' => '198.51.100.41', 'headers' => $junk($n) + [$name => $tk]])), 403, "{$name} behind {$n} headers");
+        }
+    }
+    // A header that holds no credential, past the cap, is skipped (it was the same before: nothing after the 64th was read).
+    $s = sh();
+    $tok = $s->mintCanary('203.0.113.9');
+    T::eq(st($s->decideRequest(['path' => '/api', 'clientIp' => '198.51.100.42', 'headers' => $junk(70) + ['x-request-note' => $tok]])), 'pass');
+    T::eq(st($s->decideRequest(['path' => '/api', 'clientIp' => '198.51.100.43', 'headers' => $junk(10) + ['x-request-note' => $tok]])), 403, 'within the first 64 it is found');
+    T::eq($s->blocked(['ip' => '198.51.100.43']), false, 'a canary in a header that is no credential is refused, not quarantined');
+});
+
+test('the address in clientIpHeader: when it holds several values, the last one is the one the proxy wrote', static function () {
+    $s = sh(['clientIpHeader' => 'x-real-ip']);
+    T::eq($s->resolveClient('10.0.0.5', ['x-real-ip' => '198.51.100.77, 203.0.113.9'])['ip'], '203.0.113.9');
+    T::eq($s->resolveClient('10.0.0.5', ['x-real-ip' => ['198.51.100.77', '203.0.113.9']])['ip'], '203.0.113.9', 'a second header line');
+    T::eq($s->resolveClient('10.0.0.5', ['x-real-ip' => '203.0.113.9'])['ip'], '203.0.113.9');
+    T::eq($s->resolveClient('10.0.0.5', ['x-real-ip' => str_repeat('198.51.100.1,', 200) . '203.0.113.9'])['ip'], '203.0.113.9', 'only the end of a long value is looked at');
+    $x = sh(['clientIpHeader' => 'x-forwarded-for']);
+    T::eq($x->resolveClient('10.0.0.5', ['x-forwarded-for' => '198.51.100.77, 203.0.113.9'])['ip'], '203.0.113.9');
+});
+
+test('allowPaths: a path with a dot segment, a doubled slash or a backslash is not exempt', static function () {
+    $s = sh(['allowPaths' => ['/health']]);
+    foreach (['/health', '/health/live', '/health.txt'] as $path) {
+        T::eq(st($s->decideRequest(['path' => $path, 'clientIp' => '203.0.113.60'])), 'pass', $path);
+    }
+    foreach (['/health/../.env', '/health/./.env', '/health//x/../.env', '/health/..', '/health\\..\\.env', '/health%2f..%2f.env', '/health/%2e%2e/.env'] as $i => $path) {
+        // not exempt: it is looked at like any other path (and none of these is a decoy path, so it passes on its own account)
+        $before = $s->stats()['requests'];
+        $s->decideRequest(['path' => $path, 'clientIp' => '203.0.113.61']);
+        T::eq($s->stats()['requests'] - $before, 1);
+    }
+    $t = sh(['allowPaths' => ['/health']]);
+    T::eq(st($t->decideRequest(['path' => '/health/../admin', 'clientIp' => '203.0.113.62', 'headers' => ['authorization' => 'Bearer ' . $t->mintCanary('203.0.113.9')]])), 403, 'a canary is looked at in such a path');
+    T::eq(st($t->decideRequest(['path' => '/health/live', 'clientIp' => '203.0.113.63', 'headers' => ['authorization' => 'Bearer ' . $t->mintCanary('203.0.113.9')]])), 'pass', 'and is not in an exempt one');
+});
+
 test('cloud link: signed requests, verified answers, rate limiting, queued telemetry sent by tick()', static function () {
     $calls = [];
     $mode = 'ok';

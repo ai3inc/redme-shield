@@ -12,11 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +49,10 @@ type vecStep struct {
 	Custom403       bool              `json:"custom_403"`
 	CanaryQueryFrom *int              `json:"canary_query_from"`
 	CanaryPad       int               `json:"canary_pad"`
+	CanaryStuff     int               `json:"canary_stuff"`    // look-alike tokens sent before the canary
+	CanaryStuffIn   string            `json:"canary_stuff_in"` // "same": in front of it in the Authorization value; else in an X-Pad header
+	CanaryAlso      string            `json:"canary_also"`     // the canary is sent a second time: "plain_header" or "query"
+	CanaryJunk      int               `json:"canary_junk"`     // this many headers "x-junk-<i>: 1" are sent as well
 	BodyNotContains string            `json:"body_not_contains"`
 	BodyContains    string            `json:"body_contains"`
 }
@@ -213,6 +219,27 @@ func TestSharedScenarios(t *testing.T) {
 						step.Path = step.Path + "/" + tok + ".png"
 					default:
 						headers["authorization"] = "Bearer " + pad + " " + tok
+					}
+					if step.CanaryStuff > 0 {
+						// Look-alikes: the first five characters of the token and one hex digit repeated 32 times.
+						fakes := make([]string, step.CanaryStuff)
+						for k := range fakes {
+							fakes[k] = tok[:5] + strings.Repeat(fmt.Sprintf("%x", k%16), 32)
+						}
+						if step.CanaryStuffIn == "same" {
+							headers["authorization"] = "Bearer " + strings.Join(fakes, " ") + " " + tok
+						} else {
+							headers["x-pad"] = strings.Join(fakes, " ")
+						}
+					}
+					for k := 0; k < step.CanaryJunk; k++ {
+						headers[fmt.Sprintf("x-junk-%d", k)] = "1"
+					}
+					switch step.CanaryAlso {
+					case "plain_header":
+						headers["x-request-note"] = tok
+					case "query":
+						query = "next=" + tok
 					}
 				}
 				if step.CanaryQueryFrom != nil {
@@ -989,5 +1016,132 @@ func TestLocalClientsAreNotReportedAndUnappliedRulesAreAnInfoLine(t *testing.T) 
 	}
 	if code := serve(sh, "8.8.4.4", "/.env", ""); code != 200 || len(sh.events) != 1 {
 		t.Fatalf("public prober: %d, %d queued", code, len(sh.events))
+	}
+}
+
+// The cost of a request does not grow with how many header lines it has: a request made of thousands of lines that look
+// like the start of a canary costs about what one with a few does (what is done per line is bounded, and so is the sum).
+func TestARequestWithThousandsOfHeaderLinesCostsAboutAsMuchAsOneWithAFew(t *testing.T) {
+	sh := NewWithOptions(Options{Seed: "cost-seed-0123456789abcdef"})
+	alloc := func(r *http.Request) uint64 {
+		sh.decide(r) // the first request warms what is built once
+		var a, b runtime.MemStats
+		runtime.ReadMemStats(&a)
+		for i := 0; i < 5; i++ {
+			sh.decide(r)
+		}
+		runtime.ReadMemStats(&b)
+		return (b.TotalAlloc - a.TotalAlloc) / 5
+	}
+	mk := func(name string, n int, val string) *http.Request {
+		r := mkReq("203.0.113.30", "/", "", nil)
+		for i := 0; i < n; i++ {
+			if strings.HasSuffix(name, "-") { // a name of its own for every line
+				r.Header.Add(fmt.Sprintf("%s%d", name, i), val)
+			} else {
+				r.Header.Add(name, val)
+			}
+		}
+		return r
+	}
+	ordinary := alloc(mk("X-A", 1, "x"))
+	for _, c := range []struct {
+		name string
+		n    int
+		val  string
+	}{
+		{"X-A", 20000, sh.pfx + "%5" + strings.Repeat("a", 33)},
+		{"X-A", 15, sh.pfx + strings.Repeat("%5a", 21800)},
+		{"X-A", 1, sh.pfx + strings.Repeat("%5a", 300000)},
+		{"Cookie", 20000, sh.pfx + "%5" + strings.Repeat("a", 33)},
+		{"User-Agent", 20000, "Mozilla/5.0 " + strings.Repeat("a", 27)},
+		{"X-Forwarded-For", 20000, "203.0.113.7, " + strings.Repeat("1", 26)},
+		{"X-Junk-", 20000, "1"},
+		{"X-Junk-", 20000, sh.pfx + "%5" + strings.Repeat("a", 33)},
+		{"X-Api-Token-", 20000, sh.pfx + "%5" + strings.Repeat("a", 33)},
+		{"X-Api-Token-", 20000, strings.Repeat("a", 40)},
+	} {
+		if got := alloc(mk(c.name, c.n, c.val)); got > ordinary+512*1024 {
+			t.Errorf("%d lines of %s (%d bytes each) allocate %d bytes a request, an ordinary one %d", c.n, c.name, len(c.val), got, ordinary)
+		}
+	}
+}
+
+func TestUnsettledPathIsWhatTheOtherEnginesCallUnsettled(t *testing.T) {
+	rx := regexp.MustCompile(`/\.{1,2}(?:/|$)|//|\\|%2f|%5c|%2e`)
+	for _, p := range []string{"", "/", "/a/b", "/a/./b", "/a/../b", "/a/.", "/a/..", "/a/...", "/a/.b", "/a//b", `/a\b`, "/a%2fb", "/a%5cb", "/a%2eb", "/a%2", "/a%", "/a.b/c", "/api/v1.2/x", "/..", "/."} {
+		if got, want := unsettledPath(p), rx.MatchString(p); got != want {
+			t.Errorf("%q: %v, want %v", p, got, want)
+		}
+	}
+	rnd := mrand.New(mrand.NewSource(641))
+	const alphabet = "/./%25ecf\\ab"
+	for i := 0; i < 200000; i++ {
+		b := make([]byte, rnd.Intn(9))
+		for j := range b {
+			b[j] = alphabet[rnd.Intn(len(alphabet))]
+		}
+		if p := string(b); unsettledPath(p) != rx.MatchString(p) {
+			t.Fatalf("%q: %v, want %v", p, unsettledPath(p), rx.MatchString(p))
+		}
+	}
+}
+
+func TestCredentialHeaderNames(t *testing.T) {
+	for name, want := range map[string]bool{
+		"Authorization": true, "authorization": true, "Proxy-Authorization": true, "X-Api-Key": true, "X-API-KEY": true, "Apikey": true,
+		"X-Internal-Token": true, "X-TOKEN": true, "X-Client-Secret": true, "X-Passwd": true, "X-Password": true, "X-PASSW0RD": true,
+		"X-Credentials": true, "Credential": true, "X-Aut": false, "X-Pass": false, "X-Cred": false, "X-Tok": false, "X-Sec": false,
+		"Cookie": false, "Referer": false, "User-Agent": false, "X-Junk-1": false, "X-Request-Note": false, "": false, "K": false, "Ke": false, "Key": true,
+	} {
+		if got := credentialHeader(name); got != want {
+			t.Errorf("%q: %v, want %v", name, got, want)
+		}
+		// The same as the pattern the other engines use.
+		if rx := regexp.MustCompile(`auth|key|token|secret|passw|credential`); rx.MatchString(strings.ToLower(name)) != want {
+			t.Errorf("%q: the pattern says otherwise", name)
+		}
+	}
+}
+
+func TestPct5fReadsAnEncodedUnderscoreAsTheCharacter(t *testing.T) {
+	rx := strings.NewReplacer("%5f", "_", "%5F", "_")
+	for _, v := range []string{"", "%", "%5", "%5f", "%5F", "%5a", "a%5fb", "a%5Fb%5fc", "%5%5f", "%5f%5f", "%%5f", "%5fx%5", "pfx%5f" + strings.Repeat("a", 32), "x%5Fy%5ay%5f"} {
+		if got, want := pct5f(v), rx.Replace(v); got != want {
+			t.Errorf("%q: %q, want %q", v, got, want)
+		}
+	}
+	rnd := mrand.New(mrand.NewSource(5))
+	const alphabet = "%5fFa_"
+	for i := 0; i < 100000; i++ {
+		b := make([]byte, rnd.Intn(12))
+		for j := range b {
+			b[j] = alphabet[rnd.Intn(len(alphabet))]
+		}
+		if got, want := pct5f(string(b)), rx.Replace(string(b)); got != want {
+			t.Fatalf("%q: %q, want %q", b, got, want)
+		}
+	}
+}
+
+// A canary in a header whose name says it holds a credential is found whatever the number of other headers is, and
+// wherever the map of the request puts it.
+func TestACanaryInACredentialHeaderIsFoundBehindAnyNumberOfOtherHeaders(t *testing.T) {
+	sh := NewWithOptions(Options{Seed: "junk-seed-0123456789abcdef"})
+	can := sh.MintCanary("198.51.100.1", "env")
+	for i := 0; i < 200; i++ {
+		for k, name := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key", "X-Internal-Token", "X-Client-Secret"} {
+			n := i*5 + k // a new address every time: a quarantined one is refused whatever it sends
+			r := mkReq(fmt.Sprintf("192.0.%d.%d", 100+n/200, 1+n%200), "/api", "", nil)
+			for j := 0; j < 1000; j++ {
+				r.Header.Set(fmt.Sprintf("X-Pad-%d", j), "1")
+			}
+			r.Header.Set(name, "Bearer "+can)
+			w := httptest.NewRecorder()
+			sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(299) })).ServeHTTP(w, r)
+			if w.Code != 403 {
+				t.Fatalf("round %d, %s: the canary was not found (%d)", i, name, w.Code)
+			}
+		}
 	}
 }

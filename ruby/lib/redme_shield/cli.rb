@@ -601,6 +601,10 @@ module RedmeShield
           add.call('warn', 'workers', "REDME_SHIELD_STATE_DIR #{dir} belongs to #{who} (or lies in a place of that user), not to uid #{me}, which runs this check. Whether the workers can use it depends on the user the server runs as, and this account cannot tell. Nothing was changed.", 'Run this command as the user the server runs as to see what the workers see.')
         when :loose
           add.call('fail', 'workers', "REDME_SHIELD_STATE_DIR #{dir} can be accessed by other users (mode #{format('%04o', dmode)}); the engine refuses it and keeps quarantine per process.", "chmod 700 #{dir}/q")
+        when :writable
+          add.call('fail', 'workers', "REDME_SHIELD_STATE_DIR #{dir} can be written to by other users (mode #{format('%04o', dmode)}); the engine refuses it and keeps quarantine per process.", "chmod go-w #{dir}")
+        when :rootlink
+          add.call('fail', 'workers', "REDME_SHIELD_STATE_DIR #{dir} is not a real directory (a symbolic link is not followed); the engine refuses it and keeps quarantine per process.", 'Name a directory owned by the server user, not a link.')
         else
           add.call(ss.usable? ? 'ok' : 'fail', 'workers', ss.usable? ? "Quarantine is shared between workers through #{dir} (private, mode 0700)." : "REDME_SHIELD_STATE_DIR cannot be used: #{ss.error}", ss.usable? ? '' : 'Use a directory owned by the server user with mode 0700.')
         end
@@ -618,9 +622,9 @@ module RedmeShield
         add.call('warn', 'client-ip', "REDME_SHIELD_CLIENT_IP_HEADER=#{hdr} is honoured from any private-address peer. That is safe only if the proxy overwrites this header and nothing else can reach the app.", 'Also set REDME_SHIELD_TRUSTED_PROXIES so only your CDN can supply it.') if !hdr.empty? && proxies.empty?
         add.call('fail', 'client-ip', 'REDME_SHIELD_TRUST_PROXY_HOPS must be a number from 1 to 16.', 'Set it to the number of proxies in front of the app.') if !hops.empty? && !/\A[1-9]\d?\z/.match?(hops)
       else
-        add.call('warn', 'client-ip', 'Proxy topology not declared. Default in effect: the socket address is used for direct clients; behind a private-address peer, the right-most X-Forwarded-For entry (the one that proxy appended) is used; and whenever that address could be a shared proxy or CDN edge, quarantine covers only the forwarded client.',
+        add.call('warn', 'client-ip', "Proxy topology not declared. Default in effect: the socket address is used for direct clients; behind a private-address peer, the right-most X-Forwarded-For entry is used, which is the proxy's own only if that proxy appends it. Quarantine covers that whole address, but is narrowed to the individual forwarded client when X-Forwarded-For has an earlier entry or comes from a public address, so nobody else behind a shared address is locked out. Known limit of this default: a prober can escape the LOCAL quarantine by adding a forged X-Forwarded-For entry (decoys, canary detection and paired blocklists still apply).",
                  'Declare the topology for strict per-address quarantine: exactly one proxy (nginx, a load balancer) and no CDN — REDME_SHIELD_TRUST_PROXY_HOPS=1; Cloudflare — REDME_SHIELD_TRUSTED_PROXIES=<ranges from https://www.cloudflare.com/ips/> (plus "private" behind a load balancer) and REDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip.')
-        add.call('warn', 'client-ip', 'REDME_SHIELD_ALLOW_IPS is matched only against the socket address or an address attested by your own proxy hops — never against an address a client wrote into a header.') unless get.call('REDME_SHIELD_ALLOW_IPS').empty?
+        add.call('warn', 'client-ip', 'REDME_SHIELD_ALLOW_IPS is matched against the address settled above: the socket address of a direct client, or behind a private-address peer the right-most X-Forwarded-For entry. If that proxy does not append the address it saw, a client can write that entry and pose as an allow-listed address. An entry further left in the header is never matched.', 'Declare the topology so the allow list is matched only against addresses your own proxies attest.') unless get.call('REDME_SHIELD_ALLOW_IPS').empty?
       end
 
       # 5. Cloud link, clock, rule signature

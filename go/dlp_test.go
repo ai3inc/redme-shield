@@ -553,7 +553,14 @@ func (w *dlpSink) Write(p []byte) (int, error) {
 	w.at = append(w.at, time.Now())
 	return len(p), nil
 }
-func (w *dlpSink) Flush() { w.mu.Lock(); w.flushes++; w.mu.Unlock() }
+
+// Flush sends the status line first, like net/http does: the headers are the ones of that moment.
+func (w *dlpSink) Flush() {
+	w.WriteHeader(200)
+	w.mu.Lock()
+	w.flushes++
+	w.mu.Unlock()
+}
 func (w *dlpSink) ReadFrom(r io.Reader) (int64, error) {
 	w.mu.Lock()
 	w.from++
@@ -756,7 +763,6 @@ func TestDLPResponsesThatAreNotLookedAt(t *testing.T) {
 		"a path the policy excludes":      {path: "/downloads/report"},
 		"a static file":                   {path: "/assets/app.3f9a.js", ctype: "text/javascript"},
 		"a request with the test token":   {headers: map[string]string{"X-Redme-Shield-Test": "zz-test-token-0123456789"}},
-		"a connection upgrade":            {headers: map[string]string{"Upgrade": "websocket"}},
 		"a HEAD request":                  {method: http.MethodHead},
 	}
 	for name, c := range cases {
@@ -767,7 +773,9 @@ func TestDLPResponsesThatAreNotLookedAt(t *testing.T) {
 	if st := h.sh.Stats().DLP; st.Hits != 0 || st.Responses != 0 {
 		t.Fatalf("%+v", st)
 	}
-	for _, c := range []dlpReq{{}, {explicit: true}, {ctype: "text/html; charset=utf-8"}, {ctype: "text/event-stream"}, {extra: map[string]string{"Content-Encoding": "identity"}}, {status: 500}} {
+	// (An Upgrade header of the request decides nothing: whoever sends the request could switch the check off with it.)
+	for _, c := range []dlpReq{{}, {explicit: true}, {ctype: "text/html; charset=utf-8"}, {ctype: "text/event-stream"}, {extra: map[string]string{"Content-Encoding": "identity"}}, {status: 500},
+		{headers: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"}}, {headers: map[string]string{"Upgrade": "x"}}} {
 		if got := dlpServe(h.sh, c).body(); bytes.Equal(got, dlpBodyT) {
 			t.Errorf("%+v was not looked at", c)
 		}
@@ -775,7 +783,7 @@ func TestDLPResponsesThatAreNotLookedAt(t *testing.T) {
 	// What the engine answers itself (a decoy) does not pass through the check.
 	w := httptest.NewRecorder()
 	h.sh.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("the application was called") })).ServeHTTP(w, mkReq("45.3.3.3", "/.env", "", nil))
-	if h.sh.Stats().DLP.Responses != 6 {
+	if h.sh.Stats().DLP.Responses != 8 {
 		t.Fatalf("%d responses", h.sh.Stats().DLP.Responses)
 	}
 }
@@ -1266,5 +1274,115 @@ func TestHitReportsSayWhetherTheQuarantineWasNarrowed(t *testing.T) {
 	ev := dlpDrainEvents(ua)
 	if len(ev) == 0 || ev[0]["detail"].(map[string]any)["narrow"] != true {
 		t.Fatalf("%v", ev)
+	}
+}
+
+// dlpServeFn runs a handler written inline behind the response check.
+func dlpServeFn(sh *Shield, fn func(w http.ResponseWriter)) *dlpSink {
+	sink := newDLPSink()
+	sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fn(w) })).ServeHTTP(sink, mkReq("45.9.9.9", "/api/me", "", nil))
+	return sink
+}
+
+// What is looked at is decided from the headers that are sent. A response whose status line waits for its first body
+// bytes (it has a Content-Length) is decided again when the line goes out; one whose status line goes out with a flush
+// is decided at the flush, before the application can set anything else.
+func TestDLPWhatIsLookedAtIsDecidedFromTheHeadersThatAreSent(t *testing.T) {
+	v := loadDLPVectors(t)
+	body := func(w http.ResponseWriter) {
+		_, _ = w.Write(dlpBodyT)
+	}
+	cl := fmt.Sprint(len(dlpBodyT))
+	cases := []struct {
+		name      string
+		fn        func(w http.ResponseWriter)
+		touched   bool // a value was replaced
+		sentCoded bool // the headers that went out name a coding
+		encoded   int64
+	}{
+		{"a coding set after the status line was given", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", cl)
+			w.WriteHeader(200)
+			w.Header().Set("Content-Encoding", "gzip")
+			body(w)
+		}, false, true, 1},
+		{"a coding set after the status line was given, then a flush", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", cl)
+			w.WriteHeader(200)
+			w.Header().Set("Content-Encoding", "br")
+			w.(http.Flusher).Flush()
+			body(w)
+		}, false, true, 1},
+		{"a type that is not looked at, set after the status line was given", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", cl)
+			w.WriteHeader(200)
+			w.Header().Set("Content-Type", "image/png")
+			body(w)
+		}, false, false, 0},
+		{"identity set after the status line was given", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", cl)
+			w.WriteHeader(200)
+			w.Header().Set("Content-Encoding", "identity")
+			body(w)
+		}, true, false, 0},
+		{"two lines of Content-Encoding, the second one a coding", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Add("Content-Encoding", "identity")
+			w.Header().Add("Content-Encoding", "gzip")
+			body(w)
+		}, false, true, 1},
+		{"a coding that is taken back after a flush", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.(http.Flusher).Flush()
+			w.Header().Del("Content-Encoding")
+			body(w)
+		}, false, true, 1},
+		{"a type that is changed after a flush", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "image/png")
+			w.(http.Flusher).Flush()
+			w.Header().Set("Content-Type", "application/json")
+			body(w)
+		}, false, false, 0},
+		{"a flush before the first write of an ordinary response", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.(http.Flusher).Flush()
+			body(w)
+		}, true, false, 0},
+		{"a flush before the first write, the response with a Content-Length", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", cl)
+			w.(http.Flusher).Flush()
+			body(w)
+		}, true, false, 0},
+	}
+	for _, c := range cases {
+		h := dlpPaired(t, v, Options{}, nil)
+		sink := dlpServeFn(h.sh, c.fn)
+		got := sink.body()
+		if len(got) != len(dlpBodyT) {
+			t.Errorf("%s: the length changed (%d, was %d)", c.name, len(got), len(dlpBodyT))
+		}
+		if touched := !bytes.Equal(got, dlpBodyT); touched != c.touched {
+			t.Errorf("%s: a value was replaced: %v, want %v", c.name, touched, c.touched)
+		}
+		coded := false
+		for _, line := range sink.sent.Values("Content-Encoding") {
+			coded = coded || (line != "" && line != "identity")
+		}
+		if coded != c.sentCoded {
+			t.Errorf("%s: the headers that went out name a coding: %v, want %v (%v)", c.name, coded, c.sentCoded, sink.sent)
+		}
+		st := h.sh.Stats().DLP
+		if st.Skipped["encoded"] != c.encoded {
+			t.Errorf("%s: %d responses counted as compressed, want %d", c.name, st.Skipped["encoded"], c.encoded)
+		}
+		if want := map[bool]int64{true: 1, false: 0}[c.touched]; st.Responses != want {
+			t.Errorf("%s: %d responses counted as looked at, want %d", c.name, st.Responses, want)
+		}
 	}
 }

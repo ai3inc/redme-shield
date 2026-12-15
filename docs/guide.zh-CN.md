@@ -408,7 +408,7 @@ Python(`python -m redme_shield doctor`)和 Go(`go run …/cmd/redme-shield@lates
 
 它不会打印任何密钥，不会打开端口，也不会发送遥测数据。对于 QA 流量，请设置 `REDME_SHIELD_TEST_TOKEN`，并发送请求头 `x-redme-shield-test: <token>`。规则照常响应，但不会拦截、统计或上报任何东西。
 
-**带签名的规则更新。** 引擎只校验一种响应签名：用你的连接密钥对响应做的签名，放在 `x-shield-resp-sig` 响应头里。当规则更新不带这个响应头时，`doctor` 会说明这一点(如果看到了其他签名头，也会指出它的名称，但本版本不会校验它)。这时完整性依靠 TLS 和已签名的请求来保证。`REDME_SHIELD_REQUIRE_SIGNED_LISTS=1` 会拒绝所有不带该响应头的更新。对于不发送这个响应头的服务器，这意味着任何规则更新都不会生效(本地规则继续有效，引擎会记录 `unsigned_lists`)。除非 `doctor` 报告响应签名有效，否则请不要开启它。
+**带签名的规则更新。** 引擎只校验一种响应签名：用你的连接密钥对响应做的签名，放在 `x-shield-resp-sig` 响应头里。当规则更新不带这个响应头时，`doctor` 会说明这一点(如果看到了其他签名头，也会指出它的名称，但本版本不会校验它)。这时完整性依靠 TLS 和已签名的请求来保证。`REDME_SHIELD_REQUIRE_SIGNED_LISTS=1` 会拒绝所有不带该响应头的更新。对于不发送这个响应头的服务器，这意味着任何规则更新都不会生效(本地规则继续有效，引擎会记录 `unsigned_lists`)。除非 `doctor` 报告响应签名有效，否则请不要开启它。从 6.4.1 起，即使没有这项设置，只要收到过一次带有效签名的规则更新，引擎在该进程结束前就会拒绝不带签名的更新；不带签名的“未修改”响应也不再算作一次新的更新。可用 `REDME_SHIELD_REQUIRE_SIGNED_LISTS=0` 关闭。
 
 ### 实测开销
 
@@ -502,7 +502,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 设置 `REDME_SHIELD_DLP=detect` 后，引擎会统计文本响应中看起来像 API 密钥、私钥或数据库密码的值，控制台显示种类、数量和路径的形状。它按形状统计，所以本来就要公开的值(公开密钥的 ID、网页上有意放的密钥)也会被统计。`swap` 还会把工作区指定的种类(默认是私钥块)替换成长度相同的虚构值。前一两周请先用 `detect`。
 
 - **在哪里生效。** 只检查经过中间件的响应：`middleware()`(Express、Connect、Fastify、Koa、`node:http`)、`ShieldMiddleware`(ASGI：FastAPI、Starlette)、`ShieldWSGIMiddleware`(Flask 等 WSGI 应用)、`Middleware()`(Go `net/http`、Gin、Echo)。自己调用 `decideRequest()` 的接法(Next.js `proxy.js`、Hono 示例)和 Fiber **不适用**。
-- **不检查的内容。** 应用自己压缩过的响应(见下)、`HEAD`、`206`、`304`、下载(`Content-Disposition: attachment`)、静态文件扩展名、出现二进制字节之后的内容、UTF-16/32、已升级的连接，以及用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除的路径。
+- **不检查的内容。** 应用自己压缩过的响应(见下)、`HEAD`、`206`、`304`、下载(`Content-Disposition: attachment`)、静态文件扩展名、出现二进制字节之后的内容、UTF-16/32，以及用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除的路径。
 - **压缩。** 如果压缩中间件在 Shield 之后运行，Shield 看到的响应已经被压缩，什么也不会检查。请把压缩放在 Shield *之前*(外层)，或者交给代理压缩。因此被跳过的响应数量显示在 `stats().dlp.skipped.encoded`。
 - **大响应只看前面一部分。** 每个响应最多使用 2 ms 的 CPU 时间、最多检查 1 MiB。在 Node.js 和 Python 上，2 ms 大约是前 100 KB 文本(Node.js 上简单的标记会更多)，其余部分不经检查直接发出。两者都可以调高(`REDME_SHIELD_DLP_BUDGET_US` 最大 10000，`REDME_SHIELD_DLP_MAX_SCAN` 最大 4194304)。
 - **开销。** 每个文本响应都会多用一些 CPU 时间。在一台测试机上测得：16 KB 约 0.07 ms(Node.js)、0.2 ms(Python)、0.03 ms(Go)，100 KB 约 0.3 ms、1.8 ms、0.2 ms。已经满负荷的进程能处理的大文本响应会变少(同一测试中的 100 KB 页面：Go 约一半，Express 约四分之一，FastAPI 和 Flask 为十分之一到六分之一)。关闭检查则没有开销。

@@ -86,13 +86,14 @@ def format_cloud_tier(raw) -> str:
     return "Redme Shield Pro"
 
 
+def _text(raw: bytes) -> str:
+    return raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _read_small(path: str, limit: int = 512 * 1024):
+    # One descriptor, no link followed, no waiting for a pipe: what was looked at is what is read.
     try:
-        st = os.lstat(path)
-        if os.path.islink(path) or not os.path.isfile(path) or st.st_size > limit:
-            return None
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+        return _text(_eng._cli_read_regular(path, False, limit)[0])
     except OSError:
         return None
 
@@ -341,21 +342,19 @@ def _read_settings(cwd: str):
     env_file = None
     p = os.path.join(cwd, ".env")
     try:
-        st = os.lstat(p)
-        if os.path.isfile(p) and not os.path.islink(p) and st.st_size <= 1024 * 1024:
-            env_file = {"mode": st.st_mode & 0o777}
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                for ln in re.split(r"\r?\n", f.read()):
-                    eq = ln.find("=")
-                    if eq < 1:
-                        continue
-                    k = re.sub(r"^export[ \t]+", "", ln[:eq].strip())
-                    if k not in ENV_KEYS:
-                        continue
-                    v = ln[eq + 1:].strip()
-                    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-                        v = v[1:-1]
-                    settings[k] = {"value": v, "from": ".env"}
+        raw, st = _eng._cli_read_regular(p, False, 1024 * 1024)
+        env_file = {"mode": st.st_mode & 0o777}
+        for ln in re.split(r"\r?\n", _text(raw)):
+            eq = ln.find("=")
+            if eq < 1:
+                continue
+            k = re.sub(r"^export[ \t]+", "", ln[:eq].strip())
+            if k not in ENV_KEYS:
+                continue
+            v = ln[eq + 1:].strip()
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            settings[k] = {"value": v, "from": ".env"}
     except OSError:
         pass
     for k in ENV_KEYS:

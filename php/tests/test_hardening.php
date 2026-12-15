@@ -288,6 +288,244 @@ test('file store: when it is full, reporting state is given up before quarantine
     }
 });
 
+test('file store: the counter is updated under a lock held across the read and the write, and the store is cleaned at a bounded rate', static function () {
+    $dir = tmp_dir('count');
+    try {
+        $fs = new FileStore($dir . '/state', 100000);
+        $fs->set('q/first', 1, 60);
+        T::eq(trim((string) file_get_contents($dir . '/state/.n')), '1');
+        // Somebody else holds the lock: the figure is not touched (before, it was read and written regardless).
+        $h = fopen($dir . '/state/.n', 'c+b');
+        T::eq(flock($h, LOCK_EX), true);
+        $t0 = microtime(true);
+        $fs->set('q/second', 1, 60);
+        T::ok(microtime(true) - $t0 < 1.0, 'waiting for the lock is bounded');
+        T::eq(trim((string) file_get_contents($dir . '/state/.n')), '1', 'nothing was written without the lock');
+        T::eq($fs->get('q/second'), 1, 'the entry itself was stored');
+        flock($h, LOCK_UN);
+        fclose($h);
+        $fs->set('q/third', 1, 60);
+        T::eq(trim((string) file_get_contents($dir . '/state/.n')), '2');
+        $fs->set('q/third', 2, 60); // not a new file
+        T::eq(trim((string) file_get_contents($dir . '/state/.n')), '2');
+        // The figure is exact when several processes make files at the same time.
+        $script = $dir . '/make.php';
+        file_put_contents($script, '<?php require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . '; $fs = new RedmeShield\Store\FileStore($argv[1], 100000); for ($i = 0; $i < 60; $i++) { $fs->set("w" . $argv[2] . "/" . $i, 1, 600); }');
+        $procs = [];
+        for ($w = 0; $w < 6; $w++) {
+            $procs[] = proc_open([PHP_BINARY, $script, $dir . '/many', (string) $w], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+        }
+        foreach ($procs as $pr) {
+            if (is_resource($pr)) {
+                proc_close($pr);
+            }
+        }
+        T::eq(trim((string) file_get_contents($dir . '/many/.n')), '360', 'six processes, sixty new files each');
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('the engine cleans a file store at most once an hour, from tick()', static function () {
+    $dir = tmp_dir('clean');
+    try {
+        $s = new Shield(['stateDir' => $dir . '/state', 'seed' => 'unit-test-seed-0123456789', 'background' => 'off']);
+        $fs = $s->store();
+        T::eq($fs->name(), 'file');
+        $files = static function () use ($dir) {
+            return count((array) glob($dir . '/state/x/*/*.json'));
+        };
+        $expire = static function (string $key) use ($fs) {
+            $fs->set($key, 1, 60);
+            $p = new ReflectionMethod($fs, 'path');
+            if (PHP_VERSION_ID < 80100) {
+                $p->setAccessible(true);
+            }
+            touch($p->invoke($fs, $key), time() - 10);
+        };
+        foreach (['x/a', 'x/b', 'x/c'] as $k) {
+            $expire($k);
+        }
+        T::eq($files(), 3);
+        $s->tick();
+        T::eq($files(), 0, 'tick() removed what had expired');
+        $expire('x/d');
+        $s->tick();
+        T::eq($files(), 1, 'not again within the hour');
+        $fs->delete('meta/gc');
+        $s->tick();
+        T::eq($files(), 0, 'when it is due');
+        // A store in memory is not cleaned by the engine (it bounds itself), and nothing breaks.
+        $m = new Shield(['store' => new MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789']);
+        T::eq($m->tick()['busy'], false);
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('state directory: made with its final mode whatever the umask, never repaired when somebody else made it, and the refusal is said once', static function () {
+    $dir = tmp_dir('mkmode');
+    $old = umask(0);
+    try {
+        foreach ([0000, 0022, 0077, 0200] as $i => $mask) {
+            umask($mask);
+            if ($mask === 0200) {
+                mkdir($dir . '/s' . $i, 0700); // the umask of this one takes the owner's write bit away from every folder made
+                chmod($dir . '/s' . $i, 0700);
+            }
+            $fs = new FileStore($dir . '/s' . $i . '/state');
+            $fs->set('q/a', 1, 60);
+            clearstatcache();
+            T::eq(substr(sprintf('%o', fileperms($dir . '/s' . $i . '/state')), -4), '0700', 'umask ' . sprintf('%04o', $mask));
+            T::eq($fs->get('q/a'), 1);
+            T::eq(FileStore::inspect($dir . '/s' . $i . '/state')['state'], 'ok');
+            foreach (glob($dir . '/s' . $i . '/state/*/*', GLOB_ONLYDIR) as $shard) {
+                T::eq(substr(sprintf('%o', fileperms($shard)), -4), '0700', 'the folders below it too');
+            }
+        }
+        umask($old);
+        // A directory somebody else made first (here: loose, and a link) is refused and left exactly as it is.
+        mkdir($dir . '/loose', 0777);
+        chmod($dir . '/loose', 0777);
+        mkdir($dir . '/real', 0755);
+        chmod($dir . '/real', 0755);
+        symlink($dir . '/real', $dir . '/link');
+        $lines = [];
+        $victim = $dir . '/victim';
+        file_put_contents($victim, 'precious');
+        with_env(['REDME_SHIELD_QUIET' => null], static function () use ($dir, &$lines, $victim) {
+            foreach (['loose', 'link'] as $name) {
+                $state = $dir . '/' . $name;
+                // The place the failure is noted is taken by somebody else's file: it is not written through, and the
+                // refusal is still said (once per process), not swallowed.
+                $mark = Shield::downMarkers($state)[0];
+                @unlink($mark);
+                if (!@symlink($victim, $mark)) {
+                    continue;
+                }
+                try {
+                    for ($i = 0; $i < 5; $i++) {
+                        $s = new Shield(['stateDir' => $state, 'seed' => 'unit-test-seed-0123456789', 'background' => 'off', 'logger' => static function ($level, $msg, $ctx) use (&$lines, $name) {
+                            if (($ctx['code'] ?? '') === 'state_store') {
+                                $lines[$name][] = $msg;
+                            }
+                        }]);
+                        T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.10'])), 200, 'decoys still answer');
+                        T::ok($s->stats()['storeFault'] !== '' && $s->stats()['store'] === 'memory', 'the directory is not used: the engine runs without a store');
+                    }
+                } finally {
+                    @unlink($mark);
+                }
+            }
+        });
+        T::eq(file_get_contents($victim), 'precious');
+        T::eq(substr(sprintf('%o', fileperms($dir . '/loose')), -4), '0777', 'not "repaired"');
+        T::eq(substr(sprintf('%o', fileperms($dir . '/real')), -4), '0755', 'the target of a link is not touched');
+        T::eq(count(glob($dir . '/real/*')), 0, 'and nothing is written into it');
+        T::eq(count($lines['loose'] ?? []), 1, 'the refusal of a loose directory is said once: ' . json_encode($lines));
+        T::ok(strpos($lines['loose'][0], 'accessed by other users') !== false, $lines['loose'][0]);
+        T::eq(count($lines['link'] ?? []), 1, 'the refusal of a link is said once: ' . json_encode($lines));
+        T::ok(strpos($lines['link'][0], 'symbolic link') !== false, $lines['link'][0]);
+    } finally {
+        umask($old);
+        rm_rf($dir);
+    }
+});
+
+test('crawler DNS: an address is looked up once per window, however many requests come while it is under way or after it failed', static function () {
+    $store = new MemoryStore();
+    $ip = '203.0.113.90';
+    $now = 1800000000000.0;
+    $lookups = 0;
+    $make = null;
+    $during = null;
+    $resolver = [
+        'reverse' => static function (string $addr) use (&$lookups, &$make, &$during, $ip) {
+            $lookups++;
+            if ($lookups === 1) {
+                // While the first worker waits for the resolver, the same client sends more requests to others.
+                $w2 = $make();
+                $during = [st($w2->decideRequest(['path' => '/.env', 'clientIp' => $ip])), st($make()->decideRequest(['path' => '/', 'clientIp' => $ip]))];
+                $w2->processDnsQueue();
+            }
+            throw new RuntimeException('resolver error'); // slow or failing: not "no such name"
+        },
+        'resolve' => static function () {
+            return [];
+        },
+    ];
+    $make = static function () use ($store, &$resolver, &$now) {
+        return new Shield(['store' => $store, 'seed' => 'unit-test-seed-0123456789', 'background' => 'off', 'crawlerDns' => true, 'crawlerDnsResolver' => $resolver, 'clock' => static function () use (&$now) {
+            return $now;
+        }]);
+    };
+    $w1 = $make();
+    T::eq(st($w1->decideRequest(['path' => '/.env', 'clientIp' => $ip])), 200);
+    T::eq($store->get('meta/dnsq'), [$ip], 'queued once');
+    T::eq($w1->processDnsQueue(), 1);
+    T::eq($lookups, 1, 'one lookup, although two more requests came and one more worker ran the queue meanwhile');
+    T::eq($during, [403, 403], 'meanwhile the address was an ordinary client (quarantined by the decoy it asked for)');
+    T::eq($store->get('meta/dnsq'), null, 'and was not queued again');
+    // After the failure: remembered for a while, nothing is looked up again.
+    for ($i = 0; $i < 5; $i++) {
+        $w = $make();
+        $w->decideRequest(['path' => '/.env', 'clientIp' => $ip]);
+        $w->processDnsQueue();
+    }
+    T::eq($lookups, 1, 'five more requests, no lookup');
+    T::eq($make()->verifyCrawler($ip), '', 'not a crawler as far as is known');
+    T::eq($lookups, 1);
+    // When the window is over it is tried again, once.
+    $now += Crawlers::DNS_ERR_MS + 1000;
+    $w = $make();
+    $w->decideRequest(['path' => '/.env', 'clientIp' => $ip]);
+    $w->processDnsQueue();
+    $w->processDnsQueue();
+    T::eq($lookups, 2);
+    // A name that is under an accepted suffix and confirms forward is a crawler; a worker that lost the race for the
+    // address does not look it up and says what is known.
+    $ok = '203.0.113.91';
+    $good = [
+        'reverse' => static function () {
+            return ['crawl-1.googlebot.com.'];
+        },
+        'resolve' => static function () use ($ok) {
+            return [$ok];
+        },
+    ];
+    $s = new Shield(['store' => $store, 'seed' => 'unit-test-seed-0123456789', 'background' => 'off', 'crawlerDns' => true, 'crawlerDnsResolver' => $good]);
+    T::eq($s->verifyCrawler($ok), 'googlebot');
+    T::eq((new Shield(['store' => $store, 'seed' => 'unit-test-seed-0123456789', 'background' => 'off', 'crawlerDns' => true, 'crawlerDnsResolver' => $resolver]))->crawlerOf($ok), 'googlebot', 'known from the store');
+    T::eq($lookups, 2, 'and the second engine looked nothing up');
+});
+
+test('the untrusted_proxy notice names the address as maskIps says', static function () {
+    foreach ([false, true] as $mask) {
+        $said = [];
+        $s = new Shield(['store' => new MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'maskIps' => $mask, 'onEvent' => static function ($e) use (&$said) {
+            if (($e['code'] ?? '') === 'untrusted_proxy') {
+                $said[] = $e['message'];
+            }
+        }]);
+        foreach (['203.0.113.1', '203.0.113.2', '203.0.113.3'] as $client) {
+            $s->resolveClient('198.51.100.9', ['x-forwarded-for' => $client]);
+        }
+        T::eq(count($said), 1);
+        T::eq(strpos($said[0], 'Requests from 198.51.100.x carry') === 0, $mask, $said[0]);
+        T::eq(strpos($said[0], 'Requests from 198.51.100.9 carry') === 0, !$mask, $said[0]);
+        $said = [];
+        $v6 = new Shield(['store' => new MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'maskIps' => $mask, 'onEvent' => static function ($e) use (&$said) {
+            if (($e['code'] ?? '') === 'untrusted_proxy') {
+                $said[] = $e['message'];
+            }
+        }]);
+        foreach (['203.0.113.1', '203.0.113.2', '203.0.113.3'] as $client) {
+            $v6->resolveClient('2001:db8:aa:bb::9', ['x-forwarded-for' => $client]);
+        }
+        T::eq(strpos($said[0], $mask ? 'Requests from 2001:db8:aa::x carry' : 'Requests from 2001:db8:aa:bb::9 carry') === 0, true, $said[0]);
+    }
+});
+
 // ---- long-running servers ----------------------------------------------------------------------------------------
 
 test('memory store: every kind of entry is bounded like the same table of the other engines', static function () {
@@ -510,7 +748,7 @@ test('one set of numbers: every limit of the Node.js engine has the same value h
     $map = [
         'MAX_PATH' => Shield::MAX_PATH, 'MAX_UA' => Shield::MAX_UA, 'MAX_QUERY' => Shield::MAX_QUERY, 'MAX_EMAIL' => Shield::MAX_EMAIL, 'MAX_XFF' => Shield::MAX_XFF,
         'MAX_RESP_BYTES' => Shield::MAX_RESP_BYTES, 'CANARY_SCAN_BYTES' => Shield::CANARY_SCAN_BYTES, 'CANARY_MAX_WINDOWS' => Shield::CANARY_MAX_WINDOWS,
-        'CANARY_MAX_CHECKS' => Shield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => Shield::CANARY_MAX_HEADERS,
+        'CANARY_MAX_CHECKS' => Shield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => Shield::CANARY_MAX_HEADERS, 'CANARY_MAX_PREFIXES' => Shield::CANARY_MAX_PREFIXES,
         'CRAWLER_MIN_V4' => Crawlers::MIN_V4, 'CRAWLER_MIN_V6' => Crawlers::MIN_V6, 'CRAWLER_MAX_BYTES' => Crawlers::MAX_BYTES, 'CRAWLER_MAX_ENTRIES' => Crawlers::MAX_ENTRIES,
         'CRAWLER_DNS_CACHE' => MemoryStore::LIMITS['dns'], 'CRAWLER_DNS_FLYING' => Crawlers::DNS_QUEUE, 'CRAWLER_DNS_OK_MS' => Crawlers::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => Crawlers::DNS_NO_MS,
         'CRAWLER_DNS_ERR_MS' => Crawlers::DNS_ERR_MS, 'CRAWLER_GROW' => Crawlers::GROW, 'CRAWLER_GROW_ENTRIES' => Crawlers::GROW_ENTRIES, 'CRAWLER_GROW_V4' => Crawlers::GROW_V4,
@@ -632,7 +870,7 @@ test('CLI: help shows the three plans of the README with their prices and the po
         foreach (['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'] as $want) {
             T::ok(strpos($h, $want) !== false, $want);
         }
-        T::eq(strpos($h, 'Redme Shield CLI v6.4.0 (PHP) — open-source AI hacking shield'), 0);
+        T::eq(strpos($h, 'Redme Shield CLI v6.4.1 (PHP) — open-source AI hacking shield'), 0);
         T::ok(strpos($h, "\n  Latest prices: https://redme.ai\n\n") !== false);
         $end = "\n\nCloud connection: see https://redme.ai";
         T::eq(substr_compare(rtrim($h), $end, -strlen($end)), 0, 'the help ends with the pointer');
@@ -839,7 +1077,7 @@ test('rewriting a file in place puts the old bytes back when the new ones do not
         $old = big_env();
         file_put_contents($f, $old);
         $new = "APP_KEY=base64:changed\n" . substr($old, strpos($old, "\n") + 1) . "# Redme Shield\nREDME_SHIELD_SEED=\"x\"\n";
-        $call = 'require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . '; $m = new ReflectionMethod(RedmeShield\Cli::class, "rewriteInPlace"); $m->setAccessible(true); try { $m->invoke(null, getenv("RMS_FILE"), file_get_contents(getenv("RMS_NEW"))); echo "written"; } catch (Throwable $e) { echo "failed"; }';
+        $call = 'require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . '; $m = new ReflectionMethod(RedmeShield\Cli::class, "rewriteInPlace"); if (PHP_VERSION_ID < 80100) { $m->setAccessible(true); } try { $m->invoke(null, getenv("RMS_FILE"), file_get_contents(getenv("RMS_NEW"))); echo "written"; } catch (Throwable $e) { echo "failed"; }';
         file_put_contents($dir . '/new', $new);
         $r = run_limited($call, ['RMS_FILE' => $f, 'RMS_NEW' => $dir . '/new']);
         if ($r !== null) {
@@ -848,7 +1086,9 @@ test('rewriting a file in place puts the old bytes back when the new ones do not
         }
         // And without a limit: grown, shortened and edited in the middle, the same file with the new content.
         $m = new ReflectionMethod(Cli::class, 'rewriteInPlace');
-        $m->setAccessible(true);
+        if (PHP_VERSION_ID < 80100) {
+            $m->setAccessible(true); // no effect since 8.1, deprecated since 8.5
+        }
         chmod($f, 0640);
         $ino = fileinode($f);
         foreach ([$new, "short\n", $old . "more\n", substr($old, 0, 5000) . 'X' . substr($old, 5001), ''] as $body) {
@@ -1041,7 +1281,9 @@ test('WordPress: the decoy waits behind every other template_redirect handler, s
     unset($GLOBALS['wp_filter']);
     try {
         $m = new ReflectionMethod(Runtime::class, 'deferToWordPress');
-        $m->setAccessible(true);
+        if (PHP_VERSION_ID < 80100) {
+            $m->setAccessible(true); // no effect since 8.1, deprecated since 8.5
+        }
         $wp = paired(['version' => 'v1', 'dynamic_decoys' => ['/old-name/' => 'env']], ['preset' => 'wordpress', 'deferRoutedDecoys' => true]);
         $wp->decideRequest(['path' => '/old-name/', 'clientIp' => '203.0.113.80']);
         T::eq($wp->hasDeferred(), true);

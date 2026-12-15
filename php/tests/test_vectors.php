@@ -83,6 +83,34 @@ function call_step(Shield $s, array $step, array $bodies): array
         } else {
             $headers['authorization'] = "Bearer {$pad} {$tok}";
         }
+        if (!empty($step['canary_stuff'])) {
+            // Look-alikes: the first five characters of the token and one hex digit repeated 32 times, joined by spaces.
+            $fakes = [];
+            for ($i = 0; $i < $step['canary_stuff']; $i++) {
+                $fakes[] = substr($tok, 0, 5) . str_repeat(dechex($i), 32);
+            }
+            $fakes = implode(' ', $fakes);
+            if (($step['canary_stuff_in'] ?? '') === 'same') {
+                $headers['authorization'] = "Bearer {$fakes} {$tok}";
+            } else {
+                // The padding header is iterated before the others (where the order of headers matters).
+                $headers = ['x-pad' => $fakes] + $headers;
+            }
+        }
+        if (($step['canary_also'] ?? '') === 'plain_header') {
+            $headers['x-request-note'] = $tok;
+        }
+        if (($step['canary_also'] ?? '') === 'query') {
+            $query = "next={$tok}";
+        }
+    }
+    if (!empty($step['canary_junk'])) {
+        // N unrelated headers in front of every other header (so the canary is the (N + 1)th or later).
+        $junk = [];
+        for ($i = 0; $i < $step['canary_junk']; $i++) {
+            $junk["x-junk-{$i}"] = '1';
+        }
+        $headers = $junk + $headers;
     }
     if (isset($step['canary_query_from'])) {
         preg_match(TOKEN_RX, $bodies[$step['canary_query_from']], $m);
@@ -197,7 +225,9 @@ test('shared vectors: canonical e-mail', static function () {
 
 test('shared vectors: canonical e-mail without ext-intl (built-in width folding)', static function () {
     $fold = new ReflectionMethod(Shield::class, 'foldWidth');
-    $fold->setAccessible(true);
+    if (PHP_VERSION_ID < 80100) {
+        $fold->setAccessible(true); // no effect since 8.1, deprecated since 8.5
+    }
     foreach (vectors('vectors')['canonical_email'] as $c) {
         // What canonicalEmail() does when Normalizer is missing: fold first, then the same steps.
         T::eq(Shield::canonicalEmail($fold->invoke(null, $c['in'])), $c['out'], $c['in']);

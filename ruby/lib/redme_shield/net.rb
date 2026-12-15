@@ -175,6 +175,8 @@ module RedmeShield
 
         big = Net.ipv6_to_big(ip)
         return false if big.nil?
+        # A range of a block list lies in global unicast space (2000::/3): nothing else is a client on the internet.
+        return false if skip_protected && (big >> 125) != 1
 
         shift = 128 - bits
         @v6 << [big >> shift, shift]

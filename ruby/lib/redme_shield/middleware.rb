@@ -21,21 +21,23 @@ module RedmeShield
 
       ctx = nil
       begin
+        # Every string of the request is taken as the bytes it holds (see RedmeShield.bin): one that is tagged UTF-8
+        # but is not valid UTF-8 is judged like the same bytes from a web server, not by an error that lets it through.
         headers = {}
         env.each do |k, v|
           next unless v.is_a?(String)
 
           if k.start_with?('HTTP_')
-            headers[k[5..].downcase.tr('_', '-')] = v
+            headers[RedmeShield.bin(k)[5..].downcase.tr('_', '-')] = RedmeShield.bin(v)
           elsif %w[CONTENT_TYPE CONTENT_LENGTH].include?(k)
-            headers[k.downcase.tr('_', '-')] = v
+            headers[k.downcase.tr('_', '-')] = RedmeShield.bin(v)
           end
         end
-        path = RedmeShield.decode_path("#{env['SCRIPT_NAME']}#{env['PATH_INFO']}")
+        path = RedmeShield.decode_path("#{RedmeShield.bin(env['SCRIPT_NAME'])}#{RedmeShield.bin(env['PATH_INFO'])}")
         path = '/' if path.empty?
         ip, scope = @shield.resolve_client(env['REMOTE_ADDR'], headers)
-        method = env['REQUEST_METHOD'].to_s
-        ctx = [ip, scope, path, method, headers['host'].to_s, env['QUERY_STRING'].to_s, headers['user-agent'].to_s]
+        method = RedmeShield.bin(env['REQUEST_METHOD'])
+        ctx = [ip, scope, path, method, headers['host'].to_s, RedmeShield.bin(env['QUERY_STRING']), headers['user-agent'].to_s]
         dec = @shield.decide_request(method: method, path: path, query: ctx[5], host: ctx[4], client_ip: ip, client_scope: scope, headers: headers, req: env)
         if dec
           h = dec.headers.dup

@@ -183,7 +183,7 @@ class CliInit(unittest.TestCase):
             _, init_out = run(["init", "--offline"], d)
             for want in ("Open source", "$0, free forever", "Stopping common scans", "Shield Pro", "$49/mo", "$490/yr (2 months free)", "Live services that handle customer data", "Shield Ultra", "$199/mo", "$1,990/yr (2 months free)", "Attacks that keep coming back"):
                 self.assertIn(want, help_out)
-            self.assertTrue(help_out.startswith("Redme Shield CLI v6.4.0 — open-source AI hacking shield\n"))
+            self.assertTrue(help_out.startswith("Redme Shield CLI v6.4.1 — open-source AI hacking shield\n"))
             self.assertIn("\n  Latest prices: https://redme.ai\n\nCommands:", help_out)
             self.assertRegex(help_out, r"Cloud connection: see https://redme\.ai\n?$")
             for out in (help_out, init_out):
@@ -508,6 +508,79 @@ class EnvFileKeepsWhatItFinds(unittest.TestCase):
             os.chmod(os.path.join(d, "unreadable.env"), 0o200)
             self.assertEqual(cli._eng._cli_check_env_writable(os.path.join(d, "unreadable.env")), ("refused", "cannot be read"))
             os.chmod(os.path.join(d, "ro"), 0o755)
+
+    @unittest.skipIf(os.name != "posix", "links and modes")
+    def test_a_link_put_in_the_place_of_the_temporary_file_is_neither_followed_nor_renamed_over_env(self):
+        d = _tmp_project({"victim.txt": "precious\n", ".env": "A=1\n"})
+        victim, env = os.path.join(d, "victim.txt"), os.path.join(d, ".env")
+        os.chmod(victim, 0o600)
+        os.chmod(env, 0o644)
+        real_open = os.open
+
+        def open_then_swap(path, *a, **k):
+            fd = real_open(path, *a, **k)
+            if ".tmp." in str(path):  # the name is given to something else the moment after it was made
+                os.unlink(path)
+                os.symlink(victim, path)
+            return fd
+
+        with mock.patch.object(os, "open", side_effect=open_then_swap):
+            with self.assertRaises(OSError):
+                cli._eng._cli_replace_file(env, b"A=1\nREDME_SHIELD_SEED=abc\n")
+        self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o600, "the mode of what the link points to was changed")
+        with open(victim) as f:
+            self.assertEqual(f.read(), "precious\n", "what the link points to was written")
+        self.assertTrue(stat.S_ISREG(os.lstat(env).st_mode), ".env is no longer a regular file")
+        with open(env) as f:
+            self.assertEqual(f.read(), "A=1\n", ".env was changed")
+        self.assertEqual(sorted(os.listdir(d)), [".env", "victim.txt"], "nothing left behind")
+
+    @unittest.skipIf(os.name != "posix", "links")
+    def test_a_link_put_at_env_just_before_the_rename_is_replaced_and_never_written_through(self):
+        d = _tmp_project({"victim.txt": "precious\n", ".env": "A=1\n"})
+        victim, env = os.path.join(d, "victim.txt"), os.path.join(d, ".env")
+        real_replace = os.replace
+
+        def swap_then_replace(src, dst, *a, **k):
+            os.unlink(dst)
+            os.symlink(victim, dst)
+            return real_replace(src, dst, *a, **k)
+
+        with mock.patch.object(os, "replace", side_effect=swap_then_replace):
+            cli._eng._cli_replace_file(env, b"A=1\nREDME_SHIELD_SEED=abc\n")
+        with open(victim) as f:
+            self.assertEqual(f.read(), "precious\n", "what the link pointed to was written")
+        self.assertTrue(stat.S_ISREG(os.lstat(env).st_mode), ".env is still a link")
+
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "pipes")
+    def test_a_pipe_or_a_link_where_a_file_is_read_is_refused_without_waiting_and_a_file_that_changed_is_not_written(self):
+        d = _tmp_project({"real.txt": "A=1\n", "other.txt": "B=2\n"})
+        fifo, link, real = os.path.join(d, "pipe.env"), os.path.join(d, "link.env"), os.path.join(d, "real.txt")
+        os.mkfifo(fifo)
+        os.symlink(real, link)
+        for path in (fifo, link):
+            with self.assertRaises(OSError):
+                cli._eng._cli_read_regular(path)
+            self.assertIsNone(cli._read_small(path))
+        self.assertEqual(cli._eng._cli_read_regular(link, True)[0], b"A=1\n", "a link may be read where the caller says so")
+        self.assertEqual(cli._eng._cli_read_regular(real)[0], b"A=1\n")
+        with self.assertRaises(OSError):
+            cli._eng._cli_read_regular(real, False, 2)
+        # A name that now leads to another file than the one that was looked at is not written.
+        looked_at = os.stat(os.path.join(d, "other.txt"))
+        with self.assertRaises(OSError):
+            cli._eng._cli_rewrite_in_place(real, b"changed\n", looked_at)
+        with open(real) as f:
+            self.assertEqual(f.read(), "A=1\n")
+        with self.assertRaises(OSError):
+            cli._eng._cli_rewrite_in_place(fifo, b"x")
+        with self.assertRaises(OSError):
+            cli._eng._cli_rewrite_in_place(link, b"x")
+        with open(real) as f:
+            self.assertEqual(f.read(), "A=1\n")
+        # The settings of a folder whose .env is a pipe or a link are those of no file at all.
+        os.rename(fifo, os.path.join(d, ".env"))
+        self.assertEqual(cli._read_settings(d)[1], None)
 
     def test_init_checks_env_before_it_starts_pairing(self):
         link = _tmp_project({"shared.env": "OTHER=1\n", "requirements.txt": "flask\n"})

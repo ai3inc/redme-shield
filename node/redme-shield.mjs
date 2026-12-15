@@ -24,7 +24,7 @@ import path from 'node:path';
 // `VERSION` is the wire-compatible family tag sent in payloads since 6.0.0 (kept so 6.0.x servers keep parsing it).
 // `SDK_VERSION` is the exact release, reported in the User-Agent so a paired console can flag outdated installs.
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.4.0';
+export const SDK_VERSION = '6.4.1';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -63,16 +63,23 @@ const CANARY_SCAN_BYTES = 65536;
 const CANARY_MAX_WINDOWS = 32;
 const CANARY_MAX_CHECKS = 8; // candidates verified per request, over all headers, query and path together
 const CANARY_MAX_HEADERS = 64;
+const CANARY_MAX_PREFIXES = 256; // places per request where the canary prefix stands without a canary after it
 const CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/;
+const CANARY_STUFFED = '000000000000';   // stands for the nonce when a request was filled with look-alike tokens
+const UNSETTLED_PATH_RX = /\/\.{1,2}(?:\/|$)|\/\/|\\|%2f|%5c|%2e/;
+const ETAG_RX = /^[\x21-\x7e]{1,128}$/;
 
-// True when the request was assembled by a web browser (it carries Sec-Fetch-Site or Origin). A page — another
+// True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or Upgrade-Insecure-Requests). A page — another
 // site's, or the application's own script copying a value out of a link — can make a browser put a value into any
 // header, so a canary in a browser request does not prove who took it. Requests from tools carry neither header.
 function sentByBrowser(headers) {
   const sfs = headers['sec-fetch-site'];
   if (typeof sfs === 'string' ? sfs !== '' : Array.isArray(sfs)) return true;
   const origin = headers.origin;
-  return typeof origin === 'string' ? origin !== '' : Array.isArray(origin);
+  if (typeof origin === 'string' ? origin !== '' : Array.isArray(origin)) return true;
+  // Sent by browsers with a page load, also to plain-http sites, where Sec-Fetch-Site is left out.
+  const uir = headers['upgrade-insecure-requests'];
+  return typeof uir === 'string' ? uir !== '' : Array.isArray(uir);
 }
 const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
 
@@ -96,13 +103,45 @@ const BENIGN_PATHS = [
   '/', '/index.html', '/favicon.ico', '/robots.txt', '/sitemap.xml', '/manifest.json', '/api/', '/static/', '/assets/',
   '/_next/', '/public/', '/images/', '/css/', '/js/', '/health', '/healthz', '/login', '/logout', '/signup', '/auth/',
   '/oauth/', '/webhook', '/webhooks/', '/graphql', '/.well-known/', '/admin/', '/app/', '/docs/', '/v1/', '/v2/',
+  // routes most applications have
+  '/home', '/about', '/contact', '/pricing', '/blog/', '/search', '/products/', '/product/', '/cart', '/checkout',
+  '/orders/', '/account/', '/accounts/', '/profile', '/settings', '/dashboard', '/users/', '/user/', '/register',
+  '/password/', '/media/', '/uploads/', '/files/', '/download/', '/img/', '/fonts/', '/dist/', '/build/', '/v3/',
 ];
+// Folders nearly every application serves from. A path rule inside one of them must name at least four characters
+// of what follows, so that a rule cannot cover a whole folder with one or two letters.
+const BENIGN_DIRS = BENIGN_PATHS.filter((p) => p.length > 1 && p.endsWith('/'));
+const BENIGN_UAS_FOLDED = BENIGN_UAS.map((u) => u.replace(/[0-9]+/g, '0'));
+const BENIGN_PATHS_BARE = new Set(BENIGN_PATHS.map((p) => (p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p)));
+function underBenignDir(v) {
+  for (const d of BENIGN_DIRS) {
+    if (!v.startsWith(d)) continue;
+    let rest = v.slice(d.length);
+    // one level of a version or language folder (`/api/v1/`, `/docs/en/`) is still the same folder
+    const cut = rest.indexOf('/');
+    if (cut >= 0 && cut <= 3) rest = rest.slice(cut + 1);
+    rest = rest.replace(/\/+$/, '');
+    // ... and so is a common route below it (`/api/login`, `/app/settings`)
+    if (rest.length < 4 || BENIGN_PATHS_BARE.has(`/${rest}`)) return true;
+  }
+  return false;
+}
 
 export function ruleIsTooBroad(kind, value) {
   const v = String(value || '').toLowerCase();
-  if (kind === 'ua') return v.length < 4 || v.length > 128 || BENIGN_UAS.some((u) => u.includes(v));
-  if (kind === 'prefix') return v.length < 4 || v.length > 256 || !v.startsWith('/') || BENIGN_PATHS.some((p) => p.startsWith(v));
-  if (kind === 'decoy') return v.length < 2 || v.length > 256 || !v.startsWith('/') || BENIGN_PATHS.includes(v) || BENIGN_PATHS.includes(`${v}/`);
+  if (kind === 'ua') {
+    if (v.length < 4 || v.length > 128 || BENIGN_UAS.some((u) => u.includes(v))) return true;
+    // The same test with every run of digits folded to one: a rule that names a browser by a version number
+    // (`chrome/14`) matches ordinary traffic as much as one that names the browser.
+    const folded = v.replace(/[0-9]+/g, '0');
+    return BENIGN_UAS_FOLDED.some((u) => u.includes(folded));
+  }
+  if (kind === 'prefix') return v.length < 4 || v.length > 256 || !v.startsWith('/') || BENIGN_PATHS.some((p) => p.startsWith(v)) || underBenignDir(v);
+  if (kind === 'decoy') {
+    if (v.length < 2 || v.length > 256 || !v.startsWith('/')) return true;
+    const bare = v.length > 1 && v.endsWith('/') ? v.slice(0, -1) : v;
+    return BENIGN_PATHS.includes(v) || BENIGN_PATHS_BARE.has(bare) || underBenignDir(v);
+  }
   return true;
 }
 
@@ -264,6 +303,8 @@ class IpSet {
       if (bits > 128 || bits < minV6) return false;
       const big = ipv6ToBig(ip);
       if (big === null) return false;
+      // A range of a block list lies in global unicast space (2000::/3): nothing else is a client on the internet.
+      if (skipProtected && (big >> 125n) !== 1n) return false;
       const shift = BigInt(128 - bits);
       this.v6.push({ net: big >> shift, shift });
     }
@@ -1901,7 +1942,10 @@ export class Shield {
     this.lastError = null;
     this._sbomSentAt = 0;
     this._started = nowMs();
-    this._cloud = { state: this.cloudEnabled ? 'starting' : 'off', fails: 0, pausedUntil: 0, lastOk: 0, listsOk: 0, listsExpired: false, nextRefresh: 0, signedLists: false, skewS: null };
+    this._cloud = { state: this.cloudEnabled ? 'starting' : 'off', fails: 0, pausedUntil: 0, lastOk: 0, listsOk: 0, listsExpired: false, nextRefresh: 0, signedLists: false, skewS: null, sawSigned: false, signedAt: 0, recheckMs: (45 + Math.random() * 30) * 60_000 };
+    // Once the rule server has signed a rules document, this process takes no unsigned one from it any more
+    // (REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 / requireSignedLists: false switches that off).
+    this._signedSticky = !(opts.requireSignedLists === false || OFF_WORDS.includes(String(process.env.REDME_SHIELD_REQUIRE_SIGNED_LISTS ?? '').trim().toLowerCase()));
     this._evTokens = 20;
     this._evRefill = nowMs();
     this._evSeen = new Map();
@@ -2028,7 +2072,7 @@ export class Shield {
     this._bursts = new Map();
     this._recent = [];
     this._vis = { minute: 0, quarantined: [], decoy: 0, canary: 0, scanner: 0, burst: 0, refused: 0, tokens: 30, refill: nowMs(), suppressed: 0, timer: null, bCanary: { tokens: 10, refill: nowMs() }, bQuarantine: { tokens: 10, refill: nowMs() }, bCrawler: { tokens: 10, refill: nowMs() } };
-    this._cv = { scannerUa: 0, bursts: 0, canarySeen: 0 };
+    this._cv = { scannerUa: 0, bursts: 0, canarySeen: 0, decoyBrowser: 0 };
     // Known crawlers: on unless switched off (knownCrawlers: 'off' / REDME_SHIELD_CRAWLERS=off).
     {
       const off = ['off', '0', 'false', 'no'].includes(String(opts.knownCrawlers ?? process.env.REDME_SHIELD_CRAWLERS ?? '').trim().toLowerCase());
@@ -2195,9 +2239,14 @@ export class Shield {
     const t = text.length > CANARY_SCAN_BYTES ? text.slice(0, CANARY_SCAN_BYTES) : text;
     const pu = this._pfxU;
     let i = t.indexOf(pu);
-    for (; i >= 0 && budget.n > 0; budget.n--) {
+    while (i >= 0 && budget.n > 0) {
       const body = t.slice(i + pu.length, i + pu.length + 32);
-      if (body.length === 32 && /^[0-9a-f]{32}$/.test(body)) {
+      const shaped = body.length === 32 && /^[0-9a-f]{32}$/.test(body);
+      // A request has one budget for candidates in the form of a canary (each costs keyed hashes) and one for places
+      // where only the prefix stands (each costs a comparison).
+      if (shaped || budget.w === undefined) budget.n--;
+      else if (--budget.w <= 0) break;
+      if (shaped) {
         const nonce = body.slice(0, 12);
         const got = Buffer.from(body.slice(12));
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m|${nonce}`).slice(0, 20)))) return nonce;
@@ -2240,18 +2289,25 @@ export class Shield {
   _findCanary(headers, query, path) {
     const pfx = this._pfx;
     // One budget for the whole request: a request stuffed with look-alike tokens costs a fixed number of checks.
-    const budget = { n: CANARY_MAX_CHECKS };
+    const budget = { n: CANARY_MAX_CHECKS, w: CANARY_MAX_PREFIXES };
     const look = (v) => {
       if (v.indexOf(pfx) < 0) return '';
+      if (v.length > CANARY_SCAN_BYTES) v = v.slice(0, CANARY_SCAN_BYTES);
       let hit = this._canaryIn(v, budget);
-      if (!hit && v.indexOf('%5') >= 0) hit = this._canaryIn(v.replace(/%5f/gi, '_'), budget);
+      if (!hit && budget.n > 0 && v.indexOf('%5') >= 0) hit = this._canaryIn(v.replace(/%5f/gi, '_'), budget);
+      // The budget is spent: the request holds eight values in the exact form of this installation's canaries that
+      // are none, or its canary prefix hundreds of times. Nothing ordinary looks like that. It counts as a canary,
+      // so that filling a request with look-alikes does not hide a real one behind them.
+      if (!hit && (budget.n <= 0 || budget.w <= 0)) hit = CANARY_STUFFED;
       return hit;
     };
     let weak = null;
     let cookie = null;
     let n = 0;
     for (const k in headers) {
-      if (++n > CANARY_MAX_HEADERS) break;
+      // Past the first headers only those that hold a credential are still looked at, so that a real canary cannot
+      // be pushed out of sight with a row of other headers. The two budgets above bound the work either way.
+      if (++n > CANARY_MAX_HEADERS && !CREDENTIAL_HEADER_RX.test(k)) continue;
       let v = headers[k];
       if (typeof v !== 'string') { if (!Array.isArray(v)) continue; v = v.join(', '); }
       if (v.length < 37) continue;
@@ -2528,7 +2584,13 @@ export class Shield {
     if (Array.isArray(xffRaw)) xffRaw = xffRaw.join(',');
     xffRaw = xffRaw ? String(xffRaw) : '';
     if (xffRaw.length > MAX_XFF) xffRaw = xffRaw.slice(xffRaw.length - MAX_XFF);
-    const hdrIp = this.clientIpHeader ? cleanIp(headers[this.clientIpHeader]) : '';
+    // When the header holds several values (a second header line, or a proxy that appends), the last one is the
+    // one the nearest proxy wrote; anything before it came with the request.
+    let hdrRaw = this.clientIpHeader ? headers[this.clientIpHeader] : '';
+    if (Array.isArray(hdrRaw)) hdrRaw = hdrRaw.join(',');
+    hdrRaw = hdrRaw ? String(hdrRaw) : '';
+    if (hdrRaw.length > MAX_XFF) hdrRaw = hdrRaw.slice(hdrRaw.length - MAX_XFF);
+    const hdrIp = hdrRaw ? cleanIp(hdrRaw.slice(hdrRaw.lastIndexOf(',') + 1)) : '';
 
     if (!peerTrusted) {
       // Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -2941,8 +3003,12 @@ export class Shield {
     let pl = String(path || '/');
     if (pl.length > MAX_PATH) pl = pl.slice(0, MAX_PATH);
     pl = pl.toLowerCase();
-    for (let i = 0; i < this._allowPaths.length; i++) {
-      if (pl.startsWith(this._allowPaths[i])) { this._c.passed++; this._use.skipped++; return null; }
+    // A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
+    // behind it) makes of such a path need not lie under the exempt prefix.
+    if (this._allowPaths.length && !UNSETTLED_PATH_RX.test(pl)) {
+      for (let i = 0; i < this._allowPaths.length; i++) {
+        if (pl.startsWith(this._allowPaths[i])) { this._c.passed++; this._use.skipped++; return null; }
+      }
     }
     let ua = String(headers['user-agent'] || '');
     if (ua.length > MAX_UA) ua = ua.slice(0, MAX_UA);
@@ -3048,7 +3114,8 @@ export class Shield {
 
     // 4. Mirage decoys.
     if (this.mirageMode !== 'off') {
-      let kind = this.extraDecoys.get(pl) || this._lists.dynamicDecoys.get(pl) || EDGE_DECOYS[pl];
+      let kind = this.extraDecoys.get(pl) || this._lists.dynamicDecoys.get(pl) || (hasOwn(EDGE_DECOYS, pl) ? EDGE_DECOYS[pl] : undefined);
+      const exactDecoy = Boolean(kind);
       if (!kind) {
         const prefs = this._lists.dynamicPrefixes;
         for (let i = 0; i < prefs.length; i++) if (pl.startsWith(prefs[i])) { kind = 'env'; break; }
@@ -3056,10 +3123,18 @@ export class Shield {
       if (kind && this._mayAct('decoy', ip, scope, pl, req, test)) {
         const deceive = this.mirageMode === 'deceive';
         if (!test) {
-          this._seen('decoy_hit', ip, pl, kind);
-          if (this._quarantineIp(ip, this.quarantineTtlMs, qScope)) this._seen('quarantine', ip, pl, 'decoy');
+          // A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
+          // this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
+          // the decoy and is reported, and nobody is quarantined for it.
+          const viaBrowser = sentByBrowser(headers);
+          this._seen('decoy_hit', ip, pl, viaBrowser ? `${kind} (browser)` : kind);
+          if (viaBrowser) this._cv.decoyBrowser++;
+          else if (this._quarantineIp(ip, this.quarantineTtlMs, qScope)) this._seen('quarantine', ip, pl, 'decoy');
           const cb = this._chain !== null ? this._callback(pl, q) : null;
-          this._autoEvent('decoy_hit', ip, { path: pl.slice(0, 120), kind, ua: ua.slice(0, 160), narrow, ...(cb ? { cb } : {}) });
+          // The path is reported as written only when it is a decoy path itself; under a prefix rule the rest of
+          // the path is whatever the caller asked for, so it is shaped like every other reported path.
+          const shown = exactDecoy ? pl.slice(0, 120) : shapePath(pl, this._pathWords);
+          this._autoEvent('decoy_hit', ip, { path: shown, kind, ua: ua.slice(0, 160), narrow: narrow || viaBrowser, ...(viaBrowser ? { browser: true } : {}), ...(cb ? { cb } : {}) });
           this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua);
         }
         this._count('decoy', pl, headers, test, deceive);
@@ -3436,7 +3511,7 @@ export class Shield {
     const eng = this._dlp;
     const pl = (pathname.length > MAX_PATH ? pathname.slice(0, MAX_PATH) : pathname).toLowerCase();
     for (let i = 0; i < eng.skip.length; i++) if (pl.startsWith(eng.skip[i])) return;
-    if (DLP_STATIC_RX.test(pl) || headers.upgrade || (this._testDigest !== null && this._isTest(headers))) return;
+    if (DLP_STATIC_RX.test(pl) || (this._testDigest !== null && this._isTest(headers))) return;
     const ow = res.write;
     const oe = res.end;
     const oh = res.writeHead;
@@ -3573,6 +3648,7 @@ export class Shield {
       recent: this._recent.slice(),
       scannerUa: this._cv.scannerUa,
       canarySeen: this._cv.canarySeen,
+      decoyBrowser: this._cv.decoyBrowser, // decoys given to a request a browser sent (nobody was quarantined for it)
       bursts: this._cv.bursts,
       suppressedEvents: this._vis.suppressed,
       canary: { seeded: this._seeded || Boolean(this._sec) },
@@ -3742,7 +3818,21 @@ export class Shield {
       this._cloudFail('auth', r.status);
       throw new Error(`HTTP_${r.status}`);
     }
-    if (r.status === 304) { this._cloudOk(); return null; }
+    if (r.status === 304) {
+      // Not modified. It confirms the rules in use only when it answers a version this engine asked about and,
+      // where rules documents are signed, carries a signature of its own (over the nonce, the status and an empty body).
+      if (!etag) { if (!aux) this._cloudFail('http', 'unexpected 304'); throw new Error('UNEXPECTED_304'); }
+      const sig304 = String(r.headers.get('x-shield-resp-sig') || '');
+      let ok304 = false;
+      if (sig304) {
+        const want = crypto.createHmac('sha256', this._sec).update(`resp\n${nonce}\n304\n${crypto.createHash('sha256').update('').digest('hex')}`).digest('hex');
+        ok304 = sig304.length === want.length && crypto.timingSafeEqual(Buffer.from(sig304), Buffer.from(want));
+        if (!ok304) { if (!aux) this._cloudFail('http', 'bad response signature'); throw new Error('BAD_RESPONSE_SIGNATURE'); }
+      }
+      this._cloudOk();
+      this._last304Signed = ok304;
+      return null;
+    }
     if (!r.ok) {
       if (r.status >= 500) this._cloudFail('http', `HTTP ${r.status}`);
       throw new Error(`HTTP_${r.status}`);
@@ -3954,28 +4044,42 @@ export class Shield {
     if (!this.cloudEnabled) return false;
     const cl = this._cloud;
     let ok = false;
+    let unconfirmed = false;
     try {
       const doc = await this._signedCall('GET', '/v1/lists', '', this._etag, { probe: nowMs() >= cl.pausedUntil, caps: true });
       if (doc) {
-        if (this.requireSignedLists && !doc.__signed) throw new Error('UNSIGNED_LISTS_REJECTED');
+        if (!doc.__signed && (this.requireSignedLists || (this._signedSticky && cl.sawSigned))) throw new Error('UNSIGNED_LISTS_REJECTED');
+        if (doc.__signed) { cl.sawSigned = true; cl.signedAt = nowMs(); }
         // A document older than the one in use is refused as a whole. `seq` rises with every document the rule
         // server builds; the mark is taken from signed documents only and is forgotten with the lists.
         const seq = policyInt(doc.seq, 0, POLICY_MAX_INT) ? doc.seq : null;
         if (seq !== null && this._pol.seq !== null && seq < this._pol.seq) throw new Error('STALE_LISTS_REJECTED');
         if (seq !== null && doc.__signed) this._pol.seq = seq;
         this._lists = compileLists(doc);
-        this._etag = String(doc.version || '');
+        // The version comes back in a request header: anything that is not a short printable token is not kept.
+        this._etag = typeof doc.version === 'string' && ETAG_RX.test(doc.version) ? doc.version : '';
         cl.signedLists = Boolean(doc.__signed);
         this._policyAccept(doc, Boolean(doc.__signed));
         if (this._lists.rejected) this._log('info', 'rules_rejected', `${this._lists.rejected} rule(s) from the cloud were not applied locally: ${this._lists.rejectedRanges} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, ${this._lists.rejected - this._lists.rejectedRanges} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.`);
-      } else if (this._pol.confirmable) this._pol.okAt = nowMs(); // not modified: the policy in force is still the server's
-      cl.listsOk = nowMs();
-      if (cl.listsExpired) { cl.listsExpired = false; this._warned.delete('lists_expired'); }
+      } else {
+        // Not modified. Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules in
+        // use keep their age, and after an hour without a signed answer the whole document is asked for again.
+        const mustSign = this.requireSignedLists || (this._signedSticky && cl.sawSigned);
+        if (mustSign && !this._last304Signed) {
+          if (nowMs() - cl.signedAt > cl.recheckMs) { this._etag = ''; cl.recheckMs = (45 + Math.random() * 30) * 60_000; }
+          unconfirmed = true;
+        } else {
+          if (this._last304Signed) cl.signedAt = nowMs();
+          if (this._pol.confirmable) this._pol.okAt = nowMs(); // the policy in force is still the server's
+        }
+      }
+      if (!unconfirmed) cl.listsOk = nowMs();
+      if (cl.listsExpired && !unconfirmed) { cl.listsExpired = false; this._warned.delete('lists_expired'); }
       this.lastError = null;
       ok = true;
     } catch (e) {
       this.lastError = String(e.message || e);
-      if (this.lastError === 'UNSIGNED_LISTS_REJECTED') this._log('warn', 'unsigned_lists', 'requireSignedLists is on but the server response carried no valid signature; the update was not applied.');
+      if (this.lastError === 'UNSIGNED_LISTS_REJECTED') this._log('warn', 'unsigned_lists', 'The rule server answered without a valid signature although rules documents are signed (requireSignedLists, or an earlier signed answer); the update was not applied.');
       if (this.lastError === 'STALE_LISTS_REJECTED') this._log('info', 'stale_lists', 'The rule server answered with a rules document older than the one in use; it was not applied.');
     }
     // Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.

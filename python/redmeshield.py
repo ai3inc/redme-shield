@@ -38,6 +38,7 @@ import random
 import re
 import secrets
 import socket
+import stat
 import sys
 import threading
 import time
@@ -56,7 +57,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "6.4.0"
+SDK_VERSION = "6.4.1"
 __version__ = SDK_VERSION
 
 _MAX_RESP_BYTES = 4 * 1024 * 1024
@@ -109,7 +110,23 @@ _CANARY_SCAN_BYTES = 65536
 _CANARY_MAX_WINDOWS = 32
 _CANARY_MAX_CHECKS = 8  # candidates verified per request, over all headers, query and path together
 _CANARY_MAX_HEADERS = 64
+_CANARY_MAX_PREFIXES = 256  # places per request where the canary prefix stands without a canary after it
 _CREDENTIAL_HEADER_RX = re.compile(r"auth|key|token|secret|passw|credential")
+_CANARY_STUFFED = "000000000000"  # stands for the nonce when a request was filled with look-alike tokens
+_UNSETTLED_PATH_RX = re.compile(r"/\.{1,2}(?:/|\Z)|//|\\|%2f|%5c|%2e")
+_ETAG_RX = re.compile(r"[\x21-\x7e]{1,128}\Z")
+_CACHE_MAGIC = b"redme-shield-cache 2 "
+
+
+def _sent_by_browser(hdr: dict) -> bool:
+    """True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
+    Upgrade-Insecure-Requests). A page - another site's, or the application's own script copying a value out of a
+    link - can make a browser put a value into any header, so a canary in a browser request does not prove who took
+    it. Requests from tools carry none of them. Upgrade-Insecure-Requests is sent with a page load also to plain-http
+    sites, where Sec-Fetch-Site is left out."""
+    return bool(hdr.get("sec-fetch-site") or hdr.get("origin") or hdr.get("upgrade-insecure-requests"))
+
+
 _CDN_MARKER_HEADERS = ("cf-ray", "cf-connecting-ip", "cdn-loop", "x-amz-cf-id", "x-vercel-id", "fastly-client-ip", "true-client-ip", "x-azure-fdid", "x-akamai-edgescape")
 _HOST_RX = re.compile(r"[A-Za-z0-9.-]{1,253}\Z")
 _NO_STORE = [("Cache-Control", "private, no-store")]
@@ -146,17 +163,51 @@ _BENIGN_PATHS = (
     "/", "/index.html", "/favicon.ico", "/robots.txt", "/sitemap.xml", "/manifest.json", "/api/", "/static/", "/assets/",
     "/_next/", "/public/", "/images/", "/css/", "/js/", "/health", "/healthz", "/login", "/logout", "/signup", "/auth/",
     "/oauth/", "/webhook", "/webhooks/", "/graphql", "/.well-known/", "/admin/", "/app/", "/docs/", "/v1/", "/v2/",
+    # routes most applications have
+    "/home", "/about", "/contact", "/pricing", "/blog/", "/search", "/products/", "/product/", "/cart", "/checkout",
+    "/orders/", "/account/", "/accounts/", "/profile", "/settings", "/dashboard", "/users/", "/user/", "/register",
+    "/password/", "/media/", "/uploads/", "/files/", "/download/", "/img/", "/fonts/", "/dist/", "/build/", "/v3/",
 )
+# Folders nearly every application serves from. A path rule inside one of them must name at least four characters
+# of what follows, so that a rule cannot cover a whole folder with one or two letters.
+_BENIGN_DIRS = tuple(p for p in _BENIGN_PATHS if len(p) > 1 and p.endswith("/"))
+_BENIGN_UAS_FOLDED = tuple(re.sub(r"[0-9]+", "0", u) for u in _BENIGN_UAS)
+_BENIGN_PATHS_BARE = frozenset(p[:-1] if len(p) > 1 and p.endswith("/") else p for p in _BENIGN_PATHS)
+
+
+def _under_benign_dir(v: str) -> bool:
+    for d in _BENIGN_DIRS:
+        if not v.startswith(d):
+            continue
+        rest = v[len(d):]
+        # one level of a version or language folder (`/api/v1/`, `/docs/en/`) is still the same folder
+        cut = rest.find("/")
+        if 0 <= cut <= 3:
+            rest = rest[cut + 1:]
+        rest = rest.rstrip("/")
+        # ... and so is a common route below it (`/api/login`, `/app/settings`)
+        if len(rest) < 4 or f"/{rest}" in _BENIGN_PATHS_BARE:
+            return True
+    return False
 
 
 def rule_is_too_broad(kind: str, value: str) -> bool:
     v = str(value or "").lower()
     if kind == "ua":
-        return len(v) < 4 or len(v) > 128 or any(v in u for u in _BENIGN_UAS)
+        if len(v) < 4 or len(v) > 128 or any(v in u for u in _BENIGN_UAS):
+            return True
+        # The same test with every run of digits folded to one: a rule that names a browser by a version number
+        # (`chrome/14`) matches ordinary traffic as much as one that names the browser.
+        folded = re.sub(r"[0-9]+", "0", v)
+        return any(folded in u for u in _BENIGN_UAS_FOLDED)
     if kind == "prefix":
-        return len(v) < 4 or len(v) > 256 or not v.startswith("/") or any(p.startswith(v) for p in _BENIGN_PATHS)
+        return (len(v) < 4 or len(v) > 256 or not v.startswith("/") or any(p.startswith(v) for p in _BENIGN_PATHS)
+                or _under_benign_dir(v))
     if kind == "decoy":
-        return len(v) < 2 or len(v) > 256 or not v.startswith("/") or v in _BENIGN_PATHS or (v + "/") in _BENIGN_PATHS
+        if len(v) < 2 or len(v) > 256 or not v.startswith("/"):
+            return True
+        bare = v[:-1] if len(v) > 1 and v.endswith("/") else v
+        return v in _BENIGN_PATHS or bare in _BENIGN_PATHS_BARE or _under_benign_dir(v)
     return True
 
 
@@ -336,6 +387,9 @@ class _IpSet:
             shift = 32 - n.prefixlen
             self.v4.setdefault(shift, set()).add(int(n.network_address) >> shift)
         else:
+            # A range of a block list lies in global unicast space (2000::/3): nothing else is a client on the internet.
+            if skip_protected and (int(n.network_address) >> 125) != 1:
+                return False
             shift = 128 - n.prefixlen
             self.v6.append((int(n.network_address) >> shift, shift))
         self.cidr_count += 1
@@ -2509,7 +2563,7 @@ class Shield:
         logger=None,
         quarantine_ttl: float = 1800.0,
         lists_max_stale: float | None = None,
-        require_signed_lists: bool = False,
+        require_signed_lists: bool | None = None,
         policy: str | None = None,
         fleet: str | None = None,
         usage: bool | None = None,
@@ -2589,7 +2643,7 @@ class Shield:
                      "tokens": 30.0, "refill": time.monotonic(), "suppressed": 0, "timer": None,
                      "b_canary": {"tokens": 10.0, "refill": time.monotonic()}, "b_quarantine": {"tokens": 10.0, "refill": time.monotonic()},
                      "b_crawler": {"tokens": 10.0, "refill": time.monotonic()}, "crawler": 0}
-        self._cv = {"scanner_ua": 0, "bursts": 0, "canary_seen": 0}
+        self._cv = {"scanner_ua": 0, "bursts": 0, "canary_seen": 0, "decoy_browser": 0}
         # Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
         self.disabled = bool(disabled) or _env_flag("REDME_SHIELD_DISABLED")
         self.cloud_enabled = bool(self.base and self.key_id and self._sec) and not self.disabled
@@ -2645,7 +2699,11 @@ class Shield:
         self._sbom_sent_at: float = 0.0
         self._started = time.monotonic()
         self._cloud = {"state": "starting" if self.cloud_enabled else "off", "fails": 0, "paused_until": 0.0, "last_ok": 0.0,
-                       "lists_ok": 0.0, "lists_expired": False, "next_refresh": 0.0, "signed_lists": False, "skew_s": None}
+                       "lists_ok": 0.0, "lists_expired": False, "next_refresh": 0.0, "signed_lists": False, "skew_s": None,
+                       "saw_signed": False, "signed_at": 0.0, "recheck_s": (45 + random.random() * 30) * 60}
+        # Once the rule server has signed a rules document, this process takes no unsigned one from it any more
+        # (REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 / require_signed_lists=False switches that off).
+        self._signed_sticky = not (require_signed_lists is False or (os.environ.get("REDME_SHIELD_REQUIRE_SIGNED_LISTS") or "").strip().lower() in _OFF_WORDS)
         self._ev_tokens = 20.0
         self._ev_refill = time.monotonic()
         self._ev_seen: dict[str, float] = {}
@@ -2835,16 +2893,8 @@ class Shield:
             self._log("warn", "no_seed", "REDME_SHIELD_SEED is not set: canary tokens are tied to this process, so a token handed out by one worker or before a restart is not recognised by another. Run `npx redme-shield init` (it writes a seed to .env) or set REDME_SHIELD_SEED to a random string of 32+ characters, the same for every instance.")
         if self.disabled:
             self._log("warn", "disabled", "REDME_SHIELD_DISABLED is set: every request passes through untouched.")
-        if self.cache_path and not self.disabled and os.path.exists(self.cache_path):
-            try:
-                age = max(0.0, time.time() - os.path.getmtime(self.cache_path))
-                # A cache older than the staleness limit is ignored: nobody could retract those rules meanwhile.
-                if not self.lists_max_stale or age <= self.lists_max_stale:
-                    with open(self.cache_path, "r", encoding="utf-8") as fh:
-                        self._lists = _compile_lists(json.load(fh))
-                    self._cloud["lists_ok"] = time.monotonic() - age
-            except Exception:
-                pass
+        if self.cache_path and self.cloud_enabled:
+            self._cache_load()
 
         if self.cloud_enabled:
             for target in (self._refresh_loop, self._event_loop, self._probe_loop):
@@ -2897,6 +2947,14 @@ class Shield:
     def _h(self, label: str) -> str:
         return hmac.new(self._ck, label.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
 
+    def _issue(self, nonce: str, ip: str) -> None:
+        """Remembers which address a canary was given to (4096 entries; the oldest goes first). Decoys are served from
+        several threads, so the table is changed under the lock, like the other tables of this engine."""
+        with self._lock:
+            if len(self._issued) >= 4096:
+                self._issued.pop(next(iter(self._issued)), None)
+            self._issued[nonce] = ip
+
     def _token(self, ip: str, path: str) -> str:
         """A canary is `<prefix>_<nonce><mac>`: the prefix and the MAC key come from the seed (different for every
         installation), the nonce from the requester and the path (so each requester gets its own stable value, and
@@ -2906,9 +2964,7 @@ class Shield:
             return self._canary_for(ip, "1" if path == "dlp" else "0", self._h(f"n|{ip}|{path}")[:3])
         nonce = self._h(f"n|{ip}|{path}")[:12]
         if ip:
-            if len(self._issued) >= 4096:
-                self._issued.pop(next(iter(self._issued)), None)
-            self._issued[nonce] = ip
+            self._issue(nonce, ip)
         # A canary put into a response in place of a real value is signed under a label of its own, so that every
         # worker can tell, when it comes back, that it is one of those (reported as `kind: "dlp"`).
         return self._pfx_u + nonce + self._h(f"{'md' if path == 'dlp' else 'm'}|{nonce}")[:20]
@@ -2925,9 +2981,7 @@ class Shield:
         nonce = self._orig(ip) + kind + x3
         # (The canaries of follow-up pages are many, and each names its receiver itself: they are not put into the table.)
         if kind != "2":
-            if len(self._issued) >= 4096:
-                self._issued.pop(next(iter(self._issued)), None)
-            self._issued[nonce] = ip
+            self._issue(nonce, ip)
         return self._pfx_u + nonce + self._h("m2|" + nonce)[:20]
 
     def mint_canary(self, ip: str | None, kind: str = "env") -> str:
@@ -2943,10 +2997,19 @@ class Shield:
         pu = self._pfx_u
         i = t.find(pu)
         if budget is None:
-            budget = [_CANARY_MAX_WINDOWS]
+            budget = [_CANARY_MAX_WINDOWS, None]
         while i >= 0 and budget[0] > 0:
             body = t[i + 5:i + 37]
-            if len(body) == 32 and _HEX32_RX.match(body):
+            shaped = len(body) == 32 and _HEX32_RX.match(body) is not None
+            # A request has one budget for candidates in the form of a canary (each costs keyed hashes) and one for
+            # places where only the prefix stands (each costs a comparison).
+            if shaped or budget[1] is None:
+                budget[0] -= 1
+            else:
+                budget[1] -= 1
+                if budget[1] <= 0:
+                    break
+            if shaped:
                 nonce = body[:12]
                 if hmac.compare_digest(body[12:], self._h(f"m|{nonce}")[:20]):
                     return nonce
@@ -2955,7 +3018,6 @@ class Shield:
                 if hmac.compare_digest(body[12:], self._h(f"m2|{nonce}")[:20]):
                     return nonce + ("p" if nonce[8] == "1" else "z" if nonce[8] == "2" else "o")
             i = t.find(pu, i + 5)
-            budget[0] -= 1
         return ""
 
     def verify_canary(self, token: str) -> bool:
@@ -2964,9 +3026,16 @@ class Shield:
     def _look(self, v: str, budget: list) -> str:
         if self._pfx not in v:
             return ""
+        if len(v) > _CANARY_SCAN_BYTES:
+            v = v[:_CANARY_SCAN_BYTES]
         hit = self._canary_in(v, budget)
-        if not hit and "%5" in v:
+        if not hit and budget[0] > 0 and "%5" in v:
             hit = self._canary_in(_PCT5F_RX.sub("_", v), budget)
+        # The budget is spent: the request holds eight values in the exact form of this installation's canaries that
+        # are none, or its canary prefix hundreds of times. Nothing ordinary looks like that. It counts as a canary,
+        # so that filling a request with look-alikes does not hide a real one behind them.
+        if not hit and (budget[0] <= 0 or budget[1] <= 0):
+            hit = _CANARY_STUFFED
         return hit
 
     def _scanner_sig(self, ua: str) -> str:
@@ -2987,21 +3056,23 @@ class Shield:
         where "credential": a header a client fills on purpose (Authorization, Proxy-Authorization, X-Api-Key and
         other headers whose name says key / token / secret / auth / password / credential). Only this quarantines
         the caller. The URL, Referer, another header, or a credential header in a request a browser assembled
-        (Sec-Fetch-Site or Origin present) can be filled by a page on another site through a visitor's browser (an
-        image link is enough), so the caller may be a victim: the request is refused and reported (`canary_seen`),
-        the address is not quarantined. A canary in a Cookie is reported and nothing else: a cookie can be planted
+        (Sec-Fetch-Site, Origin or Upgrade-Insecure-Requests present) can be filled by a page on another site
+        through a visitor's browser (an image link is enough), so the caller may be a victim: the request is refused
+        and reported (`canary_seen`), the address is not quarantined. A canary in a Cookie is reported and nothing else: a cookie can be planted
         in a visitor's browser and would then be sent with every request, so refusing it would lock that visitor
         out until the cookie is gone."""
         pfx = self._pfx
         # One budget for the whole request: a request stuffed with look-alike tokens costs a fixed number of checks.
-        budget = [_CANARY_MAX_CHECKS]
+        budget = [_CANARY_MAX_CHECKS, _CANARY_MAX_PREFIXES]
         weak = None
         cookie = None
         n = 0
         for k, v in hdr.items():
+            # Past the first headers only those that hold a credential are still looked at, so that a real canary
+            # cannot be pushed out of sight with a row of other headers. The two budgets above bound the work either way.
             n += 1
-            if n > _CANARY_MAX_HEADERS:
-                break
+            if n > _CANARY_MAX_HEADERS and not _CREDENTIAL_HEADER_RX.search(k):
+                continue
             if len(v) < 37:
                 continue
             hit = self._look(v, budget) if pfx in v else ""
@@ -3014,7 +3085,7 @@ class Shield:
             if not hit:
                 continue
             if _CREDENTIAL_HEADER_RX.search(k) and k != "cookie" and k != "set-cookie":
-                return (hit, "browser" if (hdr.get("sec-fetch-site") or hdr.get("origin")) else "credential")
+                return (hit, "browser" if _sent_by_browser(hdr) else "credential")
             if k == "cookie":
                 cookie = (hit, "cookie")
             elif weak is None:
@@ -3358,7 +3429,12 @@ class Shield:
         xff_raw = headers.get("x-forwarded-for") or ""
         if len(xff_raw) > _MAX_XFF:
             xff_raw = xff_raw[-_MAX_XFF:]
-        hdr_a = _parse_ip(headers.get(self.client_ip_header)) if self.client_ip_header else None
+        # When the header holds several values (a second header line, or a proxy that appends), the last one is the
+        # one the nearest proxy wrote; anything before it came with the request.
+        hdr_raw = (headers.get(self.client_ip_header) or "") if self.client_ip_header else ""
+        if len(hdr_raw) > _MAX_XFF:
+            hdr_raw = hdr_raw[-_MAX_XFF:]
+        hdr_a = _parse_ip(hdr_raw[hdr_raw.rfind(",") + 1:]) if hdr_raw else None
 
         if not peer_trusted:
             # Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -3856,11 +3932,14 @@ class Shield:
         if len(pl) > _MAX_PATH:
             pl = pl[:_MAX_PATH]
         pl = pl.lower()
-        for ap in self._allow_paths:
-            if pl.startswith(ap):
-                c["passed"] += 1
-                self._use["skipped"] += 1
-                return None
+        # A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
+        # behind it) makes of such a path need not lie under the exempt prefix.
+        if self._allow_paths and not _UNSETTLED_PATH_RX.search(pl):
+            for ap in self._allow_paths:
+                if pl.startswith(ap):
+                    c["passed"] += 1
+                    self._use["skipped"] += 1
+                    return None
         ua = hdr.get("user-agent", "")
         if len(ua) > _MAX_UA:
             ua = ua[:_MAX_UA]
@@ -3915,7 +3994,7 @@ class Shield:
                     self._seen("canary_seen", sa, pl, canary[1])
                     # Reported to the rule server only when it ties two addresses together and no browser assembled the
                     # request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
-                    if tie and tie.get("orig") and canary[1] != "browser" and not (hdr.get("sec-fetch-site") or hdr.get("origin")):
+                    if tie and tie.get("orig") and canary[1] != "browser" and not _sent_by_browser(hdr):
                         self._auto_event("canary_seen", sa, {"path": shape_path(pl, self._path_words), "where": canary[1], "narrow": narrow, **tie})
             self._count("canary", pl, hdr, test, enforce)
             if enforce:
@@ -3986,15 +4065,27 @@ class Shield:
         # 4. Mirage decoys.
         if self.mirage_mode != "off":
             kind = self.extra_decoys.get(pl) or L["dynamic_decoys"].get(pl) or _EDGE_DECOYS.get(pl)
+            exact_decoy = bool(kind)
             if not kind and L["dynamic_prefixes"] and pl.startswith(L["dynamic_prefixes"]):
                 kind = "env"
             if kind and self._may_act("decoy", a, sa, sc, ssc, pl, req, test):
                 deceive = self.mirage_mode == "deceive"
                 if not test:
-                    self._seen("decoy_hit", sa, pl, kind)
-                    if self._quarantine_ip(sa, self.quarantine_ttl, q_scope):
+                    # A request a browser assembled does not prove who wanted the file: a page on another site, or a
+                    # post on this one, can make a visitor's browser ask for any path (an image link is enough). Such
+                    # a request gets the decoy and is reported, and nobody is quarantined for it.
+                    via_browser = _sent_by_browser(hdr)
+                    self._seen("decoy_hit", sa, pl, f"{kind} (browser)" if via_browser else kind)
+                    if via_browser:
+                        self._cv["decoy_browser"] += 1
+                    elif self._quarantine_ip(sa, self.quarantine_ttl, q_scope):
                         self._seen("quarantine", sa, pl, "decoy")
-                    detail = {"path": pl[:120], "kind": kind, "ua": ua[:160], "narrow": narrow}
+                    # The path is reported as written only when it is a decoy path itself; under a prefix rule the rest
+                    # of the path is whatever the caller asked for, so it is shaped like every other reported path.
+                    detail = {"path": pl[:120] if exact_decoy else shape_path(pl, self._path_words), "kind": kind,
+                              "ua": ua[:160], "narrow": narrow or via_browser}
+                    if via_browser:
+                        detail["browser"] = True
                     cb = self._callback(pl, q) if self._chain is not None else None
                     if cb:
                         detail["cb"] = cb
@@ -4044,6 +4135,7 @@ class Shield:
             "recent": list(self._recent),
             "scanner_ua": self._cv["scanner_ua"],
             "canary_seen": self._cv["canary_seen"],
+            "decoy_browser": self._cv["decoy_browser"],  # decoys given to a request a browser sent (nobody was quarantined for it)
             "bursts": self._cv["bursts"],
             "suppressed_events": self._vis["suppressed"],
             "canary": {"seeded": self._seeded or bool(self._sec)},
@@ -4440,13 +4532,14 @@ class Shield:
 
     def _dlp_begin(self, method: str, path: str, hdr: dict):
         """The engine to use for the response to this request, or None when the response is not looked at whatever
-        it turns out to be: the check is off, a HEAD request, an excluded path, a static file, a connection upgrade
-        or a request with the test token."""
+        it turns out to be: the check is off, a HEAD request, an excluded path, a static file or a request with the
+        test token. (An `Upgrade` header of the request decides nothing: whoever sends the request could switch the
+        check off with it.)"""
         eng = self._dlp
         if eng is None or method == "HEAD":
             return None
         pl = (path or "/")[:_MAX_PATH].lower()
-        if pl.startswith(eng.skip) or _DLP_STATIC_RX.search(pl) or hdr.get("upgrade"):
+        if pl.startswith(eng.skip) or _DLP_STATIC_RX.search(pl):
             return None
         if self._test_digest is not None:
             got = hdr.get("x-redme-shield-test")
@@ -4635,12 +4728,26 @@ class Shield:
                 raise
             self._note_skew(e.headers)
             if e.code == 304:
-                self._cloud_ok()
+                # Not modified. It confirms the rules in use only when it answers a version this engine asked about and,
+                # where rules documents are signed, carries a signature of its own (over the nonce, the status and an
+                # empty body).
                 try:
                     e.close()
                 except Exception:
                     pass
-                return None, False
+                if not etag:
+                    self._cloud_fail("http", "unexpected 304")
+                    raise RuntimeError("unexpected_304")
+                sig304 = (e.headers.get("x-shield-resp-sig") if e.headers else None) or ""
+                ok304 = False
+                if sig304:
+                    want = hmac.new(self._sec.encode(), f"resp\n{nonce}\n304\n{hashlib.sha256(b'').hexdigest()}".encode(), hashlib.sha256).hexdigest()
+                    ok304 = hmac.compare_digest(str(sig304).encode("utf-8", "replace"), want.encode())
+                    if not ok304:
+                        self._cloud_fail("http", "bad response signature")
+                        raise RuntimeError("bad_response_signature")
+                self._cloud_ok()
+                return None, ok304
             ra_raw = e.headers.get("Retry-After") if e.headers else None
             if e.code == 429 or (e.code == 503 and ra_raw):
                 try:
@@ -4822,10 +4929,11 @@ class Shield:
             return False
         cl = self._cloud
         ok = False
+        unconfirmed = False
         try:
             raw, signed = self._call2("GET", "/v1/lists", timeout=5.0, etag=self._etag, probe=time.monotonic() >= cl["paused_until"], mark_ok=False, caps=True)
             if raw is not None:
-                if self.require_signed_lists and not signed:
+                if not signed and (self.require_signed_lists or (self._signed_sticky and cl["saw_signed"])):
                     raise RuntimeError("unsigned_lists_rejected")
                 try:
                     doc = json.loads(raw)
@@ -4835,6 +4943,9 @@ class Shield:
                     self._cloud_fail("http", "invalid JSON in response")
                     raise
                 self._cloud_ok()
+                if signed:
+                    cl["saw_signed"] = True
+                    cl["signed_at"] = time.monotonic()
                 # A document older than the one in use is refused as a whole. `seq` rises with every document the rule
                 # server builds; the mark is taken from signed documents only and is forgotten with the lists.
                 seq = _policy_int(doc.get("seq"), 0, _POLICY_MAX_INT)
@@ -4843,32 +4954,48 @@ class Shield:
                 if seq is not None and signed:
                     self._pol["seq"] = seq
                 compiled = _compile_lists(doc)
+                # The version comes back in a request header: anything that is not a short printable token is not kept.
+                ver = doc.get("version")
                 with self._lock:
                     self._lists = compiled
-                    self._etag = doc.get("version")
+                    self._etag = ver if isinstance(ver, str) and _ETAG_RX.match(ver) else None
                 cl["signed_lists"] = signed
                 self._policy_accept(doc, signed)
                 if compiled["rejected"]:
                     self._log("info", "rules_rejected", f"{compiled['rejected']} rule(s) from the cloud were not applied locally: {compiled['rejected_ranges']} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, {compiled['rejected'] - compiled['rejected_ranges']} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.")
                 if self.cache_path:
-                    part = f"{self.cache_path}.part"
-                    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        # Plan and policy are never kept on disk: they count only with the signature they arrived with.
-                        json.dump({k: v for k, v in doc.items() if k not in ("ent", "policy")} if ("ent" in doc or "policy" in doc) else doc, fh)
-                    os.replace(part, self.cache_path)
-            elif self._pol["confirmable"]:
-                self._pol["ok_at"] = time.monotonic()  # not modified: the policy in force is still the server's
-            cl["lists_ok"] = time.monotonic()
-            if cl["lists_expired"]:
-                cl["lists_expired"] = False
-                self._warned.discard("lists_expired")
+                    # Keeping the lists for the next start is best effort: a folder that cannot be written does not
+                    # make the update that was just applied a failed one.
+                    try:
+                        self._cache_store(doc, signed)
+                    except Exception as e:
+                        self._log("warn", "cache_write", f"The saved copy of the rules could not be written ({type(e).__name__}); rule updates are not affected.")
+            else:
+                # Not modified. Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules
+                # in use keep their age, and after an hour without a signed answer the whole document is asked for again.
+                must_sign = self.require_signed_lists or (self._signed_sticky and cl["saw_signed"])
+                if must_sign and not signed:
+                    if time.monotonic() - cl["signed_at"] > cl["recheck_s"]:
+                        with self._lock:
+                            self._etag = None
+                        cl["recheck_s"] = (45 + random.random() * 30) * 60
+                    unconfirmed = True
+                else:
+                    if signed:
+                        cl["signed_at"] = time.monotonic()
+                    if self._pol["confirmable"]:
+                        self._pol["ok_at"] = time.monotonic()  # the policy in force is still the server's
+            if not unconfirmed:
+                cl["lists_ok"] = time.monotonic()
+                if cl["lists_expired"]:
+                    cl["lists_expired"] = False
+                    self._warned.discard("lists_expired")
             self.last_refresh, self.last_error = time.time(), None
             ok = True
         except Exception as e:
             self._failed("lists", e)
             if "unsigned_lists_rejected" in str(e):
-                self._log("warn", "unsigned_lists", "require_signed_lists is on but the server response carried no valid signature; the update was not applied.")
+                self._log("warn", "unsigned_lists", "The rule server answered without a valid signature although rules documents are signed (require_signed_lists, or an earlier signed answer); the update was not applied.")
             if "stale_lists_rejected" in str(e):
                 self._log("info", "stale_lists", "The rule server answered with a rules document older than the one in use; it was not applied.")
         # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
@@ -4876,6 +5003,81 @@ class Shield:
         backoff = min(300.0, self.refresh * (2 ** min(fails, 6))) if fails > 0 else (self._pol["refresh"] or self.refresh)
         cl["next_refresh"] = time.monotonic() + backoff * ((0.75 + random.random() * 0.5) if fails > 0 else 1.0)
         return ok
+
+    # ---- the saved copy of the rules --------------------------------------------------------------------------------
+    # A file in a folder that others may reach is not a source of rules unless it proves where it came from: the
+    # content carries a MAC made with the pairing secret, so an engine that is not paired never reads it, and neither
+    # does one whose secret differs from the one that wrote it.
+
+    def _cache_mac(self, payload: bytes) -> bytes:
+        return hmac.new(self._sec.encode(), b"redme-shield lists cache\n" + payload, hashlib.sha256).hexdigest().encode("ascii")
+
+    def _cache_store(self, doc: dict, signed: bool) -> None:
+        """Writes the lists document for the next start. The file is made new each time (a temporary file with a random
+        name in the same folder, created exclusively and without following a link, then renamed over the old one), so
+        nothing a link points to is ever written to, and the old file is replaced as a whole or not at all. Plan and
+        policy are never kept on disk: they count only with the signature they arrived with. Whether the document was
+        signed is kept inside what the MAC covers."""
+        path = self.cache_path
+        kept = {k: v for k, v in doc.items() if k not in ("ent", "policy")} if ("ent" in doc or "policy" in doc) else doc
+        payload = json.dumps({"signed": bool(signed), "at": int(time.time()), "doc": kept}, separators=(",", ":")).encode("utf-8")
+        blob = _CACHE_MAGIC + self._cache_mac(payload) + b"\n" + payload
+        tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{secrets.token_hex(8)}.part")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(blob)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _cache_load(self) -> None:
+        """Uses the saved lists of an earlier run: only when this engine is paired, the file is a regular file that
+        group and others cannot write (and that is not a link), the MAC matches, and the age (taken from inside the
+        MAC) is within `lists_max_stale`. With `require_signed_lists` on, only a copy of a signed document counts. A
+        file in any other form (the one older versions wrote included) is ignored. Never raises."""
+        try:
+            path = self.cache_path
+            posix = os.name == "posix"
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or (posix and st.st_mode & 0o022):
+                return
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or (posix and st.st_mode & 0o022):
+                    return
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    data = fh.read(_MAX_RESP_BYTES + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            n = len(_CACHE_MAGIC)
+            if len(data) > _MAX_RESP_BYTES or not data.startswith(_CACHE_MAGIC) or data[n + 64:n + 65] != b"\n":
+                return
+            payload = data[n + 65:]
+            if not hmac.compare_digest(data[n:n + 64], self._cache_mac(payload)):
+                return
+            box = json.loads(payload)
+            doc = box.get("doc") if isinstance(box, dict) else None
+            at = box.get("at") if isinstance(box, dict) else None
+            if not isinstance(doc, dict) or isinstance(at, bool) or not isinstance(at, (int, float)):
+                return
+            if self.require_signed_lists and box.get("signed") is not True:
+                return
+            age = time.time() - at
+            # A cache older than the staleness limit is ignored: nobody could retract those rules meanwhile.
+            if age < -86400 or (self.lists_max_stale and age > self.lists_max_stale):
+                return
+            self._lists = _compile_lists(doc)
+            self._cloud["lists_ok"] = time.monotonic() - max(0.0, age)
+        except Exception:
+            pass
 
     def collect_runtime_sbom(self) -> dict[str, object]:
         """The same inventory as the module-level function."""
@@ -4963,7 +5165,10 @@ class ShieldMiddleware:
 
     async def __call__(self, scope, receive, send):
         sh = self.shield
-        if scope.get("type") != "http" or sh.disabled:
+        typ = scope.get("type")
+        if typ != "http" or sh.disabled:
+            if typ == "websocket" and not sh.disabled:
+                return await self._websocket(scope, receive, send)
             return await self.app(scope, receive, send)
         method = "GET"
         path = "/"
@@ -5031,6 +5236,35 @@ class ShieldMiddleware:
             except Exception:
                 pass
 
+
+    async def _websocket(self, scope, receive, send):
+        """A WebSocket connection gets the address rules: the same decision as for an http request with its path,
+        headers and client. A refusal is answered here, by closing the handshake (code 1008) without the application
+        seeing the connection. A decoy, or anything else that is not a refusal, passes to the application untouched,
+        and so does every connection for which the decision fails: this never raises into the application."""
+        sh = self.shield
+        refuse = False
+        try:
+            headers: dict = {}
+            for hk, hv in (scope.get("headers") or []):
+                name = hk.decode("latin1").lower()
+                val = hv.decode("latin1")
+                headers[name] = f"{headers[name]}, {val}" if name in headers else val
+            pre = sh._resolve((scope.get("client") or ("", 0))[0], headers)
+            decision = sh.decide_request("GET", scope.get("path", "/"), (scope.get("query_string") or b"").decode("latin1"),
+                                         headers.get("host", ""), None, headers, req=scope, _lower=True, _pre=pre)
+            # A refusal is the engine's refusal (status 400-599); a decoy or a follow-up page is a 200 answer.
+            refuse = decision is not None and (decision is sh._forbidden or int(decision[0]) >= 400)
+        except Exception:
+            refuse = False
+        if not refuse:
+            return await self.app(scope, receive, send)
+        try:
+            msg = await receive()  # the server's `websocket.connect`
+            if msg.get("type") != "websocket.disconnect":
+                await send({"type": "websocket.close", "code": 1008})
+        except Exception:
+            pass  # the connection is gone
 
     async def _maze_drip(self, decision, out, method, receive, send):
         """A slow download: one piece a second from the event loop, so nothing waits in a thread and no worker is
@@ -5470,11 +5704,42 @@ def _cli_clean_env_val(v) -> str:
     return re.sub(r'[\r\n\0"$\\`]', "", str("" if v is None else v)).strip()
 
 
+def _cli_read_regular(path: str, follow: bool = False, limit: int = 0):
+    """Reads a regular file through one descriptor, so that what was looked at is what is read. Returns (bytes, stat).
+    A pipe or a device is refused without waiting for it. A link is refused unless `follow` is set; where the system
+    cannot say so at open time, the file that was opened must be the one that was looked at first. With `limit` above 0
+    a larger file is refused, however it grew after it was looked at. Raises OSError."""
+    name = os.path.basename(path)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    lst = None
+    if not follow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        lst = os.lstat(path)
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(f"{name} is not a regular file")
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (lst is not None and not os.path.samestat(lst, st)):
+            raise OSError(f"{name} is not a regular file")
+        if limit and st.st_size > limit:
+            raise OSError(f"{name} is larger than {limit} bytes")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(limit + 1) if limit else f.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if limit and len(data) > limit:
+        raise OSError(f"{name} is larger than {limit} bytes")
+    return data, st
+
+
 def _env_ignored(env_path: str) -> bool:
     """True when a .gitignore next to .env lists it (plain `.env`, `/.env`, `.env*` or `*.env`)."""
     try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(env_path)), ".gitignore"), "r", encoding="utf-8") as f:
-            rows = [ln.strip() for ln in f.read().splitlines()]
+        raw, _ = _cli_read_regular(os.path.join(os.path.dirname(os.path.abspath(env_path)), ".gitignore"), True)
+        rows = [ln.strip() for ln in raw.decode("utf-8").splitlines()]
         return any(r in (".env", "/.env", ".env*", "/.env*", "*.env", ".env.*") for r in rows)
     except (OSError, UnicodeDecodeError):
         return False
@@ -5520,6 +5785,7 @@ def _cli_replace_file(dest: str, data: bytes, new_mode: int = 0o600) -> None:
     renamed = False
     if fd is not None:
         try:
+            kept = True
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
@@ -5527,22 +5793,29 @@ def _cli_replace_file(dest: str, data: bytes, new_mode: int = 0o600) -> None:
                     os.fsync(f.fileno())
                 except OSError:
                     pass
-            kept = True
-            if st is not None:
-                if hasattr(os, "chown"):
-                    try:
-                        os.chown(tmp, st.st_uid, st.st_gid)
-                    except OSError:
+                # Everything done to the temporary file is done through the descriptor it was created with: a name that
+                # was given to something else in the meantime (a link to another file) is not followed.
+                if st is not None:
+                    if hasattr(os, "fchown"):
                         try:
-                            os.chown(tmp, -1, st.st_gid)
+                            os.fchown(f.fileno(), st.st_uid, st.st_gid)
                         except OSError:
-                            pass
-                try:
-                    os.chmod(tmp, stat.S_IMODE(st.st_mode) & 0o777)
-                except OSError:
-                    pass
-                now = os.lstat(tmp)
-                kept = now.st_uid == st.st_uid and now.st_gid == st.st_gid and st.st_nlink <= 1
+                            try:
+                                os.fchown(f.fileno(), -1, st.st_gid)
+                            except OSError:
+                                pass
+                    try:
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode) & 0o777)
+                        else:
+                            os.chmod(tmp, stat.S_IMODE(st.st_mode) & 0o777)
+                    except OSError:
+                        pass
+                made = os.fstat(f.fileno())
+            if not os.path.samestat(os.lstat(tmp), made):
+                raise OSError(f"the temporary file for {os.path.basename(dest)} was replaced while it was written")
+            if st is not None:
+                kept = made.st_uid == st.st_uid and made.st_gid == st.st_gid and st.st_nlink <= 1
                 if not kept and not os.access(dest, os.W_OK):
                     kept = True  # not writable in place: replace it
             if kept:
@@ -5559,29 +5832,39 @@ def _cli_replace_file(dest: str, data: bytes, new_mode: int = 0o600) -> None:
                 pass
     if renamed:
         return
-    _cli_rewrite_in_place(dest, data)
+    _cli_rewrite_in_place(dest, data, st)
 
 
-def _cli_rewrite_in_place(dest: str, data: bytes) -> None:
+def _cli_rewrite_in_place(dest: str, data: bytes, looked_at=None) -> None:
     """Writes `data` over an existing file without cutting it first: the bytes from the first one that differs are
-    written, the length is then set, and a failure puts the old bytes back."""
+    written, the length is then set, and a failure puts the old bytes back. The file is opened once, without following
+    a link, and what is read and what is written is that one file: a regular file, and the one that was looked at
+    first (`looked_at`, a stat result) when the caller says which."""
     import errno
     binary = getattr(os, "O_BINARY", 0)
-    with open(dest, "rb") as f:
-        orig = f.read()
-    same = 0
-    for same in range(min(len(orig), len(data)) + 1):
-        if same == len(orig) or same == len(data) or orig[same] != data[same]:
-            break
-    fd = os.open(dest, os.O_WRONLY | binary | getattr(os, "O_NOFOLLOW", 0))
-
-    def put(buf: bytes) -> None:
-        os.lseek(fd, same, 0)
-        view = memoryview(buf)[same:]
-        while view:
-            view = view[os.write(fd, view):]
-
+    fd = os.open(dest, os.O_RDWR | binary | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
+        got = os.fstat(fd)
+        if not stat.S_ISREG(got.st_mode) or (looked_at is not None and not os.path.samestat(looked_at, got)):
+            raise OSError(f"{os.path.basename(dest)} is not the regular file that was looked at")
+        parts = []
+        while True:
+            piece = os.read(fd, 1 << 20)
+            if not piece:
+                break
+            parts.append(piece)
+        orig = b"".join(parts)
+        same = 0
+        for same in range(min(len(orig), len(data)) + 1):
+            if same == len(orig) or same == len(data) or orig[same] != data[same]:
+                break
+
+        def put(buf: bytes) -> None:
+            os.lseek(fd, same, 0)
+            view = memoryview(buf)[same:]
+            while view:
+                view = view[os.write(fd, view):]
+
         try:
             put(data)
             if len(data) < len(orig):
@@ -5675,11 +5958,13 @@ def _cli_upsert_env_file(env_path: str, kv: dict):
     if st is not None and stat.S_ISLNK(st.st_mode):
         return "symlink", notes
     data = None
+    mode = 0o600
     if st is not None:
-        with open(env_path, "rb") as f:
-            data = f.read()
+        # One descriptor, opened without following a link: what was looked at is what is read, and its mode is the
+        # mode that is kept.
+        data, got = _cli_read_regular(env_path)
+        mode = stat.S_IMODE(got.st_mode) & 0o777
     _cli_replace_file(env_path, _cli_upsert_env_bytes(data, kv), 0o600)
-    mode = stat.S_IMODE(st.st_mode) & 0o777 if st is not None else 0o600
     if st is not None and (mode & 0o044) and os.name != "nt":
         notes.append(f".env can be read by other users on this machine (mode {mode:o}); its mode was left as it was. Consider chmod 600 .env.")
     if not _env_ignored(env_path):
@@ -5695,9 +5980,9 @@ def _ensure_seed(env_path: str, notes=None) -> str:
         if os.environ.get("REDME_SHIELD_SEED"):
             return "environment"
         if os.path.exists(env_path):
-            with open(env_path, "rb") as f:
-                if _ENV_SEED_RX.search(f.read()):
-                    return "present"
+            # (A link is read here: this only asks whether a seed is set; a pipe is refused without waiting for it.)
+            if _ENV_SEED_RX.search(_cli_read_regular(env_path, True)[0]):
+                return "present"
         state, got = _cli_upsert_env_file(env_path, {"REDME_SHIELD_SEED": secrets.token_hex(32)})
         if state == "symlink":
             return "symlink"

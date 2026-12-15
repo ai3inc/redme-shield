@@ -23,6 +23,22 @@ from redmeshield import Shield, inspect_policy  # noqa: E402
 with open(os.path.join(os.path.dirname(__file__), "policy_vectors.json"), encoding="utf-8") as _fh:
     V = json.load(_fh)
 SECRET = "shs_test"
+CACHE_MAGIC = b"redme-shield-cache 2 "
+
+
+def cache_blob(doc, signed=True, at=None, secret=SECRET):
+    """A saved copy of the rules as the engine writes it: a MAC made with the pairing secret, a line end, then the
+    payload (whether the document was signed, when it was saved, the document)."""
+    payload = json.dumps({"signed": signed, "at": int(time.time()) if at is None else at, "doc": doc}, separators=(",", ":")).encode()
+    return CACHE_MAGIC + hmac.new(secret.encode(), b"redme-shield lists cache\n" + payload, hashlib.sha256).hexdigest().encode() + b"\n" + payload
+
+
+def read_cache(data, secret=SECRET):
+    n = len(CACHE_MAGIC)
+    assert data.startswith(CACHE_MAGIC) and data[n + 64:n + 65] == b"\n"
+    payload = data[n + 65:]
+    assert hmac.compare_digest(data[n:n + 64], hmac.new(secret.encode(), b"redme-shield lists cache\n" + payload, hashlib.sha256).hexdigest().encode())
+    return json.loads(payload)
 
 
 def generate(doc, gen):
@@ -128,6 +144,8 @@ class RuleServer:
     def __init__(self, **kw):
         self.doc = {"version": "v1"}
         self.sign = True
+        self.sign304 = True
+        self.bad304 = False
         self.not_modified = False
         self.down = False
         self.usage = []
@@ -162,7 +180,12 @@ class RuleServer:
         if path == "/v1/lists":
             self.list_headers.append(hdr)
             if self.not_modified:
-                raise urllib.error.HTTPError(req.full_url, 304, "not modified", email.message.Message(), io.BytesIO(b""))
+                h304 = email.message.Message()
+                if self.bad304:
+                    h304["x-shield-resp-sig"] = "0" * 64
+                elif self.sign and self.sign304:
+                    h304["x-shield-resp-sig"] = hmac.new(SECRET.encode(), f"resp\n{hdr['x-shield-nonce']}\n304\n{hashlib.sha256(b'').hexdigest()}".encode(), hashlib.sha256).hexdigest()
+                raise urllib.error.HTTPError(req.full_url, 304, "not modified", h304, io.BytesIO(b""))
             body = json.dumps(self.doc).encode()
             headers = {}
             if self.sign:
@@ -296,7 +319,7 @@ class TestSharedQuarantine(PolicyCase):
         h = self.server()
         h.sign = False
         h.doc = dict(fleet_doc(1, ["45.1.2.3"]), ip=["45.7.7.7"])
-        self.assertTrue(h.s.refresh_now())
+        self.assertTrue(h.s.refresh_now())  # a rule server that has never signed an answer for this process
         self.assertIsNone(get(h.s, "45.1.2.3"), "unsigned policy must not act")
         self.assertEqual(status(get(h.s, "45.7.7.7")), 403)
         p = h.s.stats()["cloud"]["policy"]
@@ -306,8 +329,10 @@ class TestSharedQuarantine(PolicyCase):
         h.doc = fleet_doc(2, ["45.1.2.3"])
         h.s.refresh_now()
         h.sign = False
-        h.doc = fleet_doc(3, ["45.1.2.9"])
-        h.s.refresh_now()
+        h.doc = dict(fleet_doc(3, ["45.1.2.9"]), ip=["45.9.9.9"])
+        self.assertFalse(h.s.refresh_now(), "after a signed answer an unsigned one is refused as a whole")
+        self.assertIn("unsigned_lists_rejected", h.s.last_error)
+        self.assertIsNone(get(h.s, "45.9.9.9"))
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
         self.assertIsNone(get(h.s, "45.1.2.9"))
         self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 2)
@@ -433,7 +458,7 @@ class TestExpiryAndRollback(PolicyCase):
         # An unsigned document cannot raise the mark.
         h.sign = False
         h.doc = {"version": "e", "seq": 9000000, "ip": []}
-        self.assertTrue(h.s.refresh_now())
+        self.assertFalse(h.s.refresh_now())
         h.sign = True
         h.doc = {"version": "f", "seq": 501, "ip": ["45.5.5.5"]}
         self.assertTrue(h.s.refresh_now())
@@ -504,18 +529,157 @@ class TestExpiryAndRollback(PolicyCase):
             h = self.server(cache_path=cache)
             h.doc = dict(fleet_doc(1, ["45.1.2.3"]), ip=["45.7.7.7"])
             h.s.refresh_now()
-            with open(cache, encoding="utf-8") as fh:
-                kept = json.load(fh)
-            self.assertNotIn("policy", kept)
-            self.assertNotIn("ent", kept)
-            self.assertEqual(kept["ip"], ["45.7.7.7"])
+            with open(cache, "rb") as fh:
+                kept = read_cache(fh.read())
+            self.assertNotIn("policy", kept["doc"])
+            self.assertNotIn("ent", kept["doc"])
+            self.assertEqual(kept["doc"]["ip"], ["45.7.7.7"])
+            self.assertIs(kept["signed"], True)
+            self.assertEqual(sorted(os.listdir(tmp)), ["lists.json"], "no temporary file is left")
             h.restore()
             # A cache file that carries a policy (written by hand, or by someone else) never applies it.
-            with open(cache, "w", encoding="utf-8") as fh:
-                json.dump(fleet_doc(9, ["45.1.2.3"]), fh)
-            s = Shield(cache_path=cache)
-            self.assertIsNone(get(s, "45.1.2.3"))
-            self.assertEqual(s.stats()["fleet"]["addresses"], 0)
+            with open(cache, "wb") as fh:
+                fh.write(cache_blob(dict(fleet_doc(9, ["45.1.2.3"]), ip=["45.7.7.8"])))
+            os.chmod(cache, 0o600)
+            h2 = self.server(cache_path=cache)
+            self.assertEqual(status(get(h2.s, "45.7.7.8")), 403, "the addresses of that file are in force")
+            self.assertIsNone(get(h2.s, "45.1.2.3"))
+            self.assertEqual(h2.s.stats()["fleet"]["addresses"], 0)
+
+
+class TestSignedRuleUpdates(PolicyCase):
+    def test_once_an_answer_was_signed_an_unsigned_one_is_refused_and_require_signed_lists_false_keeps_the_old_behaviour(self):
+        h = self.server()
+        h.doc = {"version": "a", "ip": ["45.7.7.7"]}
+        self.assertTrue(h.s.refresh_now())
+        h.sign = False
+        h.doc = {"version": "b", "ip": ["45.8.8.8"], "dynamic_uas": ["chrome/"]}
+        self.assertFalse(h.s.refresh_now())
+        self.assertIn("unsigned_lists_rejected", h.s.last_error)
+        self.assertEqual(status(get(h.s, "45.7.7.7")), 403, "the signed rules stay in force")
+        self.assertIsNone(get(h.s, "45.8.8.8"))
+        self.assertTrue(any(e.get("code") == "unsigned_lists" for e in h.events))
+        h.sign = True
+        self.assertTrue(h.s.refresh_now())
+        self.assertEqual(status(get(h.s, "45.8.8.8")), 403)
+        h.restore()
+        # The operator switches it off: in the code, or with an "off" word in the environment.
+        for kw, env in (({"require_signed_lists": False}, {}), ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "0"}), ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "off"})):
+            os.environ.update(env)
+            try:
+                h = self.server(**kw)
+                h.doc = {"version": "a", "ip": ["45.7.7.7"]}
+                self.assertTrue(h.s.refresh_now())
+                h.sign = False
+                h.doc = {"version": "b", "ip": ["45.8.8.8"]}
+                self.assertTrue(h.s.refresh_now(), f"{kw} {env}")
+                self.assertEqual(status(get(h.s, "45.8.8.8")), 403)
+                h.restore()
+            finally:
+                for k in env:
+                    del os.environ[k]
+        # `require_signed_lists=True` refuses an unsigned document from the start.
+        h = self.server(require_signed_lists=True)
+        h.sign = False
+        h.doc = {"version": "a", "ip": ["45.7.7.7"]}
+        self.assertFalse(h.s.refresh_now())
+        self.assertIsNone(get(h.s, "45.7.7.7"))
+
+    def test_not_modified_an_unsigned_answer_does_not_confirm_signed_rules_and_the_whole_document_is_asked_for_again_after_a_while(self):
+        h = self.server(lists_max_stale=60.0)
+        h.doc = fleet_doc(4, ["45.1.2.3"])
+        self.assertTrue(h.s.refresh_now())
+        ok_at = h.s._pol["ok_at"] = h.s._pol["ok_at"] - 50.0
+        lists_ok = h.s._cloud["lists_ok"] = h.s._cloud["lists_ok"] - 50.0
+        h.not_modified = True
+        h.sign304 = False
+        h.s.refresh_now()
+        self.assertEqual(h.s._pol["ok_at"], ok_at, "the policy keeps its age")
+        self.assertEqual(h.s._cloud["lists_ok"], lists_ok, "the rules keep their age")
+        self.assertEqual(h.s.stats()["cloud"]["consecutive_failures"], 0, "the server answered: not a connection failure")
+        self.assertTrue(h.list_headers[-1].get("if-none-match"), "the version is still sent")
+        # After the re-check time without a signed answer the engine asks for the document itself.
+        h.s._cloud["signed_at"] -= 2 * 3600
+        h.s.refresh_now()
+        h.not_modified = False
+        self.assertTrue(h.s.refresh_now())
+        self.assertNotIn("if-none-match", h.list_headers[-1], "asked without a version")
+        self.assertGreater(h.s._cloud["lists_ok"], lists_ok)
+        # A signed "not modified" confirms.
+        h.not_modified = True
+        h.sign304 = True
+        before = h.s._cloud["lists_ok"] = h.s._cloud["lists_ok"] - 10.0
+        self.assertTrue(h.s.refresh_now())
+        self.assertGreater(h.s._cloud["lists_ok"], before)
+
+    def test_not_modified_needs_a_version_that_was_sent_and_a_signature_that_is_right(self):
+        h = self.server()
+        # No version was sent: a "not modified" answer is a failed call.
+        h.not_modified = True
+        self.assertFalse(h.s.refresh_now())
+        self.assertIn("unexpected_304", h.s.last_error)
+        self.assertEqual(h.s.stats()["cloud"]["consecutive_failures"], 1)
+        h.not_modified = False
+        h.doc = fleet_doc(1, ["45.1.2.3"])
+        self.assertTrue(h.s.refresh_now())
+        # A signature that is not the one of this request: a failed call, the rules are not confirmed.
+        h.s._cloud["lists_ok"] = lists_ok = h.s._cloud["lists_ok"] - 10.0
+        h.not_modified = True
+        h.bad304 = True
+        self.assertFalse(h.s.refresh_now())
+        self.assertIn("bad_response_signature", h.s.last_error)
+        self.assertEqual(h.s._cloud["lists_ok"], lists_ok)
+        self.assertEqual(h.s.stats()["cloud"]["consecutive_failures"], 1)
+        self.assertEqual(status(get(h.s, "45.1.2.3")), 403, "what is in force stays in force")
+
+    def test_the_version_of_a_rules_document_goes_back_to_the_server_only_as_a_short_printable_token(self):
+        h = self.server()
+        for bad in ("v1\r\nx-injected: 1", "v\u00e9", "a b", "x" * 129, 7, None, "", "v1\n"):
+            h.doc = {"version": bad, "ip": ["45.7.7.7"]}
+            self.assertTrue(h.s.refresh_now(), str(bad))
+            h.doc = {"version": "next", "ip": ["45.8.8.8"]}
+            self.assertTrue(h.s.refresh_now(), f"the update after {bad!r}")
+            self.assertNotIn("if-none-match", h.list_headers[-1])
+            self.assertEqual(status(get(h.s, "45.8.8.8")), 403)
+        h.s.refresh_now()
+        self.assertEqual(h.list_headers[-1]["if-none-match"], "next")
+        h.doc = {"version": "x" * 128, "ip": []}
+        self.assertTrue(h.s.refresh_now())
+        h.s.refresh_now()
+        self.assertEqual(h.list_headers[-1]["if-none-match"], "x" * 128)
+
+
+class TestDecoyReport(PolicyCase):
+    def test_the_path_as_written_only_for_a_decoy_path_itself_and_a_request_a_browser_sent_is_marked_and_quarantines_nobody(self):
+        h = self.server()
+        h.doc = {"version": "p", "dynamic_prefixes": ["/backup/"]}
+        self.assertTrue(h.s.refresh_now())
+
+        def ask(path, ip, headers=None):
+            return h.s.decide_request("GET", path, "", "app.example.com", ip, headers or {})
+
+        self.assertEqual(status(ask("/backup/jane.doe@example.com/reset/tok3nvalue99887766", "45.4.0.1")), 200)
+        self.assertEqual(status(ask("/.env", "45.4.0.2")), 200)
+        self.assertEqual(status(ask("/.env", "45.4.0.3", {"sec-fetch-site": "cross-site", "sec-fetch-dest": "image"})), 200)
+        self.assertIsNone(ask("/account", "45.4.0.3"), "the visitor is not quarantined")
+        self.assertEqual(status(ask("/account", "45.4.0.2")), 403)
+        sent = []
+        while not h.s._q.empty():
+            sent.append(h.s._q.get_nowait())
+        by = {e["ip"]: e["detail"] for e in sent if e["kind"] == "decoy_hit"}
+        self.assertTrue(by.get("45.4.0.1") and by.get("45.4.0.2") and by.get("45.4.0.3"), str(sent)[:400])
+        self.assertNotIn("jane", json.dumps(by["45.4.0.1"]))
+        self.assertNotIn("tok3n", json.dumps(by["45.4.0.1"]))
+        self.assertEqual(by["45.4.0.2"]["path"], "/.env")
+        self.assertNotIn("browser", by["45.4.0.2"])
+        self.assertEqual([by["45.4.0.3"]["browser"], by["45.4.0.3"]["narrow"]], [True, True])
+        self.assertEqual(h.s.stats()["decoy_browser"], 1)
+        # A browser marker is any of the three headers; a request from a tool carries none.
+        for i, hdr in enumerate(({"origin": "https://forum.example"}, {"upgrade-insecure-requests": "1"})):
+            ip = f"45.4.1.{i + 1}"
+            self.assertEqual(status(ask("/wp-config.php", ip, hdr)), 200)
+            self.assertIsNone(ask("/account", ip), str(hdr))
+        self.assertEqual(h.s.stats()["decoy_browser"], 3)
 
 
 class TestUsage(PolicyCase):

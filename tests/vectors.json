@@ -1,5 +1,5 @@
 {
- "_comment": "Shared behaviour vectors. The Node.js, Python and Go test suites all execute this file, so the three engines cannot drift apart. want: 'pass' = request reaches the app, 200 = Mirage decoy, 403 = refused. Canaries are '<4-char prefix>_<32 hex>' (prefix and key derive from the seed). A refusal is the engine's stock 403.",
+ "_comment": "Shared behaviour vectors. The Node.js, Python and Go test suites all execute this file, so the three engines cannot drift apart. want: 'pass' = request reaches the app, 200 = Mirage decoy, 403 = refused. canary_stuff: N look-alike tokens ('<prefix>_' + 32 times one hex digit, joined by spaces) are sent before the canary: in an X-Pad header, or with canary_stuff_in 'same' in front of it in the Authorization value. canary_junk: N headers 'x-junk-<i>: 1' are sent before every other header. canary_also: the same canary is sent a second time, in an X-Request-Note header ('plain_header') or as the query 'next=<canary>' ('query'). Canaries are '<4-char prefix>_<32 hex>' (prefix and key derive from the seed). A refusal is the engine's stock 403.",
  "canonical_email": [
   {
    "in": "Dev.Ops+ci@googlemail.com",
@@ -322,6 +322,146 @@
    "kind": "decoy",
    "value": "/phpinfo.php",
    "broad": false
+  },
+  {
+   "kind": "ua",
+   "value": "chrome/14",
+   "broad": true
+  },
+  {
+   "kind": "ua",
+   "value": "firefox/14",
+   "broad": true
+  },
+  {
+   "kind": "ua",
+   "value": "version/26",
+   "broad": true
+  },
+  {
+   "kind": "ua",
+   "value": "iphone os 19",
+   "broad": true
+  },
+  {
+   "kind": "ua",
+   "value": "edg/14",
+   "broad": true
+  },
+  {
+   "kind": "ua",
+   "value": "sqlmap/1.7",
+   "broad": false
+  },
+  {
+   "kind": "ua",
+   "value": "python-requests/2",
+   "broad": false
+  },
+  {
+   "kind": "prefix",
+   "value": "/api/u",
+   "broad": true
+  },
+  {
+   "kind": "prefix",
+   "value": "/api/v1/u",
+   "broad": true
+  },
+  {
+   "kind": "prefix",
+   "value": "/_next/s",
+   "broad": true
+  },
+  {
+   "kind": "prefix",
+   "value": "/static/c",
+   "broad": true
+  },
+  {
+   "kind": "prefix",
+   "value": "/prod",
+   "broad": true
+  },
+  {
+   "kind": "prefix",
+   "value": "/chec",
+   "broad": true
+  },
+  {
+   "kind": "prefix",
+   "value": "/api/users",
+   "broad": true
+  },
+  {
+   "kind": "prefix",
+   "value": "/api/.env",
+   "broad": false
+  },
+  {
+   "kind": "prefix",
+   "value": "/admin/phpmyadmin",
+   "broad": false
+  },
+  {
+   "kind": "prefix",
+   "value": "/api/v1/.env",
+   "broad": false
+  },
+  {
+   "kind": "prefix",
+   "value": "/.git/",
+   "broad": false
+  },
+  {
+   "kind": "decoy",
+   "value": "/checkout",
+   "broad": true
+  },
+  {
+   "kind": "decoy",
+   "value": "/dashboard",
+   "broad": true
+  },
+  {
+   "kind": "decoy",
+   "value": "/login/",
+   "broad": true
+  },
+  {
+   "kind": "decoy",
+   "value": "/api/login",
+   "broad": true
+  },
+  {
+   "kind": "decoy",
+   "value": "/app/settings",
+   "broad": true
+  },
+  {
+   "kind": "decoy",
+   "value": "/dashboard/.env",
+   "broad": false
+  },
+  {
+   "kind": "decoy",
+   "value": "/app/.env",
+   "broad": false
+  },
+  {
+   "kind": "decoy",
+   "value": "/config.php",
+   "broad": false
+  },
+  {
+   "kind": "decoy",
+   "value": "/cpanel/phpinfo.php",
+   "broad": false
+  },
+  {
+   "kind": "decoy",
+   "value": "/admin/config.php",
+   "broad": false
   }
  ],
  "client_ip": [
@@ -626,6 +766,30 @@
     "x-forwarded-for": "6.6.6.6, 198.51.100.1, 10.0.0.9, 10.0.0.8"
    },
    "ip": "198.51.100.1",
+   "scope": ""
+  },
+  {
+   "name": "client_ip_header holding two values: the last one is the one the proxy wrote",
+   "config": {
+    "client_ip_header": "x-real-ip"
+   },
+   "peer": "10.0.0.5",
+   "headers": {
+    "x-real-ip": "198.51.100.77, 203.0.113.9"
+   },
+   "ip": "203.0.113.9",
+   "scope": ""
+  },
+  {
+   "name": "client_ip_header naming X-Forwarded-For: the entry the proxy appended, not the one the client wrote",
+   "config": {
+    "client_ip_header": "x-forwarded-for"
+   },
+   "peer": "10.0.0.5",
+   "headers": {
+    "x-forwarded-for": "198.51.100.77, 203.0.113.9"
+   },
+   "ip": "203.0.113.9",
    "scope": ""
   }
  ],
@@ -2539,6 +2703,273 @@
    "stats": {
     "canary_seen": 3
    }
+  },
+  {
+   "name": "a decoy path asked for by a browser (an image link on another site) gets the decoy and quarantines nobody",
+   "config": {},
+   "steps": [
+    {
+     "peer": "198.51.100.7",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site",
+      "sec-fetch-dest": "image",
+      "sec-fetch-mode": "no-cors"
+     }
+    },
+    {
+     "peer": "198.51.100.7",
+     "path": "/checkout",
+     "want": "pass",
+     "headers": {
+      "sec-fetch-site": "none"
+     }
+    },
+    {
+     "peer": "198.51.100.7",
+     "path": "/.git/config",
+     "want": 200,
+     "headers": {
+      "origin": "https://forum.example"
+     }
+    },
+    {
+     "peer": "198.51.100.7",
+     "path": "/account",
+     "want": "pass"
+    },
+    {
+     "peer": "198.51.100.7",
+     "path": "/wp-config.php",
+     "want": 200,
+     "headers": {
+      "upgrade-insecure-requests": "1"
+     }
+    },
+    {
+     "peer": "198.51.100.7",
+     "path": "/account",
+     "want": "pass"
+    },
+    {
+     "peer": "198.51.100.8",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "198.51.100.8",
+     "path": "/account",
+     "want": 403
+    }
+   ]
+  },
+  {
+   "name": "a canary from a decoy a browser was given is still a canary",
+   "config": {},
+   "steps": [
+    {
+     "peer": "198.51.100.7",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site",
+      "sec-fetch-dest": "image",
+      "sec-fetch-mode": "no-cors"
+     }
+    },
+    {
+     "peer": "203.0.113.90",
+     "path": "/api/billing",
+     "want": 403,
+     "canary_from": 0
+    },
+    {
+     "peer": "203.0.113.90",
+     "path": "/api/orders",
+     "want": 403
+    }
+   ]
+  },
+  {
+   "name": "allow_paths: a path with a dot segment, a doubled or an encoded slash is not exempt",
+   "config": {
+    "allow_paths": [
+     "/health"
+    ]
+   },
+   "steps": [
+    {
+     "peer": "203.0.113.60",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/health",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/health/live",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/health/../admin",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/health/./x",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/health//x",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/health/..",
+     "want": 403
+    }
+   ]
+  },
+  {
+   "name": "a block list takes IPv6 ranges of global unicast space only",
+   "config": {},
+   "lists": {
+    "cidr": [
+     "::2/48",
+     "::ffff:0:0/96",
+     "64:ff9b::/96",
+     "fc00::/48",
+     "2001:db8:5::/48",
+     "198.51.100.0/24"
+    ]
+   },
+   "steps": [
+    {
+     "peer": "203.0.113.9",
+     "path": "/",
+     "want": "pass"
+    },
+    {
+     "peer": "8.8.8.8",
+     "path": "/",
+     "want": "pass"
+    },
+    {
+     "peer": "2001:db8:5::1",
+     "path": "/",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.20",
+     "path": "/",
+     "want": 403
+    },
+    {
+     "peer": "2001:db8:6::1",
+     "path": "/",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "a request filled with look-alike tokens does not hide a canary",
+   "config": {},
+   "steps": [
+    {
+     "peer": "203.0.113.10",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "198.51.100.200",
+     "path": "/api/billing",
+     "want": 403,
+     "canary_from": 0,
+     "canary_stuff": 8
+    },
+    {
+     "peer": "198.51.100.200",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.201",
+     "path": "/api/billing",
+     "want": 403,
+     "canary_from": 0,
+     "canary_stuff_in": "same",
+     "canary_stuff": 8
+    },
+    {
+     "peer": "198.51.100.201",
+     "path": "/api/orders",
+     "want": 403
+    }
+   ]
+  },
+  {
+   "name": "a canary in a credential header quarantines also when the same request carries it elsewhere",
+   "config": {},
+   "steps": [
+    {
+     "peer": "203.0.113.10",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "198.51.100.220",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_also": "plain_header"
+    },
+    {
+     "peer": "198.51.100.220",
+     "path": "/api",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.221",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_also": "query"
+    },
+    {
+     "peer": "198.51.100.221",
+     "path": "/api",
+     "want": 403
+    }
+   ]
+  },
+  {
+   "name": "a canary in a credential header is found behind any number of other headers",
+   "config": {},
+   "steps": [
+    {
+     "peer": "203.0.113.10",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "198.51.100.230",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_junk": 70
+    },
+    {
+     "peer": "198.51.100.230",
+     "path": "/api",
+     "want": 403
+    }
+   ]
   }
  ],
  "seeded": {

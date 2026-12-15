@@ -66,10 +66,14 @@ module RedmeShield
       @explicit_proxy = !@trusted_proxies.nil? || !@client_ip_header.empty? || !hops_raw.to_s.strip.empty?
       @refresh_ms = [10_000, (opts[:refresh_ms] || 30_000).to_i].max
       @timeout_ms = [[(opts[:timeout_ms] || 1500).to_i, 200].max, 5000].min
-      @quarantine_ttl_ms = [[(opts[:quarantine_ttl_ms] || 1_800_000).to_i, 10_000].max, 86_400_000].min
+      @quarantine_ttl_ms = [[(opts[:quarantine_ttl_ms] || 1_800_000).to_i, 10_000].max, MAX_QUARANTINE_MS].min
       stale = opts.key?(:lists_max_stale_ms) ? opts[:lists_max_stale_ms] : env['REDME_SHIELD_LISTS_MAX_STALE_MS']
       @lists_max_stale_ms = stale.nil? || stale.to_s.empty? ? 86_400_000 : [0, stale.to_i].max
       @require_signed_lists = opts[:require_signed_lists] == true || RedmeShield.env_flag(env['REDME_SHIELD_REQUIRE_SIGNED_LISTS'])
+      # Once the rule server has signed a rules document, this process takes no unsigned one from it any more
+      # (require_signed_lists: false / REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches that off).
+      @signed_sticky = !(opts[:require_signed_lists] == false || OFF_WORDS.include?(env['REDME_SHIELD_REQUIRE_SIGNED_LISTS'].to_s.strip.downcase))
+      @last_304_signed = false
       @extra_decoys = {}
       (opts[:extra_decoys] || {}).each { |k, v| @extra_decoys[k.to_s.downcase] = v.to_s if k.to_s.start_with?('/') }
       allow_paths = opts.key?(:allow_paths) && !opts[:allow_paths].nil? ? opts[:allow_paths] : RedmeShield.env_list(env['REDME_SHIELD_ALLOW_PATHS'])
@@ -89,7 +93,8 @@ module RedmeShield
       @sbom_sent_at = 0
       @sbom_try = nil
       @started = now_ms
-      @cloud = { state: @cloud_enabled ? 'starting' : 'off', fails: 0, paused_until: 0, last_ok: 0, lists_ok: 0, lists_expired: false, next_refresh: 0, signed_lists: false, skew_s: nil }
+      @cloud = { state: @cloud_enabled ? 'starting' : 'off', fails: 0, paused_until: 0, last_ok: 0, lists_ok: 0, lists_expired: false, next_refresh: 0, signed_lists: false, skew_s: nil,
+                 saw_signed: false, signed_at: @started, recheck_ms: (45 + (rand * 30)) * 60_000 }
       @ev_tokens = 20.0
       @ev_refill = now_ms
       @ev_seen = {}
@@ -140,7 +145,7 @@ module RedmeShield
       t = now_ms
       @vis = { quarantined: [], qn: 0, decoy: 0, canary: 0, seen: 0, scanner: 0, scanner_req: 0, burst: 0, refused: 0, crawler: 0, tokens: 30.0, refill: t, suppressed: 0, timer: nil,
                b_canary: { tokens: 10.0, refill: t }, b_quarantine: { tokens: 10.0, refill: t }, b_crawler: { tokens: 10.0, refill: t } }
-      @cv = { scanner_ua: 0, bursts: 0, canary_seen: 0 }
+      @cv = { scanner_ua: 0, bursts: 0, canary_seen: 0, decoy_browser: 0 }
       # Paths the application serves itself are never decoys (see real_path?).
       @real_path = opts[:real_path].respond_to?(:call) ? opts[:real_path] : nil
       @public_dir = opts[:public_dir].to_s.sub(%r{/+\z}, '')
@@ -240,15 +245,23 @@ module RedmeShield
     end
 
     # Searched for by position: every `<prefix>_` occurrence (up to the budget, within the first CANARY_SCAN_BYTES)
-    # is checked. Returns the nonce of a valid token, or ''.
+    # is checked. Returns the nonce of a valid token, or ''. `budget` is [candidates, prefixes]: a request has one
+    # budget for candidates in the form of a canary (each costs keyed hashes) and one for places where only the prefix
+    # stands (each costs a comparison). Without the second number (nil), every occurrence costs one candidate.
     def canary_in(text, budget)
       t = text.bytesize > CANARY_SCAN_BYTES ? text.byteslice(0, CANARY_SCAN_BYTES) : text
       t = t.b
       i = t.index(@pfx_u)
       while i && budget[0].positive?
-        budget[0] -= 1
         body = t[i + 5, 32]
-        if body && body.length == 32 && /\A[0-9a-f]{32}\z/.match?(body)
+        shaped = !body.nil? && body.length == 32 && /\A[0-9a-f]{32}\z/.match?(body)
+        if shaped || budget[1].nil?
+          budget[0] -= 1
+        else
+          budget[1] -= 1
+          break if budget[1] <= 0
+        end
+        if shaped
           nonce = body[0, 12]
           return nonce if OpenSSL.fixed_length_secure_compare(body[12, 20], h("m|#{nonce}")[0, 20])
         end
@@ -261,13 +274,20 @@ module RedmeShield
       !canary_in(text.to_s, [CANARY_MAX_WINDOWS]).empty?
     end
 
-    # True when the request was assembled by a web browser (it carries Sec-Fetch-Site or Origin).
+    # True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
+    # Upgrade-Insecure-Requests). A page, another site's or the application's own script copying a value out of a link,
+    # can make a browser put a value into any header, so a canary in a browser request does not prove who took it.
+    # Requests from tools carry none of these headers.
     def sent_by_browser?(headers)
       sfs = headers['sec-fetch-site']
       return true if sfs.is_a?(Array) || (sfs.is_a?(String) && !sfs.empty?)
 
       origin = headers['origin']
-      origin.is_a?(Array) || (origin.is_a?(String) && !origin.empty?)
+      return true if origin.is_a?(Array) || (origin.is_a?(String) && !origin.empty?)
+
+      # Sent by browsers with a page load, also to plain-http sites, where Sec-Fetch-Site is left out.
+      uir = headers['upgrade-insecure-requests']
+      uir.is_a?(Array) || (uir.is_a?(String) && !uir.empty?)
     end
 
     # Where a replayed canary can arrive, and what it proves. Returns nil or [nonce, where]:
@@ -277,27 +297,36 @@ module RedmeShield
     #   'cookie'     — reported and nothing else: a cookie can be planted in a visitor's browser.
     def find_canary(headers, query, path)
       pfx = @pfx
-      budget = [CANARY_MAX_CHECKS]
+      # One budget for the whole request: a request stuffed with look-alike tokens costs a fixed number of checks.
+      budget = [CANARY_MAX_CHECKS, CANARY_MAX_PREFIXES]
       look = lambda do |v|
         next '' unless v.include?(pfx)
 
         v = v.b
-
+        v = v.byteslice(0, CANARY_SCAN_BYTES) if v.bytesize > CANARY_SCAN_BYTES
         hit = canary_in(v, budget)
-        hit = canary_in(v.gsub(/%5f/i, '_'), budget) if hit.empty? && v.include?('%5')
+        hit = canary_in(v.gsub(/%5f/i, '_'), budget) if hit.empty? && budget[0].positive? && v.include?('%5')
+        # The budget is spent: the request holds eight values in the exact form of this installation's canaries that
+        # are none, or its canary prefix hundreds of times. Nothing ordinary looks like that. It counts as a canary,
+        # so that filling a request with look-alikes does not hide a real one behind them.
+        hit = CANARY_STUFFED if hit.empty? && (budget[0] <= 0 || budget[1] <= 0)
         hit
       end
       weak = nil
       cookie = nil
       n = 0
       headers.each do |k, v|
+        # Past the first headers only those that hold a credential are still looked at, so that a real canary cannot
+        # be pushed out of sight with a row of other headers. The two budgets above bound the work either way.
         n += 1
-        break if n > CANARY_MAX_HEADERS
+        next if n > CANARY_MAX_HEADERS && !CREDENTIAL_HEADER_RX.match?(RedmeShield.bin(k.to_s))
 
-        unless v.is_a?(String)
-          next unless v.is_a?(Array)
-
-          v = v.join(', ')
+        if v.is_a?(String)
+          v = RedmeShield.bin(v)
+        elsif v.is_a?(Array)
+          v = v.map { |x| RedmeShield.bin(x).b }.join(', ')
+        else
+          next
         end
         next if v.bytesize < 37
 
@@ -322,6 +351,8 @@ module RedmeShield
       end
       return weak if weak
 
+      query = RedmeShield.bin(query)
+      path = RedmeShield.bin(path)
       hit = query.empty? ? '' : look.call(query)
       hit = look.call(path) if hit.empty? && !path.empty?
       return [hit, 'url'] unless hit.empty?
@@ -357,7 +388,7 @@ module RedmeShield
       return false if Net.protected_ip?(ip) || @allow_ips.include?(ip)
       return false if @crw[:on] && !crawler_of_internal(ip, false).empty? # last line of defence: a known crawler is never quarantined
 
-      ttl = [[(ttl_ms.to_f.zero? ? @quarantine_ttl_ms : ttl_ms).to_f, 1000].max, 86_400_000].min
+      ttl = [[(ttl_ms.to_f.zero? ? @quarantine_ttl_ms : ttl_ms).to_f, 1000].max, MAX_QUARANTINE_MS].min
       scope = raw_scope.to_s.empty? ? '' : (raw_scope.start_with?('ua~') ? raw_scope : Net.clean_ip(raw_scope))
       @lock.synchronize do
         if @escalate
@@ -402,7 +433,10 @@ module RedmeShield
       end
       # Another worker of this server may have quarantined the address (only with state_dir).
       left = @shared&.remaining_ms(key)
-      return false unless left
+      return false unless left&.finite?
+
+      # Whatever the shared state says, no quarantine read from it lasts longer than the longest one this engine sets.
+      left = [left, MAX_QUARANTINE_MS].min
 
       @lock.synchronize do
         unless map.key?(key)
@@ -667,11 +701,11 @@ module RedmeShield
       return [peer, ''] unless @trust_proxy
 
       peer_trusted = (@trusted_proxies && @trusted_proxies.include?(peer)) || (@trust_private_peers && (peer.empty? || Net.protected_ip?(peer)))
-      xff = headers['x-forwarded-for']
-      xff = xff.join(',') if xff.is_a?(Array)
-      xff = xff.to_s
-      xff = xff[-MAX_XFF, MAX_XFF] if xff.length > MAX_XFF
-      hdr_ip = @client_ip_header.empty? ? '' : Net.clean_ip(headers[@client_ip_header])
+      xff = forwarded_text(headers['x-forwarded-for'])
+      # When the header you name holds several values (a second header line, or a proxy that appends), the last one is
+      # the one the nearest proxy wrote; anything before it came with the request.
+      hdr_raw = @client_ip_header.empty? ? '' : forwarded_text(headers[@client_ip_header])
+      hdr_ip = hdr_raw.empty? ? '' : Net.clean_ip(hdr_raw[((hdr_raw.rindex(',') || -1) + 1)..])
 
       unless peer_trusted
         # Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -759,6 +793,14 @@ module RedmeShield
         return [peer, '']
       end
       check_resolved(parts[idx])
+    end
+
+    # A forwarding header as one string: repeated lines joined, bytes (not characters) when it is not valid text, and
+    # cut to the last MAX_XFF characters (the entries nearest to this server).
+    def forwarded_text(raw)
+      raw = raw.map { |x| RedmeShield.bin(x).b }.join(',') if raw.is_a?(Array)
+      t = RedmeShield.bin(raw)
+      t.length > MAX_XFF ? t[-MAX_XFF, MAX_XFF] : t
     end
 
     # Advice only, never applied automatically. It is given only when nothing suggests a CDN or a second proxy:
@@ -901,7 +943,7 @@ module RedmeShield
       sample = (n & 31) == 1
       t0 = sample ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_microsecond) : 0
       begin
-        decide(method.to_s, path.to_s, query.to_s, host.to_s, client_ip, client_scope, headers || {}, req)
+        decide(method.to_s, RedmeShield.bin(path), RedmeShield.bin(query), RedmeShield.bin(host), client_ip, client_scope, headers || {}, req)
       rescue StandardError => e
         @last_error = e.message.to_s[0, 120]
         nil # strict fail-open
@@ -920,7 +962,9 @@ module RedmeShield
       raw = path.empty? ? '/' : RedmeShield.utf8(path)
       raw = raw[0, MAX_PATH] if raw.length > MAX_PATH
       pl = raw.downcase
-      if @allow_paths.any? { |ap| pl.start_with?(ap) }
+      # A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
+      # behind it) makes of such a path need not lie under the exempt prefix.
+      if !@allow_paths.empty? && !UNSETTLED_PATH_RX.match?(pl) && @allow_paths.any? { |ap| pl.start_with?(ap) }
         @lock.synchronize { @c[:passed] += 1 }
         return nil
       end
@@ -943,7 +987,7 @@ module RedmeShield
       elsif canary && may_act?('canary', ip, pl, req, test)
         unless test
           if canary[1] == 'credential'
-            seen('quarantine', ip, pl, 'canary') if quarantine_ip(ip, [@quarantine_ttl_ms * 2, 86_400_000].min, q_scope)
+            seen('quarantine', ip, pl, 'canary') if quarantine_ip(ip, [@quarantine_ttl_ms * 2, MAX_QUARANTINE_MS].min, q_scope)
             issued = @lock.synchronize { @issued[canary[0]] }
             seen('canary_trip', ip, pl, issued ? "issued to #{@mask_ips ? 'a requester' : issued}" : 'canary')
             auto_event('canary_trip', ip, { path: RedmeShield.shape_path(pl, @path_words), ua: ua[0, 160] })
@@ -1022,6 +1066,7 @@ module RedmeShield
       # 4. Mirage decoys.
       if @mirage_mode != 'off'
         kind = @extra_decoys[pl] || lists[:dynamic_decoys][pl] || EDGE_DECOYS[pl]
+        exact_decoy = !kind.nil?
         kind ||= 'env' if lists[:dynamic_prefixes].any? { |pref| pl.start_with?(pref) }
         if kind && (@real_path || !@public_dir.empty?) && real_path?(raw)
           # The application serves this path itself: no decoy, no quarantine. Counted, and said once.
@@ -1032,9 +1077,22 @@ module RedmeShield
         if kind && may_act?('decoy', ip, pl, req, test)
           deceive = @mirage_mode == 'deceive'
           unless test
-            seen('decoy_hit', ip, pl, kind)
-            seen('quarantine', ip, pl, 'decoy') if quarantine_ip(ip, @quarantine_ttl_ms, q_scope)
-            auto_event('decoy_hit', ip, { path: pl[0, 120], kind: kind, ua: ua[0, 160] })
+            # A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
+            # this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
+            # the decoy and is reported, and nobody is quarantined for it.
+            via_browser = sent_by_browser?(headers)
+            seen('decoy_hit', ip, pl, via_browser ? "#{kind} (browser)" : kind)
+            if via_browser
+              @lock.synchronize { @cv[:decoy_browser] += 1 }
+            elsif quarantine_ip(ip, @quarantine_ttl_ms, q_scope)
+              seen('quarantine', ip, pl, 'decoy')
+            end
+            # The path is reported as written only when it is a decoy path itself; under a prefix rule the rest of
+            # the path is whatever the caller asked for, so it is shaped like every other reported path.
+            shown = exact_decoy ? pl[0, 120] : RedmeShield.shape_path(pl, @path_words)
+            detail = { path: shown, kind: kind, ua: ua[0, 160] }
+            detail.merge!(narrow: true, browser: true) if via_browser
+            auto_event('decoy_hit', ip, detail)
             record_probe('decoy_hit', method, host, pl, query, 200, ip, ua)
           end
           count('decoy', pl, headers, test, deceive)
@@ -1101,6 +1159,7 @@ module RedmeShield
           recent: @recent.dup,
           scanner_ua: @cv[:scanner_ua],
           canary_seen: @cv[:canary_seen],
+          decoy_browser: @cv[:decoy_browser], # decoys given to a request a browser sent (nobody was quarantined for it)
           bursts: @cv[:bursts],
           suppressed_events: @vis[:suppressed],
           canary: { seeded: @seeded || !@sec.empty? },

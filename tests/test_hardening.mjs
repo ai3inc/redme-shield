@@ -56,6 +56,14 @@ function call(mw, step, bodies) {
     else if (step.canary_in === 'plain_header') headers['x-request-note'] = tok;
     else if (step.canary_in === 'path') step = { ...step, path: `${step.path}/${tok}.png` };
     else headers.authorization = `Bearer ${pad} ${tok}`;
+    if (step.canary_stuff) {
+      const fakes = Array.from({ length: step.canary_stuff }, (_, i) => `${tok.slice(0, 5)}${i.toString(16).repeat(32)}`).join(' ');
+      if (step.canary_stuff_in === 'same') headers.authorization = `Bearer ${fakes} ${tok}`;
+      else { const h = { 'x-pad': fakes }; for (const k in headers) h[k] = headers[k]; for (const k in headers) delete headers[k]; Object.assign(headers, h); }
+    }
+    if (step.canary_junk) { const h = {}; for (let i = 0; i < step.canary_junk; i++) h[`x-junk-${i}`] = '1'; for (const k in headers) h[k] = headers[k]; for (const k in headers) delete headers[k]; Object.assign(headers, h); }
+    if (step.canary_also === 'plain_header') headers['x-request-note'] = tok;
+    if (step.canary_also === 'query') query = `next=${tok}`;
   }
   if (step.canary_query_from !== undefined) query = `q=${pad}&k=${TOKEN_RX.exec(bodies[step.canary_query_from])[0]}`;
   const url = query ? `${step.path}?${query}` : step.path;

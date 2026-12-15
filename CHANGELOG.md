@@ -1,5 +1,74 @@
 # Changelog
 
+## 6.4.1 — fixes
+
+Upgrade is recommended for every install. Nothing has to be configured. Ordinary requests are answered as in 6.4.0.
+
+### Fixed (all five engines)
+
+- **A decoy path asked for by a browser no longer gets the visitor blocked.** A request that carries `Sec-Fetch-Site`,
+  `Origin` or `Upgrade-Insecure-Requests` was assembled by a browser, and a page can make a browser ask for any path.
+  Such a request still gets the decoy and is still reported (marked `browser`), and nobody is quarantined for it. The
+  same already held for canaries. `stats()` counts these requests (`decoyBrowser`; `decoy_browser` in Python and Ruby,
+  `DecoyBrowser` in Go). A tool that sets one of these headers on its own requests is not quarantined for a decoy either; it still
+  gets the decoy, and a canary it takes from there and uses still gets it blocked.
+- **`clientIpHeader` with several values.** When the header you name holds more than one value, the last one (the one
+  your proxy wrote) is used, not the first.
+- **`allowPaths` and unusual paths.** A path with a `.` or `..` segment, a doubled slash, a backslash or an encoded
+  slash or dot is never exempt. `allowPaths` entries are prefixes, as before: write `/health/` or the whole path if
+  `/healthcheck` must not be covered.
+- **A request filled with look-alike canaries.** Eight values in the form of a canary that are none, or the canary
+  prefix hundreds of times, count as a canary. Before, a real canary behind them was not looked at. A canary in a
+  credential header is also found behind any number of other headers.
+- **Rule updates** (paired installs):
+  - Once the rule server has signed a rules document, an unsigned one is refused for the rest of the process. The
+    rules in use stay in force. `requireSignedLists: false` (`REDME_SHIELD_REQUIRE_SIGNED_LISTS=0`) brings the old
+    behaviour back (in Go: `AllowUnsignedLists`); `requireSignedLists: true` refuses unsigned documents from the
+  start, as before.
+  - A "not modified" answer confirms the rules in use only when it is signed. Without a signature the rules keep
+    their age, and the whole document is asked for again within about an hour.
+  - The version of a rules document is sent back to the server only when it is a short printable token.
+  - A block list takes IPv6 addresses and ranges of global unicast space (`2000::/3`) only.
+  - More rules are recognised as too broad and dropped: a `User-Agent` rule that names a browser by a version number,
+    a path rule that covers a common folder with a few letters (`/api/u`), and a decoy on a common route
+    (`/checkout`, `/dashboard`).
+  - The report of a decoy hit holds the path as written only when the path is a decoy path itself. Under a prefix
+    rule, the path is reported in the shortened form every other report uses.
+
+### Fixed (one engine)
+
+- **PHP: an IPv6 range in a block list could match IPv4 addresses.** IPv4 and IPv6 entries are now looked up
+  separately. PHP installs that are paired should upgrade.
+- **Ruby: the calls to the rule server have a total time limit**, and a limit on the size and number of response
+  headers and interim responses.
+- **Ruby: request text that is not valid UTF-8** gets the same decision as any other request.
+- **Ruby: shared state.** A state folder that others can write to is not used, and no entry read from it lasts longer
+  than the longest quarantine.
+- **Python: WebSocket connections (ASGI)** get the address rules: a quarantined or blocked address is refused before
+  the application sees the connection.
+- **Python: the saved copy of the rules** is written without following links, is tied to your pairing secret, and is
+  read only by a paired engine.
+- **Node.js, Python, Go: the response check** no longer skips a response because the request carried an `Upgrade`
+  header.
+- **Go: a request with a very large number of header lines** costs a fixed, small amount of work.
+- **Go: the response check** decides from the headers that are actually sent whether a response is looked at; a
+  response the application compressed is never changed, also when `Content-Encoding` is set late.
+- **Go and Python command lines:** the temporary file for `.env` is handled through its open file, so a link put in
+  its place is not followed, and a pipe or device in place of `.env` is refused instead of being read.
+- **PHP: file store.** Counters are updated under a lock, old entries are removed regularly, and a state folder that
+  another user created or can write to is not used.
+- **PHP: DNS verification of crawlers** (when switched on) asks at most once per address in a while.
+
+### Documentation
+
+- SECURITY.md says what a private-address proxy must do for the default client-address rule to hold, that shared
+  quarantine follows the same rule as local quarantine when a forwarding header is forged, and what the response
+  check does not look at once its time limit is reached.
+
+### Packages
+
+- All five packages are version 6.4.1.
+
 ## 6.4.0 — more for paired workspaces on a paid plan
 
 An install that is not paired with a workspace behaves exactly as in 6.3.1: the same decisions, the same responses, and

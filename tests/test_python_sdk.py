@@ -5,12 +5,30 @@ import unittest
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+import redmeshield as rs
 from redmeshield import Shield, ShieldWSGIMiddleware, canonical_email, collect_runtime_sbom, email_hash
 
 
 os.environ["REDME_SHIELD_QUIET"] = "1"
 # A canary is `<4-character prefix>_<32 hex>`; prefix and key derive from the installation's seed.
 TOKEN_RX = r"[a-z][a-z0-9]{3}_[0-9a-f]{32}"
+
+
+def paired_shield(**kw):
+    """An engine that is paired (made-up credentials, nothing is sent anywhere) without its background threads."""
+    class _NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            pass
+
+    saved = rs.threading.Thread
+    rs.threading.Thread = _NoThread
+    try:
+        return Shield(url="https://rules.invalid", key_id="sk_test_000000000000", secret="shs_test", **kw)
+    finally:
+        rs.threading.Thread = saved
 
 
 class TestRedmeShieldPython(unittest.TestCase):
@@ -40,17 +58,23 @@ class TestRedmeShieldPython(unittest.TestCase):
         self.assertTrue(s.blocked(ip="198.51.100.91"))
 
     def test_blast_radius_cidr_guard(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            tf.write('{"ip":["127.0.0.1","203.0.113.9"],"cidr":["0.0.0.0/0","10.0.0.0/8","198.51.100.0/24"]}')
-            cpath = tf.name
-        try:
-            s = Shield(cache_path=cpath)
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = os.path.join(tmp, "lists.json")
+            # The saved copy is written by a paired engine (it carries a MAC made with the pairing secret).
+            paired_shield(cache_path=cpath)._cache_store(
+                {"ip": ["127.0.0.1", "203.0.113.9"], "cidr": ["0.0.0.0/0", "10.0.0.0/8", "198.51.100.0/24", "2001:db8::/48", "::2/48", "fc00::/48", "64:ff9b::/96"]}, True)
+            s = paired_shield(cache_path=cpath)
             self.assertFalse(s.blocked(ip="127.0.0.1"))
             self.assertFalse(s.blocked(ip="8.8.8.8"))
             self.assertTrue(s.blocked(ip="203.0.113.9"))
             self.assertTrue(s.blocked(ip="198.51.100.55"))
-        finally:
-            os.unlink(cpath)
+            self.assertTrue(s.blocked(ip="2001:db8::7"))
+            # A range of a block list lies in global unicast space (2000::/3) or it is not taken.
+            for ip in ("::2", "::3", "fc00::1", "64:ff9b::808:808"):
+                self.assertFalse(s.blocked(ip=ip), ip)
+            for rng, taken in (("2001:db8:1::/48", True), ("2000::/48", True), ("3fff:ffff::/48", True), ("2001:db8::/47", False), ("::2/48", False),
+                               ("::ffff:0:0/96", False), ("64:ff9b::/96", False), ("fc00::/48", False), ("4000::/48", False)):
+                self.assertEqual(rs._IpSet().add(rng, 20, 48, True), taken, rng)
 
     def test_forged_canary_mac_rejected(self):
         s = Shield()

@@ -259,6 +259,8 @@ type ruleServer struct {
 	sh          *Shield
 	doc         map[string]any
 	sign        bool
+	unsigned304 bool // a "not modified" without the signature of its own
+	badSig304   bool // a "not modified" with a signature that is not the right one
 	notModified bool
 	down        bool
 	usage       []map[string]any
@@ -285,7 +287,17 @@ func (h *ruleServer) RoundTrip(r *http.Request) (*http.Response, error) {
 		h.listCaps = append(h.listCaps, r.Header.Get("X-Shield-Caps"))
 		h.listHeaders = append(h.listHeaders, r.Header.Clone())
 		if h.notModified {
-			return answer(http.StatusNotModified, "", nil)
+			hdr := http.Header{}
+			if h.sign && !h.unsigned304 {
+				empty := sha256.Sum256(nil)
+				mac := hmac.New(sha256.New, []byte(policySecret))
+				mac.Write([]byte(fmt.Sprintf("resp\n%s\n304\n%s", r.Header.Get("X-Shield-Nonce"), hex.EncodeToString(empty[:]))))
+				hdr.Set("X-Shield-Resp-Sig", hex.EncodeToString(mac.Sum(nil)))
+			}
+			if h.badSig304 {
+				hdr.Set("X-Shield-Resp-Sig", strings.Repeat("0", 64))
+			}
+			return answer(http.StatusNotModified, "", hdr)
 		}
 		body, _ := json.Marshal(h.doc)
 		hdr := http.Header{}
@@ -544,7 +556,13 @@ func TestFleetUnsignedPlanAndPolicyAreIgnored(t *testing.T) {
 	h.sh.RefreshNow()
 	h.sign = false
 	h.doc = fleetDoc(3, "45.1.2.9")
-	h.sh.RefreshNow()
+	h.doc["ip"] = []any{"45.9.9.9"}
+	if h.sh.RefreshNow() {
+		t.Fatal("after a signed answer an unsigned one is refused as a whole")
+	}
+	if policyGet(h.sh, "45.9.9.9", nil) != 299 {
+		t.Fatal("the blocklist of an unsigned document is in force")
+	}
 	if policyGet(h.sh, "45.1.2.3", nil) != 403 || policyGet(h.sh, "45.1.2.9", nil) != 299 || h.sh.Stats().Cloud.Policy.Rev != 2 {
 		t.Fatal("an unsigned document changed the policy in force")
 	}
@@ -731,11 +749,11 @@ func TestRulesDocumentOlderThanTheOneInUseIsRefusedAsAWhole(t *testing.T) {
 	if !h.sh.RefreshNow() {
 		t.Fatal("a mark that is not a number is no mark")
 	}
-	// An unsigned document cannot raise the mark.
+	// An unsigned document cannot raise the mark (after a signed one it is refused as a whole).
 	h.sign = false
 	h.doc = map[string]any{"version": "e", "seq": 9000000, "ip": []any{}}
-	if !h.sh.RefreshNow() {
-		t.Fatal("unsigned document refused")
+	if h.sh.RefreshNow() {
+		t.Fatal("unsigned document taken")
 	}
 	h.sign = true
 	h.doc = map[string]any{"version": "f", "seq": 501, "ip": []any{"45.5.5.5"}}
@@ -1021,5 +1039,194 @@ func TestNotPairedMakesNoCallAndCountsNothing(t *testing.T) {
 	st := sh.Stats()
 	if sh.usageFlush() || calls != 0 || st.Fleet.Enabled || st.Cloud.Policy.Enabled || st.Cloud.Policy.Caps != "" || st.Cloud.Usage.Enabled || sh.use.win.Load() != nil {
 		t.Fatalf("an engine that is not paired did something: %+v", st.Cloud.Policy)
+	}
+}
+
+func TestSignedRuleUpdatesOnceAnAnswerWasSignedAnUnsignedOneIsRefusedUnlessAllowed(t *testing.T) {
+	h := newRuleServer(Options{})
+	h.doc = map[string]any{"version": "a", "ip": []any{"45.7.7.7"}}
+	if !h.sh.RefreshNow() {
+		t.Fatal("the signed document was refused")
+	}
+	h.sign = false
+	h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}, "dynamic_uas": []any{"chrome/"}}
+	if h.sh.RefreshNow() {
+		t.Fatal("an unsigned document was taken after a signed one")
+	}
+	if policyGet(h.sh, "45.7.7.7", nil) != 403 {
+		t.Error("the signed rules did not stay in force")
+	}
+	if policyGet(h.sh, "45.8.8.8", nil) != 299 {
+		t.Error("the unsigned rules are in force")
+	}
+	h.sign = true
+	if !h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 403 {
+		t.Error("a signed document is taken again")
+	}
+	// Whoever runs the engine against a server that does not sign says so, and keeps the old behaviour.
+	h = newRuleServer(Options{AllowUnsignedLists: true})
+	h.doc = map[string]any{"version": "a", "ip": []any{"45.7.7.7"}}
+	if !h.sh.RefreshNow() {
+		t.Fatal("the signed document was refused")
+	}
+	h.sign = false
+	h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}}
+	if !h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 403 {
+		t.Error("AllowUnsignedLists: an unsigned document was refused")
+	}
+	// The same with the environment, the way the other engines read it.
+	t.Setenv("REDME_SHIELD_REQUIRE_SIGNED_LISTS", "off")
+	h = newRuleServer(Options{})
+	h.doc = map[string]any{"version": "a", "ip": []any{"45.7.7.7"}}
+	if !h.sh.RefreshNow() {
+		t.Fatal("the signed document was refused")
+	}
+	h.sign = false
+	h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}}
+	if !h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 403 {
+		t.Error("REDME_SHIELD_REQUIRE_SIGNED_LISTS=off: an unsigned document was refused")
+	}
+}
+
+func TestNotModifiedAnUnsignedAnswerConfirmsNothingAndTheWholeDocumentIsAskedForAgain(t *testing.T) {
+	h := newRuleServer(Options{ListsMaxStale: time.Minute})
+	h.doc = fleetDoc(4, "45.1.2.3")
+	if !h.sh.RefreshNow() {
+		t.Fatal("the document was refused")
+	}
+	age := func() (time.Time, time.Time) {
+		h.sh.pol.mu.Lock()
+		defer h.sh.pol.mu.Unlock()
+		h.sh.cloud.mu.Lock()
+		defer h.sh.cloud.mu.Unlock()
+		return h.sh.pol.okAt, h.sh.cloud.listsOK
+	}
+	older := func(d time.Duration) (time.Time, time.Time) {
+		h.sh.pol.mu.Lock()
+		defer h.sh.pol.mu.Unlock()
+		h.sh.cloud.mu.Lock()
+		defer h.sh.cloud.mu.Unlock()
+		h.sh.pol.okAt = h.sh.pol.okAt.Add(-d)
+		h.sh.cloud.listsOK = h.sh.cloud.listsOK.Add(-d)
+		return h.sh.pol.okAt, h.sh.cloud.listsOK
+	}
+	lastHeader := func(name string) string { return h.listHeaders[len(h.listHeaders)-1].Get(name) }
+	okAt, listsOK := older(50 * time.Second)
+	h.notModified, h.unsigned304 = true, true
+	h.sh.RefreshNow()
+	if a, b := age(); !a.Equal(okAt) || !b.Equal(listsOK) {
+		t.Error("an unsigned \"not modified\" gave the rules a new age")
+	}
+	if st := h.sh.Stats().Cloud; st.ConsecutiveFailures != 0 {
+		t.Errorf("the server answered: not a connection failure: %+v", st)
+	}
+	if lastHeader("If-None-Match") == "" {
+		t.Error("the version is no longer sent")
+	}
+	// After the re-check time without a signed answer the engine asks for the document itself.
+	h.sh.cloud.mu.Lock()
+	h.sh.cloud.signedAt = h.sh.cloud.signedAt.Add(-2 * time.Hour)
+	h.sh.cloud.mu.Unlock()
+	h.sh.RefreshNow()
+	h.notModified = false
+	if !h.sh.RefreshNow() {
+		t.Fatal("the whole document was refused")
+	}
+	if lastHeader("If-None-Match") != "" {
+		t.Error("asked with a version after the re-check")
+	}
+	if _, b := age(); !b.After(listsOK) {
+		t.Error("the document did not give the rules a new age")
+	}
+	// A signed "not modified" confirms.
+	h.notModified, h.unsigned304 = true, false
+	_, before := older(10 * time.Second)
+	h.sh.RefreshNow()
+	if _, b := age(); !b.After(before) {
+		t.Error("a signed \"not modified\" did not confirm")
+	}
+	// One whose signature is wrong is a failure, and so is one where nothing was asked about.
+	h.badSig304 = true
+	if h.sh.RefreshNow() || h.sh.Stats().Cloud.ConsecutiveFailures == 0 {
+		t.Error("a \"not modified\" with a wrong signature was taken")
+	}
+	h = newRuleServer(Options{})
+	h.notModified = true
+	if h.sh.RefreshNow() || h.sh.Stats().Cloud.ConsecutiveFailures == 0 {
+		t.Error("a \"not modified\" for a request that carried no version was taken")
+	}
+}
+
+func TestTheVersionOfARulesDocumentGoesBackToTheServerOnlyAsAShortPrintableToken(t *testing.T) {
+	h := newRuleServer(Options{})
+	for _, bad := range []any{"v1\r\nx-injected: 1", "v\u00e9", "a b", strings.Repeat("x", 129), 7, nil, ""} {
+		h.doc = map[string]any{"version": bad, "ip": []any{"45.7.7.7"}}
+		if !h.sh.RefreshNow() {
+			t.Fatalf("%v: refused", bad)
+		}
+		h.doc = map[string]any{"version": "next", "ip": []any{"45.8.8.8"}}
+		if !h.sh.RefreshNow() {
+			t.Fatalf("the update after %v was refused", bad)
+		}
+		last := h.listHeaders[len(h.listHeaders)-1]
+		if _, has := last["If-None-Match"]; has || last.Get("X-Injected") != "" {
+			t.Errorf("%v: sent back as %v", bad, last)
+		}
+		if policyGet(h.sh, "45.8.8.8", nil) != 403 {
+			t.Errorf("the update after %v is not in force", bad)
+		}
+	}
+	h.sh.RefreshNow()
+	if got := h.listHeaders[len(h.listHeaders)-1].Get("If-None-Match"); got != "next" {
+		t.Errorf("a plain version is sent back: %q", got)
+	}
+}
+
+func TestADecoyReportCarriesThePathAsWrittenOnlyForADecoyPathAndMarksWhatABrowserSent(t *testing.T) {
+	h := newRuleServer(Options{})
+	h.doc = map[string]any{"version": "p", "dynamic_prefixes": []any{"/backup/"}}
+	if !h.sh.RefreshNow() {
+		t.Fatal("the document was refused")
+	}
+	get := func(ip, path string, headers map[string]string) int {
+		rec := httptest.NewRecorder()
+		h.sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(299) })).ServeHTTP(rec, mkReq(ip, path, "", headers))
+		return rec.Code
+	}
+	if got := get("45.4.0.1", "/backup/jane.doe@example.com/reset/tok3nvalue99887766", nil); got != 200 {
+		t.Fatalf("prefix decoy: %d", got)
+	}
+	if got := get("45.4.0.2", "/.env", nil); got != 200 {
+		t.Fatalf("exact decoy: %d", got)
+	}
+	if got := get("45.4.0.3", "/.env", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image"}); got != 200 {
+		t.Fatalf("decoy for a browser: %d", got)
+	}
+	if got := get("45.4.0.3", "/account", nil); got != 299 {
+		t.Errorf("the visitor a browser sent is quarantined: %d", got)
+	}
+	if got := get("45.4.0.2", "/account", nil); got != 403 {
+		t.Errorf("the visitor that asked for the decoy itself is not quarantined: %d", got)
+	}
+	by := map[string]map[string]any{}
+	for _, e := range dlpDrainEvents(h) {
+		if e["kind"] == "decoy_hit" {
+			by[fmt.Sprint(e["ip"])], _ = e["detail"].(map[string]any)
+		}
+	}
+	if by["45.4.0.1"] == nil || by["45.4.0.2"] == nil || by["45.4.0.3"] == nil {
+		t.Fatalf("a report is missing: %v", by)
+	}
+	if shown := fmt.Sprint(by["45.4.0.1"]); strings.Contains(shown, "jane") || strings.Contains(shown, "tok3n") {
+		t.Errorf("a prefix hit reports the path as written: %s", shown)
+	}
+	if by["45.4.0.2"]["path"] != "/.env" || by["45.4.0.2"]["browser"] != nil {
+		t.Errorf("the decoy path itself: %v", by["45.4.0.2"])
+	}
+	if by["45.4.0.3"]["browser"] != true || by["45.4.0.3"]["narrow"] != true {
+		t.Errorf("what a browser sent: %v", by["45.4.0.3"])
+	}
+	if got := h.sh.Stats().DecoyBrowser; got != 1 {
+		t.Errorf("decoy_browser is %d", got)
 	}
 }

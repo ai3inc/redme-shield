@@ -50,7 +50,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "6.4.0"
+	SDKVersion = "6.4.1"
 )
 
 // Input bounds (identical in the Node.js, Python and Go engines): every per-request string is cut to these lengths
@@ -67,6 +67,11 @@ const (
 	canaryMaxWindows = 32
 	canaryMaxChecks  = 8 // candidates verified per request, over all headers, query and path together
 	canaryMaxHeaders = 64
+	// Places per request where the canary prefix stands with no canary after it. The two budgets keep a request
+	// that is filled with look-alikes at a fixed cost.
+	canaryMaxPrefixes = 256
+	// Stands for the nonce when a request was filled with look-alike tokens (see look).
+	canaryStuffed = "000000000000"
 )
 
 // Decoy table. The same JSON text is embedded in the Node.js, Python and Go engines (one generated source), so the
@@ -133,6 +138,82 @@ var benignPaths = []string{
 	"/", "/index.html", "/favicon.ico", "/robots.txt", "/sitemap.xml", "/manifest.json", "/api/", "/static/", "/assets/",
 	"/_next/", "/public/", "/images/", "/css/", "/js/", "/health", "/healthz", "/login", "/logout", "/signup", "/auth/",
 	"/oauth/", "/webhook", "/webhooks/", "/graphql", "/.well-known/", "/admin/", "/app/", "/docs/", "/v1/", "/v2/",
+	// routes most applications have
+	"/home", "/about", "/contact", "/pricing", "/blog/", "/search", "/products/", "/product/", "/cart", "/checkout",
+	"/orders/", "/account/", "/accounts/", "/profile", "/settings", "/dashboard", "/users/", "/user/", "/register",
+	"/password/", "/media/", "/uploads/", "/files/", "/download/", "/img/", "/fonts/", "/dist/", "/build/", "/v3/",
+}
+
+var (
+	// Folders nearly every application serves from. A path rule inside one of them must name at least four characters
+	// of what follows, so that a rule cannot cover a whole folder with one or two letters.
+	benignDirs = func() []string {
+		var out []string
+		for _, p := range benignPaths {
+			if len(p) > 1 && strings.HasSuffix(p, "/") {
+				out = append(out, p)
+			}
+		}
+		return out
+	}()
+	benignUAsFolded = func() []string {
+		out := make([]string, len(benignUAs))
+		for i, u := range benignUAs {
+			out[i] = foldDigits(u)
+		}
+		return out
+	}()
+	benignPathsBare = func() map[string]bool {
+		out := make(map[string]bool, len(benignPaths))
+		for _, p := range benignPaths {
+			if len(p) > 1 && strings.HasSuffix(p, "/") {
+				p = p[:len(p)-1]
+			}
+			out[p] = true
+		}
+		return out
+	}()
+)
+
+// foldDigits writes every run of digits as one "0".
+func foldDigits(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	run := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			if !run {
+				b.WriteByte('0')
+			}
+			run = true
+			continue
+		}
+		run = false
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// underBenignDir: the path lies in one of those folders and names less than four characters beyond it (or only a
+// common route).
+func underBenignDir(v string) bool {
+	for _, d := range benignDirs {
+		if !strings.HasPrefix(v, d) {
+			continue
+		}
+		rest := v[len(d):]
+		// one level of a version or language folder (`/api/v1/`, `/docs/en/`) is still the same folder
+		if i := strings.IndexByte(rest, '/'); i >= 0 && utf8.RuneCountInString(rest[:i]) <= 3 {
+			rest = rest[i+1:]
+		}
+		rest = strings.TrimRight(rest, "/")
+		// ... and so is a common route below it (`/api/login`, `/app/settings`)
+		if utf8.RuneCountInString(rest) < 4 || benignPathsBare["/"+rest] {
+			return true
+		}
+	}
+	return false
 }
 
 // RuleIsTooBroad reports whether a server-pushed rule ("ua", "prefix" or "decoy") would match ordinary traffic.
@@ -148,6 +229,14 @@ func RuleIsTooBroad(kind, value string) bool {
 				return true
 			}
 		}
+		// The same test with every run of digits folded to one: a rule that names a browser by a version number
+		// (`chrome/14`) matches ordinary traffic as much as one that names the browser.
+		folded := foldDigits(v)
+		for _, u := range benignUAsFolded {
+			if strings.Contains(u, folded) {
+				return true
+			}
+		}
 		return false
 	case "prefix":
 		if len(v) < 4 || len(v) > 256 || !strings.HasPrefix(v, "/") {
@@ -158,17 +247,21 @@ func RuleIsTooBroad(kind, value string) bool {
 				return true
 			}
 		}
-		return false
+		return underBenignDir(v)
 	case "decoy":
 		if len(v) < 2 || len(v) > 256 || !strings.HasPrefix(v, "/") {
 			return true
 		}
+		bare := v
+		if len(v) > 1 && strings.HasSuffix(v, "/") {
+			bare = v[:len(v)-1]
+		}
 		for _, p := range benignPaths {
-			if p == v || p == v+"/" {
+			if p == v {
 				return true
 			}
 		}
-		return false
+		return benignPathsBare[bare] || underBenignDir(v)
 	}
 	return true
 }
@@ -1497,6 +1590,10 @@ func (s *ipSet) add(spec string, minV4, minV6 int, skipProtected bool) bool {
 		if p.Bits() < minV6 {
 			return false
 		}
+		// A range of a block list lies in global unicast space (2000::/3): nothing else is a client on the internet.
+		if skipProtected && a.As16()[0]&0xe0 != 0x20 {
+			return false
+		}
 		s.v6 = append(s.v6, p.Masked())
 	}
 	s.cidrs++
@@ -1595,6 +1692,10 @@ type Options struct {
 	QuarantineTTL      time.Duration // default 30 min, max 24 h
 	ListsMaxStale      time.Duration // default 24 h; negative = never expire
 	RequireSignedLists bool
+	// AllowUnsignedLists keeps the 6.4.0 behaviour: an unsigned rules document is still taken after a signed one was
+	// applied. Without it, this process refuses an unsigned document as a whole once the rule server has signed one
+	// (also REDME_SHIELD_REQUIRE_SIGNED_LISTS set to off, 0, false or no).
+	AllowUnsignedLists bool
 	Policy             string // "off" ignores the plan and policy a paired rule server sends (also REDME_SHIELD_POLICY=off)
 	Fleet              string // "off" ignores addresses quarantined by other servers of the workspace (also REDME_SHIELD_FLEET=off)
 	Usage              string // "off" sends no request totals to the paired console (also REDME_SHIELD_USAGE=0)
@@ -1727,7 +1828,18 @@ type cloudState struct {
 	signed      bool
 	skewS       int64
 	skewKnown   bool
+	sawSigned   bool          // a rules document with a valid response signature was applied by this process
+	signedAt    time.Time     // when the rule server last gave a signed answer (a document, or a "not modified")
+	recheck     time.Duration // without a signed answer for this long, the whole document is asked for again
 }
+
+// newRecheck: 45 to 75 minutes, so that the processes of one installation do not all ask at the same moment.
+func newRecheck() time.Duration {
+	return time.Duration((45 + mrand.Float64()*30) * float64(time.Minute))
+}
+
+// etagRx: what is sent back to the rule server as the version of the rules in use.
+var etagRx = regexp.MustCompile(`^[\x21-\x7e]{1,128}$`)
 
 type Shield struct {
 	Base           string
@@ -1758,6 +1870,7 @@ type Shield struct {
 	quarantineTTL     time.Duration
 	listsMaxStale     time.Duration
 	requireSigned     bool
+	signedSticky      bool // once a rules document was signed, an unsigned one is refused as a whole
 	testDigest        []byte
 	started           time.Time
 
@@ -1820,6 +1933,7 @@ type Shield struct {
 	vis         visState
 	cScannerUA  atomic.Int64
 	cCanarySeen atomic.Int64
+	cViaBrowser atomic.Int64
 	cBursts     atomic.Int64
 	cSuppressed atomic.Int64
 	crw         crawlerState
@@ -1993,6 +2107,8 @@ func NewWithOptions(o Options) *Shield {
 		stale = 24 * time.Hour
 	}
 	sbomRaw := strings.ToLower(strings.TrimSpace(os.Getenv("REDME_SHIELD_SBOM")))
+	signedRaw := strings.ToLower(strings.TrimSpace(os.Getenv("REDME_SHIELD_REQUIRE_SIGNED_LISTS")))
+	signedSticky := !(o.AllowUnsignedLists || signedRaw == "off" || signedRaw == "0" || signedRaw == "false" || signedRaw == "no")
 	disabled := o.Disabled || envFlag("REDME_SHIELD_DISABLED")
 	sh := &Shield{
 		Base:           strings.TrimRight(firstNonEmpty(o.URL, "https://redme.ai"), "/"),
@@ -2021,6 +2137,7 @@ func NewWithOptions(o Options) *Shield {
 		quarantineTTL:  ttl,
 		listsMaxStale:  stale,
 		requireSigned:  o.RequireSignedLists,
+		signedSticky:   signedSticky,
 		started:        time.Now(),
 		warned:         make(map[string]bool),
 		proxySeen:      make(map[netip.Addr]map[netip.Addr]struct{}),
@@ -2041,6 +2158,7 @@ func NewWithOptions(o Options) *Shield {
 	if sh.cloudEnabled {
 		sh.cloud.state = "starting"
 	}
+	sh.cloud.recheck = newRecheck()
 	sh.trustPrivatePeers = true
 	if len(o.TrustedProxies) > 0 {
 		sh.trustPrivatePeers = false
@@ -2378,40 +2496,65 @@ func isHex32(b string) bool {
 	return true
 }
 
+// canaryBudget is what one request may spend on looking for a canary. n counts the candidates in the exact form of a
+// canary (each costs keyed hashes), w the places where only the prefix stands (each costs a comparison). Without
+// split, n counts every occurrence of the prefix and w is not used.
+type canaryBudget struct {
+	n, w  int
+	split bool
+}
+
 // canaryIn searches by position: every "<prefix>_" occurrence (up to canaryMaxWindows within the first
 // canaryScanBytes) is checked. It returns the nonce of a valid token, or "". The nonce has 12 characters and may be
 // followed by one more: "d" a token that replaced a value in a response; "o", "p", "z" a token of the second form (it
 // starts with the mark of the address it was given to) from a decoy, a replaced value, a follow-up page.
 func (s *Shield) canaryIn(t string, budget *int) string {
+	b := canaryBudget{n: *budget}
+	hit := s.canaryScan(t, &b)
+	*budget = b.n
+	return hit
+}
+
+func (s *Shield) canaryScan(t string, b *canaryBudget) string {
 	if len(t) > canaryScanBytes {
 		t = t[:canaryScanBytes]
 	}
 	pu := s.pfxU
 	off := 0
-	for ; *budget > 0; *budget-- {
+	for b.n > 0 {
 		i := strings.Index(t[off:], pu)
 		if i < 0 {
 			return ""
 		}
 		i += off
+		body := ""
+		shaped := false
 		if i+37 <= len(t) {
-			body := t[i+5 : i+37]
-			if isHex32(body) {
-				if hmac.Equal([]byte(body[12:]), []byte(s.h("m|" + body[:12])[:20])) {
-					return body[:12]
+			body = t[i+5 : i+37]
+			shaped = isHex32(body)
+		}
+		// A request has one budget for candidates in the form of a canary and one for places where only the prefix
+		// stands.
+		if shaped || !b.split {
+			b.n--
+		} else if b.w--; b.w <= 0 {
+			return ""
+		}
+		if shaped {
+			if hmac.Equal([]byte(body[12:]), []byte(s.h("m|" + body[:12])[:20])) {
+				return body[:12]
+			}
+			if hmac.Equal([]byte(body[12:]), []byte(s.h("md|" + body[:12])[:20])) {
+				return body[:12] + "d"
+			}
+			if hmac.Equal([]byte(body[12:]), []byte(s.h("m2|" + body[:12])[:20])) {
+				switch body[8] {
+				case '1':
+					return body[:12] + "p"
+				case '2':
+					return body[:12] + "z"
 				}
-				if hmac.Equal([]byte(body[12:]), []byte(s.h("md|" + body[:12])[:20])) {
-					return body[:12] + "d"
-				}
-				if hmac.Equal([]byte(body[12:]), []byte(s.h("m2|" + body[:12])[:20])) {
-					switch body[8] {
-					case '1':
-						return body[:12] + "p"
-					case '2':
-						return body[:12] + "z"
-					}
-					return body[:12] + "o"
-				}
+				return body[:12] + "o"
 			}
 		}
 		off = i + 5
@@ -2425,17 +2568,56 @@ func (s *Shield) VerifyCanary(blob string) bool {
 	return s.canaryIn(blob, &n) != ""
 }
 
-func (s *Shield) look(v string, budget *int) string {
+// pct5f reads an encoded underscore (%5f, %5F) as the character itself. A value without one is returned as it is, with
+// no copy made: it is asked of every header of a request.
+func pct5f(v string) string {
+	if !strings.Contains(v, "%5f") && !strings.Contains(v, "%5F") {
+		return v
+	}
+	var b []byte
+	last := 0
+	for i := 0; i < len(v); {
+		j := strings.Index(v[i:], "%5")
+		if j < 0 {
+			break
+		}
+		j += i
+		if j+2 < len(v) && (v[j+2] == 'f' || v[j+2] == 'F') {
+			if b == nil {
+				b = make([]byte, 0, len(v))
+			}
+			b = append(b, v[last:j]...)
+			b = append(b, '_')
+			last, i = j+3, j+3
+		} else {
+			i = j + 2
+		}
+	}
+	if b == nil {
+		return v
+	}
+	return string(append(b, v[last:]...))
+}
+
+// look reports the canary a value carries, "" when it carries none. A value of a request that spent the budget of the
+// request counts as a canary (canaryStuffed): the request holds eight values in the exact form of this installation's
+// canaries that are none, or its canary prefix hundreds of times, and nothing ordinary looks like that. Filling a
+// request with look-alikes must not hide a real canary behind them.
+func (s *Shield) look(v string, b *canaryBudget) string {
+	if len(v) > canaryScanBytes {
+		v = v[:canaryScanBytes]
+	}
 	if !strings.Contains(v, s.pfx) {
 		return ""
 	}
-	if hit := s.canaryIn(v, budget); hit != "" {
-		return hit
+	hit := s.canaryScan(v, b)
+	if hit == "" && b.n > 0 && strings.Contains(v, "%5") {
+		hit = s.canaryScan(pct5f(v), b)
 	}
-	if strings.Contains(v, "%5") {
-		return s.canaryIn(strings.NewReplacer("%5f", "_", "%5F", "_").Replace(v), budget)
+	if hit == "" && (b.n <= 0 || b.w <= 0) {
+		hit = canaryStuffed
 	}
-	return ""
+	return hit
 }
 
 // scannerSig: which scanner signature a User-Agent carries ("" = none). Remembered per distinct string (bounded).
@@ -2463,38 +2645,53 @@ func (s *Shield) scannerSig(ua string) string {
 //
 // where "credential": a header a client fills on purpose (Authorization, Proxy-Authorization, X-Api-Key and other
 // headers whose name says key / token / secret / auth / password / credential). Only this quarantines the caller.
-// The URL, Referer, another header, or a credential header in a request a browser assembled (Sec-Fetch-Site or
-// Origin present) can be filled by a page on another site through a visitor's browser (an image link is enough), so
-// the caller may be a victim: the request is refused and reported (canary_seen), the address is not quarantined.
+// The URL, Referer, another header, or a credential header in a request a browser assembled (Sec-Fetch-Site, Origin
+// or Upgrade-Insecure-Requests present) can be filled by a page on another site through a visitor's browser (an
+// image link is enough), so the caller may be a victim: the request is refused and reported (canary_seen), the address
+// is not quarantined.
 // A canary in a Cookie is reported and nothing else: a cookie can be planted in a visitor's browser and would then be
 // sent with every request, so refusing it would lock that visitor out until the cookie is gone.
+//
+// The work for one request is bounded: of the headers whose name does not say that they hold a credential only the first
+// canaryMaxHeaders are looked at (the order of a Go map is random), the headers that do are always looked at, so that a
+// real canary cannot be pushed out of sight with a row of other headers. A header is looked at up to canaryScanBytes of
+// its values, and the whole request spends the two budgets of canaryBudget.
 func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
-	// One budget for the whole request: a request stuffed with look-alike tokens costs a fixed number of checks.
-	n0 := canaryMaxChecks
-	budget := &n0
+	budget := canaryBudget{n: canaryMaxChecks, w: canaryMaxPrefixes, split: true}
 	weakHit, weakWhere, cookieHit := "", "", ""
 	n := 0
 	for k, vs := range r.Header {
-		if n++; n > canaryMaxHeaders {
-			break
+		// Past the first headers only those that hold a credential are still looked at. (A request with a few headers
+		// never asks for the name.)
+		if n++; n > canaryMaxHeaders && !credentialHeader(k) {
+			continue
 		}
+		// The values of a header are looked at as the one list they are (cut at the scan limit, as a joined value is).
+		used := 0
 		for _, v := range vs {
+			if used >= canaryScanBytes {
+				break
+			}
+			if room := canaryScanBytes - used; len(v) > room {
+				v = v[:room]
+			}
+			used += len(v) + 2
 			if len(v) < 37 {
 				continue
 			}
-			hit := s.look(v, budget)
+			hit := s.look(v, &budget)
 			if hit == "" && (k == "Authorization" || k == "Proxy-Authorization") && len(v) <= 2048 && len(v) > 6 && strings.EqualFold(v[:6], "basic ") {
 				raw := strings.TrimRight(strings.TrimSpace(v[6:]), "=")
 				if dec, err := base64.RawStdEncoding.DecodeString(raw); err == nil {
-					hit = s.look(string(dec), budget)
+					hit = s.look(string(dec), &budget)
 				}
 			}
 			if hit == "" {
 				continue
 			}
 			kl := strings.ToLower(k)
-			if kl != "cookie" && kl != "set-cookie" && credentialHeader(kl) {
-				if r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Origin") != "" {
+			if kl != "cookie" && kl != "set-cookie" && credentialHeader(k) {
+				if sentByBrowser(r) {
 					return hit, "browser"
 				}
 				return hit, "credential"
@@ -2512,10 +2709,10 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 	if weakHit != "" {
 		return weakHit, weakWhere
 	}
-	if hit := s.look(r.URL.RawQuery, budget); hit != "" {
+	if hit := s.look(r.URL.RawQuery, &budget); hit != "" {
 		return hit, "url"
 	}
-	if hit := s.look(pl, budget); hit != "" {
+	if hit := s.look(pl, &budget); hit != "" {
 		return hit, "url"
 	}
 	if cookieHit != "" {
@@ -2524,9 +2721,42 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 	return "", ""
 }
 
-func credentialHeader(nameLower string) bool {
-	for _, w := range [...]string{"auth", "key", "token", "secret", "passw", "credential"} {
-		if strings.Contains(nameLower, w) {
+// sentByBrowser: the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
+// Upgrade-Insecure-Requests). A page - another site's, or the application's own script copying a value out of a link -
+// can make a browser put a value into any header, so a canary in a browser request does not prove who took it.
+// Requests from tools carry none of the three.
+func sentByBrowser(r *http.Request) bool {
+	h := r.Header
+	return headerGiven(h["Sec-Fetch-Site"]) || headerGiven(h["Origin"]) || headerGiven(h["Upgrade-Insecure-Requests"])
+}
+
+// headerGiven: the header is there with a value (a second line counts as there).
+func headerGiven(vs []string) bool {
+	return len(vs) > 1 || (len(vs) == 1 && vs[0] != "")
+}
+
+// credentialHeader: the name of a header says that it holds a credential (auth, key, token, secret, passw or credential
+// in it, in any case). It is asked of every header name of a request, so it makes no copy of the name.
+func credentialHeader(name string) bool {
+	for i := 0; i < len(name); i++ {
+		var rest string
+		switch name[i] | 0x20 {
+		case 'a':
+			rest = "uth"
+		case 'k':
+			rest = "ey"
+		case 't':
+			rest = "oken"
+		case 's':
+			rest = "ecret"
+		case 'p':
+			rest = "assw"
+		case 'c':
+			rest = "redential"
+		default:
+			continue
+		}
+		if len(name)-i-1 >= len(rest) && strings.EqualFold(name[i+1:i+1+len(rest)], rest) {
 			return true
 		}
 	}
@@ -2751,6 +2981,19 @@ func (s *Shield) BlockedIP(raw string) bool {
 	return true
 }
 
+// lastEntry is the last entry of a header that holds a list (comma-separated, or on several lines). Only the last
+// maxXFF bytes are looked at, as for X-Forwarded-For.
+func lastEntry(vs []string) string {
+	if len(vs) == 0 {
+		return ""
+	}
+	v := vs[len(vs)-1] // what comes before the last line is joined to it with a comma
+	if len(v) > maxXFF {
+		v = v[len(v)-maxXFF:]
+	}
+	return v[strings.LastIndexByte(v, ',')+1:]
+}
+
 // ResolveClient applies the proxy trust boundary. ip is the address rules apply to; scope is valid when ip may be a
 // shared intermediary (undeclared proxy/CDN): quarantine then covers only that forwarded client.
 func (s *Shield) ResolveClient(r *http.Request) (ip, scope netip.Addr) {
@@ -2759,16 +3002,12 @@ func (s *Shield) ResolveClient(r *http.Request) (ip, scope netip.Addr) {
 		return peer, netip.Addr{}
 	}
 	peerTrusted := (s.trustedProxies != nil && s.trustedProxies.has(peer)) || (s.trustPrivatePeers && isProtected(peer))
-	xff := r.Header.Get("X-Forwarded-For")
-	if vs := r.Header.Values("X-Forwarded-For"); len(vs) > 1 {
-		xff = strings.Join(vs, ",")
-	}
-	if len(xff) > maxXFF {
-		xff = xff[len(xff)-maxXFF:]
-	}
+	xff := headerTail(r.Header.Values("X-Forwarded-For"), maxXFF)
 	var hdr netip.Addr
 	if s.clientIPHeader != "" {
-		hdr, _ = parseIP(r.Header.Get(s.clientIPHeader))
+		// When the header holds several values (a second header line, or a proxy that appends), the last one is the one
+		// the nearest proxy wrote; anything before it came with the request.
+		hdr, _ = parseIP(lastEntry(r.Header.Values(s.clientIPHeader)))
 	}
 	if !peerTrusted {
 		// Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -3059,13 +3298,44 @@ func (s *Shield) isTest(r *http.Request) bool {
 	return subtle.ConstantTimeCompare(d[:], s.testDigest) == 1
 }
 
-// headerAll returns every line of a header as one comma-separated list (a single line is returned as is).
-func headerAll(r *http.Request, name string) string {
+// headerAll returns every line of a header as one comma-separated list (a single line is returned as is), cut to its
+// first max bytes. What lies beyond them is not joined: a request with thousands of lines costs no more than one with a
+// few.
+func headerAll(r *http.Request, name string, max int) string {
 	vs := r.Header.Values(name)
 	if len(vs) <= 1 {
-		return r.Header.Get(name)
+		return cut(r.Header.Get(name), max)
 	}
-	return strings.Join(vs, ", ")
+	n, k := 0, 0 // n is the length of the first k lines joined
+	for k < len(vs) && n < max {
+		if k > 0 {
+			n += 2
+		}
+		n += len(vs[k])
+		k++
+	}
+	return cut(strings.Join(vs[:k], ", "), max)
+}
+
+// headerTail returns the last max bytes of the lines of a header joined with a comma, without joining what lies before
+// them.
+func headerTail(vs []string, max int) string {
+	if len(vs) == 0 {
+		return ""
+	}
+	n, i := 0, len(vs) // n is the length of the lines from i on, joined
+	for i > 0 && n < max {
+		i--
+		n += len(vs[i])
+		if i < len(vs)-1 {
+			n++
+		}
+	}
+	j := strings.Join(vs[i:], ",")
+	if len(j) > max {
+		j = j[len(j)-max:]
+	}
+	return j
 }
 
 var pathWordRx = regexp.MustCompile(`^\.?[a-z][a-z0-9._-]{0,23}$`)
@@ -3354,18 +3624,58 @@ func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(struct{ io.Writer }{w.ResponseWriter}, r)
 }
 
+// unsettledPath: the (lower-cased) path holds a `/.` or `/..` segment, `//`, a backslash or an encoded `/`, `\` or `.`
+// (%2f, %5c, %2e): what a server behind the application makes of it need not be what the prefix says.
+func unsettledPath(pl string) bool {
+	n := len(pl)
+	for i := 0; i < n; i++ {
+		switch pl[i] {
+		case '\\':
+			return true
+		case '/':
+			if i+1 >= n {
+				return false
+			}
+			switch pl[i+1] {
+			case '/':
+				return true
+			case '.':
+				j := i + 2
+				if j == n || pl[j] == '/' {
+					return true
+				}
+				if pl[j] == '.' && (j+1 == n || pl[j+1] == '/') {
+					return true
+				}
+			}
+		case '%':
+			if i+2 < n {
+				if c, d := pl[i+1], pl[i+2]; (c == '2' && (d == 'f' || d == 'e')) || (c == '5' && d == 'c') {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // decide returns (status, contentType, body); status 0 means "pass to the application".
 func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 	pl := strings.ToLower(cut(r.URL.Path, maxPath))
+	// A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server behind
+	// it) makes of such a path need not lie under the exempt prefix.
 	for _, ap := range s.allowPaths {
 		if strings.HasPrefix(pl, ap) {
+			if unsettledPath(pl) {
+				break
+			}
 			s.cPassed.Add(1)
 			s.cSkipped.Add(1)
 			return decision{}, netip.Addr{}, netip.Addr{}
 		}
 	}
 	ip, scope := s.ResolveClient(r)
-	ua := cut(headerAll(r, "User-Agent"), maxUA)
+	ua := headerAll(r, "User-Agent", maxUA)
 	test := s.testDigest != nil && s.isTest(r)
 	if test {
 		s.cTests.Add(1)
@@ -3451,7 +3761,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				s.seen("canary_seen", ipStr, pl, where)
 				// Reported to the rule server only when it ties two addresses together and no browser assembled the
 				// request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
-				if tie["orig"] != nil && where != "browser" && r.Header.Get("Sec-Fetch-Site") == "" && r.Header.Get("Origin") == "" {
+				if tie["orig"] != nil && where != "browser" && !sentByBrowser(r) {
 					tie["where"] = where
 					s.autoEventE("canary_seen", ipStr, ShapePath(pl, s.pathWords), "", narrow, "", tie)
 				}
@@ -3569,6 +3879,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 		if kind == "" {
 			kind = edgeDecoys[pl]
 		}
+		exactDecoy := kind != ""
 		if kind == "" {
 			for _, pref := range L.dynPrefixes {
 				if strings.HasPrefix(pl, pref) {
@@ -3580,15 +3891,38 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 		if kind != "" && s.mayAct("decoy", ip, scope, pl, r, test) {
 			deceive := s.MirageMode == "deceive"
 			if !test {
-				s.seen("decoy_hit", ipStr, pl, kind)
-				if s.quarantineKey(ip, scope, uaKey, s.quarantineTTL) {
-					s.seen("quarantine", ipStr, pl, "decoy")
+				// A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
+				// this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
+				// the decoy and is reported, and nobody is quarantined for it.
+				viaBrowser := sentByBrowser(r)
+				reported := narrow
+				if viaBrowser {
+					s.seen("decoy_hit", ipStr, pl, kind+" (browser)")
+					s.cViaBrowser.Add(1)
+					reported = 2
+				} else {
+					s.seen("decoy_hit", ipStr, pl, kind)
+					if s.quarantineKey(ip, scope, uaKey, s.quarantineTTL) {
+						s.seen("quarantine", ipStr, pl, "decoy")
+					}
 				}
 				var tie map[string]any
 				if cb := s.callback(pl, r.URL.RawQuery); cb != nil {
 					tie = map[string]any{"cb": cb}
 				}
-				s.autoEventE("decoy_hit", ipStr, cut(pl, 120), cut(ua, 160), narrow, "", tie)
+				if viaBrowser {
+					if tie == nil {
+						tie = map[string]any{}
+					}
+					tie["browser"] = true
+				}
+				// The path is reported as written only when it is a decoy path itself; under a prefix rule the rest of
+				// the path is whatever the caller asked for, so it is shaped like every other reported path.
+				shown := ShapePath(pl, s.pathWords)
+				if exactDecoy {
+					shown = cut(pl, 120)
+				}
+				s.autoEventE("decoy_hit", ipStr, shown, cut(ua, 160), reported, "", tie)
 			}
 			s.count("decoy", pl, r, test, deceive)
 			if deceive {
@@ -3723,6 +4057,7 @@ type Stats struct {
 	Recent           []Detection `json:"recent"`
 	ScannerUA        int64       `json:"scanner_ua"`
 	CanarySeen       int64       `json:"canary_seen"`
+	DecoyBrowser     int64       `json:"decoy_browser"` // decoys given to a request a browser sent (nobody was quarantined for it)
 	Bursts           int64       `json:"bursts"`
 	SuppressedEvents int64       `json:"suppressed_events"`
 	CanarySeeded     bool        `json:"canary_seeded"`
@@ -3819,6 +4154,7 @@ func (s *Shield) Stats() Stats {
 	st.Requests, st.Passed, st.Blocked, st.Deceived = s.cRequests.Load(), s.cPassed.Load(), s.cBlocked.Load(), s.cDeceived.Load()
 	st.ProtectedHits, st.Allowlisted, st.TestRequests = s.cProtected.Load(), s.cAllowlisted.Load(), s.cTests.Load()
 	st.CanarySeen = s.cCanarySeen.Load()
+	st.DecoyBrowser = s.cViaBrowser.Load()
 	st.ScannerUA, st.Bursts, st.SuppressedEvents, st.CanarySeeded = s.cScannerUA.Load(), s.cBursts.Load(), s.cSuppressed.Load(), s.seeded || s.secret != ""
 	st.ByRule = make(map[string]int64)
 	st.Observe.ByRule = make(map[string]int64)
@@ -7039,13 +7375,15 @@ func dlpTarget(e *dlpEngine, status int, h http.Header) bool {
 	if !match {
 		return false
 	}
-	ce := strings.ToLower(h.Get("Content-Encoding"))
-	if ce != "" && ce != "identity" {
-		// Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
-		if e.sh != nil {
-			e.sh.dlpN.skipEncoded.Add(1)
+	// Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
+	// Every line of the header counts: a response with any coding but identity is never modified.
+	for _, line := range h.Values("Content-Encoding") {
+		if ce := strings.ToLower(line); ce != "" && ce != "identity" {
+			if e.sh != nil {
+				e.sh.dlpN.skipEncoded.Add(1)
+			}
+			return false
 		}
-		return false
 	}
 	if h.Get("Content-Range") != "" || strings.HasPrefix(strings.ToLower(h.Get("Content-Disposition")), "attachment") {
 		return false
@@ -7082,9 +7420,11 @@ func (s *Shield) dlpApply(v *DLPSection) {
 }
 
 // dlpWanted: false when the response to this request is not looked at whatever it turns out to be: a HEAD request,
-// an excluded path, a static file, a connection upgrade or a request with the test token.
+// an excluded path, a static file or a request with the test token. (An Upgrade header of the request decides nothing:
+// whoever sends the request could switch the check off with it. A connection that is upgraded is the application's,
+// see Hijack.)
 func (s *Shield) dlpWanted(e *dlpEngine, r *http.Request) bool {
-	if r.Method == http.MethodHead || r.Header.Get("Upgrade") != "" {
+	if r.Method == http.MethodHead {
 		return false
 	}
 	pl := strings.ToLower(cut(r.URL.Path, maxPath))
@@ -7198,11 +7538,15 @@ func (s *Shield) dlpNote(st *dlpState, pl string, status int) {
 }
 
 // dlpWriter puts the response check between the application and the server for one response. Whether the response
-// is looked at is decided once, when its status and headers are final. Everything here fails open: whatever goes
-// wrong, the application's bytes are written as they are.
+// is looked at is decided once, from the headers that are sent (the server takes them when the status line goes out,
+// whatever the application does with them afterwards). Everything here fails open: whatever goes wrong, the
+// application's bytes are written as they are.
 //
 // The status line of a response that has a Content-Length waits for the first body bytes (the server would not have
-// sent it earlier either), so that `Cache-Control: private, no-store` can be set when a value is replaced.
+// sent it earlier either), so that `Cache-Control: private, no-store` can be set when a value is replaced. The
+// application may still change the headers until then, so the decision is taken again from them when the status line
+// goes out (settle). A response whose status line is out (a flush, a status without a Content-Length) cannot get that
+// header any more.
 type dlpWriter struct {
 	http.ResponseWriter
 	s       *Shield
@@ -7243,6 +7587,25 @@ func (w *dlpWriter) sendHeader() {
 		w.pending = 0
 		w.wrote = true
 		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+// settle takes the decision again for a status line that has been waiting (mu held): the application may have changed
+// the headers since (a Content-Encoding, another type). What is looked at is what is sent; a response that has become
+// one the check does not look at is let go as it is.
+func (w *dlpWriter) settle() {
+	if w.pending == 0 || w.st == nil {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			w.st = nil
+		}
+	}()
+	if !dlpTarget(w.eng, w.pending, w.Header()) {
+		w.st = nil
+		w.s.dlpN.scanned.Add(-1)
+		w.s.dlpN.winScanned.Add(-1)
 	}
 }
 
@@ -7306,6 +7669,7 @@ func (w *dlpWriter) Write(p []byte) (int, error) {
 		}
 		w.decide(http.StatusOK)
 	}
+	w.settle()
 	st := w.st
 	if st == nil || st.done {
 		w.sendHeader()
@@ -7335,11 +7699,21 @@ func (w *dlpWriter) Write(p []byte) (int, error) {
 func (w *dlpWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.settle()
 	w.sendHeader()
+	f, canFlush := w.ResponseWriter.(http.Flusher)
+	if canFlush && !w.decided {
+		// Nothing was written yet: the status line goes out with this flush, with the headers as they are now. What is
+		// looked at is decided from those, not from whatever the application sets after it.
+		if w.status == 0 {
+			w.status = http.StatusOK
+		}
+		w.decide(http.StatusOK)
+	}
 	if w.st != nil && len(w.st.carry) > 0 {
 		w.flushed = true
 	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+	if canFlush {
 		w.wrote = true
 		f.Flush()
 	}
@@ -7374,6 +7748,7 @@ func (w *dlpWriter) ReadFrom(r io.Reader) (int64, error) {
 		}
 		w.decide(http.StatusOK)
 	}
+	w.settle()
 	direct := w.st == nil || w.st.done
 	if direct {
 		w.sendHeader()
@@ -7399,6 +7774,7 @@ func (w *dlpWriter) finish() {
 		return
 	}
 	w.closed = true
+	w.settle()
 	st := w.st
 	if st != nil && !st.done {
 		out := w.eng.feed(st, nil, true)
@@ -8132,8 +8508,25 @@ func (s *Shield) signedCallX(method, path string, body []byte, etag string, prob
 		s.cloudFail("auth", strconv.Itoa(code), 0)
 		return nil, code, false, fmt.Errorf("HTTP %d", code)
 	case code == http.StatusNotModified:
+		// Not modified. It confirms the rules in use only when it answers a version this engine asked about and, where
+		// rules documents are signed, carries a signature of its own (over the nonce, the status and an empty body).
+		if etag == "" {
+			s.cloudFail("http", "unexpected 304", 0)
+			return nil, code, false, errors.New("unexpected 304")
+		}
+		confirmed := false
+		if rsig := resp.Header.Get("X-Shield-Resp-Sig"); rsig != "" {
+			empty := sha256.Sum256(nil)
+			m := hmac.New(sha256.New, []byte(s.secret))
+			m.Write([]byte(fmt.Sprintf("resp\n%s\n304\n%s", nonce, hex.EncodeToString(empty[:]))))
+			if !hmac.Equal([]byte(rsig), []byte(hex.EncodeToString(m.Sum(nil)))) {
+				s.cloudFail("http", "bad response signature", 0)
+				return nil, code, false, errors.New("bad response signature")
+			}
+			confirmed = true
+		}
 		s.cloudOK()
-		return nil, code, false, nil
+		return nil, code, confirmed, nil
 	case code >= 500:
 		s.cloudFail("http", fmt.Sprintf("HTTP %d", code), 0)
 		return nil, code, false, fmt.Errorf("HTTP %d", code)
@@ -8346,18 +8739,40 @@ func (s *Shield) RefreshNow() bool {
 	probe := !time.Now().Before(c.pausedUntil)
 	c.mu.Unlock()
 	ok := false
+	unconfirmed := false
 	raw, code, signed, err := s.signedCallX(http.MethodGet, "/v1/lists", nil, etag, probe, false, true, false)
 	if err == nil && code == http.StatusNotModified {
 		ok = true
-		s.pol.mu.Lock()
-		if s.pol.confirmable {
-			s.pol.okAt = time.Now() // not modified: the policy in force is still the server's
+		// Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules in use keep their
+		// age, and after a while without a signed answer the whole document is asked for again.
+		c.mu.Lock()
+		mustSign := s.requireSigned || (s.signedSticky && c.sawSigned)
+		if mustSign && !signed {
+			if time.Since(c.signedAt) > c.recheck {
+				s.mu.Lock()
+				s.etag = ""
+				s.mu.Unlock()
+				c.recheck = newRecheck()
+			}
+			unconfirmed = true
+		} else if signed {
+			c.signedAt = time.Now()
 		}
-		s.pol.mu.Unlock()
+		c.mu.Unlock()
+		if !unconfirmed {
+			s.pol.mu.Lock()
+			if s.pol.confirmable {
+				s.pol.okAt = time.Now() // not modified: the policy in force is still the server's
+			}
+			s.pol.mu.Unlock()
+		}
 	} else if err == nil && code == http.StatusOK && len(raw) > 0 {
 		var d listsDoc
-		if s.requireSigned && !signed {
-			s.logOnce("warn", "unsigned_lists", "RequireSignedLists is on but the server response carried no valid signature; the update was not applied.")
+		c.mu.Lock()
+		refuse := !signed && (s.requireSigned || (s.signedSticky && c.sawSigned))
+		c.mu.Unlock()
+		if refuse {
+			s.logOnce("warn", "unsigned_lists", "The rule server answered without a valid signature although rules documents are signed (RequireSignedLists, or an earlier signed answer); the update was not applied.")
 		} else if json.Unmarshal(raw, &d) != nil {
 			s.cloudFail("http", "invalid JSON in response", 0)
 		} else if s.staleSeq(d.Seq, signed) {
@@ -8366,9 +8781,18 @@ func (s *Shield) RefreshNow() bool {
 		} else {
 			s.cloudOK()
 			cl := compile(d)
+			if signed {
+				c.mu.Lock()
+				c.sawSigned, c.signedAt = true, time.Now()
+				c.mu.Unlock()
+			}
 			s.mu.Lock()
 			s.lists = cl
-			s.etag = d.Version
+			// The version comes back in a request header: anything that is not a short printable token is not kept.
+			s.etag = ""
+			if etagRx.MatchString(d.Version) {
+				s.etag = d.Version
+			}
 			s.mu.Unlock()
 			s.policyAccept(raw, signed)
 			if cl.rejected > 0 {
@@ -8378,7 +8802,7 @@ func (s *Shield) RefreshNow() bool {
 		}
 	}
 	c.mu.Lock()
-	if ok {
+	if ok && !unconfirmed {
 		c.listsOK = time.Now()
 		c.signed = signed || (code == http.StatusNotModified && c.signed)
 		if c.expired {
@@ -8405,7 +8829,7 @@ func (s *Shield) RefreshNow() bool {
 	}
 	c.nextRefresh = time.Now().Add(backoff)
 	c.mu.Unlock()
-	if ok {
+	if ok && !unconfirmed {
 		s.unwarn("lists_expired")
 	}
 	return ok

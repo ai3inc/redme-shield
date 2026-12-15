@@ -471,7 +471,6 @@ class TestResponses(Paired):
             ("a path the policy excludes", {"path": "/downloads/report"}),
             ("a static file", {"path": "/assets/app.3f9a.js", "ctype": "text/javascript"}),
             ("a request with the test token", {"headers": {"x-redme-shield-test": "zz-test-token-0123456789"}}),
-            ("a connection upgrade", {"headers": {"upgrade": "websocket"}}),
             ("a HEAD request", {"method": "HEAD"}),
         ]
         for name, c in cases:
@@ -486,11 +485,15 @@ class TestResponses(Paired):
             self.assertEqual(asgi(h.s, **a)["body"], BODY, name + " (ASGI)")
         self.assertEqual(h.s.stats()["dlp"]["hits"], 0)
         self.assertEqual(h.s.stats()["dlp"]["responses"], 0)
-        for c in ({}, {"ctype": "text/html; charset=utf-8"}, {"ctype": "text/event-stream"}, {"extra": [("Content-Encoding", "identity")]}, {"status": "500 Internal Server Error"}):
+        # (An `Upgrade` header of the request decides nothing: whoever sends the request could switch the check off with it.)
+        for c in ({}, {"ctype": "text/html; charset=utf-8"}, {"ctype": "text/event-stream"}, {"extra": [("Content-Encoding", "identity")]}, {"status": "500 Internal Server Error"},
+                  {"headers": {"upgrade": "websocket", "connection": "Upgrade"}}, {"headers": {"upgrade": "x"}}):
             self.assertNotEqual(wsgi(h.s, **c)["body"], BODY, str(c))
+        for hdrs in ({"upgrade": "websocket", "connection": "Upgrade"}, {"upgrade": "x"}):
+            self.assertNotEqual(asgi(h.s, headers=hdrs)["body"], BODY, str(hdrs) + " (ASGI)")
         # What the engine answers itself (a decoy) does not pass through the check.
         r = wsgi(h.s, path="/.env")
-        self.assertEqual(h.s.stats()["dlp"]["responses"], 5)
+        self.assertEqual(h.s.stats()["dlp"]["responses"], 9)
         self.assertNotIn(b"key", r["body"][:5])
 
     def test_wsgi_shapes(self):

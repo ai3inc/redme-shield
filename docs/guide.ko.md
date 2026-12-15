@@ -408,7 +408,7 @@ npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워�
 
 비밀 값은 출력하지 않고, 포트를 열지 않으며, 텔레메트리를 보내지 않습니다. QA 트래픽은 `REDME_SHIELD_TEST_TOKEN`을 설정한 뒤 `x-redme-shield-test: <토큰>` 헤더를 붙이세요. 규칙은 평소대로 응답하되 차단·통계·보고에서 빠집니다.
 
-**서명된 규칙 갱신.** 엔진이 확인하는 응답 서명은 한 가지입니다. 연결 비밀로 만든 응답 서명(`x-shield-resp-sig` 헤더)입니다. 규칙 갱신이 이 헤더 없이 오면 `doctor`가 그렇게 알려 줍니다(다른 서명 헤더가 보이면 그 이름도 알려 주지만, 이번 릴리스는 그것을 검증하지 않습니다). 이때 무결성은 TLS와 서명된 요청에 기댑니다. `REDME_SHIELD_REQUIRE_SIGNED_LISTS=1`은 이 헤더가 없는 갱신을 모두 거부합니다. 헤더를 보내지 않는 서버라면 규칙 갱신이 하나도 적용되지 않습니다(로컬 규칙은 계속 적용되고 엔진은 `unsigned_lists`를 남깁니다). `doctor`가 유효한 응답 서명을 보고할 때만 켜세요.
+**서명된 규칙 갱신.** 엔진이 확인하는 응답 서명은 한 가지입니다. 연결 비밀로 만든 응답 서명(`x-shield-resp-sig` 헤더)입니다. 규칙 갱신이 이 헤더 없이 오면 `doctor`가 그렇게 알려 줍니다(다른 서명 헤더가 보이면 그 이름도 알려 주지만, 이번 릴리스는 그것을 검증하지 않습니다). 이때 무결성은 TLS와 서명된 요청에 기댑니다. `REDME_SHIELD_REQUIRE_SIGNED_LISTS=1`은 이 헤더가 없는 갱신을 모두 거부합니다. 헤더를 보내지 않는 서버라면 규칙 갱신이 하나도 적용되지 않습니다(로컬 규칙은 계속 적용되고 엔진은 `unsigned_lists`를 남깁니다). `doctor`가 유효한 응답 서명을 보고할 때만 켜세요. 6.4.1부터는 이 설정이 없어도, 유효한 서명이 붙은 규칙 갱신을 한 번 받으면 그 프로세스가 끝날 때까지 서명 없는 갱신을 거부합니다. 서명 없는 "변경 없음" 응답도 새 갱신으로 치지 않습니다. `REDME_SHIELD_REQUIRE_SIGNED_LISTS=0`으로 끌 수 있습니다.
 
 ### 실측 오버헤드
 
@@ -502,7 +502,7 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 `REDME_SHIELD_DLP=detect` 로 켜면 엔진이 텍스트 응답에서 API 키, 개인 키, DB 비밀번호처럼 보이는 값을 세고, 콘솔에 종류·건수·경로의 모양이 보입니다. 모양으로 세기 때문에 원래 공개하려던 값(공개 키 ID, 웹 페이지에 일부러 넣은 키)도 함께 셉니다. `swap` 은 여기에 더해 워크스페이스가 지정한 종류(기본은 개인 키 블록)를 같은 길이의 가짜 값으로 바꿉니다. 처음 1~2주는 `detect` 로 시작하세요.
 
 - **동작하는 곳.** 미들웨어를 지나는 응답만 봅니다: `middleware()`(Express, Connect, Fastify, Koa, `node:http`), `ShieldMiddleware`(ASGI: FastAPI, Starlette), `ShieldWSGIMiddleware`(Flask 등 WSGI 앱), `Middleware()`(Go `net/http`, Gin, Echo). `decideRequest()` 를 직접 부르는 연결(Next.js `proxy.js`, Hono 예시)과 Fiber 에는 **적용되지 않습니다.**
-- **보지 않는 것.** 앱이 압축한 응답(아래), `HEAD`, `206`, `304`, 내려받기(`Content-Disposition: attachment`), 정적 파일 확장자, 이진 바이트가 나온 뒤, UTF-16/32, 업그레이드된 연결, `REDME_SHIELD_DLP_ALLOW_PATHS` 로 뺀 경로.
+- **보지 않는 것.** 앱이 압축한 응답(아래), `HEAD`, `206`, `304`, 내려받기(`Content-Disposition: attachment`), 정적 파일 확장자, 이진 바이트가 나온 뒤, UTF-16/32, `REDME_SHIELD_DLP_ALLOW_PATHS` 로 뺀 경로.
 - **압축.** 압축 미들웨어가 Shield 뒤에서 돌면 Shield 가 볼 때 응답은 이미 압축돼 있어서 아무것도 보지 않습니다. 압축을 Shield *앞*(바깥)에 두거나 프록시가 압축하게 하세요. 이 이유로 건너뛴 응답 수는 `stats().dlp.skipped.encoded` 에 나옵니다.
 - **큰 응답은 앞부분만.** 응답 하나에 CPU 시간 최대 2 ms, 최대 1 MiB 까지만 봅니다. Node.js 와 Python 에서 2 ms 는 텍스트 약 100 KB(Node.js 의 단순한 마크업은 더 많이)이고, 그 뒤는 검사 없이 나갑니다. 둘 다 올릴 수 있습니다(`REDME_SHIELD_DLP_BUDGET_US` 최대 10000, `REDME_SHIELD_DLP_MAX_SCAN` 최대 4194304).
 - **비용.** 텍스트 응답마다 CPU 시간이 더 듭니다. 시험 기기 한 대에서 잰 값으로 16 KB 에 약 0.07 ms(Node.js)·0.2 ms(Python)·0.03 ms(Go), 100 KB 에 약 0.3 ms·1.8 ms·0.2 ms 입니다. 이미 CPU 가 꽉 찬 프로세스는 큰 텍스트 응답을 덜 처리합니다(같은 시험의 100 KB 페이지 기준: Go 약 절반, Express 약 4분의 1, FastAPI·Flask 10분의 1~6분의 1). 검사를 끄면 비용이 없습니다.

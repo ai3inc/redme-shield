@@ -95,7 +95,16 @@ final class FileStore implements StoreInterface
         return $this->dir;
     }
 
-    /** Creates the directory when missing and refuses one that is not private to this user. One lstat() per request. */
+    /**
+     * Creates the directory when missing and refuses one that is not private to this user. One lstat() per request.
+     *
+     * The directory is created with its final mode (0700), so it is private from the moment it exists, and what is
+     * found afterwards is looked at with lstat(): a symbolic link is never followed, and nothing is done to a
+     * directory this process did not create (no chmod: a directory somebody else made first, or a link put in its
+     * place, is refused, not repaired). Where the umask took owner bits from the mode of a directory this process
+     * made, that one mode is put right. A directory that fails the check is not used; the engine then runs without a
+     * store (Shield::storeFail() says so once).
+     */
     private function ready(): void
     {
         if ($this->checked) {
@@ -110,14 +119,22 @@ final class FileStore implements StoreInterface
             if (!$this->create) {
                 throw new \RuntimeException('the state directory does not exist yet');
             }
-            if (!@mkdir($this->dir, 0700, true) && !@is_dir($this->dir)) {
+            $made = @mkdir($this->dir, 0700, true);
+            if (!$made && @lstat($this->dir) === false) {
                 throw new \RuntimeException('the state directory cannot be created');
             }
-            @chmod($this->dir, 0700);
             clearstatcache(true, $this->dir);
             $st = @lstat($this->dir);
             if ($st === false) {
                 throw new \RuntimeException('the state directory cannot be read');
+            }
+            if ($made && ($st['mode'] & 0170000) === 0040000 && ($st['mode'] & 0700) !== 0700) {
+                @chmod($this->dir, 0700); // a directory this process just made: the umask removed owner bits from the mode
+                clearstatcache(true, $this->dir);
+                $st = @lstat($this->dir);
+                if ($st === false) {
+                    throw new \RuntimeException('the state directory cannot be read');
+                }
             }
         }
         if (($st['mode'] & 0170000) !== 0040000) {
@@ -132,6 +149,20 @@ final class FileStore implements StoreInterface
             }
         }
         $this->checked = true;
+    }
+
+    /** A directory below the state directory, made private (0700) from the start; the folders on the way too. */
+    private function makeDir(string $d): bool
+    {
+        $parent = dirname($d);
+        if ($parent !== $this->dir && $parent !== $d && !@is_dir($parent) && !$this->makeDir($parent)) {
+            return false;
+        }
+        $made = @mkdir($d, 0700);
+        if ($made && (@fileperms($d) & 0700) !== 0700) {
+            @chmod($d, 0700); // one this process just made: the umask removed owner bits from the mode
+        }
+        return $made || @is_dir($d);
     }
 
     private function path(string $key): string
@@ -164,7 +195,7 @@ final class FileStore implements StoreInterface
         $this->ready();
         $p = $this->path($key);
         $d = dirname($p);
-        if (!@is_dir($d) && !@mkdir($d, 0700, true) && !@is_dir($d)) {
+        if (!@is_dir($d) && !$this->makeDir($d)) {
             throw new \RuntimeException('the state directory is not writable');
         }
         $json = json_encode(['k' => $key, 'v' => $value], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
@@ -194,13 +225,44 @@ final class FileStore implements StoreInterface
             @unlink($tmp);
             throw new \RuntimeException('the state directory is not writable');
         }
-        if ($isNew) {
-            $nf = $this->dir . '/.n';
-            $n = (int) @file_get_contents($nf) + 1;
-            @file_put_contents($nf, (string) $n);
-            if ($n > $this->max) {
-                $this->gc();
+        if ($isNew && $this->tally(1) > $this->max) {
+            $this->gc();
+        }
+    }
+
+    /**
+     * The number of files made since the last clean-up (a figure that only has to be about right), kept in `.n`.
+     * $add is added to it, or with $set the figure is replaced, and the new figure is returned. The read and the write
+     * happen under one lock: without it two processes read the same figure and one of them is lost. Waiting for the lock
+     * is bounded (about 25 ms, as in update()); without the lock nothing is written and 0 is returned.
+     */
+    private function tally(int $add, ?int $set = null): int
+    {
+        $h = @fopen($this->dir . '/.n', 'c+b');
+        if ($h === false) {
+            return 0;
+        }
+        try {
+            $held = false;
+            for ($i = 0; $i < 25; $i++) {
+                if (@flock($h, LOCK_EX | LOCK_NB)) {
+                    $held = true;
+                    break;
+                }
+                usleep(1000);
             }
+            if (!$held) {
+                return 0;
+            }
+            $n = $set !== null ? $set : (int) trim((string) stream_get_contents($h, 32)) + $add;
+            @ftruncate($h, 0);
+            @rewind($h);
+            @fwrite($h, (string) $n);
+            @fflush($h);
+            @flock($h, LOCK_UN);
+            return $n;
+        } finally {
+            fclose($h);
         }
     }
 
@@ -294,7 +356,7 @@ final class FileStore implements StoreInterface
                 }
             }
         }
-        @file_put_contents($this->dir . '/.n', (string) count($kept));
+        $this->tally(0, count($kept));
         clearstatcache();
         return ['kept' => count($kept), 'removed' => $removed];
     }

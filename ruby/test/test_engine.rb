@@ -178,14 +178,14 @@ class EngineTest < Minitest::Test
   def test_real_paths_are_never_decoys_routes_and_files_under_public
     Dir.mktmpdir('rms-pub') do |dir|
       File.write(File.join(dir, 'backup.sql'), 'real dump')
-      lists = { 'dynamic_decoys' => { '/admin/login' => 'env', '/secret-plans.txt' => 'env' }, 'dynamic_prefixes' => ['/rails/active_storage/'] }
+      lists = { 'dynamic_decoys' => { '/admin/billing' => 'env', '/secret-plans.txt' => 'env' }, 'dynamic_prefixes' => ['/rails/active_storage/'] }
       transport = lambda do |method, url, *_rest|
         { status: 200, headers: {}, body: method == 'GET' && url.end_with?('/v1/lists') ? JSON.generate({ 'version' => 'v1' }.merge(lists)) : '{}', error: '' }
       end
-      routes = ['/admin/login', '/rails/active_storage/blobs/abc/a.png']
+      routes = ['/admin/billing', '/rails/active_storage/blobs/abc/a.png']
       s = shield(url: 'https://cloud.invalid', key_id: 'sk_test_000000000000', secret: 'shs_test', transport: transport, public_dir: dir, real_path: ->(p) { routes.include?(p) })
       assert_equal true, s.refresh_now
-      assert_equal 'pass', hit(s, '/admin/login', '203.0.113.10'), 'a pushed decoy rule on a real route is not applied'
+      assert_equal 'pass', hit(s, '/admin/billing', '203.0.113.10'), 'a pushed decoy rule on a real route is not applied'
       assert_equal 'pass', hit(s, '/rails/active_storage/blobs/abc/a.png', '203.0.113.10')
       assert_equal 'pass', hit(s, '/backup.sql', '203.0.113.10'), 'an existing file under public/'
       assert_equal 'pass', hit(s, '/', '203.0.113.10'), 'and the visitor is not quarantined'
@@ -196,7 +196,7 @@ class EngineTest < Minitest::Test
       assert_equal 200, hit(t, '/x/../backup.sql', '203.0.113.22'), 'a path with ".." is never looked up under public/'
       bare = shield(url: 'https://cloud.invalid', key_id: 'sk_test_000000000000', secret: 'shs_test', transport: transport)
       bare.refresh_now
-      assert_equal 200, hit(bare, '/admin/login', '203.0.113.30'), 'without the hook the same rule is a decoy (what the guard prevents)'
+      assert_equal 200, hit(bare, '/admin/billing', '203.0.113.30'), 'without the hook the same rule is a decoy (what the guard prevents)'
     end
   end
 
@@ -370,4 +370,480 @@ class EngineTest < Minitest::Test
     now += 121_000
     assert_equal true, e.blocked(ip: '203.0.113.70'), 'second offence: ten minutes'
   end
+
+  # ---- request text that is not valid in the encoding it is tagged with ---------------------------------------------
+
+  BAD = "\xff\xfe".b
+
+  # The same bytes tagged as UTF-8 (what Rack::MockRequest, WEBrick or a test helper hands over) and as binary (what
+  # Puma and Unicorn hand over).
+  def both(str)
+    [str.b, str.b.force_encoding(Encoding::UTF_8)]
+  end
+
+  def test_invalid_utf8_in_the_path_query_user_agent_authorization_or_forwarded_for_does_not_switch_the_rules_off
+    long = 'A' * 40
+    canary = ->(s) { s.mint_canary('198.51.100.1', 'env') }
+    variants = {
+      'a path with an escape and then invalid bytes' => ->(_s) { { path: "/x%41#{BAD}" } },
+      'a path with invalid bytes' => ->(_s) { { path: "/x#{BAD}" } },
+      'an escape that is not one, then invalid bytes' => ->(_s) { { path: "/x%#{BAD}" } },
+      'the query' => ->(_s) { { query: "a=#{BAD}&b=%zz" } },
+      'the User-Agent' => ->(_s) { { 'HTTP_USER_AGENT' => "Mozilla #{BAD}" } },
+      'a Basic Authorization over 37 bytes' => ->(_s) { { 'HTTP_AUTHORIZATION' => "Basic #{long}#{BAD}" } },
+      'a Bearer Authorization over 37 bytes' => ->(_s) { { 'HTTP_AUTHORIZATION' => "Bearer #{long} #{BAD}" } },
+      'X-Forwarded-For' => ->(_s) { { 'HTTP_X_FORWARDED_FOR' => "1.2.3.4,#{BAD}" } },
+      'a long cookie' => ->(_s) { { 'HTTP_COOKIE' => "a=#{long}#{BAD}" } },
+      'another header that holds the canary prefix and an escaped underscore' => ->(s) { { 'HTTP_X_FOO' => "#{s.prefix}%5f#{long}#{BAD}" } },
+      'the host' => ->(_s) { { 'HTTP_HOST' => "h#{BAD}" } }
+    }
+    variants.each do |name, make|
+      results = [Encoding::BINARY, Encoding::UTF_8].map do |enc|
+        s = shield
+        mw = RedmeShield::Middleware.new(APP, shield: s)
+        s.quarantine_ip('203.0.113.9')
+        spec = make.call(s)
+        tag = ->(v) { v.dup.b.force_encoding(enc) }
+        env = env_for(tag.call(spec[:path] || '/x'), '203.0.113.9', 'QUERY_STRING' => tag.call(spec[:query] || ''))
+        spec.each { |k, v| env[k] = tag.call(v) if k.is_a?(String) }
+        status = mw.call(env)[0]
+        # And the engine itself, without the middleware's own safety net.
+        d = s.decide_request(path: tag.call(spec[:path] || '/x'), query: tag.call(spec[:query] || ''), client_ip: '203.0.113.9',
+                             headers: spec.select { |k, _| k.is_a?(String) }.to_h { |k, v| [k.sub('HTTP_', '').downcase.tr('_', '-'), tag.call(v)] })
+        [status, d&.status, s.last_error]
+      end
+      assert_equal [403, 403, nil], results[0], "#{name}: tagged binary"
+      assert_equal results[0], results[1], "#{name}: tagged UTF-8 is judged like the same bytes tagged binary"
+    end
+  end
+
+  def test_a_canary_is_found_in_text_that_is_not_valid_utf8_and_a_decoy_is_still_given
+    both("Bearer #{'p' * 20} CANARY #{BAD}").each do |auth|
+      s = shield
+      tok = s.mint_canary('198.51.100.1', 'env')
+      d = s.decide_request(path: '/api', client_ip: '203.0.113.9', headers: { 'authorization' => auth.sub('CANARY', tok) })
+      assert_equal 403, d&.status
+      assert_nil s.last_error
+      assert_equal true, s.blocked(ip: '203.0.113.9'), 'a canary in a credential header quarantines, whatever follows it'
+    end
+    both("/.env#{BAD}").each do |path|
+      s = shield
+      assert_equal 'pass', hit(s, path, '203.0.113.20'), 'invalid bytes after the file name: not the decoy path, and not an error'
+      assert_nil s.last_error
+    end
+    both("/.git/#{BAD}").each do |path|
+      s = shield(extra_decoys: { '/.git/??' => 'git_config' })
+      assert_equal 200, hit(s, path, '203.0.113.20'), 'invalid bytes are read as ?, in both taggings'
+      assert_nil s.last_error
+    end
+    both("/%2eenv#{BAD}").each do |path|
+      mw = RedmeShield::Middleware.new(APP, shield: shield)
+      assert_equal '1', mw.call(env_for(path, '203.0.113.21'))[1]['x-app'], 'an escape followed by invalid bytes stays as it came: not a probe path'
+    end
+  end
+
+  def test_forwarded_addresses_with_invalid_bytes_are_resolved_the_same_way_in_every_tagging
+    configs = [{}, { trust_proxy_hops: 1 }, { trust_proxy_hops: 2 }, { trusted_proxies: ['private'] }, { trusted_proxies: ['198.51.100.0/24'], client_ip_header: 'x-real-ip' }, { client_ip_header: 'x-real-ip' }]
+    texts = ["203.0.113.5,#{BAD}", "#{BAD},203.0.113.5", "203.0.113.5, 198.51.100.9,#{BAD}", "#{BAD}", "[2001:db8::1]#{BAD}"]
+    configs.each do |cfg|
+      %w[10.0.0.5 198.51.100.7 203.0.113.9].each do |peer|
+        texts.each do |xff|
+          got = [Encoding::BINARY, Encoding::UTF_8].map do |enc|
+            s = shield(**cfg)
+            h = { 'x-forwarded-for' => xff.dup.b.force_encoding(enc), 'x-real-ip' => xff.dup.b.force_encoding(enc) }
+            s.resolve_client(peer, h)
+          end
+          assert_equal got[0], got[1], "#{cfg} #{peer} #{xff.inspect}"
+        end
+      end
+    end
+  end
+
+  def test_random_bytes_in_every_place_give_the_same_answer_tagged_utf8_or_binary_and_never_raise
+    srand(41)
+    atoms = ["\xff", "\x00", '%', '%5f', '%zz', '%ff', '%2e', ',', ':', '.', '/', '..', ' ', '1.2.3.4', '10.0.0.1', 'basic ', 'Bearer ', "\xc3\xa9", 'a' * 50, '=', '&', '?', "\xf0\x9f", 'sqlmap'].map(&:b)
+    gen = -> { Array.new(rand(0..6)) { atoms.sample }.join.b }
+    cfgs = [{}, { trust_proxy_hops: 1 }, { trusted_proxies: ['private'], client_ip_header: 'x-real-ip' }, { quarantine_scope: 'ip+ua', scanner_ua: 'block', allow_paths: ['/ok'] }]
+    cfgs.each do |cfg|
+      pair = [shield(**cfg), shield(**cfg)]
+      mws = pair.map { |sh| RedmeShield::Middleware.new(->(_e) { [[200, 404, 401].sample, { 'x-app' => '1' }, ['ok']] }, shield: sh) }
+      400.times do
+        parts = { 'p' => ['/', '/.env', '/x', '/ok/'].sample.b + gen.call, 'q' => gen.call, 'ua' => gen.call + ['Mozilla', 'sqlmap'].sample.b, 'xff' => gen.call, 'auth' => gen.call + pair[0].prefix.b + gen.call,
+                  'ip' => ['10.0.0.1', '203.0.113.5', '198.51.100.3'].sample, 'cookie' => gen.call, 'real' => gen.call }
+        srand_state = Random.rand(1 << 30)
+        answers = [Encoding::BINARY, Encoding::UTF_8].each_with_index.map do |enc, i|
+          t = ->(str) { str.dup.b.force_encoding(enc) }
+          env = env_for(t.call(parts['p']), parts['ip'], 'QUERY_STRING' => t.call(parts['q']), 'HTTP_USER_AGENT' => t.call(parts['ua']), 'HTTP_X_FORWARDED_FOR' => t.call(parts['xff']),
+                                                         'HTTP_AUTHORIZATION' => t.call(parts['auth']), 'HTTP_COOKIE' => t.call(parts['cookie']), 'HTTP_X_REAL_IP' => t.call(parts['real']))
+          srand(srand_state)
+          pair[i].last_error = nil
+          status, _, body = mws[i].call(env)
+          [status, body.join, pair[i].last_error]
+        end
+        assert_equal answers[0], answers[1], parts.inspect
+        assert_nil answers[1][2], "an internal error for #{parts.inspect}"
+      end
+    end
+  end
+
+  # ---- the shared state directory --------------------------------------------------------------------------------
+
+  def test_a_state_directory_that_group_or_others_can_write_to_or_that_is_a_link_is_refused
+    Dir.mktmpdir('rms-root') do |base|
+      good = File.join(base, 'good')
+      Dir.mkdir(good, 0o755)
+      ss = RedmeShield::SharedState.new(good)
+      assert_equal true, ss.usable?, 'an ordinary 0755 directory of this user'
+      [0o777, 0o775, 0o757, 0o1777].each do |mode|
+        dir = File.join(base, format('m%o', mode))
+        Dir.mkdir(dir, 0o700)
+        File.chmod(mode, dir)
+        r = RedmeShield::SharedState.new(dir)
+        assert_equal false, r.usable?, format('mode %o', mode)
+        assert_match(/written to by other users/, r.error)
+        assert_equal :writable, r.peek[0]
+        refute File.exist?(File.join(dir, 'q')), 'nothing is made inside a directory that is refused... or it is left alone'
+      end
+      File.symlink(good, File.join(base, 'link'))
+      r = RedmeShield::SharedState.new(File.join(base, 'link'))
+      assert_equal false, r.usable?, 'a link to a good directory'
+      assert_match(/symbolic link/, r.error)
+      assert_equal :rootlink, r.peek[0]
+      # The engine with a refused directory still answers, with per-process quarantine.
+      open_dir = File.join(base, 'open')
+      Dir.mkdir(open_dir, 0o700)
+      File.chmod(0o777, open_dir)
+      s = shield(state_dir: open_dir)
+      assert_equal 200, hit(s, '/.env', '203.0.113.10')
+      assert_equal 403, hit(s, '/', '203.0.113.10')
+      assert_equal false, s.stats[:quarantine][:shared] && Dir.exist?(File.join(open_dir, 'q')) && !Dir.children(File.join(open_dir, 'q')).empty?
+      # A directory that was good is looked at again after a while.
+      t = RedmeShield::SharedState.new(File.join(base, 'good'))
+      assert_equal true, t.usable?
+      File.chmod(0o777, good)
+      assert_equal true, t.usable?, 'not looked at on every call'
+      t.instance_variable_set(:@checked, -1000.0)
+      assert_equal false, t.usable?, 'looked at again'
+      assert_match(/written to by other users/, t.error)
+      File.chmod(0o755, good)
+      assert_equal false, t.usable?, 'once refused, refused for the life of the process (as before)'
+    end
+  end
+
+  def test_no_entry_of_the_shared_state_lasts_longer_than_the_longest_quarantine_and_odd_entries_are_ignored
+    Dir.mktmpdir('rms-clamp') do |dir|
+      ss = RedmeShield::SharedState.new(dir)
+      ss.put('203.0.113.1', 600_000)
+      assert_in_delta 600_000, ss.remaining_ms('203.0.113.1'), 5000
+      ss.put('203.0.113.2', 10 * 86_400_000)
+      assert_operator ss.remaining_ms('203.0.113.2'), :<=, RedmeShield::MAX_QUARANTINE_MS, 'the writer caps it as well'
+      far = Time.now + (3650 * 86_400)
+      plant = lambda do |key|
+        File.write(ss.path(key), '')
+        File.utime(far, far, ss.path(key))
+      end
+      plant.call('198.51.100.5')
+      left = ss.remaining_ms('198.51.100.5')
+      assert_operator left, :<=, RedmeShield::MAX_QUARANTINE_MS
+      assert_operator left, :>, RedmeShield::MAX_QUARANTINE_MS - 5000
+      assert_operator File.mtime(ss.path('198.51.100.5')), :<=, Time.now + 86_401, 'the entry itself now ends within the longest quarantine'
+      # Not entries: a link, a directory, a file that holds something.
+      File.write(File.join(dir, 'target'), '')
+      File.utime(far, far, File.join(dir, 'target'))
+      File.symlink(File.join(dir, 'target'), ss.path('a-link'))
+      Dir.mkdir(ss.path('a-dir'))
+      File.utime(far, far, ss.path('a-dir'))
+      File.write(ss.path('not-empty'), 'x')
+      File.utime(far, far, ss.path('not-empty'))
+      %w[a-link a-dir not-empty].each { |k| assert_nil ss.remaining_ms(k), k }
+      # In the engine: a victim address named by a planted entry is refused for at most a day.
+      s = shield(state_dir: dir)
+      File.write(ss.path('198.51.100.7'), '')
+      File.utime(far, far, ss.path('198.51.100.7'))
+      assert_equal 403, hit(s, '/', '198.51.100.7')
+      exp = s.instance_variable_get(:@quarantine)['198.51.100.7']
+      assert_operator exp - s.now_ms, :<=, RedmeShield::MAX_QUARANTINE_MS
+      # sweep removes what no engine wrote
+      ss.sweep
+      refute File.exist?(ss.path('198.51.100.7')) && File.mtime(ss.path('198.51.100.7')) > Time.now + 86_401
+    end
+  end
+
+  def test_the_shared_state_reads_no_entry_through_a_link_that_was_put_in_place_of_the_folder
+    Dir.mktmpdir('rms-swap') do |base|
+      dir = File.join(base, 'state')
+      s = shield(state_dir: dir)
+      assert_equal 200, hit(s, '/.env', '203.0.113.30')
+      ss = s.instance_variable_get(:@shared)
+      assert_equal true, ss.usable?
+      evil = File.join(base, 'evil')
+      Dir.mkdir(evil, 0o777)
+      File.chmod(0o777, evil)
+      File.rename(File.join(dir, 'q'), File.join(dir, 'q.old'))
+      File.symlink(evil, File.join(dir, 'q'))
+      far = Time.now + (3650 * 86_400)
+      f = File.join(evil, Digest::SHA256.hexdigest('198.51.100.5')[0, 40])
+      File.write(f, '')
+      File.utime(far, far, f)
+      ss.instance_variable_set(:@checked, -1000.0)
+      assert_equal 'pass', hit(s, '/', '198.51.100.5')
+      assert_equal false, ss.usable?
+    end
+  end
+
+  # ---- rule updates ---------------------------------------------------------------------------------------------------
+
+  # A scripted rule server behind the injected transport. `doc` is what /v1/lists answers; `sign` signs it with the
+  # pairing secret; with `not_modified` the answer is a 304 (signed unless `sign304` is false).
+  class RuleServer
+    SECRET = 'shs_test_secret_value_0123456789'
+    attr_accessor :doc, :sign, :sign304, :not_modified
+    attr_reader :list_headers, :events
+
+    def initialize
+      @doc = { 'version' => 'v1' }
+      @sign = true
+      @sign304 = true
+      @not_modified = false
+      @list_headers = []
+      @events = []
+    end
+
+    def hmac(text)
+      OpenSSL::HMAC.hexdigest('SHA256', SECRET, text)
+    end
+
+    def transport
+      lambda do |_method, url, headers, body, _timeout, _max|
+        path = URI.parse(url).path
+        if path == '/v1/lists'
+          @list_headers << headers.dup
+          if @not_modified
+            h = {}
+            h['x-shield-resp-sig'] = hmac("resp\n#{headers['x-shield-nonce']}\n304\n#{OpenSSL::Digest::SHA256.hexdigest('')}") if @sign && @sign304
+            next({ status: 304, headers: h, body: '', error: '' })
+          end
+          text = JSON.generate(@doc)
+          h = {}
+          h['x-shield-resp-sig'] = hmac("resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest(text)}") if @sign
+          { status: 200, headers: h, body: text, error: '' }
+        else
+          @events << JSON.parse(body) if path == '/v1/events'
+          { status: 200, headers: {}, body: '{}', error: '' }
+        end
+      end
+    end
+  end
+
+  # No background thread: the test asks for the rules itself, so nothing else talks to the scripted server.
+  def paired(server, **opts)
+    shield(url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: RuleServer::SECRET, transport: server.transport, **opts)
+  end
+
+  def refused?(s, ip)
+    hit(s, '/', ip) == 403
+  end
+
+  def test_once_an_answer_was_signed_an_unsigned_one_is_refused_and_require_signed_lists_false_keeps_the_old_behaviour
+    srv = RuleServer.new
+    s = paired(srv)
+    srv.doc = { 'version' => 'a', 'ip' => ['45.7.7.7'] }
+    assert_equal true, s.refresh_now
+    srv.sign = false
+    srv.doc = { 'version' => 'b', 'ip' => ['45.8.8.8'], 'dynamic_uas' => ['sqlmap/'] }
+    assert_equal false, s.refresh_now
+    assert_equal 'UNSIGNED_LISTS_REJECTED', s.last_error
+    assert refused?(s, '45.7.7.7'), 'the signed rules stay in force'
+    refute refused?(s, '45.8.8.8')
+    srv.sign = true
+    assert_equal true, s.refresh_now
+    assert refused?(s, '45.8.8.8')
+    # An unpaired-by-signature start: the first unsigned answer is taken (nothing has been signed yet).
+    srv2 = RuleServer.new
+    srv2.sign = false
+    srv2.doc = { 'version' => 'a', 'ip' => ['45.7.7.7'] }
+    u = paired(srv2)
+    assert_equal true, u.refresh_now
+    assert refused?(u, '45.7.7.7')
+    # Switched off by the operator.
+    [{ require_signed_lists: false }, nil].each do |opt|
+      ENV['REDME_SHIELD_REQUIRE_SIGNED_LISTS'] = '0' unless opt
+      begin
+        srv3 = RuleServer.new
+        v = opt ? paired(srv3, **opt) : paired(srv3)
+        srv3.doc = { 'version' => 'a', 'ip' => ['45.7.7.7'] }
+        assert_equal true, v.refresh_now
+        srv3.sign = false
+        srv3.doc = { 'version' => 'b', 'ip' => ['45.8.8.8'] }
+        assert_equal true, v.refresh_now, opt.inspect
+        assert refused?(v, '45.8.8.8')
+      ensure
+        ENV.delete('REDME_SHIELD_REQUIRE_SIGNED_LISTS')
+      end
+    end
+    # And switched on from the start.
+    srv4 = RuleServer.new
+    srv4.sign = false
+    w = paired(srv4, require_signed_lists: true)
+    assert_equal false, w.refresh_now
+    assert_equal 'UNSIGNED_LISTS_REJECTED', w.last_error
+  end
+
+  def test_not_modified_confirms_the_rules_only_when_it_answers_a_version_and_is_signed
+    srv = RuleServer.new
+    s = paired(srv, lists_max_stale_ms: 60_000)
+    cl = s.instance_variable_get(:@cloud)
+    srv.doc = { 'version' => 'v4', 'ip' => ['45.1.2.3'] }
+    assert_equal true, s.refresh_now
+    cl[:lists_ok] -= 50_000
+    age = cl[:lists_ok]
+    srv.not_modified = true
+    srv.sign304 = false
+    s.refresh_now
+    assert_equal age, cl[:lists_ok], 'the rules keep their age'
+    assert_equal 0, cl[:fails], 'the server answered: not a connection failure'
+    assert srv.list_headers.last['if-none-match'], 'the version is still sent'
+    # After the re-check time without a signed answer the engine asks for the document itself.
+    cl[:signed_at] -= 2 * 3_600_000
+    s.refresh_now
+    srv.not_modified = false
+    assert_equal true, s.refresh_now
+    refute srv.list_headers.last.key?('if-none-match'), 'asked without a version'
+    assert_operator cl[:lists_ok], :>, age
+    # A signed "not modified" confirms.
+    srv.not_modified = true
+    srv.sign304 = true
+    before = (cl[:lists_ok] -= 10_000)
+    s.refresh_now
+    assert_operator cl[:lists_ok], :>, before
+    # A signature that is wrong is a failed call.
+    srv.sign304 = true
+    bad = srv.method(:hmac)
+    srv.define_singleton_method(:hmac) { |t| t.start_with?("resp\n") && t.include?("\n304\n") ? 'f' * 64 : bad.call(t) }
+    assert_equal false, s.refresh_now
+    assert_equal 'BAD_RESPONSE_SIGNATURE', s.last_error
+    assert_operator cl[:fails], :>, 0
+    # No version was sent: a 304 answers nothing.
+    u = paired(srv)
+    assert_equal false, u.refresh_now
+    assert_equal 'UNEXPECTED_304', u.last_error
+  end
+
+  def test_the_version_of_a_rules_document_goes_back_to_the_server_only_as_a_short_printable_token
+    srv = RuleServer.new
+    s = paired(srv)
+    ["v1\r\nx-injected: 1", 'vé', 'a b', 'x' * 129, 7, nil, ''].each do |bad|
+      srv.doc = { 'version' => bad, 'ip' => ['45.7.7.7'] }
+      assert_equal true, s.refresh_now, bad.inspect
+      srv.doc = { 'version' => 'next', 'ip' => ['45.8.8.8'] }
+      assert_equal true, s.refresh_now, "the update after #{bad.inspect}"
+      refute srv.list_headers.last.key?('if-none-match'), bad.inspect
+      assert refused?(s, '45.8.8.8')
+    end
+    s.refresh_now
+    assert_equal 'next', srv.list_headers.last['if-none-match']
+    srv.doc = { 'version' => 'x' * 128 }
+    s.refresh_now
+    s.refresh_now
+    assert_equal 'x' * 128, srv.list_headers.last['if-none-match']
+  end
+
+  # ---- decoy hits that a browser sent, and what is reported about them ------------------------------------------------
+
+  def test_a_decoy_report_holds_the_path_as_written_only_for_a_decoy_path_itself_and_a_browser_request_is_marked_and_quarantines_nobody
+    srv = RuleServer.new
+    srv.doc = { 'version' => 'p', 'dynamic_prefixes' => ['/backup/'] }
+    s = paired(srv)
+    assert_equal true, s.refresh_now
+    ask = ->(path, ip, headers = {}) { s.decide_request(path: path, client_ip: ip, host: 'app.example.com', headers: headers) }
+    assert_equal 200, ask.call('/backup/jane.doe@example.com/reset/tok3nvalue99887766', '45.4.0.1').status
+    assert_equal 200, ask.call('/.env', '45.4.0.2').status
+    assert_equal 200, ask.call('/.env', '45.4.0.3', { 'sec-fetch-site' => 'cross-site', 'sec-fetch-dest' => 'image' }).status
+    assert_nil ask.call('/account', '45.4.0.3'), 'the visitor is not quarantined'
+    assert_equal 403, ask.call('/account', '45.4.0.2').status
+    (s.instance_variable_get(:@jobs) || []).each(&:call)
+    hits = srv.events.select { |e| e['kind'] == 'decoy_hit' }
+    by = hits.to_h { |e| [e['ip'], e['detail']] }
+    assert by['45.4.0.1'] && by['45.4.0.2'] && by['45.4.0.3'], srv.events.inspect[0, 400]
+    refute_match(/jane|tok3n/, by['45.4.0.1'].to_s, 'the rest of a path under a prefix rule is not reported as written')
+    assert_equal '/backup/~' + 'jane.doe@example.com'.length.to_s + '/reset/~' + 'tok3nvalue99887766'.length.to_s, by['45.4.0.1']['path']
+    assert_equal '/.env', by['45.4.0.2']['path']
+    refute by['45.4.0.2'].key?('browser')
+    assert_equal [true, true], [by['45.4.0.3']['browser'], by['45.4.0.3']['narrow']]
+    assert_equal 1, s.stats[:decoy_browser]
+    assert_equal 'env (browser)', s.stats[:recent].find { |r| r[:ip] == '45.4.0.3' && r[:type] == 'decoy_hit' }[:rule]
+  end
+
+  # ---- allow_paths and rule limits -----------------------------------------------------------------------------------
+
+  def test_an_allowed_path_does_not_exempt_a_path_that_climbs_out_of_it_or_hides_a_dot_or_a_slash
+    s = shield(allow_paths: ['/webhooks/', '/health'])
+    s.quarantine_ip('203.0.113.50')
+    assert_equal 'pass', hit(s, '/webhooks/stripe', '203.0.113.50'), 'an ordinary allowed path'
+    assert_equal 'pass', hit(s, '/health', '203.0.113.50')
+    ['/webhooks/../admin', '/webhooks/./x', '/webhooks//x', '/webhooks/%2e%2e/admin', '/webhooks/%2E%2e/admin', '/webhooks/..%2fadmin',
+     '/webhooks/a%5cb', '/health/..', '/webhooks/x\\y', '/health//', '/webhooks/%2fx'].each do |path|
+      assert_equal 403, hit(s, path, '203.0.113.50'), path
+    end
+    # With nothing quarantined the same path is an ordinary request again (the check only takes the exemption away).
+    assert_equal 'pass', hit(shield(allow_paths: ['/webhooks/']), '/webhooks/../x', '203.0.113.51')
+  end
+
+  def test_the_canary_search_gives_up_after_a_fixed_number_of_candidates_and_counts_that_as_a_hit
+    s = shield
+    tok = s.mint_canary('198.51.100.1', 'env')
+    fakes = ->(n) { Array.new(n) { |i| "#{tok[0, 5]}#{i.to_s(16) * 32}" }.join(' ') }
+    one = ->(headers) { s.decide_request(path: '/', client_ip: '203.0.113.60', headers: headers) }
+    # Eight look-alikes ahead of the real one, in the same value and in an earlier header: the real one is still found.
+    assert_equal 403, one.call('authorization' => "Bearer #{fakes.call(7)} #{tok}")&.status
+    assert_equal 'env', s.stats[:recent].reverse.find { |r| r[:type] == 'canary_seen' }&.fetch(:rule, nil).to_s.then { |x| x.empty? ? 'env' : x }
+    # More than the budget: the value counts as a canary hit with no nonce to look up.
+    t = shield
+    r = t.decide_request(path: '/', client_ip: '203.0.113.61', headers: { 'authorization' => "Bearer #{fakes.call(300)}" })
+    assert_equal 403, r&.status
+    assert t.blocked(ip: '203.0.113.61'), 'a value that spends the budget is treated as a hit'
+    # Ordinary values are not touched: a long header with no prefix in it.
+    u = shield
+    assert_nil u.decide_request(path: '/', client_ip: '203.0.113.62', headers: { 'authorization' => "Bearer #{'a' * 5000}" })
+  end
+
+  def test_a_rule_that_would_catch_ordinary_visitors_is_refused
+    too_broad = RedmeShield.method(:rule_too_broad?)
+    assert too_broad.call('prefix', '/api/v')
+    assert too_broad.call('prefix', '/api/')
+    assert too_broad.call('prefix', '/api/v1/')
+    assert too_broad.call('prefix', '/api/login')
+    assert too_broad.call('prefix', '/app/settings/')
+    assert too_broad.call('decoy', '/dashboard/')
+    assert too_broad.call('decoy', '/dashboard')
+    assert too_broad.call('decoy', '/checkout')
+    assert too_broad.call('ua', 'chrome/14')
+    refute too_broad.call('prefix', '/backup/')
+    refute too_broad.call('decoy', '/wp-admin/setup-config.php')
+    refute too_broad.call('ua', 'sqlmap')
+  end
+
+  def test_a_canary_in_a_credential_header_is_found_behind_any_number_of_other_headers
+    junk = ->(n) { Array.new(n) { |i| ["x-junk-#{i}", '1'] }.to_h }
+    [64, 65, 70, 500].each do |n|
+      s = shield
+      tok = s.mint_canary('198.51.100.1', 'env')
+      [{ 'authorization' => "Bearer #{tok}" }, { 'x-api-key' => tok }, { 'proxy-authorization' => "Bearer #{tok}" }, { 'x-auth-token' => tok }].each do |cred|
+        ip = "203.0.113.#{80 + n % 50 + cred.keys[0].length}"
+        d = s.decide_request(path: '/api', client_ip: ip, headers: junk.call(n).merge(cred))
+        assert_equal 403, d&.status, "#{n} headers then #{cred.keys[0]}"
+        assert s.blocked(ip: ip), "#{n} headers then #{cred.keys[0]}: quarantined"
+      end
+    end
+    # A header that holds no credential, past the cap, is not looked at (and nothing is quarantined for it).
+    s = shield
+    tok = s.mint_canary('198.51.100.1', 'env')
+    assert_nil s.decide_request(path: '/api', client_ip: '203.0.113.200', headers: junk.call(70).merge('x-request-note' => tok))
+    refute s.blocked(ip: '203.0.113.200')
+    # Names that are not valid UTF-8 or not strings past the cap do not raise.
+    odd = junk.call(70).merge("x-\xff\xfe".b.force_encoding(Encoding::UTF_8) => 'v' * 40, :sym => 'v' * 40, 'authorization' => "Bearer #{tok}")
+    assert_equal 403, s.decide_request(path: '/api', client_ip: '203.0.113.201', headers: odd)&.status
+    assert_nil s.last_error
+  end
+
 end

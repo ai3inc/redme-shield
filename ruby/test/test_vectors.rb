@@ -53,6 +53,20 @@ def call_step(mw, step, bodies)
     when 'path' then path = "#{path}/#{tok}.png"
     else headers['authorization'] = "Bearer #{pad} #{tok}"
     end
+    # canary_stuff: N look-alikes (the first 5 characters of the token and one hex digit 32 times) joined by spaces, in
+    # an X-Pad header that comes before the rest, or with canary_stuff_in 'same' in front of the token in Authorization.
+    if step['canary_stuff']
+      fakes = Array.new(step['canary_stuff']) { |i| "#{tok[0, 5]}#{i.to_s(16) * 32}" }.join(' ')
+      if step['canary_stuff_in'] == 'same'
+        headers['authorization'] = "Bearer #{fakes} #{tok}"
+      else
+        headers = { 'x-pad' => fakes }.merge(headers)
+      end
+    end
+    # canary_junk: N headers 'x-junk-<i>: 1' before every other header (the env hash keeps the order they are put in).
+    headers = Array.new(step['canary_junk']) { |i| ["x-junk-#{i}", '1'] }.to_h.merge(headers) if step['canary_junk']
+    headers['x-request-note'] = tok if step['canary_also'] == 'plain_header'
+    query = "next=#{tok}" if step['canary_also'] == 'query'
   end
   query = "q=#{pad}&k=#{TOKEN_RX.match(bodies[step['canary_query_from']])[0]}" if step.key?('canary_query_from')
   env = { 'REQUEST_METHOD' => 'GET', 'SCRIPT_NAME' => '', 'PATH_INFO' => path, 'QUERY_STRING' => query, 'REMOTE_ADDR' => step['peer'] }

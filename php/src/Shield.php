@@ -29,7 +29,7 @@ final class Shield
     /** Wire-compatible family tag sent in payloads. */
     public const VERSION = '6-oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '6.4.0';
+    public const SDK_VERSION = '6.4.1';
 
     public const LEGACY_KINDS = ['git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env'];
     public const NOTICE_PREFIX = ['env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- '];
@@ -49,7 +49,14 @@ final class Shield
     public const CANARY_MAX_WINDOWS = 32;
     public const CANARY_MAX_CHECKS = 8;
     public const CANARY_MAX_HEADERS = 64;
+    public const CANARY_MAX_PREFIXES = 256; // places per request where the canary prefix stands without a canary after it
     public const CREDENTIAL_HEADER_RX = '/auth|key|token|secret|passw|credential/';
+    // Stands for the nonce when a request was filled with look-alike tokens.
+    public const CANARY_STUFFED = '000000000000';
+    // A path with a `.` or `..` segment, a doubled slash, a backslash or an encoded slash or dot (lower-cased path).
+    public const UNSETTLED_PATH_RX = '#/\.{1,2}(?:/|$)|//|\\\\|%2f|%5c|%2e#D';
+    // The version of a rules document goes back to the rule server in a request header.
+    public const ETAG_RX = '/^[\x21-\x7e]{1,128}$/D';
     public const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
 
     // Server-pushed rules are refused when they are generic enough to match ordinary traffic.
@@ -72,6 +79,10 @@ final class Shield
         '/', '/index.html', '/favicon.ico', '/robots.txt', '/sitemap.xml', '/manifest.json', '/api/', '/static/', '/assets/',
         '/_next/', '/public/', '/images/', '/css/', '/js/', '/health', '/healthz', '/login', '/logout', '/signup', '/auth/',
         '/oauth/', '/webhook', '/webhooks/', '/graphql', '/.well-known/', '/admin/', '/app/', '/docs/', '/v1/', '/v2/',
+        // routes most applications have
+        '/home', '/about', '/contact', '/pricing', '/blog/', '/search', '/products/', '/product/', '/cart', '/checkout',
+        '/orders/', '/account/', '/accounts/', '/profile', '/settings', '/dashboard', '/users/', '/user/', '/register',
+        '/password/', '/media/', '/uploads/', '/files/', '/download/', '/img/', '/fonts/', '/dist/', '/build/', '/v3/',
     ];
 
     /**
@@ -106,6 +117,8 @@ final class Shield
     public $listsMaxStaleMs;
     public $requireSignedLists;
     public $lastError = null;
+    /** True unless the operator switched it off: once a rules document was signed, an unsigned one is refused (see refreshNow). */
+    private $signedSticky = true;
 
     private $sec;
     private $ck = null;
@@ -196,6 +209,9 @@ final class Shield
         $stale = $opts['listsMaxStaleMs'] ?? self::env('REDME_SHIELD_LISTS_MAX_STALE_MS');
         $this->listsMaxStaleMs = $stale === null || $stale === '' ? 86400000 : max(0, is_numeric($stale) ? (int) $stale : 0);
         $this->requireSignedLists = ($opts['requireSignedLists'] ?? null) === true || self::flag(self::env('REDME_SHIELD_REQUIRE_SIGNED_LISTS'));
+        // Once the rule server has signed a rules document, this installation takes no unsigned one from it any more
+        // (requireSignedLists: false / REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches that off).
+        $this->signedSticky = !(($opts['requireSignedLists'] ?? null) === false || in_array(strtolower(trim((string) (self::env('REDME_SHIELD_REQUIRE_SIGNED_LISTS') ?? ''))), ['off', '0', 'false', 'no'], true));
         foreach ((array) ($opts['extraDecoys'] ?? []) as $k => $v) {
             $k = (string) $k;
             if ($k !== '' && $k[0] === '/') {
@@ -620,15 +636,23 @@ final class Shield
     }
 
     // Searched for by position: every `<prefix>_` occurrence (up to the budget, within the first CANARY_SCAN_BYTES)
-    // is checked. Returns the nonce of a valid token, or ''.
-    private function canaryIn(string $text, int &$budget): string
+    // is checked. Returns the nonce of a valid token, or ''. With $prefixes (a request's budget for places where only
+    // the prefix stands) a candidate in the form of a canary costs $budget (each costs keyed hashes) and any other place
+    // costs $prefixes (each costs a comparison); without it every place costs $budget.
+    private function canaryIn(string $text, int &$budget, ?int &$prefixes = null): string
     {
         $t = strlen($text) > self::CANARY_SCAN_BYTES ? substr($text, 0, self::CANARY_SCAN_BYTES) : $text;
         $pu = $this->prefix() . '_';
         $i = strpos($t, $pu);
-        for (; $i !== false && $budget > 0; $budget--) {
+        while ($i !== false && $budget > 0) {
             $body = substr($t, $i + 5, 32);
-            if (strlen($body) === 32 && preg_match('/^[0-9a-f]{32}$/D', $body) === 1) {
+            $shaped = strlen($body) === 32 && preg_match('/^[0-9a-f]{32}$/D', $body) === 1;
+            if ($shaped || $prefixes === null) {
+                $budget--;
+            } elseif (--$prefixes <= 0) {
+                break;
+            }
+            if ($shaped) {
                 $nonce = substr($body, 0, 12);
                 if (hash_equals(substr($this->h("m|{$nonce}"), 0, 20), substr($body, 12))) {
                     return $nonce;
@@ -645,7 +669,11 @@ final class Shield
         return $this->canaryIn((string) $text, $budget) !== '';
     }
 
-    /** True when the request was assembled by a web browser (it carries Sec-Fetch-Site or Origin). */
+    /**
+     * True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
+     * Upgrade-Insecure-Requests). A page can make a browser put a value into any header, so a canary or a decoy path in a
+     * browser request does not prove who wanted it. Requests from tools carry none of these headers.
+     */
     private static function sentByBrowser(array $headers): bool
     {
         $sfs = $headers['sec-fetch-site'] ?? null;
@@ -653,7 +681,12 @@ final class Shield
             return true;
         }
         $origin = $headers['origin'] ?? null;
-        return is_array($origin) || (is_string($origin) && $origin !== '');
+        if (is_array($origin) || (is_string($origin) && $origin !== '')) {
+            return true;
+        }
+        // Sent by browsers with a page load, also to plain-http sites, where Sec-Fetch-Site is left out.
+        $uir = $headers['upgrade-insecure-requests'] ?? null;
+        return is_array($uir) || (is_string($uir) && $uir !== '');
     }
 
     // Where a replayed canary can arrive, and what it proves. Returns null or [nonce, where]:
@@ -664,14 +697,25 @@ final class Shield
     private function findCanary(array $headers, string $query, string $path): ?array
     {
         $pfx = $this->prefix();
+        // One budget for the whole request: a request stuffed with look-alike tokens costs a fixed number of checks.
         $budget = self::CANARY_MAX_CHECKS;
-        $look = function (string $v) use ($pfx, &$budget): string {
+        $prefixes = self::CANARY_MAX_PREFIXES;
+        $look = function (string $v) use ($pfx, &$budget, &$prefixes): string {
             if (strpos($v, $pfx) === false) {
                 return '';
             }
-            $hit = $this->canaryIn($v, $budget);
-            if ($hit === '' && strpos($v, '%5') !== false) {
-                $hit = $this->canaryIn(str_ireplace('%5f', '_', $v), $budget);
+            if (strlen($v) > self::CANARY_SCAN_BYTES) {
+                $v = substr($v, 0, self::CANARY_SCAN_BYTES);
+            }
+            $hit = $this->canaryIn($v, $budget, $prefixes);
+            if ($hit === '' && $budget > 0 && strpos($v, '%5') !== false) {
+                $hit = $this->canaryIn(str_ireplace('%5f', '_', $v), $budget, $prefixes);
+            }
+            // The budget is spent: the request holds eight values in the exact form of this installation's canaries
+            // that are none, or its canary prefix hundreds of times. Nothing ordinary looks like that. It counts as a
+            // canary, so that filling a request with look-alikes does not hide a real one behind them.
+            if ($hit === '' && ($budget <= 0 || $prefixes <= 0)) {
+                $hit = self::CANARY_STUFFED;
             }
             return $hit;
         };
@@ -679,8 +723,11 @@ final class Shield
         $cookie = null;
         $n = 0;
         foreach ($headers as $k => $v) {
-            if (++$n > self::CANARY_MAX_HEADERS) {
-                break;
+            $k = (string) $k;
+            // Past the first headers only those that hold a credential are still looked at, so that a real canary
+            // cannot be pushed out of sight with a row of other headers. The two budgets above bound the work either way.
+            if (++$n > self::CANARY_MAX_HEADERS && preg_match(self::CREDENTIAL_HEADER_RX, $k) !== 1) {
+                continue;
             }
             if (!is_string($v)) {
                 if (!is_array($v)) {
@@ -691,7 +738,6 @@ final class Shield
             if (strlen($v) < 37) {
                 continue;
             }
-            $k = (string) $k;
             $hit = $look($v);
             if ($hit === '' && ($k === 'authorization' || $k === 'proxy-authorization') && strlen($v) <= 2048 && strncasecmp($v, 'basic ', 6) === 0) {
                 $dec = base64_decode(trim(substr($v, 6)), false);
@@ -1012,7 +1058,18 @@ final class Shield
         if (strlen($xffRaw) > self::MAX_XFF) {
             $xffRaw = substr($xffRaw, -self::MAX_XFF);
         }
-        $hdrIp = $this->clientIpHeader !== '' ? Ip::clean($headers[$this->clientIpHeader] ?? '') : '';
+        // When the header holds several values (a second header line, or a proxy that appends), the last one is the
+        // one the nearest proxy wrote; anything before it came with the request.
+        $hdrRaw = $this->clientIpHeader !== '' ? ($headers[$this->clientIpHeader] ?? '') : '';
+        if (is_array($hdrRaw)) {
+            $hdrRaw = implode(',', array_filter($hdrRaw, 'is_string'));
+        }
+        $hdrRaw = is_string($hdrRaw) ? $hdrRaw : '';
+        if (strlen($hdrRaw) > self::MAX_XFF) {
+            $hdrRaw = substr($hdrRaw, -self::MAX_XFF);
+        }
+        $hdrCut = $hdrRaw !== '' ? strrpos($hdrRaw, ',') : false;
+        $hdrIp = $hdrRaw !== '' ? Ip::clean($hdrCut === false ? $hdrRaw : substr($hdrRaw, $hdrCut + 1)) : '';
 
         if (!$peerTrusted) {
             // Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -1244,10 +1301,14 @@ final class Shield
     {
         $raw = strlen($path) > self::MAX_PATH ? substr($path, 0, self::MAX_PATH) : $path;
         $pl = strtolower($raw);
-        foreach ($this->allowPaths as $ap) {
-            if (strncmp($pl, $ap, strlen($ap)) === 0) {
-                $this->c['passed']++;
-                return null;
+        // A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
+        // behind it) makes of such a path need not lie under the exempt prefix.
+        if ($this->allowPaths && preg_match(self::UNSETTLED_PATH_RX, $pl) !== 1) {
+            foreach ($this->allowPaths as $ap) {
+                if (strncmp($pl, $ap, strlen($ap)) === 0) {
+                    $this->c['passed']++;
+                    return null;
+                }
             }
         }
         $ua = $headers['user-agent'] ?? '';
@@ -1358,6 +1419,7 @@ final class Shield
             if ($kind === null) {
                 $kind = $builtin;
             }
+            $exactDecoy = $kind !== null;
             if ($kind === null && $lists !== null) {
                 foreach ($lists->meta['dp'] as $pref) {
                     if (is_string($pref) && $pref !== '' && strncmp($pl, $pref, strlen($pref)) === 0) {
@@ -1377,11 +1439,11 @@ final class Shield
                 // A rule received from the rule server names a URL that only the application's own routing can judge
                 // (a WordPress permalink is neither a file nor a preset path). The request goes on; the adapter asks
                 // again through resolveDeferred() once the application knows whether the URL exists.
-                $this->deferred = [$kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, $req];
+                $this->deferred = [$kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, $req, $exactDecoy];
                 $kind = null;
             }
             if ($kind !== null && $this->mayAct('decoy', $ip, $pl, $req, $test)) {
-                $dec = $this->actDecoy($kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, $test);
+                $dec = $this->actDecoy($kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, $test, $exactDecoy);
                 if ($dec !== null) {
                     return $dec;
                 }
@@ -1391,15 +1453,23 @@ final class Shield
         return null;
     }
 
-    private function actDecoy(string $kind, string $ip, string $qScope, string $pl, string $method, string $host, string $q, string $ua, array $headers, bool $test): ?Decision
+    private function actDecoy(string $kind, string $ip, string $qScope, string $pl, string $method, string $host, string $q, string $ua, array $headers, bool $test, bool $exactDecoy): ?Decision
     {
         $deceive = $this->mirageMode === 'deceive';
         if (!$test) {
-            $this->seen('decoy_hit', $ip, $pl, $kind);
-            if ($this->quarantineIp($ip, $this->quarantineTtlMs, $qScope)) {
+            // A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
+            // this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
+            // the decoy and is reported, and nobody is quarantined for it.
+            $viaBrowser = self::sentByBrowser($headers);
+            $this->seen('decoy_hit', $ip, $pl, $viaBrowser ? "{$kind} (browser)" : $kind);
+            if ($viaBrowser) {
+                $this->bump('cv', 'decoyBrowser');
+            } elseif ($this->quarantineIp($ip, $this->quarantineTtlMs, $qScope)) {
                 $this->seen('quarantine', $ip, $pl, 'decoy');
             }
-            $this->autoEvent('decoy_hit', $ip, ['path' => substr($pl, 0, 120), 'kind' => $kind, 'ua' => substr($ua, 0, 160)]);
+            // The path is reported as written only when it is a decoy path itself; under a prefix rule the rest of
+            // the path is whatever the caller asked for, so it is shaped like every other reported path.
+            $this->autoEvent('decoy_hit', $ip, ['path' => $exactDecoy ? substr($pl, 0, 120) : self::shapePath($pl, $this->pathWords), 'kind' => $kind, 'ua' => substr($ua, 0, 160)] + ($viaBrowser ? ['narrow' => true, 'browser' => true] : []));
             $this->recordProbe('decoy_hit', $method, $host, $pl, $q, 200, $ip, $ua);
         }
         $this->count('decoy', $pl, $headers, $test, $deceive);
@@ -1432,11 +1502,11 @@ final class Shield
         }
         $dec = null;
         try {
-            [$kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, $req] = $d;
+            [$kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, $req, $exactDecoy] = $d;
             if (!$notFound) {
                 $this->bump('c', 'realPath');
             } elseif ($this->mayAct('decoy', $ip, $pl, $req, false)) {
-                $dec = $this->actDecoy($kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, false);
+                $dec = $this->actDecoy($kind, $ip, $qScope, $pl, $method, $host, $q, $ua, $headers, false, $exactDecoy);
             }
             $this->flush();
         } catch (\Throwable $e) {
@@ -1740,8 +1810,13 @@ final class Shield
         return null;
     }
 
-    // Notes the failure and says whether it should be logged now (at most once a day per installation). When no
-    // marker can be written anywhere, nothing is logged at all: `redme-shield doctor` is then the place to look.
+    /** @var array<string,true> notices already given by this process where no marker file could say so */
+    private static $saidHere = [];
+
+    // Notes the failure and says whether it should be logged now (at most once a day per installation). A marker
+    // file that is not ours (another user may have put one where this name is expected) is never written through; the
+    // next place is tried. When no place can be used, the failure is said once per process instead of not at all:
+    // whoever can occupy the marker names must not be able to silence it.
     private function noteStoreFailure(string $why): bool
     {
         if (!($this->store instanceof FileStore)) {
@@ -1753,7 +1828,7 @@ final class Shield
             $st = @lstat($m);
             if ($st !== false) {
                 if (($st['mode'] & 0170000) !== 0100000 || !self::mine($st['uid']) || $st['size'] > 4096) {
-                    return false; // not our file: stay silent rather than write through it
+                    continue; // not our file: never written through
                 }
                 $doc = json_decode((string) @file_get_contents($m), true);
                 $logged = is_array($doc) && is_numeric($doc['logged'] ?? null) ? (int) $doc['logged'] : 0;
@@ -1769,7 +1844,12 @@ final class Shield
                 return true;
             }
         }
-        return false;
+        $once = 'store|' . $this->store->dir();
+        if (isset(self::$saidHere[$once])) {
+            return false;
+        }
+        self::$saidHere[$once] = true;
+        return true;
     }
 
     public function store(): StoreInterface
@@ -2034,10 +2114,7 @@ final class Shield
             };
             foreach ($evq as $e) {
                 [$type, $ip, $path, $rule, $crawler] = $e;
-                $shown = $ip;
-                if ($mask && $ip !== '') {
-                    $shown = strpos($ip, ':') === false ? preg_replace('/\.\d+$/', '.x', $ip) : implode(':', array_slice(explode(':', $ip), 0, 3)) . '::x';
-                }
+                $shown = $mask ? self::maskIp($ip) : $ip;
                 $row = ['at' => gmdate('Y-m-d\TH:i:s', (int) ($now / 1000)) . sprintf('.%03dZ', (int) fmod($now, 1000)), 'type' => $type, 'ip' => $shown, 'path' => substr($path, 0, 120), 'rule' => $rule];
                 $evt = ['type' => $type, 'ip' => $shown, 'path' => substr($path, 0, 120), 'rule' => $rule];
                 if ($crawler !== '') {
@@ -2104,6 +2181,15 @@ final class Shield
                 // never break the host app
             }
         }
+    }
+
+    /** An address as it is shown when maskIps is on: the last group of an IPv4 address and the end of an IPv6 address left out. */
+    private static function maskIp(string $ip): string
+    {
+        if ($ip === '') {
+            return '';
+        }
+        return strpos($ip, ':') === false ? (string) preg_replace('/\.\d+$/', '.x', $ip) : implode(':', array_slice(explode(':', $ip), 0, 3)) . '::x';
     }
 
     private static function summaryLine(array $m, array $quarantined, bool $watching): string
@@ -2191,6 +2277,7 @@ final class Shield
             'recent' => array_values(array_filter((array) ($d['recent'] ?? []), 'is_array')),
             'scannerUa' => $n($cv, 'scannerUa'),
             'canarySeen' => $n($cv, 'canarySeen'),
+            'decoyBrowser' => $n($cv, 'decoyBrowser'), // decoys given to a request a browser sent (nobody was quarantined for it)
             'bursts' => $n($cv, 'bursts'),
             'suppressedEvents' => is_array($d['vis'] ?? null) && is_numeric($d['vis']['suppressed'] ?? null) ? (int) $d['vis']['suppressed'] : 0,
             'canary' => ['seeded' => $this->seeded || $this->sec !== ''],
@@ -2241,7 +2328,8 @@ final class Shield
             return $cur;
         }, 3600);
         if ($warn) {
-            $this->log('warn', 'untrusted_proxy', "Requests from {$peer} carry forwarding headers for several different clients, so it looks like a reverse proxy or CDN that is not declared. Client addresses are not trusted from it (quarantine stays scoped per forwarded client). Declare it with trustedProxies / REDME_SHIELD_TRUSTED_PROXIES, plus clientIpHeader if your CDN sets one.");
+            $shownPeer = $this->maskIps ? self::maskIp($peer) : $peer;
+            $this->log('warn', 'untrusted_proxy', "Requests from {$shownPeer} carry forwarding headers for several different clients, so it looks like a reverse proxy or CDN that is not declared. Client addresses are not trusted from it (quarantine stays scoped per forwarded client). Declare it with trustedProxies / REDME_SHIELD_TRUSTED_PROXIES, plus clientIpHeader if your CDN sets one.");
         }
     }
 
@@ -2591,6 +2679,22 @@ final class Shield
 
     private function crawlerDnsRun(string $ip): string
     {
+        // One lookup (a reverse and a forward query) per address per window. The address is marked before the lookup
+        // starts, so that a lookup that is slow, fails or never returns (the worker is stopped) is not started again,
+        // by the next request or by another worker, until the window (Crawlers::DNS_ERR_MS) is over. Until the
+        // answer is known the address is an ordinary client, as before.
+        $now = $this->nowMs();
+        $mine = false;
+        $cur = $this->supd('dns/' . $ip, static function ($known) use ($now, &$mine) {
+            if (is_array($known) && is_numeric($known['until'] ?? null) && $known['until'] > $now) {
+                return $known;
+            }
+            $mine = true;
+            return ['id' => '', 'until' => $now + Crawlers::DNS_ERR_MS];
+        }, (int) (Crawlers::DNS_ERR_MS / 1000));
+        if (!$mine) {
+            return is_array($cur) ? (string) ($cur['id'] ?? '') : '';
+        }
         $this->bump('c', 'dnsLookups');
         try {
             $r = $this->crawlerDnsVerify($ip);
@@ -2644,6 +2748,8 @@ final class Shield
                 },
             ];
         }
+        // A resolver call cannot be interrupted, but no further one is started once the time allowed has passed.
+        $deadline = microtime(true) + 4 * $d['timeoutMs'] / 1000;
         try {
             $names = ($res['reverse'])($ip);
             $tried = 0;
@@ -2655,6 +2761,9 @@ final class Shield
                 }
                 if (++$tried > 2) {
                     break;
+                }
+                if (microtime(true) > $deadline) {
+                    return ['id' => '', 'sure' => false]; // too slow: remembered, like an error, for a few minutes
                 }
                 $back = ($res['resolve'])($host, $six ? 6 : 4);
                 foreach (array_slice(is_array($back) ? $back : [], 0, 64) as $a) {
@@ -2844,6 +2953,8 @@ final class Shield
     private $cloudDoc = null;
     private $out = ['probes' => [], 'events' => []];
     private $lastSigned = false;
+    /** Whether the last "not modified" answer carried a valid signature. */
+    private $last304Signed = false;
 
     /** The lists of a paired rule server, or null when there are none (unpaired, not received yet, or too old). */
     private function lists(): ?Lists
@@ -2872,12 +2983,14 @@ final class Shield
         if ($this->cloudDoc === null) {
             $d = $this->sget('cloud/state');
             $d = is_array($d) ? $d : [];
-            foreach (['fails', 'pausedUntil', 'lastOk', 'listsOk', 'nextRefresh', 'sbomSentAt', 'sbomTry', 'probesAt', 'nextTick', 'lastTick'] as $numeric) {
+            foreach (['fails', 'pausedUntil', 'lastOk', 'listsOk', 'nextRefresh', 'sbomSentAt', 'sbomTry', 'probesAt', 'nextTick', 'lastTick', 'signedAt', 'recheckMs'] as $numeric) {
                 if (isset($d[$numeric]) && !is_numeric($d[$numeric])) {
                     unset($d[$numeric]);
                 }
             }
-            $this->cloudDoc = $d + ['state' => $this->cloudEnabled ? 'starting' : 'off', 'fails' => 0, 'pausedUntil' => 0, 'lastOk' => 0, 'listsOk' => 0, 'listsExpired' => false, 'nextRefresh' => 0, 'signedLists' => false, 'skewS' => null, 'sbomSentAt' => 0, 'sbomTry' => 0, 'probesAt' => 0, 'nextTick' => 0, 'lastTick' => 0];
+            // `sawSigned`, `signedAt` and `recheckMs` are kept with the rest of this state: a PHP process is gone after a
+            // request, and what an earlier one saw (a signed answer) must hold for the next.
+            $this->cloudDoc = $d + ['state' => $this->cloudEnabled ? 'starting' : 'off', 'fails' => 0, 'pausedUntil' => 0, 'lastOk' => 0, 'listsOk' => 0, 'listsExpired' => false, 'nextRefresh' => 0, 'signedLists' => false, 'skewS' => null, 'sbomSentAt' => 0, 'sbomTry' => 0, 'probesAt' => 0, 'nextTick' => 0, 'lastTick' => 0, 'sawSigned' => false, 'signedAt' => 0, 'recheckMs' => 0];
         }
         return $this->cloudDoc;
     }
@@ -2945,6 +3058,11 @@ final class Shield
             throw new \RuntimeException('CLOUD_PAUSED');
         }
         $this->lastSigned = false;
+        $this->last304Signed = false;
+        // The version of the rules in use goes back in a header: only a short printable token does.
+        if ($etag !== '' && preg_match(self::ETAG_RX, $etag) !== 1) {
+            $etag = '';
+        }
         $ts = (string) time();
         $nonce = bin2hex(random_bytes(16));
         $sig = hash_hmac('sha256', "{$ts}\n{$nonce}\n{$method}\n{$path}\n" . hash('sha256', $bodyStr), $this->sec);
@@ -2990,7 +3108,24 @@ final class Shield
             throw new \RuntimeException("HTTP_{$status}");
         }
         if ($status === 304) {
+            // Not modified. It confirms the rules in use only when it answers a version this engine asked about and,
+            // where rules documents are signed, carries a signature of its own (over the nonce, the status and an empty body).
+            if ($etag === '') {
+                $this->cloudFail('http', 'unexpected 304');
+                throw new \RuntimeException('UNEXPECTED_304');
+            }
+            $sig304 = (string) ($h['x-shield-resp-sig'] ?? '');
+            $ok304 = false;
+            if ($sig304 !== '') {
+                $want = hash_hmac('sha256', "resp\n{$nonce}\n304\n" . hash('sha256', ''), $this->sec);
+                $ok304 = hash_equals($want, $sig304);
+                if (!$ok304) {
+                    $this->cloudFail('http', 'bad response signature');
+                    throw new \RuntimeException('BAD_RESPONSE_SIGNATURE');
+                }
+            }
             $this->cloudOk();
+            $this->last304Signed = $ok304;
             return null;
         }
         if ($status < 200 || $status > 299) {
@@ -3035,12 +3170,21 @@ final class Shield
         try {
             $prev = $this->sget('lists/meta');
             $prev = is_array($prev) ? $prev : [];
-            $stale = $this->cloudDoc['listsExpired'] || !isset($prev['gen']);
+            // Lists kept in an older layout are not read (see Lists::has): the whole document is asked for.
+            $stale = $this->cloudDoc['listsExpired'] || !isset($prev['gen']) || (int) ($prev['fmt'] ?? 0) !== Lists::FMT;
             $doc = $this->signedCall('GET', '/v1/lists', '', $stale ? '' : (string) ($prev['version'] ?? ''), $this->nowMs() >= $this->cloudDoc['pausedUntil']);
             $now = $this->nowMs();
+            // Where rules documents are signed (the operator asked for it, or the rule server has signed one before),
+            // an unsigned answer confirms and changes nothing.
+            $mustSign = $this->requireSignedLists || ($this->signedSticky && $this->cloudDoc['sawSigned'] === true);
+            $unconfirmed = false;
             if ($doc !== null) {
-                if ($this->requireSignedLists && !$this->lastSigned) {
+                if (!$this->lastSigned && $mustSign) {
                     throw new \RuntimeException('UNSIGNED_LISTS_REJECTED');
+                }
+                if ($this->lastSigned) {
+                    $this->cloudDoc['sawSigned'] = true;
+                    $this->cloudDoc['signedAt'] = $now;
                 }
                 $meta = Lists::compile($doc, $this->store, $prev);
                 $meta['signed'] = $this->lastSigned;
@@ -3051,22 +3195,43 @@ final class Shield
                     $ranges = (int) ($meta['rejectedRanges'] ?? 0);
                     $this->log('info', 'rules_rejected', "{$meta['rejected']} rule(s) from the cloud were not applied locally: {$ranges} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, " . ($meta['rejected'] - $ranges) . " path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.");
                 }
-            } elseif (isset($prev['gen'])) {
-                $prev['listsOk'] = $now;
-                $this->sset('lists/meta', $prev, 0);
+            } elseif ($mustSign && !$this->last304Signed) {
+                // Not modified, but not signed: the rules in use keep their age, and after about an hour without a
+                // signed answer the whole document is asked for again.
+                if ((float) $this->cloudDoc['recheckMs'] <= 0) {
+                    $this->cloudDoc['recheckMs'] = self::recheckMs();
+                }
+                if ($now - (float) $this->cloudDoc['signedAt'] > (float) $this->cloudDoc['recheckMs']) {
+                    if (isset($prev['gen'])) {
+                        $prev['version'] = '';
+                        $this->sset('lists/meta', $prev, 0);
+                    }
+                    $this->cloudDoc['recheckMs'] = self::recheckMs();
+                }
+                $unconfirmed = true;
+            } else {
+                if ($this->last304Signed) {
+                    $this->cloudDoc['signedAt'] = $now;
+                }
+                if (isset($prev['gen'])) {
+                    $prev['listsOk'] = $now;
+                    $this->sset('lists/meta', $prev, 0);
+                }
             }
             $this->listsLoaded = false;
-            $this->cloudDoc['listsOk'] = $now;
-            if ($this->cloudDoc['listsExpired']) {
-                $this->cloudDoc['listsExpired'] = false;
-                $this->unwarn(['lists_expired']);
+            if (!$unconfirmed) {
+                $this->cloudDoc['listsOk'] = $now;
+                if ($this->cloudDoc['listsExpired']) {
+                    $this->cloudDoc['listsExpired'] = false;
+                    $this->unwarn(['lists_expired']);
+                }
             }
             $this->lastError = null;
             $ok = true;
         } catch (\Throwable $e) {
             $this->lastError = substr($e->getMessage(), 0, 120);
             if ($this->lastError === 'UNSIGNED_LISTS_REJECTED') {
-                $this->log('warn', 'unsigned_lists', 'requireSignedLists is on but the server response carried no valid signature; the update was not applied.');
+                $this->log('warn', 'unsigned_lists', 'The rule server answered without a valid signature although rules documents are signed (requireSignedLists, or an earlier signed answer); the update was not applied.');
             }
         }
         // Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
@@ -3075,6 +3240,12 @@ final class Shield
         $this->cloudDoc['nextRefresh'] = $this->nowMs() + $backoff * ($fails > 0 ? 0.75 + mt_rand(0, 1000) / 2000 : 1) - 50;
         $this->saveCloud();
         return $ok;
+    }
+
+    /** How long (ms) an installation that was last answered with a signed rules document waits before it asks for the whole document again: 45 to 75 minutes. */
+    private static function recheckMs(): float
+    {
+        return (45 + mt_rand(0, 30000) / 1000) * 60000;
     }
 
     private function recordProbe(string $stage, string $method, string $host, string $path, string $query, int $statusCode, string $clientIp, string $ua): void
@@ -3186,6 +3357,31 @@ final class Shield
         $this->bgWanted = true;
     }
 
+    // Entries that expired, and the oldest ones when the store is over its cap, are removed at most once an hour. The
+    // file store starts a clean-up of its own only when its count of new entries passes the cap; this is the regular one.
+    private function cleanStore(): void
+    {
+        if (!($this->store instanceof FileStore)) {
+            return;
+        }
+        $now = time();
+        $due = false;
+        $this->supd('meta/gc', static function ($next) use ($now, &$due) {
+            if (is_numeric($next) && $next > $now) {
+                return $next;
+            }
+            $due = true;
+            return $now + 3600;
+        }, 3600);
+        if ($due) {
+            try {
+                $this->store->gc();
+            } catch (\Throwable $e) {
+                $this->storeFail($e);
+            }
+        }
+    }
+
     /**
      * The periodic work, for whoever can afford to wait for it: rule refresh, queued reports, the dependency
      * inventory, crawler DNS checks, store clean-up. One process at a time (a 20-second lease in the store); stops at
@@ -3201,6 +3397,7 @@ final class Shield
             if ($this->crw['dns'] !== null) {
                 $did['dns'] = $this->processDnsQueue();
             }
+            $this->cleanStore();
             if (!$this->cloudEnabled) {
                 return $did;
             }

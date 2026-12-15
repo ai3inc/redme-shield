@@ -408,7 +408,6 @@ test('responses that are not looked at', async () => {
       ['a path the policy excludes', { url: '/downloads/report' }],
       ['a static file', { url: '/assets/app.3f9a.js', type: 'text/javascript' }],
       ['a request with the test token', { headers: { 'x-redme-shield-test': 'zz-test-token-0123456789' } }],
-      ['a connection upgrade', { headers: { upgrade: 'websocket', connection: 'Upgrade' } }],
     ];
     for (const [name, c] of cases) {
       const r = respond(h.s, { url: '/api/me', body: BODY, ...c });
@@ -417,7 +416,8 @@ test('responses that are not looked at', async () => {
     assert.equal(h.s.stats().dlp.hits, 0);
     assert.equal(h.s.stats().dlp.responses, 0);
     // The same response without any of those reasons is looked at.
-    for (const c of [{}, { how: 'writeHead' }, { how: 'writeHeadArray' }, { type: 'text/html; charset=utf-8' }, { type: 'text/event-stream' }, { extra: { 'Content-Encoding': 'identity' } }, { status: 500 }]) {
+    // (An `Upgrade` header of the request decides nothing: whoever sends the request could switch the check off with it.)
+    for (const c of [{}, { how: 'writeHead' }, { how: 'writeHeadArray' }, { type: 'text/html; charset=utf-8' }, { type: 'text/event-stream' }, { extra: { 'Content-Encoding': 'identity' } }, { status: 500 }, { headers: { upgrade: 'websocket', connection: 'Upgrade' } }, { headers: { upgrade: 'x' } }]) {
       assert.notEqual(respond(h.s, { url: '/api/me', body: BODY, ...c }).body, BODY, JSON.stringify(c));
     }
     // HEAD: nothing to look at, and the response object is left alone.
@@ -426,7 +426,7 @@ test('responses that are not looked at', async () => {
     // What the engine answers itself (a decoy, a refusal) does not pass through the check.
     const decoy = exchange(h.s, { url: '/.env', ip: '45.3.3.3' });
     assert.equal(decoy.passed(), false);
-    assert.equal(h.s.stats().dlp.responses, 7);
+    assert.equal(h.s.stats().dlp.responses, 9);
   } finally { h.restore(); }
 });
 
