@@ -2710,6 +2710,32 @@ func (s *Shield) scannerSig(ua string) string {
 // canaryMaxHeaders are looked at (the order of a Go map is random), the headers that do are always looked at, so that a
 // real canary cannot be pushed out of sight with a row of other headers. A header is looked at up to canaryScanBytes of
 // its values, and the whole request spends the two budgets of canaryBudget.
+// onlyBasic: every credential of an Authorization header (its lines, and the parts of a line divided by commas) is a
+// Basic credential. At most 2048 bytes and eight credentials are read; more than that is not what a page load sends.
+func onlyBasic(vs []string) bool {
+	n, size := 0, 0
+	for _, v := range vs {
+		if size += len(v) + 2; size > 2050 {
+			return false
+		}
+		for {
+			c := strings.IndexByte(v, ',')
+			part := v
+			if c >= 0 {
+				part = v[:c]
+			}
+			if n++; n > 8 || !hasFoldPrefix(strings.TrimSpace(part), "basic ") {
+				return false
+			}
+			if c < 0 {
+				break
+			}
+			v = v[c+1:]
+		}
+	}
+	return n > 0
+}
+
 func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 	budget := canaryBudget{n: canaryMaxChecks, w: canaryMaxPrefixes, split: true}
 	weakHit, weakWhere, cookieHit := "", "", ""
@@ -2734,10 +2760,24 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 				continue
 			}
 			hit := s.look(v, &budget)
-			if hit == "" && (k == "Authorization" || k == "Proxy-Authorization") && len(v) <= 2048 && len(v) > 6 && strings.EqualFold(v[:6], "basic ") {
-				raw := strings.TrimRight(strings.TrimSpace(v[6:]), "=")
-				if dec, err := base64.RawStdEncoding.DecodeString(raw); err == nil {
-					hit = s.look(string(dec), &budget)
+			// An Authorization header can come as several credentials: several lines, or one line divided by commas.
+			auth := k == "Authorization" || k == "Proxy-Authorization"
+			if hit == "" && auth && len(v) <= 2048 {
+				rest := v
+				for i := 0; i < 8 && rest != "" && hit == ""; i++ {
+					part := rest
+					if c := strings.IndexByte(rest, ','); c >= 0 {
+						part, rest = rest[:c], rest[c+1:]
+					} else {
+						rest = ""
+					}
+					if part = strings.TrimSpace(part); !hasFoldPrefix(part, "basic ") {
+						continue
+					}
+					raw := strings.TrimRight(strings.TrimSpace(part[6:]), "=")
+					if dec, err := base64.RawStdEncoding.DecodeString(raw); err == nil {
+						hit = s.look(string(dec), &budget)
+					}
 				}
 			}
 			if hit == "" {
@@ -2745,8 +2785,9 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 			}
 			kl := strings.ToLower(k)
 			if kl != "cookie" && kl != "set-cookie" && credentialHeader(k) {
-				// Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser).
-				basic := (k == "Authorization" || k == "Proxy-Authorization") && hasFoldPrefix(v, "basic ")
+				// Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser): a header that holds
+				// anything besides Basic credentials was not written by a page load.
+				basic := auth && onlyBasic(vs)
 				if sentByBrowser(r, basic) {
 					return hit, "browser"
 				}

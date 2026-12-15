@@ -68,6 +68,12 @@ function call_step(Shield $s, array $step, array $bodies): array
         $in = $step['canary_in'] ?? '';
         if ($in === 'basic') {
             $headers['authorization'] = 'Basic ' . base64_encode("ci:{$tok}");
+        } elseif ($in === 'bearer_after_basic' || $in === 'bearer_after_basic_lines') {
+            $headers['authorization'] = 'Basic ' . base64_encode('ci:pw') . ", Bearer {$tok}";
+        } elseif ($in === 'basic_after_basic') {
+            $headers['authorization'] = 'Basic ' . base64_encode('ci:pw') . ', Basic ' . base64_encode("ci:{$tok}");
+        } elseif ($in === 'basic_before_bearer') {
+            $headers['authorization'] = 'Basic ' . base64_encode("ci:{$tok}") . ', Bearer abc';
         } elseif ($in === 'cookie') {
             $headers['cookie'] = "theme=dark; session={$tok}; x=1";
         } elseif ($in === 'header') {

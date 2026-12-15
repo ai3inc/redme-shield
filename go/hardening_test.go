@@ -200,11 +200,20 @@ func TestSharedScenarios(t *testing.T) {
 				}
 				pad := strings.Repeat("x", step.CanaryPad)
 				query := step.Query
+				var authLines []string // an Authorization header sent as two lines
 				if step.CanaryFrom != nil {
 					tok := canaryFind.FindString(bodies[*step.CanaryFrom])
 					switch step.CanaryIn {
 					case "basic":
 						headers["authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte("ci:"+tok))
+					case "bearer_after_basic":
+						headers["authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte("ci:pw")) + ", Bearer " + tok
+					case "bearer_after_basic_lines":
+						authLines = []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("ci:pw")), "Bearer " + tok}
+					case "basic_after_basic":
+						headers["authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte("ci:pw")) + ", Basic " + base64.StdEncoding.EncodeToString([]byte("ci:"+tok))
+					case "basic_before_bearer":
+						headers["authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte("ci:"+tok)) + ", Bearer abc"
 					case "cookie":
 						headers["cookie"] = "theme=dark; session=" + tok + "; x=1"
 					case "header":
@@ -247,7 +256,11 @@ func TestSharedScenarios(t *testing.T) {
 				}
 				w := httptest.NewRecorder()
 				t0 := time.Now()
-				h.ServeHTTP(w, mkReq(step.Peer, step.Path, query, headers))
+				req := mkReq(step.Peer, step.Path, query, headers)
+				if authLines != nil {
+					req.Header["Authorization"] = authLines
+				}
+				h.ServeHTTP(w, req)
 				ms := float64(time.Since(t0).Microseconds()) / 1000
 				body := w.Body.String()
 				bodies = append(bodies, body)

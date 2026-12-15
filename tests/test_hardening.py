@@ -142,6 +142,12 @@ def call(wsgi, step, bodies):
             env["HTTP_X_PAD"] = fakes
         if where == "basic":
             env["HTTP_AUTHORIZATION"] = "Basic " + base64.b64encode(f"ci:{tok}".encode()).decode()
+        elif where in ("bearer_after_basic", "bearer_after_basic_lines"):   # a WSGI server hands over one joined value
+            env["HTTP_AUTHORIZATION"] = "Basic " + base64.b64encode(b"ci:pw").decode() + ", Bearer " + tok
+        elif where == "basic_after_basic":
+            env["HTTP_AUTHORIZATION"] = "Basic " + base64.b64encode(b"ci:pw").decode() + ", Basic " + base64.b64encode(f"ci:{tok}".encode()).decode()
+        elif where == "basic_before_bearer":
+            env["HTTP_AUTHORIZATION"] = "Basic " + base64.b64encode(f"ci:{tok}".encode()).decode() + ", Bearer abc"
         elif where == "cookie":
             env["HTTP_COOKIE"] = f"theme=dark; session={tok}; x=1"
         elif where == "header":

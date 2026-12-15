@@ -45,6 +45,9 @@ def call_step(mw, step, bodies)
     tok = TOKEN_RX.match(bodies[step['canary_from']])[0]
     case step['canary_in']
     when 'basic' then headers['authorization'] = "Basic #{["ci:#{tok}"].pack('m0')}"
+    when 'bearer_after_basic', 'bearer_after_basic_lines' then headers['authorization'] = "Basic #{['ci:pw'].pack('m0')}, Bearer #{tok}"
+    when 'basic_after_basic' then headers['authorization'] = "Basic #{['ci:pw'].pack('m0')}, Basic #{["ci:#{tok}"].pack('m0')}"
+    when 'basic_before_bearer' then headers['authorization'] = "Basic #{["ci:#{tok}"].pack('m0')}, Bearer abc"
     when 'cookie' then headers['cookie'] = "theme=dark; session=#{tok}; x=1"
     when 'header' then headers['x-internal-token'] = tok
     when 'query_encoded' then query = "next=%2Fhome&key=#{tok.sub('_', '%5F')}"

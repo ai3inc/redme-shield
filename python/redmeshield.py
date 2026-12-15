@@ -3562,17 +3562,25 @@ class Shield:
             if len(v) < 37:
                 continue
             hit = self._look(v, budget) if pfx in v else ""
-            if not hit and (k == "authorization" or k == "proxy-authorization") and len(v) <= 2048 and _BASIC_RX.match(v):
-                try:
-                    dec = base64.b64decode(v[6:].strip() + "===", validate=False).decode("latin1")
-                except Exception:
-                    dec = ""
-                hit = self._look(dec, budget) if dec else ""
+            # An Authorization header can come as several credentials: several lines, or one line divided by commas.
+            parts = [x.strip() for x in v.split(",", 8)] if (k == "authorization" or k == "proxy-authorization") and len(v) <= 2048 else None
+            if not hit and parts is not None:
+                for part in parts[:8]:
+                    if not _BASIC_RX.match(part):
+                        continue
+                    try:
+                        dec = base64.b64decode(part[6:].strip() + "===", validate=False).decode("latin1")
+                    except Exception:
+                        dec = ""
+                    hit = self._look(dec, budget) if dec else ""
+                    if hit:
+                        break
             if not hit:
                 continue
             if _CREDENTIAL_HEADER_RX.search(k) and k != "cookie" and k != "set-cookie":
-                # Upgrade-Insecure-Requests counts for a Basic credential only (see _sent_by_browser).
-                basic = (k == "authorization" or k == "proxy-authorization") and _BASIC_RX.match(v) is not None
+                # Upgrade-Insecure-Requests counts for a Basic credential only (see _sent_by_browser): a header that
+                # holds anything besides Basic credentials was not written by a page load.
+                basic = parts is not None and len(parts) <= 8 and all(_BASIC_RX.match(x) for x in parts)
                 return (hit, "browser" if _sent_by_browser(hdr, basic) else "credential")
             if k == "cookie":
                 cookie = (hit, "cookie")

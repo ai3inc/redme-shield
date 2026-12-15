@@ -68,6 +68,7 @@ const QUARANTINE_WIDE_56_AFTER = 8;  // quarantined /64s of one /56 after which 
 const QUARANTINE_PER_SUBNET = 64;    // quarantines of one IPv4 /24, or of /64s in one IPv6 /48, at which the next one is not set (a /48 is quarantined whole instead)
 const CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/;
 const CANARY_STUFFED = '000000000000';   // stands for the nonce when a request was filled with look-alike tokens
+const BASIC_RX = /^basic /i;
 // A `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control character,
 // or one of them percent-encoded.
 const UNSETTLED_PATH_RX = /\/\.{1,2}(?:[\/;]|$)|\/\/|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f/;
@@ -2680,15 +2681,23 @@ export class Shield {
       if (typeof v !== 'string') { if (!Array.isArray(v)) continue; v = v.join(', '); }
       if (v.length < 37) continue;
       let hit = look(v);
-      if (!hit && (k === 'authorization' || k === 'proxy-authorization') && v.length <= 2048 && /^basic /i.test(v)) {
-        let dec = '';
-        try { dec = Buffer.from(v.slice(6).trim(), 'base64').toString('latin1'); } catch { dec = ''; }
-        if (dec) hit = look(dec);
+      // An Authorization header can come as several credentials: several lines, or one line divided by commas.
+      const auth = k === 'authorization' || k === 'proxy-authorization';
+      const parts = auth && v.length <= 2048 ? v.split(',', 9) : null;
+      if (!hit && parts) {
+        for (let i = 0; i < parts.length && i < 8 && !hit; i++) {
+          const part = parts[i].trim();
+          if (!BASIC_RX.test(part)) continue;
+          let dec = '';
+          try { dec = Buffer.from(part.slice(6).trim(), 'base64').toString('latin1'); } catch { dec = ''; }
+          if (dec) hit = look(dec);
+        }
       }
       if (!hit) continue;
       if (CREDENTIAL_HEADER_RX.test(k) && k !== 'cookie' && k !== 'set-cookie') {
-        // Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser).
-        const basic = (k === 'authorization' || k === 'proxy-authorization') && /^basic /i.test(v);
+        // Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser): a header that holds
+        // anything besides Basic credentials was not written by a page load.
+        const basic = parts !== null && parts.length <= 8 && parts.every((x) => BASIC_RX.test(x.trim()));
         return { nonce: hit, where: sentByBrowser(headers, basic) ? 'browser' : 'credential' };
       }
       if (k === 'cookie') cookie = { nonce: hit, where: 'cookie' };

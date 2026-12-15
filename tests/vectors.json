@@ -3640,6 +3640,90 @@
      }
     }
    ]
+  },
+  {
+   "name": "several credentials in Authorization: a canary quarantines the sender unless every credential is a Basic one in a page load",
+   "note": "canary_in for several credentials in one Authorization header ('ci:pw' and 'ci:<canary>' are the Basic credentials, base64): 'bearer_after_basic' = 'Basic <ci:pw>, Bearer <canary>'; 'bearer_after_basic_lines' = the same as two header lines where the test can send two (else as the one joined value); 'basic_after_basic' = 'Basic <ci:pw>, Basic <ci:canary>'; 'basic_before_bearer' = 'Basic <ci:canary>, Bearer abc'.",
+   "config": {},
+   "steps": [
+    {
+     "peer": "203.0.113.10",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "198.51.100.61",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_in": "bearer_after_basic",
+     "headers": {
+      "upgrade-insecure-requests": "1"
+     }
+    },
+    {
+     "peer": "198.51.100.61",
+     "path": "/api",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.62",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_in": "bearer_after_basic_lines",
+     "headers": {
+      "upgrade-insecure-requests": "1"
+     }
+    },
+    {
+     "peer": "198.51.100.62",
+     "path": "/api",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.63",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_in": "basic_after_basic",
+     "headers": {
+      "upgrade-insecure-requests": "1"
+     }
+    },
+    {
+     "peer": "198.51.100.63",
+     "path": "/api",
+     "want": "pass"
+    },
+    {
+     "peer": "198.51.100.64",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_in": "basic_after_basic"
+    },
+    {
+     "peer": "198.51.100.64",
+     "path": "/api",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.65",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_in": "basic_before_bearer",
+     "headers": {
+      "upgrade-insecure-requests": "1"
+     }
+    },
+    {
+     "peer": "198.51.100.65",
+     "path": "/api",
+     "want": 403
+    }
+   ]
   }
  ],
  "seeded": {

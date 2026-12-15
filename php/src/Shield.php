@@ -771,18 +771,32 @@ final class Shield
                 continue;
             }
             $hit = $look($v);
-            if ($hit === '' && ($k === 'authorization' || $k === 'proxy-authorization') && strlen($v) <= 2048 && strncasecmp($v, 'basic ', 6) === 0) {
-                $dec = base64_decode(trim(substr($v, 6)), false);
-                if (is_string($dec) && $dec !== '') {
-                    $hit = $look($dec);
+            // An Authorization header can come as several credentials: several lines, or one line divided by commas.
+            $parts = ($k === 'authorization' || $k === 'proxy-authorization') && strlen($v) <= 2048 ? array_map('trim', explode(',', $v, 9)) : null;
+            if ($hit === '' && $parts !== null) {
+                foreach (array_slice($parts, 0, 8) as $part) {
+                    if (strncasecmp($part, 'basic ', 6) !== 0) {
+                        continue;
+                    }
+                    $dec = base64_decode(trim(substr($part, 6)), false);
+                    if (is_string($dec) && $dec !== '') {
+                        $hit = $look($dec);
+                    }
+                    if ($hit !== '') {
+                        break;
+                    }
                 }
             }
             if ($hit === '') {
                 continue;
             }
             if (preg_match(self::CREDENTIAL_HEADER_RX, $k) === 1 && $k !== 'cookie' && $k !== 'set-cookie') {
-                // Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser).
-                $basic = ($k === 'authorization' || $k === 'proxy-authorization') && strncasecmp($v, 'basic ', 6) === 0;
+                // Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser): a header that
+                // holds anything besides Basic credentials was not written by a page load.
+                $basic = $parts !== null && count($parts) <= 8;
+                foreach ($parts ?? [] as $part) {
+                    $basic = $basic && strncasecmp($part, 'basic ', 6) === 0;
+                }
                 return [$hit, self::sentByBrowser($headers, $basic) ? 'browser' : 'credential'];
             }
             if ($k === 'cookie') {

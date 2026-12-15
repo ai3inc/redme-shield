@@ -56,6 +56,10 @@ function call(mw, step, bodies) {
   if (step.canary_from !== undefined) {
     const tok = TOKEN_RX.exec(bodies[step.canary_from])[0];
     if (step.canary_in === 'basic') headers.authorization = `Basic ${Buffer.from(`ci:${tok}`).toString('base64')}`;
+    else if (step.canary_in === 'bearer_after_basic') headers.authorization = `Basic ${Buffer.from('ci:pw').toString('base64')}, Bearer ${tok}`;
+    else if (step.canary_in === 'bearer_after_basic_lines') headers.authorization = [`Basic ${Buffer.from('ci:pw').toString('base64')}`, `Bearer ${tok}`];
+    else if (step.canary_in === 'basic_after_basic') headers.authorization = `Basic ${Buffer.from('ci:pw').toString('base64')}, Basic ${Buffer.from(`ci:${tok}`).toString('base64')}`;
+    else if (step.canary_in === 'basic_before_bearer') headers.authorization = `Basic ${Buffer.from(`ci:${tok}`).toString('base64')}, Bearer abc`;
     else if (step.canary_in === 'cookie') headers.cookie = `theme=dark; session=${tok}; x=1`;
     else if (step.canary_in === 'header') headers['x-internal-token'] = tok;
     else if (step.canary_in === 'query_encoded') query = `next=%2Fhome&key=${tok.replace('_', '%5F')}`;

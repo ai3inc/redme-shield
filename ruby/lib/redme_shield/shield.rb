@@ -387,19 +387,27 @@ module RedmeShield
         next if v.bytesize < 37
 
         hit = look.call(v)
-        if hit.empty? && %w[authorization proxy-authorization].include?(k) && v.bytesize <= 2048 && /\Abasic /i.match?(v)
-          dec = begin
-            v[6..].strip.unpack1('m')
-          rescue StandardError
-            ''
+        # An Authorization header can come as several credentials: several lines, or one line divided by commas.
+        parts = %w[authorization proxy-authorization].include?(k) && v.bytesize <= 2048 ? v.split(',', 9).map(&:strip) : nil
+        if hit.empty? && parts
+          parts.first(8).each do |part|
+            next unless /\Abasic /i.match?(part)
+
+            dec = begin
+              part[6..].strip.unpack1('m')
+            rescue StandardError
+              ''
+            end
+            hit = look.call(dec) unless dec.to_s.empty?
+            break unless hit.empty?
           end
-          hit = look.call(dec) unless dec.to_s.empty?
         end
         next if hit.empty?
 
         if CREDENTIAL_HEADER_RX.match?(k) && k != 'cookie' && k != 'set-cookie'
-          # Upgrade-Insecure-Requests counts for a Basic credential only (see sent_by_browser?).
-          basic = %w[authorization proxy-authorization].include?(k) && /\Abasic /i.match?(v)
+          # Upgrade-Insecure-Requests counts for a Basic credential only (see sent_by_browser?): a header that
+          # holds anything besides Basic credentials was not written by a page load.
+          basic = !parts.nil? && parts.length <= 8 && parts.all? { |part| /\Abasic /i.match?(part) }
           return [hit, sent_by_browser?(headers, basic) ? 'browser' : 'credential']
         end
 
