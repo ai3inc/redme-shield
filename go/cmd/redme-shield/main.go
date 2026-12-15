@@ -55,6 +55,7 @@ var envKeys = []string{
 	"REDME_SHIELD_TRUSTED_PROXIES", "REDME_SHIELD_CLIENT_IP_HEADER", "REDME_SHIELD_TRUST_PROXY_HOPS", "REDME_SHIELD_ALLOW_PATHS",
 	"REDME_SHIELD_ALLOW_IPS", "REDME_SHIELD_SBOM", "REDME_SHIELD_TEST_TOKEN", "REDME_SHIELD_LISTS_MAX_STALE_MS", "REDME_SHIELD_REQUIRE_SIGNED_LISTS",
 	"REDME_SHIELD_CRAWLERS", "REDME_SHIELD_CRAWLERS_FILE", "REDME_SHIELD_CRAWLER_DOMAINS", "REDME_SHIELD_QUARANTINE_WIDEN",
+	"REDME_SHIELD_POLICY", "REDME_SHIELD_DLP", "REDME_SHIELD_MAZE", "REDME_SHIELD_FLEET", "REDME_SHIELD_QUARANTINE_SCOPE",
 }
 
 var proxyGuide = []string{
@@ -1225,15 +1226,17 @@ type cloudProbe struct {
 }
 
 // planRow says what the rule server reports about the plan of the workspace and its optional policy, checked the way
-// the engine checks it. Nothing is printed when the server sends neither.
-func planRow(add func(level, area, msg, fix string), c cloudProbe) {
-	r := redmeshield.InspectPolicy(c.raw, c.signed != nil && *c.signed, time.Now().Unix(), -1, nil)
+// the engine checks it. Nothing is printed when the server sends neither. It returns the names of the policy sections
+// the engine would apply; known is false when that is not known.
+func planRow(add func(level, area, msg, fix string), c cloudProbe) (got []string, known bool) {
+	signed := c.signed != nil && *c.signed
+	r := redmeshield.InspectPolicy(c.raw, signed, time.Now().Unix(), -1, nil)
 	if r.State == "none" {
-		return
+		return nil, signed
 	}
 	if r.State == "unsigned" {
 		add("warn", "plan", "The rule server sent plan or policy data, but the response carried no valid signature: the engine ignores it.", "")
-		return
+		return nil, false
 	}
 	refused := map[string]string{}
 	for k, v := range r.Rejected {
@@ -1242,7 +1245,8 @@ func planRow(add func(level, area, msg, fix string), c cloudProbe) {
 	if r.State != "ok" && r.State != "absent" {
 		refused["policy"] = r.State
 	}
-	bad, got := []string{}, []string{}
+	bad := []string{}
+	got = []string{}
 	for k, v := range refused {
 		bad = append(bad, k+" ("+v+")")
 	}
@@ -1262,6 +1266,71 @@ func planRow(add func(level, area, msg, fix string), c cloudProbe) {
 		level, tail = "warn", " Not applied (failed a local check): "+strings.Join(bad, ", ")+"."
 	}
 	add(level, "plan", "Plan: "+plan+". Policy sections received: "+sections+"."+tail, "")
+	return got, true
+}
+
+var offWords = []string{"off", "0", "false", "no"}
+
+func oneOf(v string, words []string) bool {
+	for _, w := range words {
+		if v == w {
+			return true
+		}
+	}
+	return false
+}
+
+// featureRows says what the response check, follow-up pages and shared quarantine are set to here, one line each.
+// They work with the policy of a paired workspace only, so a setting without one is said out loud. sections: the
+// policy sections the rule server sent just now (known is false when it was not asked or did not answer).
+func featureRows(add func(level, area, msg, fix string), get func(string) string, paired bool, sections []string, known bool, self string) {
+	lower := func(k string) string { return strings.ToLower(strings.TrimSpace(get(k))) }
+	policyOff := oneOf(lower("REDME_SHIELD_POLICY"), offWords)
+	row := func(label, env string, modes []string, section, idle string) {
+		raw := lower(env)
+		list := strings.Join(modes, ", ")
+		switch {
+		case raw != "" && !oneOf(raw, modes):
+			add("warn", "features", label+": "+env+"="+printable(raw, 20)+" is not one of "+list+". It is off: "+idle+".", "Set "+env+" to one of "+list+".")
+		case raw == "":
+			add("info", "features", label+": off ("+env+" is not set): "+idle+".", "")
+		case raw == "off":
+			add("info", "features", label+": off ("+env+" is off): "+idle+".", "")
+		case !paired:
+			add("warn", "features", label+": "+env+"="+raw+" is set, but this engine is not paired. It works only with the policy of a paired workspace: "+idle+".", "Pair the engine (`"+self+" init`), or remove "+env+".")
+		case policyOff:
+			add("warn", "features", label+": "+env+"="+raw+" is set, but REDME_SHIELD_POLICY is off, so every policy is ignored: "+idle+".", "Remove REDME_SHIELD_POLICY=off.")
+		case known && !oneOf(section, sections):
+			add("warn", "features", label+": "+env+"="+raw+" is set, but the policy of the workspace holds no \""+section+"\" section right now (its plan, or a setting in the console): "+idle+".", "Switch it on for the workspace in the console.")
+		default:
+			sends := ""
+			if known {
+				sends = ", and the workspace sends the \"" + section + "\" section"
+			}
+			add("info", "features", label+": "+env+"="+raw+sends+". A policy can lower this setting, never raise it; stats() of the running application shows what is in force.", "")
+		}
+	}
+	row("Response check", "REDME_SHIELD_DLP", []string{"off", "detect", "swap"}, "dlp", "responses are not looked at")
+	row("Follow-up pages", "REDME_SHIELD_MAZE", []string{"off", "observe", "on"}, "maze", "a decoy carries no link to further pages")
+	fleetOff := oneOf(lower("REDME_SHIELD_FLEET"), offWords)
+	switch {
+	case !paired:
+		add("info", "features", "Shared quarantine: not in use (the engine is not paired). An address is quarantined on the server that saw it.", "")
+	case policyOff:
+		add("info", "features", "Shared quarantine: off (REDME_SHIELD_POLICY is off). Addresses your other servers quarantined are not applied here.", "")
+	case fleetOff:
+		add("info", "features", "Shared quarantine: off (REDME_SHIELD_FLEET is off). Addresses your other servers quarantined are not applied here.", "")
+	case lower("REDME_SHIELD_QUARANTINE_SCOPE") == "ip+ua":
+		add("info", "features", "Shared quarantine: off, because quarantine is narrowed to address and User-Agent here (REDME_SHIELD_QUARANTINE_SCOPE=ip+ua).", "")
+	case known && !oneOf("fleet", sections):
+		add("info", "features", "Shared quarantine: on here, but the policy of the workspace holds no \"fleet\" section right now (its plan, or a setting in the console): nothing is shared.", "")
+	default:
+		sends := ""
+		if known {
+			sends = ", and the workspace sends the \"fleet\" section"
+		}
+		add("info", "features", "Shared quarantine: on"+sends+". Addresses your other servers quarantined are applied here.", "")
+	}
 }
 
 func probeCloud(e *env, base, keyID, secret string) (cloudProbe, error) {
@@ -1483,6 +1552,8 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	}
 
 	// 5. Cloud link, clock, rule signature
+	var sections []string
+	sectionsKnown := false
 	if paired && !o.offline {
 		// A key is signed for the address that was set in the same place as the key: a .env in a checkout must not choose
 		// where a key from the environment goes (and the other way round). --url is the person's own choice.
@@ -1552,7 +1623,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 				default:
 					add("warn", "rule-signature", unsignedNote(c.otherSig), "")
 				}
-				planRow(add, c)
+				sections, sectionsKnown = planRow(add, c)
 			case c.status == 429:
 				ra := ""
 				if c.retryAfter != "" {
@@ -1568,6 +1639,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	} else if paired {
 		add("info", "cloud", "Skipped (--offline).", "")
 	}
+	featureRows(add, get, paired, sections, sectionsKnown, self)
 
 	// 6. Overhead + functional self-test (the Go engine of this command, in-process, no sockets)
 	var domains []string

@@ -287,6 +287,29 @@ async function paired(opts = {}, over = {}) {
 }
 const BODY = `{"key":"${KEY}"}`;
 
+test('switched on without a paired workspace, or without rules from it: the engine says so once', async () => {
+  const ev = [];
+  const s = new Shield({ seed: V.seed, dlp: 'detect', onEvent: (e) => ev.push(e) });
+  const said = ev.filter((e) => e.type === 'log' && e.code === 'dlp_unpaired');
+  assert.equal(said.length, 1);
+  assert.match(said[0].message, /dlp=detect is set, but this engine is not paired/);
+  assert.deepEqual([s.stats().dlp.enabled, s.stats().dlp.local], [false, 'detect']);
+  const none = [];
+  new Shield({ seed: V.seed, onEvent: (e) => none.push(e) });
+  assert.ok(!none.some((e) => e.code === 'dlp_unpaired'), 'nothing is said when the check is off');
+  // Paired, and the policy of the workspace holds no response rules.
+  const h = ruleServer({ dlp: 'swap' });
+  try {
+    h.doc = { version: 'n1', ent: { plan: 'free', features: [] }, policy: { rev: 1 } };
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.events_.filter((e) => e.code === 'dlp_no_policy').length, 1);
+    assert.ok(!h.events_.some((e) => e.code === 'dlp_unpaired'));
+    h.doc = { version: 'n2', ent: { plan: 'free', features: [] }, policy: { rev: 2 } };
+    await h.s.refreshNow();
+    assert.equal(h.events_.filter((e) => e.code === 'dlp_no_policy').length, 1, 'once');
+  } finally { h.restore(); }
+});
+
 test('off by default: nothing is announced, a policy that arrives anyway is not used, responses are untouched', async () => {
   const h = ruleServer();
   try {

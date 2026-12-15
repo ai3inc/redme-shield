@@ -38,6 +38,7 @@ ENV_KEYS = (
     "REDME_SHIELD_TRUSTED_PROXIES", "REDME_SHIELD_CLIENT_IP_HEADER", "REDME_SHIELD_TRUST_PROXY_HOPS", "REDME_SHIELD_ALLOW_PATHS",
     "REDME_SHIELD_ALLOW_IPS", "REDME_SHIELD_SBOM", "REDME_SHIELD_TEST_TOKEN", "REDME_SHIELD_LISTS_MAX_STALE_MS", "REDME_SHIELD_REQUIRE_SIGNED_LISTS",
     "REDME_SHIELD_CRAWLERS", "REDME_SHIELD_CRAWLERS_FILE", "REDME_SHIELD_CRAWLER_DOMAINS", "REDME_SHIELD_QUARANTINE_WIDEN",
+    "REDME_SHIELD_POLICY", "REDME_SHIELD_DLP", "REDME_SHIELD_MAZE", "REDME_SHIELD_FLEET", "REDME_SHIELD_QUARANTINE_SCOPE",
 )
 
 PROXY_GUIDE = (
@@ -419,18 +420,19 @@ def _overhead(crawler_domains: list) -> dict:
         os.environ.update(saved)
 
 
-def _plan_row(add, doc, signed) -> None:
+def _plan_row(add, doc, signed):
     """What the rule server says about the plan of the workspace and its optional policy, checked the way the engine
-    checks it. Nothing is printed when the server sends neither."""
+    checks it. Nothing is printed when the server sends neither. Returns the names of the policy sections the engine
+    would apply, or None when that is not known."""
     inspect = getattr(_eng, "inspect_policy", None)
     if inspect is None:
-        return
+        return None
     r = inspect(doc, signed=signed is True)
     if r["state"] == "none":
-        return
+        return [] if signed is True else None
     if r["state"] == "unsigned":
         add("warn", "plan", "The rule server sent plan or policy data, but the response carried no valid signature: the engine ignores it.")
-        return
+        return None
     refused = dict(r["rejected"])
     if r["state"] not in ("ok", "absent"):
         refused["policy"] = r["state"]
@@ -439,6 +441,48 @@ def _plan_row(add, doc, signed) -> None:
     plan = r["ent"]["plan"] if r["ent"] and r["ent"]["plan"] else "not named"
     add("warn" if bad else "info", "plan", f"Plan: {plan}. Policy sections received: {', '.join(got) or 'none'}."
         + (f" Not applied (failed a local check): {', '.join(bad)}." if bad else ""))
+    return got
+
+
+_OFF_WORDS = ("off", "0", "false", "no")
+
+
+def _feature_rows(add, get, paired: bool, sections) -> None:
+    """What the response check, follow-up pages and shared quarantine are set to here, one line each. They work with
+    the policy of a paired workspace only, so a setting without one is said out loud. `sections`: the policy sections
+    the rule server sent just now (None when it was not asked or did not answer)."""
+    policy_off = get("REDME_SHIELD_POLICY").strip().lower() in _OFF_WORDS
+
+    def row(label, env, modes, section, idle):
+        raw = get(env).strip().lower()
+        if raw and raw not in modes:
+            add("warn", "features", f"{label}: {env}={printable(raw, 20)} is not one of {', '.join(modes)}. It is off: {idle}.", f"Set {env} to one of {', '.join(modes)}.")
+        elif not raw or raw == "off":
+            add("info", "features", f"{label}: off ({env} is {'off' if raw else 'not set'}): {idle}.")
+        elif not paired:
+            add("warn", "features", f"{label}: {env}={raw} is set, but this engine is not paired. It works only with the policy of a paired workspace: {idle}.", f"Pair the engine (`{SELF} init`), or remove {env}.")
+        elif policy_off:
+            add("warn", "features", f"{label}: {env}={raw} is set, but REDME_SHIELD_POLICY is off, so every policy is ignored: {idle}.", "Remove REDME_SHIELD_POLICY=off.")
+        elif sections is not None and section not in sections:
+            add("warn", "features", f'{label}: {env}={raw} is set, but the policy of the workspace holds no "{section}" section right now (its plan, or a setting in the console): {idle}.', "Switch it on for the workspace in the console.")
+        else:
+            sends = f', and the workspace sends the "{section}" section' if sections is not None else ""
+            add("info", "features", f"{label}: {env}={raw}{sends}. A policy can lower this setting, never raise it; stats() of the running application shows what is in force.")
+
+    row("Response check", "REDME_SHIELD_DLP", ("off", "detect", "swap"), "dlp", "responses are not looked at")
+    row("Follow-up pages", "REDME_SHIELD_MAZE", ("off", "observe", "on"), "maze", "a decoy carries no link to further pages")
+    fleet_off = get("REDME_SHIELD_FLEET").strip().lower() in _OFF_WORDS
+    if not paired:
+        add("info", "features", "Shared quarantine: not in use (the engine is not paired). An address is quarantined on the server that saw it.")
+    elif policy_off or fleet_off:
+        add("info", "features", f"Shared quarantine: off ({'REDME_SHIELD_POLICY' if policy_off else 'REDME_SHIELD_FLEET'} is off). Addresses your other servers quarantined are not applied here.")
+    elif get("REDME_SHIELD_QUARANTINE_SCOPE").strip().lower() == "ip+ua":
+        add("info", "features", "Shared quarantine: off, because quarantine is narrowed to address and User-Agent here (REDME_SHIELD_QUARANTINE_SCOPE=ip+ua).")
+    elif sections is not None and "fleet" not in sections:
+        add("info", "features", 'Shared quarantine: on here, but the policy of the workspace holds no "fleet" section right now (its plan, or a setting in the console): nothing is shared.')
+    else:
+        sends = ', and the workspace sends the "fleet" section' if sections is not None else ""
+        add("info", "features", f"Shared quarantine: on{sends}. Addresses your other servers quarantined are applied here.")
 
 
 def _probe_cloud(opener, url: str, key_id: str, secret: str) -> dict:
@@ -587,6 +631,7 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
             add("info", "client-ip", line)
 
     # 5. Cloud link, clock, rule signature
+    sections = None
     if paired and not o["offline"]:
         # A key is signed for the address that was set in the same place as the key: a .env in a checkout must not choose
         # where a key from the environment goes (and the other way round). --url is the person's own choice.
@@ -626,7 +671,7 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
                     else:
                         add("warn", "rule-signature", "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); without it the engine cannot tell who wrote the rules."
                             + (" The server did send an x-shield-sig header; this release does not verify that format." if c["other_sig"] else "") + " The engine does not apply such an update unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 is set.")
-                    _plan_row(add, d, c["signed"])
+                    sections = _plan_row(add, d, c["signed"])
                 elif c["status"] == 429:
                     ra = printable(c["retry_after"], 12)
                     add("warn", "cloud", f"Rule server answered 429 (rate limited{f', retry after {ra}s' if ra else ''}). This is not an outage: local rules stay enforced and the engine waits.")
@@ -638,6 +683,7 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
                 add("warn", "cloud", f"Rule server unreachable ({type(e).__name__[:60]}). Local rules stay enforced; the engine retries with backoff.")
     elif paired:
         add("info", "cloud", "Skipped (--offline).")
+    _feature_rows(add, get, paired, sections)
 
     # 6. Overhead + functional self-test (the installed Python engine, in-process, no sockets)
     perf = None

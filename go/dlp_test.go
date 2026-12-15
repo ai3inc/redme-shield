@@ -254,6 +254,49 @@ func TestDLPScanVectors(t *testing.T) {
 	}
 }
 
+func TestDLPSwitchedOnWithoutAPairedWorkspaceOrWithoutRulesSaysSoOnce(t *testing.T) {
+	v := loadDLPVectors(t)
+	count := func(ev []Event, code string) int {
+		n := 0
+		for _, e := range ev {
+			if e.Type == "log" && e.Code == code {
+				n++
+			}
+		}
+		return n
+	}
+	var ev []Event
+	sh := NewWithOptions(Options{Seed: v.Seed, DLP: "detect", OnEvent: func(e Event) { ev = append(ev, e) }})
+	if count(ev, "dlp_unpaired") != 1 || sh.Stats().DLP.Enabled || sh.Stats().DLP.Local != "detect" {
+		t.Fatalf("not paired: %d line(s), stats %+v", count(ev, "dlp_unpaired"), sh.Stats().DLP)
+	}
+	for _, e := range ev {
+		if e.Code == "dlp_unpaired" && !strings.Contains(e.Message, "DLP=detect is set, but this engine is not paired") {
+			t.Errorf("message: %s", e.Message)
+		}
+	}
+	var none []Event
+	NewWithOptions(Options{Seed: v.Seed, OnEvent: func(e Event) { none = append(none, e) }})
+	if count(none, "dlp_unpaired") != 0 {
+		t.Error("something is said when the check is off")
+	}
+	// Paired, and the policy of the workspace holds no response rules. (The engine of these tests is paired after it
+	// was made, so it has written the line about pairing as well.)
+	h := newRuleServer(Options{Seed: v.Seed, DLP: "swap"})
+	for rev := 1; rev <= 2; rev++ {
+		h.doc = map[string]any{"version": fmt.Sprintf("n%d", rev), "ent": map[string]any{"plan": "free", "features": []any{}}, "policy": map[string]any{"rev": rev}}
+		if !h.sh.RefreshNow() {
+			t.Fatal("refresh failed")
+		}
+	}
+	if count(h.events, "dlp_no_policy") != 1 {
+		t.Errorf("no rules: %d line(s)", count(h.events, "dlp_no_policy"))
+	}
+	if ok := dlpPaired(t, v, Options{}, nil); count(ok.events, "dlp_no_policy") != 0 {
+		t.Error("a line is written when the rules are there")
+	}
+}
+
 func TestDLPBroadWordsAreTheSharedTable(t *testing.T) {
 	v := loadDLPVectors(t)
 	have := make([]string, 0, len(dlpBroad))

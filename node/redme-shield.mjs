@@ -2193,6 +2193,7 @@ export class Shield {
       this._dlpEnvAll = envGiven.all;
       this._dlpEnvSwap = opts.dlpEnvSwap === undefined ? envFlag(process.env.REDME_SHIELD_DLP_ENV_SWAP) : opts.dlpEnvSwap === true;
       this._dlpVault = this._dlpOn && envGiven.names.length ? new DlpVault(process.env, [this._sec, seed], envGiven.names) : null;
+      if (this._dlpCap !== 'off' && !this._dlpOn) this._log('warn', 'dlp_unpaired', `REDME_SHIELD_DLP / dlp=${this._dlpCap} is set, but this engine is not paired (or REDME_SHIELD_POLICY is off). The response check works only with the policy of a paired workspace: responses are not looked at.`);
       if (this._dlpOn && envGiven.all) this._log('warn', 'dlp_env_names', 'REDME_SHIELD_DLP_ENV / dlpEnv must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). "All of them" is not taken, so no environment value is looked for.');
       if (this._dlpVault && this._dlpVault.refused) this._log('warn', 'dlp_env_public', `${this._dlpVault.refused} of the variables named in REDME_SHIELD_DLP_ENV / dlpEnv look public or are not secrets (a publishable or site key, an id, a name, an address) and are not looked for.`);
       this._dlp = null;
@@ -4375,6 +4376,7 @@ export class Shield {
     p.applied = applied;
     p.okAt = now;
     p.confirmable = true;
+    if (this._dlpOn && !applied.includes('dlp') && !hasOwn(rejected, 'dlp')) this._log('info', 'dlp_no_policy', `REDME_SHIELD_DLP / dlp=${this._dlpCap} is set, but the policy of the workspace holds no response rules right now (its plan, or a setting in the console): responses are not looked at.`);
     this._policyNote(rejected);
   }
 

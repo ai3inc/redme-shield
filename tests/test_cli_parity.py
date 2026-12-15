@@ -19,7 +19,7 @@ SELF = {
     "go": r"go run github\.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@v\d+\.\d+\.\d+",
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-SHARED_AREAS = ("secrets", "pairing", "seed", "mode", "rollback", "client-ip", "self-test", "crawlers", "cloud")
+SHARED_AREAS = ("secrets", "pairing", "seed", "mode", "rollback", "client-ip", "self-test", "crawlers", "cloud", "features")
 
 
 @unittest.skipUnless(NODE and GO, "needs node and go")
@@ -135,6 +135,11 @@ class CliParity(unittest.TestCase):
             ({}, {"REDME_SHIELD_ALLOW_IPS": "198.51.100.7", "FLY_APP_NAME": "x", "REDME_SHIELD_TRUST_PROXY_HOPS": "0"}),
             # a readable .env holding the secret is a warning; export lines are read; control characters are not shown
             ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\nREDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk,example-bot.com\nREDME_SHIELD_MODE=obs\x1b[2Jerve\nREDME_SHIELD_MIRAGE=dec\x07eive\n', ".gitignore": ".env\n"}, {}),
+            # the response check, follow-up pages and shared quarantine: set without a paired workspace, an unknown word, switched off
+            ({}, {"REDME_SHIELD_DLP": "swap", "REDME_SHIELD_MAZE": "side\x1b[2Jways"}),
+            ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nREDME_SHIELD_DLP=Detect\nREDME_SHIELD_MAZE=on\nREDME_SHIELD_FLEET=off\n', ".gitignore": ".env\n"}, {}),
+            ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nREDME_SHIELD_DLP=swap\nREDME_SHIELD_MAZE=off\n', ".gitignore": ".env\n"}, {"REDME_SHIELD_POLICY": "0"}),
+            ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\n', ".gitignore": ".env\n"}, {"REDME_SHIELD_QUARANTINE_SCOPE": "IP+UA"}),
         ]
         for files, extra in cases:
             rows = {}
@@ -150,6 +155,12 @@ class CliParity(unittest.TestCase):
                 rows[lang].append(("env-load", [(c["level"], c["msg"]) for c in env_load]))
             self.assertEqual(rows["node"], rows["python"], files)
             self.assertEqual(rows["node"], rows["go"], files)
+            features = [r for r in rows["node"] if r[1] == "features"]
+            self.assertEqual([r[2].split(":")[0] for r in features], ["Response check", "Follow-up pages", "Shared quarantine"])
+            if extra.get("REDME_SHIELD_DLP") == "swap" and not files:
+                self.assertEqual(features[0][0], "warn")
+                self.assertIn("is set, but this engine is not paired", features[0][2])
+                self.assertNotIn("\x1b", features[1][2])
 
 
 if __name__ == "__main__":

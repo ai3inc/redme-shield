@@ -351,6 +351,27 @@ class Paired(unittest.TestCase):
 
 
 class TestSwitches(Paired):
+    def test_switched_on_without_a_paired_workspace_or_without_rules_from_it_the_engine_says_so_once(self):
+        ev = []
+        s = Shield(seed=V["seed"], dlp="detect", on_event=ev.append)
+        said = [e for e in ev if e.get("type") == "log" and e.get("code") == "dlp_unpaired"]
+        self.assertEqual(len(said), 1)
+        self.assertIn("dlp=detect is set, but this engine is not paired", said[0]["message"])
+        self.assertEqual((s.stats()["dlp"]["enabled"], s.stats()["dlp"]["local"]), (False, "detect"))
+        none = []
+        Shield(seed=V["seed"], on_event=none.append)
+        self.assertFalse(any(e.get("code") == "dlp_unpaired" for e in none), "nothing is said when the check is off")
+        # Paired, and the policy of the workspace holds no response rules.
+        h = RuleServer(seed=V["seed"], dlp="swap")
+        self.addCleanup(h.restore)
+        for rev in (1, 2):
+            h.doc = {"version": f"n{rev}", "ent": {"plan": "free", "features": []}, "policy": {"rev": rev}}
+            self.assertTrue(h.s.refresh_now())
+        self.assertEqual(len([e for e in h.events if e.get("code") == "dlp_no_policy"]), 1, "once")
+        self.assertFalse(any(e.get("code") == "dlp_unpaired" for e in h.events))
+        ok = self.paired()
+        self.assertFalse(any(e.get("code") == "dlp_unpaired" for e in ok.events))
+
     def test_off_by_default(self):
         h = RuleServer(seed=V["seed"])
         self.addCleanup(h.restore)

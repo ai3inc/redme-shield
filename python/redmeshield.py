@@ -3031,6 +3031,8 @@ class Shield:
         _env_names, self._dlp_env_all = _dlp_env_names((os.environ.get("REDME_SHIELD_DLP_ENV") or "") if dlp_env is None else ("" if dlp_env is False else dlp_env))
         self._dlp_env_swap = _env_flag("REDME_SHIELD_DLP_ENV_SWAP") if dlp_env_swap is None else dlp_env_swap is True
         self._dlp_vault = _DlpVault(os.environ, (self._sec, seed_v), _env_names) if (self._dlp_on and _env_names) else None
+        if self._dlp_cap != "off" and not self._dlp_on:
+            self._log("warn", "dlp_unpaired", f"REDME_SHIELD_DLP / dlp={self._dlp_cap} is set, but this engine is not paired (or REDME_SHIELD_POLICY is off). The response check works only with the policy of a paired workspace: responses are not looked at.")
         if self._dlp_on and self._dlp_env_all:
             self._log("warn", "dlp_env_names", "REDME_SHIELD_DLP_ENV / dlp_env must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). \"All of them\" is not taken, so no environment value is looked for.")
         if self._dlp_vault is not None and self._dlp_vault.refused:
@@ -5307,6 +5309,8 @@ class Shield:
         p["applied"] = applied
         p["ok_at"] = time.monotonic()
         p["confirmable"] = True
+        if self._dlp_on and "dlp" not in applied and "dlp" not in rejected:
+            self._log("info", "dlp_no_policy", f"REDME_SHIELD_DLP / dlp={self._dlp_cap} is set, but the policy of the workspace holds no response rules right now (its plan, or a setting in the console): responses are not looked at.")
         self._policy_note(rejected)
 
     def _policy_stats(self) -> dict:

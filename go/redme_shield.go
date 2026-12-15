@@ -8892,6 +8892,9 @@ func (s *Shield) policyInit(o Options) {
 	if s.dlpOn && len(envNames) > 0 {
 		s.dlpVault = newDLPVault(os.Environ(), envNames, s.secret, strings.TrimSpace(o.Seed))
 	}
+	if s.dlpLocal != "off" && !s.dlpOn {
+		s.logOnce("warn", "dlp_unpaired", "REDME_SHIELD_DLP / Options.DLP="+s.dlpLocal+" is set, but this engine is not paired (or REDME_SHIELD_POLICY is off). The response check works only with the policy of a paired workspace: responses are not looked at.")
+	}
 	if s.dlpOn && envAll {
 		s.logOnce("warn", "dlp_env_names", `REDME_SHIELD_DLP_ENV / Options.DLPEnv must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). "All of them" is not taken, so no environment value is looked for.`)
 	}
@@ -9093,8 +9096,17 @@ func (s *Shield) policyAccept(doc []byte, signed bool) {
 		}()
 	}
 	p.applied, p.okAt, p.confirmable = applied, time.Now(), true
+	noRules := s.dlpOn && rejected["dlp"] == ""
+	for _, name := range applied {
+		if name == "dlp" {
+			noRules = false
+		}
+	}
 	fresh := s.policyNoteLocked(rejected)
 	p.mu.Unlock()
+	if noRules {
+		s.logOnce("info", "dlp_no_policy", "REDME_SHIELD_DLP / Options.DLP="+s.dlpLocal+" is set, but the policy of the workspace holds no response rules right now (its plan, or a setting in the console): responses are not looked at.")
+	}
 	s.policyTell(fresh, false, over)
 }
 
