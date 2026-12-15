@@ -10,6 +10,7 @@ import sys
 import time
 import unittest
 import urllib.error
+from unittest import mock
 
 for _k in [k for k in os.environ if k.startswith("REDME_SHIELD_")]:
     del os.environ[_k]
@@ -1301,6 +1302,551 @@ class TestBrowserMarker(unittest.TestCase):
         self.assertTrue(sent({"sec-fetch-site": "none"}, False))
         self.assertFalse(sent({}))
         self.assertFalse(sent({"origin": 5, "sec-fetch-site": None}))
+
+
+class _Later:
+    """Moves the engine's clock forward without sleeping."""
+
+    def __init__(self):
+        self.by = 0.0
+        self._real = time.monotonic
+        self._patch = mock.patch.object(rs.time, "monotonic", lambda: self._real() + self.by)
+
+    def __enter__(self):
+        self._patch.start()
+        return self
+
+    def __exit__(self, *a):
+        self._patch.stop()
+
+
+def _decoy(s, ip, path="/.env", headers=None):
+    d = s.decide_request("GET", path, "", "app.example.com", ip, headers or {})
+    return d[0] if d else "pass"
+
+
+class TestQuarantineNames(unittest.TestCase):
+    """An IPv6 client in global unicast space is quarantined by its /64, and the count per /24 or /48 holds live
+    quarantines only."""
+
+    def test_one_address_of_a_64_quarantines_the_64_and_reports_name_the_address(self):
+        ev = []
+        s = Shield(seed="unit-test-seed-0123456789", on_event=ev.append)
+        self.assertEqual(_decoy(s, "2001:db8:1:2::1"), 200)
+        for i in range(2, 201):
+            ip = f"2001:db8:1:2:{i:x}:0:a:{i:x}"
+            self.assertEqual(_decoy(s, ip, "/login"), 403, ip)
+            self.assertEqual(_decoy(s, ip), 403, ip)
+            self.assertTrue(s.blocked(ip=ip))
+        self.assertEqual(list(s._local_quarantine), ["2001:db8:1:2::/64"])
+        self.assertEqual(s.stats()["quarantine"]["ips"], 1)
+        # another /64, also one that differs in the last bit of the network part
+        for ip in ("2001:db8:1:3::1", "2001:db8:1:1::1", "2001:db8:2:2::1", "203.0.113.9"):
+            self.assertEqual(_decoy(s, ip, "/login"), "pass", ip)
+            self.assertFalse(s.blocked(ip=ip))
+        q = [e for e in ev if e["type"] == "quarantine"]
+        self.assertEqual([e["ip"] for e in q], ["2001:db8:1:2::1"], "one quarantine, named by the address that caused it")
+        self.assertEqual(s.stats()["recent"][0]["ip"], "2001:db8:1:2::1")
+
+    def test_at_most_64_networks_of_one_48(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        for i in range(64):
+            self.assertEqual(_decoy(s, f"2001:db8:7:{i:x}::5"), 200)
+            self.assertTrue(s.blocked(ip=f"2001:db8:7:{i:x}::9"))
+        self.assertEqual(_decoy(s, "2001:db8:7:ffff::5"), 200)
+        self.assertFalse(s.blocked(ip="2001:db8:7:ffff::5"), "the 65th /64 of one /48 is not quarantined")
+        self.assertEqual(_decoy(s, "2001:db8:7:ffff::5", "/login"), "pass")
+        self.assertEqual(len(s._local_quarantine), 64)
+        self.assertEqual(s._q_sub, {"2001:db8:7::/48": 64})
+        _decoy(s, "2001:db8:8::5")
+        self.assertTrue(s.blocked(ip="2001:db8:8::5"), "another /48")
+
+    def test_lifting_the_quarantine_of_one_address_lifts_its_64(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        _decoy(s, "2001:db8:1:2::1")
+        s._quarantine_ip("2001:db8:1:2::1", scope="198.51.100.4")
+        self.assertTrue(s.blocked(ip="2001:db8:1:2::77"))
+        a = rs._parse_ip("2001:db8:1:2::abc")
+        s._unquarantine(a, str(a))
+        self.assertFalse(s.blocked(ip="2001:db8:1:2::1"))
+        self.assertFalse(s.blocked(ip="2001:db8:1:2::77"))
+        self.assertEqual((len(s._local_quarantine), len(s._scoped_quarantine), s._q_sub), (0, 0, {}))
+        self.assertEqual(_decoy(s, "2001:db8:1:2::77", "/login"), "pass")
+        # the same for an IPv4 address (as before)
+        _decoy(s, "203.0.113.9")
+        b = rs._parse_ip("203.0.113.9")
+        s._unquarantine(b, str(b))
+        self.assertFalse(s.blocked(ip="203.0.113.9"))
+
+    def test_addresses_outside_global_unicast_space_keep_a_name_of_their_own(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        for first, second in (("64:ff9b::c000:201", "64:ff9b::c000:202"),      # NAT64
+                              ("2001:0:1:2::5", "2001:0:1:2::6"),              # Teredo
+                              ("4000::5", "4000::6"),                           # outside 2000::/3
+                              ("203.0.113.5", "203.0.113.6"),
+                              ("::ffff:198.51.100.5", "::ffff:198.51.100.6")):  # IPv4-mapped: the IPv4 address
+            self.assertEqual(_decoy(s, first), 200)
+            self.assertTrue(s.blocked(ip=first), first)
+            self.assertFalse(s.blocked(ip=second), second)
+            self.assertEqual(_decoy(s, second, "/login"), "pass", second)
+        self.assertTrue(s.blocked(ip="198.51.100.5"))
+        self.assertNotIn("/64", "".join(s._local_quarantine))
+        # private and link-local addresses are never quarantined
+        for ip in ("fd00::1", "fd12:3456:789a:1::1", "fe80::1", "::1", "10.1.2.3"):
+            self.assertEqual(_decoy(s, ip), 200)
+            self.assertFalse(s.blocked(ip=ip), ip)
+            self.assertEqual(_decoy(s, ip, "/login"), "pass", ip)
+        self.assertEqual(len(s._local_quarantine), 5)
+
+    def test_the_name_of_a_64_is_its_canonical_network_address(self):
+        import ipaddress
+        import random
+        rnd = random.Random(642)
+        for i in range(4000):
+            hi = (1 << 61) | rnd.getrandbits(61)
+            if i % 3 == 0:
+                hi &= ~(0xFFFF << (16 * rnd.randrange(3)))      # a zero group somewhere
+            if i % 7 == 0:
+                hi &= ~0xFFFFFFFF
+            a = ipaddress.IPv6Address((hi << 64) | rnd.getrandbits(64))
+            want = str(a) if (hi >> 32) == 0x20010000 else str(ipaddress.ip_network((hi << 64, 64)))
+            self.assertEqual(rs._q_key(a, str(a)), want)
+        for ip, want in (("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"), ("2001:DB8::1", "2001:db8::/64"), ("2001:db8:0:1::1", "2001:db8:0:1::/64"),
+                         ("2a00:0:0:1::1", "2a00:0:0:1::/64"), ("2000::1", "2000::/64"), ("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "3fff:ffff:ffff:ffff::/64"),
+                         ("2002:c000:204::1", "2002:c000:204::/64"), ("2001:0:1:2::5", "2001:0:1:2::5"), ("2001:1::5", "2001:1::/64"),
+                         ("64:ff9b::c000:201", "64:ff9b::c000:201"), ("fd00::1", "fd00::1"), ("4000::1", "4000::1"), ("1fff::1", "1fff::1"), ("203.0.113.5", "203.0.113.5")):
+            a = rs._parse_ip(ip)
+            self.assertEqual(rs._q_key(a, str(a)), want, ip)
+        self.assertEqual([rs._q_net(k) for k in ("2001:db8:1:2::/64", "2001:db8::/64", "203.0.113.5", "64:ff9b::c000:201")], ["2001:db8:1::/48", "2001:db8::/48", "203.0.113.", ""])
+
+    def test_an_allowed_address_inside_a_quarantined_64_still_passes(self):
+        s = Shield(seed="unit-test-seed-0123456789", allow_ips=["2001:db8:1:2::50"])
+        _decoy(s, "2001:db8:1:2::1")
+        self.assertEqual(_decoy(s, "2001:db8:1:2::50", "/login"), "pass")
+        self.assertEqual(_decoy(s, "2001:db8:1:2::51", "/login"), 403)
+
+    def test_a_narrowed_quarantine_names_the_64_of_the_forwarded_client(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        self.assertTrue(s._quarantine_ip("198.51.100.7", scope="2001:db8:5:6::1"))
+        self.assertTrue(s.blocked(ip="198.51.100.7", scope="2001:db8:5:6::99"))
+        self.assertFalse(s.blocked(ip="198.51.100.7", scope="2001:db8:5:7::1"))
+        self.assertFalse(s.blocked(ip="198.51.100.7"))
+        self.assertFalse(s._quarantine_ip("198.51.100.7", scope="2001:db8:5:6::2"), "the same /64: nothing new")
+
+    def test_the_count_of_a_24_holds_live_quarantines_only(self):
+        with _Later() as clock:
+            s = Shield(seed="unit-test-seed-0123456789")
+            for i in range(64):
+                _decoy(s, f"203.0.113.{i}")
+            self.assertEqual(sum(s.blocked(ip=f"203.0.113.{i}") for i in range(64)), 64)
+            _decoy(s, "203.0.113.200")
+            self.assertFalse(s.blocked(ip="203.0.113.200"), "while the 64 are live, the 65th is not quarantined")
+            self.assertEqual(s._q_sub["203.0.113."], 64)
+            clock.by = s.quarantine_ttl + 5
+            self.assertEqual(_decoy(s, "203.0.113.201"), 200)
+            self.assertTrue(s.blocked(ip="203.0.113.201"), "the 64 are over: a new address of the /24 is quarantined")
+            self.assertEqual(_decoy(s, "203.0.113.201", "/login"), 403)
+            self.assertEqual(s._q_sub["203.0.113."], 1)
+            self.assertEqual(len(s._local_quarantine), 1)
+            # a replayed canary in a credential header, from yet another address of that /24
+            tok = s.mint_canary("203.0.113.201")
+            s.decide_request("GET", "/api", "", "h", "203.0.113.202", {"authorization": "Bearer " + tok})
+            self.assertTrue(s.blocked(ip="203.0.113.202"))
+
+    def test_the_count_of_a_48_holds_live_quarantines_only(self):
+        with _Later() as clock:
+            s = Shield(seed="unit-test-seed-0123456789")
+            for i in range(64):
+                _decoy(s, f"2001:db8:7:{i:x}::5")
+            _decoy(s, "2001:db8:7:100::5")
+            self.assertFalse(s.blocked(ip="2001:db8:7:100::5"))
+            clock.by = s.quarantine_ttl + 5
+            _decoy(s, "2001:db8:7:101::5")
+            self.assertTrue(s.blocked(ip="2001:db8:7:101::9"))
+            self.assertEqual(s._q_sub, {"2001:db8:7::/48": 1})
+
+    def test_the_table_is_looked_through_at_most_once_a_second(self):
+        with _Later() as clock:
+            s = Shield(seed="unit-test-seed-0123456789", quarantine_ttl=10.0)
+            for i in range(64):
+                s._quarantine_ip(f"203.0.113.{i}")
+            s._quarantine_ip("203.0.113.100")          # at the limit: looked through, nothing is over
+            clock.by = 0.5
+            s._local_quarantine["203.0.113.0"] = 0.0   # over, and not yet seen to be
+            self.assertFalse(s._quarantine_ip("203.0.113.101"), "within the same second the limit refuses as before")
+            clock.by = 1.6
+            self.assertTrue(s._quarantine_ip("203.0.113.102"))
+            self.assertEqual(s._q_sub["203.0.113."], 64)
+
+    def test_a_burst_is_counted_for_the_64(self):
+        s = Shield(seed="unit-test-seed-0123456789", burst="quarantine", burst_threshold=50)
+        for i in range(50):
+            a = rs._parse_ip(f"2001:db8:9:9::{i + 1:x}")
+            s._note_status(404, a, None, "/nope")
+        self.assertTrue(s.blocked(ip="2001:db8:9:9::ffff"))
+        self.assertFalse(s.blocked(ip="2001:db8:9:a::1"))
+
+
+class TestExemptPaths(unittest.TestCase):
+    def test_a_path_that_is_not_settled_is_never_exempt(self):
+        s = Shield(seed="unit-test-seed-0123456789", allow_paths=["/health/"])
+        ip = "203.0.113.40"
+        self.assertEqual(_decoy(s, ip), 200)
+        for path in ("/health/ok", "/health/a;b", "/health/a;b/c", "/health/.well-known", "/health/..a", "/HEALTH/x%20y", "/health/" + "a" * 2040):
+            self.assertEqual(_decoy(s, ip, path), "pass", path[:60])
+        for path in ("/health/" + "a" * 2100 + "/../../admin", "/health/" + "a" * 2041, "/health/..;/admin", "/health/..;jsessionid=1/admin", "/health/.;x/admin",
+                     "/health/x/..;", "/health/%2e%2e;/admin", "/health/%2E;/admin", "/health/x%00", "/health/x%00/../admin", "/health/x\x00y", "/health/x\ty",
+                     "/health/%0a", "/health/%1F", "/health/%7f", "/health/%7F", "/health/x\x7f", "/health/../admin", "/health//x", "/health/x%2fy"):
+            self.assertEqual(_decoy(s, ip, path), 403, repr(path[:60]))
+        self.assertEqual(_decoy(s, "203.0.113.41", "/health/..;/admin"), "pass", "an address that is not quarantined")
+
+
+class TestLookAlikes(unittest.TestCase):
+    """Eight look-alike tokens use up the budget of a request. What is read after that counts only when it holds a
+    complete look-alike; the four characters of the prefix alone do not."""
+
+    def setUp(self):
+        self.s = Shield(seed="unit-test-seed-0123456789")
+        self.fakes = "; ".join(f"c{i}={self.s._pfx_u}{format(i, 'x') * 32}" for i in range(8))
+
+    def ask(self, ip, headers, path="/api/items"):
+        return _decoy(self.s, ip, path, headers)
+
+    def test_a_bare_prefix_after_the_budget_is_spent_is_not_a_canary(self):
+        s, p = self.s, self.s._pfx
+        self.assertEqual(self.ask("203.0.113.50", {"cookie": self.fakes, "authorization": f"Bearer xx{p}yy" + "z" * 40}), "pass")
+        self.assertFalse(s.blocked(ip="203.0.113.50"))
+        self.assertEqual(self.ask("203.0.113.50", {"cookie": self.fakes, "x-api-key": f"{p}-0123456789abcdef0123456789abcdef-{p}"}), "pass")
+        self.assertEqual(self.ask("203.0.113.51", {"cookie": self.fakes}, f"/files/{p}report-2026-final-version-of-the-year.pdf"), "pass")
+        self.assertEqual(_decoy(s, "203.0.113.51", "/files", {"cookie": self.fakes}), "pass")
+        d = s.decide_request("GET", "/search", f"q={p}&page=2&sort=" + "a" * 40, "h", "203.0.113.51", {"cookie": self.fakes})
+        self.assertIsNone(d)
+        self.assertFalse(s.blocked(ip="203.0.113.51"))
+        self.assertEqual(s.stats()["blocked"], 0)
+        self.assertEqual(s.stats()["canary_seen"], 5, "the cookie is reported, as before")
+
+    def test_a_complete_look_alike_after_the_budget_is_spent_still_counts(self):
+        s = self.s
+        real = s.mint_canary("203.0.113.60")
+        self.assertEqual(self.ask("203.0.113.52", {"cookie": self.fakes, "authorization": "Bearer " + real}), 403)
+        self.assertTrue(s.blocked(ip="203.0.113.52"), "a real canary behind eight look-alikes: as in 6.4.1")
+        self.assertEqual(self.ask("203.0.113.53", {"cookie": self.fakes, "authorization": "Bearer " + s._pfx_u + "9" * 32}), 403)
+        self.assertTrue(s.blocked(ip="203.0.113.53"))
+        self.assertEqual(self.ask("203.0.113.54", {"cookie": self.fakes, "authorization": "Bearer " + s._pfx + "%5F" + "9" * 32}), 403)
+        self.assertEqual(self.ask("203.0.113.55", {"cookie": self.fakes}, f"/files/{s._pfx_u}{'9' * 32}"), 403)
+        self.assertFalse(s.blocked(ip="203.0.113.55"), "in a URL: refused, nobody quarantined")
+        # the value during whose reading the budget ran out counts, as before
+        self.assertEqual(self.ask("203.0.113.56", {"authorization": "Bearer " + self.fakes}), 403)
+        self.assertTrue(s.blocked(ip="203.0.113.56"))
+
+    def test_without_look_alikes_nothing_changed(self):
+        s, p = self.s, self.s._pfx
+        self.assertEqual(self.ask("203.0.113.57", {"authorization": f"Bearer xx{p}yy" + "z" * 40}), "pass")
+        self.assertEqual(self.ask("203.0.113.57", {"cookie": "a=1", "authorization": "Bearer " + s.mint_canary("203.0.113.60")}), 403)
+        self.assertTrue(s.blocked(ip="203.0.113.57"))
+
+
+class TestBurstAndBrowsers(unittest.TestCase):
+    def test_requests_a_browser_assembled_are_reported_and_quarantine_nobody(self):
+        def app404(environ, start_response):
+            start_response("404 Not Found", [("Content-Type", "text/plain")])
+            return [b"APP"]
+
+        def hit(w, ip, **hdr):
+            cap = {}
+            b"".join(w(dict({"REQUEST_METHOD": "GET", "PATH_INFO": "/nope", "REMOTE_ADDR": ip}, **hdr), lambda st, h, e=None: cap.update(st=st)))
+            return cap["st"][:3]
+
+        ev = []
+        s = Shield(seed="unit-test-seed-0123456789", burst="quarantine", on_event=lambda e: ev.append(e["type"]))
+        w = ShieldWSGIMiddleware(app404, shield=s)
+        self.assertEqual([hit(w, "203.0.113.70", HTTP_SEC_FETCH_SITE="cross-site") for _ in range(120)].count("404"), 120)
+        self.assertEqual((ev.count("burst"), ev.count("quarantine"), s.stats()["bursts"]), (1, 0, 1))
+        self.assertFalse(s.blocked(ip="203.0.113.70"))
+        self.assertEqual(hit(w, "203.0.113.70", HTTP_ORIGIN="https://other.example"), "404")
+        # the same 120 without the mark of a browser: quarantined, as before
+        got = [hit(w, "203.0.113.71") for _ in range(130)]
+        self.assertEqual((got.count("404"), got.count("403")), (120, 10))
+        self.assertEqual((ev.count("burst"), ev.count("quarantine")), (2, 1))
+        # an address whose browser requests were counted is quarantined once it sends 120 of the other kind itself
+        got = [hit(w, "203.0.113.70") for _ in range(125)]
+        self.assertEqual((got.count("404"), got.count("403")), (120, 5))
+        # the default (observe) reports and refuses nothing, with or without the mark
+        ev2 = []
+        o = Shield(seed="unit-test-seed-0123456789", on_event=lambda e: ev2.append(e["type"]))
+        wo = ShieldWSGIMiddleware(app404, shield=o)
+        self.assertEqual([hit(wo, "203.0.113.72", HTTP_SEC_FETCH_SITE="same-origin") for _ in range(200)].count("404"), 200)
+        self.assertEqual(ev2.count("burst"), 1)
+
+
+class TestClientHeaderOfProxies(unittest.TestCase):
+    def test_the_named_header_never_resolves_to_a_declared_proxy(self):
+        s = Shield(seed="unit-test-seed-0123456789", client_ip_header="x-forwarded-for", trusted_proxies=["private", "203.0.113.0/24"])
+        r = s.resolve_client
+        self.assertEqual(r("10.0.0.5", {"x-forwarded-for": "198.51.100.9, 203.0.113.7"}), ("198.51.100.9", ""))
+        self.assertIn("header_proxy_value", s.stats()["warnings"])
+        self.assertEqual(r("10.0.0.5", {"x-forwarded-for": "192.0.2.1, 198.51.100.9, 203.0.113.8, 203.0.113.7"}), ("198.51.100.9", ""))
+        self.assertEqual(r("10.0.0.5", {"x-forwarded-for": "198.51.100.9,not-an-address, 203.0.113.7"}), ("198.51.100.9", ""))
+        # one visitor takes a decoy; the next one through the same edge is not refused
+        w = ShieldWSGIMiddleware(_app, shield=s)
+
+        def visit(client, path):
+            return call(w, {"path": path, "peer": "10.0.0.5", "headers": {"x-forwarded-for": f"{client}, 203.0.113.7"}}, {})[0]
+        self.assertEqual(visit("198.51.100.9", "/.env"), 200)
+        self.assertEqual(visit("198.51.100.9", "/"), 403)
+        self.assertEqual(visit("198.51.100.10", "/"), "pass")
+        self.assertFalse(s.blocked(ip="203.0.113.7"))
+        # nothing but proxies in the header: as if it were absent (X-Forwarded-For is then read the declared way)
+        t = Shield(seed="unit-test-seed-0123456789", client_ip_header="x-client", trusted_proxies=["private", "203.0.113.0/24"])
+        self.assertEqual(t.resolve_client("10.0.0.5", {"x-client": "203.0.113.8, 203.0.113.7", "x-forwarded-for": "198.51.100.20, 203.0.113.7"}), ("198.51.100.20", ""))
+        self.assertEqual(t.resolve_client("10.0.0.5", {"x-client": "203.0.113.7"}), ("10.0.0.5", ""))
+
+    def test_a_header_that_holds_the_client_alone_and_a_setting_without_ranges_are_read_as_before(self):
+        s = Shield(seed="unit-test-seed-0123456789", client_ip_header="cf-connecting-ip", trusted_proxies=["private", "203.0.113.0/24"])
+        self.assertEqual(s.resolve_client("10.0.0.5", {"cf-connecting-ip": "198.51.100.9", "x-forwarded-for": "198.51.100.9, 203.0.113.7"}), ("198.51.100.9", ""))
+        self.assertNotIn("header_proxy_value", s.stats()["warnings"])
+        n = Shield(seed="unit-test-seed-0123456789", client_ip_header="x-forwarded-for", trusted_proxies=["private"])
+        self.assertEqual(n.resolve_client("10.0.0.5", {"x-forwarded-for": "198.51.100.9, 203.0.113.7"}), ("203.0.113.7", ""))
+        self.assertNotIn("header_proxy_value", n.stats()["warnings"])
+
+
+class TestRulesAnswers(unittest.TestCase):
+    """A rules answer counts only when it is a signed document or a signed "not modified"."""
+
+    def setUp(self):
+        self._opener = rs._OPENER
+
+    def tearDown(self):
+        rs._OPENER = self._opener
+
+    def server(self, **kw):
+        state = {"mode": "doc", "body": "null"}
+
+        def handler(req):
+            nonce = req.get_header("X-shield-nonce")
+            if state["mode"] == "doc":
+                body = json.dumps({"version": "v1", "ip": ["198.51.100.9"]})
+                return 200, body, {"x-shield-resp-sig": resp_sig(req, body)}
+            if state["mode"] in ("304", "304-unsigned"):
+                sig = hmac.new(b"shs_test", f"resp\n{nonce}\n304\n{hashlib.sha256(b'').hexdigest()}".encode(), hashlib.sha256).hexdigest()
+                return 304, "", {"x-shield-resp-sig": sig} if state["mode"] == "304" else {}
+            if state["mode"] == "signed-body":
+                return 200, state["body"], {"x-shield-resp-sig": resp_sig(req, state["body"])}
+            return 200, state["body"], {}
+        s, op, _ = cloud_shield(handler, sign=False, **kw)
+        return s, state
+
+    def test_a_200_whose_body_is_not_an_object_confirms_nothing(self):
+        for kw in ({}, {"require_signed_lists": False}):
+            with _Later() as clock:
+                s, state = self.server(**kw)
+                self.assertTrue(s.refresh_now())
+                clock.by = 100.0
+                state["mode"] = "304"
+                self.assertTrue(s.refresh_now(), "a signed not-modified confirms the rules")
+                at = s._cloud["lists_ok"]
+                self.assertEqual(s.stats()["cloud"]["lists_age_s"], 0)
+                for i, body in enumerate(("null", "0", "false", '""', "[]", "[{}]", "1.5", "")):
+                    clock.by = 200.0 + i * 100
+                    for mode in ("unsigned-body", "signed-body"):
+                        if mode == "signed-body" and body == "":
+                            continue
+                        state["mode"], state["body"] = mode, body
+                        self.assertFalse(s.refresh_now(), f"{mode} {body!r} {kw}")
+                        self.assertEqual(s._cloud["lists_ok"], at, f"{mode} {body!r}: the rules keep their age")
+                self.assertGreaterEqual(s.stats()["cloud"]["lists_age_s"], 800)
+                self.assertTrue(s.blocked(ip="198.51.100.9"), "the rules in use stay in force")
+
+    def test_whether_a_not_modified_was_signed_is_a_matter_of_that_answer(self):
+        with _Later() as clock:
+            s, state = self.server()
+            self.assertTrue(s.refresh_now())
+            state["mode"] = "304"
+            clock.by = 100.0
+            self.assertTrue(s.refresh_now())
+            at = s._cloud["lists_ok"]
+            state["mode"] = "304-unsigned"
+            clock.by = 200.0
+            s.refresh_now()
+            self.assertEqual(s._cloud["lists_ok"], at, "an unsigned not-modified after a signed one confirms nothing")
+            state["mode"] = "304"
+            clock.by = 300.0
+            self.assertTrue(s.refresh_now())
+            self.assertGreater(s._cloud["lists_ok"], at)
+
+    def test_a_signature_header_that_is_not_ascii_is_a_bad_signature(self):
+        s, op, _ = cloud_shield(lambda req: (200, '{"version":"v1"}', {"x-shield-resp-sig": "é" * 64}), sign=False)
+        self.assertFalse(s.refresh_now())
+        self.assertIn("bad_response_signature", s.last_error)
+
+
+class TestReportBudget(unittest.TestCase):
+    def setUp(self):
+        self._opener = rs._OPENER
+
+    def tearDown(self):
+        rs._OPENER = self._opener
+
+    def test_a_flood_of_decoy_reports_leaves_room_for_a_canary_replay(self):
+        s, op, _ = cloud_shield(lambda req: (200, json.dumps({"version": "v1"}), {}))
+        self.assertTrue(s.refresh_now())
+        for i in range(40):
+            self.assertEqual(_decoy(s, f"11.{i}.7.7"), 200)
+        kinds = [s._q.get_nowait()["kind"] for _ in range(s._q.qsize())]
+        self.assertTrue(14 <= kinds.count("decoy_hit") <= 16, kinds.count("decoy_hit"))
+        self.assertGreaterEqual(s.stats()["cloud"]["dropped_events"], 24)
+        tok = s.mint_canary("11.0.7.7")
+        self.assertEqual(_decoy(s, "12.0.7.7", "/api", {"authorization": "Bearer " + tok}), 403)
+        self.assertEqual([s._q.get_nowait()["kind"] for _ in range(s._q.qsize())], ["canary_trip"])
+        # the reserve is five reports, and it is for canary replays only
+        for i in range(1, 8):
+            _decoy(s, f"12.{i}.7.7", "/api", {"authorization": "Bearer " + tok})
+        _decoy(s, "13.0.7.7")
+        kinds = [s._q.get_nowait()["kind"] for _ in range(s._q.qsize())]
+        self.assertEqual(set(kinds), {"canary_trip"})
+        self.assertTrue(4 <= len(kinds) <= 5, len(kinds))
+
+
+class TestEventPaths(unittest.TestCase):
+    def test_a_path_in_an_event_holds_no_control_characters(self):
+        ev = []
+        s = Shield(seed="unit-test-seed-0123456789", on_event=ev.append, is_protected=lambda req: req == "member")
+        tok = s.mint_canary("203.0.113.80")
+        path = "/a\x00b\x1b[2J\r\nc\x7fd/café"
+        self.assertEqual(_decoy(s, "203.0.113.81", path, {"referer": "https://forum.example/?t=" + tok}), 403)
+        s.decide_request("GET", path, "", "h", "203.0.113.82", {"referer": "https://forum.example/?t=" + tok}, req="member")
+        want = "/a?b?[2j??c?d/café"
+        seen = [e for e in ev if e["type"] in ("canary_seen", "protected_hit")]
+        self.assertEqual([e["path"] for e in seen], [want, want])
+        self.assertEqual([r["path"] for r in s.stats()["recent"]], [want])
+        self.assertEqual(rs._event_path("/plain/path"), "/plain/path")
+        self.assertEqual(len(rs._event_path("/" + "\x01" * 300)), 120)
+
+
+class TestAnsweredRequestsStayAnswered(unittest.TestCase):
+    """Once the engine has decided to answer a request itself, the application is not called for it."""
+
+    @staticmethod
+    def asgi(s, path, peer, fail_send=True, headers=None):
+        import asyncio
+        called, sent = [], []
+
+        async def app(scope, receive, send):
+            called.append(scope["path"])
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"APP"})
+
+        async def send(msg):
+            if fail_send and not called:
+                raise RuntimeError("connection lost")
+            sent.append(msg)
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        scope = {"type": "http", "method": "GET", "path": path, "query_string": b"", "client": (peer, 40000),
+                 "headers": [(k.encode(), v.encode()) for k, v in (headers or {}).items()]}
+        asyncio.run(rs.ShieldMiddleware(app, shield=s)(scope, receive, send))
+        return called, sent
+
+    def test_asgi_a_refusal_or_a_decoy_that_cannot_be_sent_does_not_reach_the_application(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        self.assertEqual(self.asgi(s, "/.env", "203.0.113.90"), ([], []), "a decoy")
+        self.assertTrue(s.blocked(ip="203.0.113.90"))
+        self.assertEqual(self.asgi(s, "/account", "203.0.113.90"), ([], []), "a refusal")
+        etag = dict(s.decide_request("GET", "/.env", "", "h", "203.0.113.91").headers)["ETag"]
+        self.assertEqual(self.asgi(s, "/.env", "203.0.113.92", headers={"if-none-match": etag}), ([], []), "a not-modified decoy")
+        # control: the same requests when the answer can be sent, and an ordinary request
+        called, sent = self.asgi(s, "/account", "203.0.113.90", fail_send=False)
+        self.assertEqual((called, sent[0]["status"]), ([], 403))
+        called, sent = self.asgi(s, "/account", "203.0.113.99")
+        self.assertEqual((called, sent[0]["status"], sent[1]["body"]), (["/account"], 200, b"APP"))
+
+    def test_asgi_a_decision_that_fails_still_passes_the_request_on(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        s.decide_request = mock.Mock(side_effect=RuntimeError("boom"))
+        called, sent = self.asgi(s, "/account", "203.0.113.93", fail_send=False)
+        self.assertEqual((called, sent[0]["status"]), (["/account"], 200))
+
+    def test_wsgi_the_same(self):
+        s = Shield(seed="unit-test-seed-0123456789")
+        called = []
+
+        def app(environ, start_response):
+            called.append(environ["PATH_INFO"])
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b"APP"]
+
+        def broken(status, headers, exc_info=None):
+            raise RuntimeError("connection lost")
+
+        w = ShieldWSGIMiddleware(app, shield=s)
+        env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/.env", "REMOTE_ADDR": "203.0.113.94"}
+        self.assertRaises(RuntimeError, w, dict(env), broken)
+        self.assertRaises(RuntimeError, w, dict(env, PATH_INFO="/account"), broken)
+        self.assertEqual(called, [])
+        cap = {}
+        self.assertEqual(b"".join(w(dict(env, PATH_INFO="/account"), lambda st, h, e=None: cap.update(st=st))), b"Forbidden")
+        self.assertEqual(b"".join(w(dict(env, REMOTE_ADDR="203.0.113.95", PATH_INFO="/account"), lambda st, h, e=None: cap.update(st=st))), b"APP")
+        s.decide_request = mock.Mock(side_effect=RuntimeError("boom"))
+        self.assertEqual(b"".join(w(dict(env, PATH_INFO="/other"), lambda st, h, e=None: cap.update(st=st))), b"APP", "a decision that fails passes the request on")
+        self.assertEqual(called, ["/account", "/other"])
+
+
+class TestProbeReportAddress(unittest.TestCase):
+    """What is reported about a request that ended in 404 names the address the decisions for that request used."""
+
+    def run_404(self, environ, **kw):
+        s = paired_shield(seed="unit-test-seed-0123456789", **kw)
+        records, resolved = [], []
+        s._record_probe = lambda *args: records.append(args)
+        real = s._resolve
+
+        def resolve(*args):
+            # a second resolution of the same request would be told apart from the first
+            resolved.append(real(*args))
+            return resolved[-1] if len(resolved) == 1 else (rs._parse_ip("192.0.2.200"), None)
+        s._resolve = resolve
+
+        def app(env, start_response):
+            start_response("404 Not Found", [("Content-Type", "text/plain")])
+            return [b"no"]
+        b"".join(ShieldWSGIMiddleware(app, shield=s)(dict({"REQUEST_METHOD": "GET", "PATH_INFO": "/missing", "QUERY_STRING": ""}, **environ), lambda *a: None))
+        return records, resolved
+
+    def test_wsgi_the_address_is_resolved_once(self):
+        records, resolved = self.run_404({"REMOTE_ADDR": "10.0.0.7", "HTTP_X_FORWARDED_FOR": "203.0.113.77, 198.51.100.42"})
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(str(resolved[0][0]), "198.51.100.42")
+        self.assertEqual([(r[0], r[6]) for r in records], [("recon_404", "198.51.100.42")])
+        # control: one plain address, reported as before
+        records, resolved = self.run_404({"REMOTE_ADDR": "198.51.100.42"})
+        self.assertEqual((len(resolved), [(r[0], r[6]) for r in records]), (1, [("recon_404", "198.51.100.42")]))
+        records, resolved = self.run_404({"REMOTE_ADDR": "10.0.0.7", "HTTP_X_FORWARDED_FOR": "198.51.100.42"}, trust_proxy_hops=1)
+        self.assertEqual((len(resolved), [r[6] for r in records]), (1, ["198.51.100.42"]))
+
+    def test_asgi_the_address_is_resolved_once(self):
+        import asyncio
+        s = paired_shield(seed="unit-test-seed-0123456789")
+        records, n = [], []
+        s._record_probe = lambda *args: records.append(args)
+        real = s._resolve
+        s._resolve = lambda *args: (n.append(1), real(*args))[1]
+
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 404, "headers": []})
+            await send({"type": "http.response.body", "body": b"no"})
+
+        async def send(msg):
+            pass
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        scope = {"type": "http", "method": "GET", "path": "/missing", "query_string": b"", "client": ("10.0.0.7", 40000),
+                 "headers": [(b"x-forwarded-for", b"203.0.113.77, 198.51.100.42")]}
+        asyncio.run(rs.ShieldMiddleware(app, shield=s)(scope, receive, send))
+        self.assertEqual((len(n), [(r[0], r[6]) for r in records]), (1, [("recon_404", "198.51.100.42")]))
 
 
 if __name__ == "__main__":

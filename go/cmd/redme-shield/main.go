@@ -292,9 +292,12 @@ func randHex(n int) string {
 // not cut first, the new content is written over the old one and a failure puts the old bytes back. When the
 // temporary file cannot be written for any other reason (no space left, a quota, an I/O error) the existing file is
 // left exactly as it was and the error is returned.
-func replaceFile(dest string, data []byte, newMode os.FileMode) error {
-	st, statErr := os.Lstat(dest)
-	exists := statErr == nil
+//
+// st is the file the new content was made from, as its open descriptor described it when it was read (nil: there was
+// no file). Mode, owner and group are taken from it and from nothing else: the path is not asked a second time, so a
+// file put there in the meantime cannot lend its owner or mode to the new content.
+func replaceFile(dest string, data []byte, newMode os.FileMode, st os.FileInfo) error {
+	exists := st != nil
 	if exists && !st.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file", filepath.Base(dest))
 	}
@@ -364,12 +367,13 @@ func replaceFile(dest string, data []byte, newMode os.FileMode) error {
 	if !exists || !inPlace {
 		return err
 	}
-	return rewriteInPlace(dest, data)
+	return rewriteInPlace(dest, data, st)
 }
 
 // rewriteInPlace writes data over an existing file without cutting it first: the bytes from the first one that
-// differs are written, the length is set, and a failure puts the old bytes back.
-func rewriteInPlace(dest string, data []byte) error {
+// differs are written, the length is set, and a failure puts the old bytes back. With old given, the file opened must
+// be that one: a file put in its place since it was read is not written.
+func rewriteInPlace(dest string, data []byte, old os.FileInfo) error {
 	// One descriptor, opened without following a link, for what is read and what is written.
 	f, err := os.OpenFile(dest, os.O_RDWR|noFollow|nonBlock, 0)
 	if err != nil {
@@ -382,6 +386,9 @@ func rewriteInPlace(dest string, data []byte) error {
 	}
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file", filepath.Base(dest))
+	}
+	if old != nil && !os.SameFile(old, st) {
+		return fmt.Errorf("%s was replaced while it was updated", filepath.Base(dest))
 	}
 	orig, err := io.ReadAll(f)
 	if err != nil {
@@ -450,22 +457,25 @@ func checkEnvWritable(envPath string) (kind, why string) {
 // owner and group, and a note says when others can read it) or "symlink" (left untouched). A write error is returned.
 // .gitignore is never edited.
 func upsertEnvFile(envPath string, pairs []kv) (state string, notes []string, err error) {
-	st, statErr := os.Lstat(envPath)
-	exists := statErr == nil
-	if exists && st.Mode()&os.ModeSymlink != 0 {
+	if lst, e := os.Lstat(envPath); e == nil && lst.Mode()&os.ModeSymlink != 0 {
 		return "symlink", nil, nil
 	}
+	// Content, mode and owner of the existing file all come from the one descriptor it is read through.
 	text := ""
 	mode := os.FileMode(0o600)
-	if exists {
-		raw, rst, rerr := readRegular(envPath, false, 0)
-		if rerr != nil {
+	raw, old, rerr := readRegular(envPath, false, 0)
+	if rerr != nil {
+		if !errors.Is(rerr, os.ErrNotExist) {
 			return "", nil, rerr
 		}
-		text = string(raw)
-		mode = rst.Mode().Perm()
+		old = nil
 	}
-	if err = replaceFile(envPath, []byte(upsertEnvText(text, exists, pairs)), 0o600); err != nil {
+	exists := old != nil
+	if exists {
+		text = string(raw)
+		mode = old.Mode().Perm()
+	}
+	if err = replaceFile(envPath, []byte(upsertEnvText(text, exists, pairs)), 0o600, old); err != nil {
 		return "", nil, err
 	}
 	if exists && mode&0o044 != 0 && runtime.GOOS != "windows" {

@@ -20,7 +20,8 @@ if (!interface_exists(StoreInterface::class)) {
  * - At most $maxEntries files (10,000 unless REDME_SHIELD_STATE_MAX says otherwise; about 40 MB and 10,000 inodes
  *   on a file system with 4 KB blocks): when the count passes it, expired files are removed and, if that is not
  *   enough, a quarter of the rest: first what only serves reporting (which canary went to whom, what was already
- *   reported), and quarantine entries last, so that a flood of probes cannot push quarantined addresses out.
+ *   reported) and quarantine documents in which nothing is live any more, then the rest by expiry, so that a flood
+ *   of probes cannot push quarantined addresses out.
  */
 final class FileStore implements StoreInterface
 {
@@ -28,6 +29,8 @@ final class FileStore implements StoreInterface
     private const FOREVER = 315360000; // "no expiry": ten years ahead
     /** Kinds of entry that only serve reporting; they are given up first when the store is full. */
     private const EXPENDABLE = ['is' => true, 'sc' => true, 'cs' => true, 'b' => true, 'dns' => true, 'doctor' => true];
+    /** Kinds of entry that hold quarantines (a document of address => expiry in milliseconds). */
+    private const QUARANTINE = ['q' => true, 'qs' => true];
 
     private $dir;
     private $max;
@@ -316,6 +319,7 @@ final class FileStore implements StoreInterface
         $this->ready();
         $now = time();
         $kept = [];
+        $held = [];
         $removed = 0;
         foreach ((array) @scandir($this->dir) as $ns) {
             if (!is_string($ns) || $ns === '' || $ns[0] === '.' || !@is_dir($this->dir . '/' . $ns)) {
@@ -342,13 +346,23 @@ final class FileStore implements StoreInterface
                             $removed++;
                         }
                     } elseif (!$tmp) {
-                        // Sort key: reporting state goes before everything else, then by expiry.
+                        // Sort key: reporting state goes before everything else, then by expiry. A quarantine document
+                        // is ranked again below, when the store is over its cap, by whether it holds a live address.
                         $kept[$p] = (isset(self::EXPENDABLE[$ns]) ? 0 : 1) * 1.0e12 + $m;
+                        if (isset(self::QUARANTINE[$ns])) {
+                            $held[$p] = $m;
+                        }
                     }
                 }
             }
         }
         if (count($kept) > $this->max) {
+            // Over the cap. A quarantine document in which every address has expired counts as expired: it is given up
+            // with the reporting state, before anything else. One with a live address stays in the rank it had.
+            $nowMs = $now * 1000.0;
+            foreach ($held as $p => $m) {
+                $kept[$p] = ($this->hasLiveMember($p, $nowMs) ? 1 : 0) * 1.0e12 + $m;
+            }
             asort($kept);
             $drop = count($kept) - intdiv($this->max * 3, 4);
             foreach ($kept as $p => $_) {
@@ -364,6 +378,22 @@ final class FileStore implements StoreInterface
         $this->tally(0, count($kept));
         clearstatcache();
         return ['kept' => count($kept), 'removed' => $removed];
+    }
+
+    /** True when a quarantine document holds an address that has not expired (its values are expiry times in milliseconds). */
+    private function hasLiveMember(string $path, float $nowMs): bool
+    {
+        $raw = @file_get_contents($path, false, null, 0, 65536);
+        $doc = is_string($raw) ? json_decode($raw, true) : null;
+        if (!is_array($doc) || !is_array($doc['v'] ?? null)) {
+            return false;
+        }
+        foreach ($doc['v'] as $exp) {
+            if (is_numeric($exp) && $exp > $nowMs) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function name(): string

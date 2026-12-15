@@ -749,3 +749,76 @@ test('signed rule updates are the default: an unsigned rules document is refused
     assert.equal(get(h.s, '45.7.7.7').status, 403);
   } finally { h.restore(); }
 });
+
+// ---- 6.4.2 ---------------------------------------------------------------------------------------------------------
+
+test('a rules answer that is not a JSON object confirms nothing, signed "not modified" before it or not', async () => {
+  const h = ruleServer({ listsMaxStaleMs: 60_000 });
+  try {
+    h.doc = fleetDoc(4, ['45.1.2.3']);
+    assert.equal(await h.s.refreshNow(), true);
+    // A signed "not modified" confirms the rules in use.
+    h.notModified = true;
+    let listsOk = (h.s._cloud.listsOk -= 10_000);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.ok(h.s._cloud.listsOk > listsOk);
+    // An answer of 200 with a body that is no object: an error, whether it is signed or not.
+    h.notModified = false;
+    for (const sign of [false, true]) {
+      for (const bad of [null, 0, false, '', 'text', [], [1, 2], 7.5]) {
+        h.sign = sign;
+        h.doc = bad;
+        listsOk = (h.s._cloud.listsOk -= 10_000);
+        const okAt = (h.s._pol.okAt -= 10_000);
+        const signedAt = h.s._cloud.signedAt;
+        assert.equal(await h.s.refreshNow(), false, `${sign ? 'signed' : 'unsigned'} 200 ${JSON.stringify(bad)}`);
+        assert.equal(h.s.lastError, 'INVALID_RESPONSE');
+        assert.equal(h.s._cloud.listsOk, listsOk, 'the rules keep their age');
+        assert.equal(h.s._pol.okAt, okAt, 'the policy keeps its age');
+        assert.equal(h.s._cloud.signedAt, signedAt);
+        assert.ok(h.listHeaders.at(-1)['if-none-match'], 'the version in use is kept');
+        assert.equal(get(h.s, '45.1.2.3').status, 403, 'the rules in use stay in force');
+      }
+    }
+    assert.ok(h.s.stats().cloud.consecutiveFailures >= 3, 'counted like any malformed answer');
+    // Control: an unsigned "not modified" right after a signed one confirms nothing ...
+    h.sign = true;
+    h.notModified = true;
+    h.sign304 = true;
+    assert.equal(await h.s.refreshNow(), true);
+    h.sign304 = false;
+    listsOk = (h.s._cloud.listsOk -= 10_000);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.s._cloud.listsOk, listsOk, 'whether "not modified" was signed is taken from that answer alone');
+    // ... and a signed one does.
+    h.sign304 = true;
+    assert.equal(await h.s.refreshNow(), true);
+    assert.ok(h.s._cloud.listsOk > listsOk);
+    assert.equal(h.s.stats().cloud.consecutiveFailures, 0);
+  } finally { h.restore(); }
+});
+
+test('requireSignedLists: false — unsigned answers keep the rules fresh and never confirm a signed policy (as in the Python and Go engines)', async () => {
+  const h = ruleServer({ requireSignedLists: false, listsMaxStaleMs: 60_000 });
+  try {
+    h.doc = fleetDoc(6, ['45.1.2.3']);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.s._pol.confirmable, true);
+    h.sign = false;
+    h.doc = { version: 'plain', seq: 2000 };
+    const okAt = (h.s._pol.okAt -= 10_000);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.deepEqual([h.s._pol.confirmable, h.s._pol.rev, h.s._pol.okAt], [false, 6, okAt]);
+    h.notModified = true;
+    const listsOk = (h.s._cloud.listsOk -= 10_000);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.ok(h.s._cloud.listsOk > listsOk, 'the rules are confirmed');
+    assert.equal(h.s._pol.okAt, okAt, 'the policy is not');
+    // A signed document confirms the policy again.
+    h.notModified = false;
+    h.sign = true;
+    h.doc = fleetDoc(7, ['45.1.2.3']);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.ok(h.s._pol.okAt > okAt && h.s._pol.confirmable);
+  } finally { h.restore(); }
+});

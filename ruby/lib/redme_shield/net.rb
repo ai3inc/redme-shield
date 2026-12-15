@@ -120,6 +120,36 @@ module RedmeShield
       big_to_ipv6(big)
     end
 
+    V6_NET64 = ((1 << 64) - 1) << 64
+    V6_NET48 = ((1 << 48) - 1) << 80
+
+    # The name an address is quarantined under. A client in global unicast IPv6 space (2000::/3) holds a whole /64, so
+    # the quarantine names that network: `2001:db8:1:2::/64`. A Teredo address (2001:0::/32) stands for one IPv4 client
+    # and is named by itself, like every IPv4 address and every IPv6 address outside 2000::/3. `ip` is in the canonical
+    # spelling (see clean_ip).
+    def quarantine_key(ip)
+      c = ip.getbyte(0)
+      return ip unless (c == 0x32 || c == 0x33) && ip.getbyte(4) == 0x3a # canonical text: four hex digits, the first 2 or 3
+
+      big = ipv6_to_big(ip)
+      return ip if big.nil? || (big >> 96) == 0x20010000
+
+      "#{big_to_ipv6(big & V6_NET64)}/64"
+    end
+
+    # What the quarantines of one neighbourhood are counted under: the /24 of an IPv4 address, the /48 of a quarantined
+    # IPv6 /64. nil for a name that is not counted.
+    def quarantine_subnet(key)
+      unless key.include?(':')
+        dot = key.rindex('.')
+        return dot ? key[0..dot] : nil
+      end
+      return nil unless key.end_with?('/64')
+
+      big = ipv6_to_big(key[0, key.length - 3])
+      big.nil? ? nil : "#{big_to_ipv6(big & V6_NET48)}/48"
+    end
+
     # Loopback, private, link-local, carrier-grade NAT, multicast and the like: never blocked, never quarantined.
     def protected_ip?(ip)
       return true if ip.nil? || ip.empty?

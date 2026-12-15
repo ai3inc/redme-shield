@@ -789,8 +789,11 @@ test('a request filled with look-alike canaries: eight of them, or the prefix hu
     T::eq($ask($s, '198.51.100.33', ['x-pad' => $fake(8), 'authorization' => 'Bearer something']), 403, 'in a header that is no credential: refused');
     T::eq($s->blocked(['ip' => '198.51.100.33']), false, 'and nobody is quarantined for it');
     $s2 = sh();
-    T::eq($ask($s2, '198.51.100.34', ['x-pad' => $fake(8), 'authorization' => 'Bearer ' . str_repeat('y', 30) . $p . '_x']), 403);
-    T::eq($s2->blocked(['ip' => '198.51.100.34']), true, 'the budget is one for the whole request: the credential header is a canary too');
+    T::eq($ask($s2, '198.51.100.34', ['x-pad' => $fake(8), 'authorization' => 'Bearer ' . str_repeat('y', 30) . $s2->mintCanary('203.0.113.9')]), 403);
+    T::eq($s2->blocked(['ip' => '198.51.100.34']), true, 'the budget is one for the whole request: a canary in the credential header is one too');
+    // Once the budget is spent a value counts only when it holds a complete look-alike, not when it merely holds the prefix.
+    T::eq($ask($s2, '198.51.100.44', ['x-pad' => $fake(8), 'authorization' => 'Bearer ' . str_repeat('y', 30) . $p . '_x']), 403, 'refused for the stuffed header');
+    T::eq($s2->blocked(['ip' => '198.51.100.44']), false, 'a bare prefix behind a spent budget is no canary');
     $s3 = sh();
     T::eq($ask($s3, '198.51.100.35', ['authorization' => 'Bearer ' . str_repeat($p . '_ ', 255)]), 'pass', '255 places where only the prefix stands');
     T::eq($ask($s3, '198.51.100.36', ['authorization' => 'Bearer ' . str_repeat($p . '_ ', 256)]), 403, '256');

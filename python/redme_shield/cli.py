@@ -473,7 +473,8 @@ def _probe_cloud(opener, url: str, key_id: str, secret: str) -> dict:
         rsig = headers.get("x-shield-resp-sig")
         if rsig:
             want = hmac.new(secret.encode("utf-8"), f"resp\n{nonce}\n{status}\n{hashlib.sha256(raw).hexdigest()}".encode("utf-8"), hashlib.sha256).hexdigest()
-            signed = hmac.compare_digest(rsig, want)
+            # Compared as bytes: a header value that is not ASCII is an invalid signature, not an error.
+            signed = hmac.compare_digest(str(rsig).encode("utf-8", "replace"), want.encode("ascii"))
         try:
             doc = json.loads(raw.decode("utf-8"))
         except ValueError:
@@ -567,6 +568,9 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
                 "Also set REDME_SHIELD_TRUSTED_PROXIES so only your CDN can supply it.")
         if hops and not re.match(r"^[1-9]\d?$", hops):
             add("fail", "client-ip", "REDME_SHIELD_TRUST_PROXY_HOPS must be a number from 1 to 16.", "Set it to the number of proxies in front of the app.")
+        if (hops or hdr) and detect_project(cwd)["kind"] not in ("fastapi", "starlette"):
+            add("info", "wsgi", "Under a WSGI server a header sent as X_Forwarded_For cannot be told from X-Forwarded-For (both arrive as HTTP_X_FORWARDED_FOR), and the same holds for the header named in REDME_SHIELD_CLIENT_IP_HEADER.",
+                "Make the proxy in front of the app drop request header names that contain an underscore (nginx does by default: underscores_in_headers off).")
     else:
         add("warn", "client-ip", "Proxy topology not declared. Default in effect: the socket address is used for direct clients; behind a private-address peer, the right-most X-Forwarded-For entry (the one that proxy appended) is used; and whenever that address could be a shared proxy or CDN edge, quarantine is narrowed to the individual forwarded client so nobody else behind it is locked out. Known limit of this default: a prober can escape the LOCAL quarantine by adding a forged X-Forwarded-For entry (decoys, canary detection and paired blocklists still apply).",
             "Declare the topology for strict per-address quarantine — with exactly one proxy and no CDN in front of it, REDME_SHIELD_TRUST_PROXY_HOPS=1 restores the 6.0 behaviour. A running app logs a one-time \"proxy_hint\" (or \"cdn_hint\" when it sees CDN headers) once it has observed enough traffic." + (f" Detected platform: {plat}." if plat else ""))

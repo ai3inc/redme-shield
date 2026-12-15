@@ -54,6 +54,7 @@ final class Psr15Middleware implements MiddlewareInterface
                 'host' => (string) ($headers['host'] ?? ''),
                 'query' => $request->getUri()->getQuery(),
                 'ua' => (string) ($headers['user-agent'] ?? ''),
+                'headers' => $headers,
             ];
             $dec = $this->shield->decideRequest(['method' => $ctx['method'], 'path' => $path, 'query' => $ctx['query'], 'host' => $ctx['host'], 'clientIp' => $ctx['who']['ip'], 'clientScope' => $ctx['who']['scope'], 'headers' => $headers, 'req' => $request]);
             if ($dec !== null) {

@@ -1101,14 +1101,15 @@ func TestARequestWithThousandsOfHeaderLinesCostsAboutAsMuchAsOneWithAFew(t *test
 }
 
 func TestUnsettledPathIsWhatTheOtherEnginesCallUnsettled(t *testing.T) {
-	rx := regexp.MustCompile(`/\.{1,2}(?:/|$)|//|\\|%2f|%5c|%2e`)
-	for _, p := range []string{"", "/", "/a/b", "/a/./b", "/a/../b", "/a/.", "/a/..", "/a/...", "/a/.b", "/a//b", `/a\b`, "/a%2fb", "/a%5cb", "/a%2eb", "/a%2", "/a%", "/a.b/c", "/api/v1.2/x", "/..", "/."} {
+	rx := regexp.MustCompile(`/\.{1,2}(?:/|;|$)|//|\\|%2f|%5c|%2e|%7f|%[01][0-9a-f]|[\x00-\x1f\x7f]`)
+	for _, p := range []string{"", "/", "/a/b", "/a/./b", "/a/../b", "/a/.", "/a/..", "/a/...", "/a/.b", "/a//b", `/a\b`, "/a%2fb", "/a%5cb", "/a%2eb", "/a%2", "/a%", "/a.b/c", "/api/v1.2/x", "/..", "/.",
+		"/a/..;/b", "/a/.;x/b", "/a/..;", "/a/.;", "/a/...;/b", "/a/b;c", "/a/;/b", "/a;/../b", "/a/\x00", "/a\x1fb", "/a\x7f", "/a\tb", "/a%00", "/a%0a", "/a%1f", "/a%7f", "/a%20b", "/a%7e", "/a%1", "/a%0", "/a%1g", "/a%80"} {
 		if got, want := unsettledPath(p), rx.MatchString(p); got != want {
 			t.Errorf("%q: %v, want %v", p, got, want)
 		}
 	}
 	rnd := mrand.New(mrand.NewSource(641))
-	const alphabet = "/./%25ecf\\ab"
+	const alphabet = "/./%25ecf\\ab;017\x00\x7f"
 	for i := 0; i < 200000; i++ {
 		b := make([]byte, rnd.Intn(9))
 		for j := range b {

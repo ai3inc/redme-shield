@@ -272,7 +272,9 @@ test('shared vectors: seeded canaries and decoy bodies are byte-identical in eve
     $s = new Shield(mk_opts([], ['seed' => $sv['seed']]));
     T::eq($s->prefix(), $sv['prefix']);
     foreach ($sv['cases'] as $c) {
-        $d = $s->decideRequest(['path' => $c['path'], 'clientIp' => $c['ip']]);
+        // Each case is a request of its own: addresses of one IPv6 /64 share a quarantine, so one engine and one store
+        // for all of them would answer the second request of a /64 with the refusal and not with the decoy.
+        $d = (new Shield(mk_opts([], ['seed' => $sv['seed']])))->decideRequest(['path' => $c['path'], 'clientIp' => $c['ip']]);
         T::eq(hash('sha256', $d->body), $c['body_sha256'], $c['path']);
         T::eq($d->contentType, $c['content_type']);
         T::eq($d->headers['ETag'], $c['etag']);

@@ -14,7 +14,8 @@ if (!interface_exists(StoreInterface::class)) {
  *
  * Bounded, so a process that serves millions of requests does not grow: each kind of entry (the part of the key
  * before the first "/") holds at most as many entries as the same table holds in the other engines. When a kind is
- * full, expired entries go first and then the oldest quarter.
+ * full, expired entries go first (for the kinds that hold quarantines, a document in which every address has expired
+ * counts as expired) and then the oldest quarter.
  */
 final class MemoryStore implements StoreInterface
 {
@@ -70,7 +71,7 @@ final class MemoryStore implements StoreInterface
             if (isset($this->data[$kind]) && count($this->data[$kind]) >= $cap) {
                 $now = microtime(true);
                 foreach ($this->data[$kind] as $k => $e) {
-                    if ($e[1] > 0 && $e[1] <= $now) {
+                    if (($e[1] > 0 && $e[1] <= $now) || (($kind === 'q' || $kind === 'qs') && !self::hasLiveMember($e[0], $now * 1000.0))) {
                         unset($this->data[$kind][$k]);
                     }
                 }
@@ -83,6 +84,17 @@ final class MemoryStore implements StoreInterface
             unset($this->data[$kind][$key]); // a rewritten entry counts as the newest
         }
         $this->data[$kind][$key] = [$value, $ttlS > 0 ? microtime(true) + $ttlS : 0.0];
+    }
+
+    /** A quarantine document (address => expiry in milliseconds) that holds an address which has not expired. */
+    private static function hasLiveMember($doc, float $nowMs): bool
+    {
+        foreach (is_array($doc) ? $doc : [] as $exp) {
+            if (is_numeric($exp) && $exp > $nowMs) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function delete(string $key): void

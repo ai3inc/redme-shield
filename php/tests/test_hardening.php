@@ -271,8 +271,9 @@ test('file store: when it is full, reporting state is given up before quarantine
     $dir = tmp_dir('full');
     try {
         $fs = new FileStore($dir . '/state', 256);
+        $until = (time() + 3600) * 1000;
         for ($i = 0; $i < 100; $i++) {
-            $fs->set("q/11.0.{$i}.", ['x' => 1], 3600); // expires sooner than the rest
+            $fs->set("q/11.0.{$i}.", ["11.0.{$i}.5" => $until], 3600); // expires sooner than the rest
         }
         for ($i = 0; $i < 400; $i++) {
             $fs->set("is/{$i}", '203.0.113.1', 7 * 86400);
@@ -757,7 +758,7 @@ test('one set of numbers: every limit of the Node.js engine has the same value h
     $map = [
         'MAX_PATH' => Shield::MAX_PATH, 'MAX_UA' => Shield::MAX_UA, 'MAX_QUERY' => Shield::MAX_QUERY, 'MAX_EMAIL' => Shield::MAX_EMAIL, 'MAX_XFF' => Shield::MAX_XFF,
         'MAX_RESP_BYTES' => Shield::MAX_RESP_BYTES, 'CANARY_SCAN_BYTES' => Shield::CANARY_SCAN_BYTES, 'CANARY_MAX_WINDOWS' => Shield::CANARY_MAX_WINDOWS,
-        'CANARY_MAX_CHECKS' => Shield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => Shield::CANARY_MAX_HEADERS, 'CANARY_MAX_PREFIXES' => Shield::CANARY_MAX_PREFIXES,
+        'CANARY_MAX_CHECKS' => Shield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => Shield::CANARY_MAX_HEADERS, 'CANARY_MAX_PREFIXES' => Shield::CANARY_MAX_PREFIXES, 'EVENT_RESERVE' => Shield::EVENT_RESERVE,
         'CRAWLER_MIN_V4' => Crawlers::MIN_V4, 'CRAWLER_MIN_V6' => Crawlers::MIN_V6, 'CRAWLER_MAX_BYTES' => Crawlers::MAX_BYTES, 'CRAWLER_MAX_ENTRIES' => Crawlers::MAX_ENTRIES,
         'CRAWLER_DNS_CACHE' => MemoryStore::LIMITS['dns'], 'CRAWLER_DNS_FLYING' => Crawlers::DNS_QUEUE, 'CRAWLER_DNS_OK_MS' => Crawlers::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => Crawlers::DNS_NO_MS,
         'CRAWLER_DNS_ERR_MS' => Crawlers::DNS_ERR_MS, 'CRAWLER_GROW' => Crawlers::GROW, 'CRAWLER_GROW_ENTRIES' => Crawlers::GROW_ENTRIES, 'CRAWLER_GROW_V4' => Crawlers::GROW_V4,
@@ -879,7 +880,7 @@ test('CLI: help shows the three plans of the README with their prices and the po
         foreach (['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'] as $want) {
             T::ok(strpos($h, $want) !== false, $want);
         }
-        T::eq(strpos($h, 'Redme Shield CLI v6.4.1 (PHP) — open-source AI hacking shield'), 0);
+        T::eq(strpos($h, 'Redme Shield CLI v6.4.2 (PHP) — open-source AI hacking shield'), 0);
         T::ok(strpos($h, "\n  Latest prices: https://redme.ai\n\n") !== false);
         $end = "\n\nCloud connection: see https://redme.ai";
         T::eq(substr_compare(rtrim($h), $end, -strlen($end)), 0, 'the help ends with the pointer');
@@ -1526,5 +1527,1019 @@ test('packaged PHP files do nothing when a web server runs them directly', stati
         $body = preg_replace('/^if \(!(?:class_exists|interface_exists|function_exists)\([^)]*\)\) \{\s*return(?: \[\])?;\s*\}\s*$/m', '', (string) $body);
         $body = trim((string) preg_replace('/^return \[.*\];\s*\z/ms', '', trim((string) $body)));
         T::eq($body, '', substr((string) $f, strlen($php) + 1) . ' has code at file level');
+    }
+});
+
+// ---- quarantine by network, path exemptions, reports, crawler lookups and the state store ------------------------------
+
+use RedmeShield\Store\StoreInterface;
+
+/** A memory store that notes the key of every write. */
+function keyed_store(): StoreInterface
+{
+    return new class implements StoreInterface {
+        public $inner;
+        public $keys = [];
+
+        public function __construct()
+        {
+            $this->inner = new MemoryStore();
+        }
+
+        public function get(string $key)
+        {
+            return $this->inner->get($key);
+        }
+
+        public function set(string $key, $value, int $ttlS = 0): void
+        {
+            $this->keys[$key] = true;
+            $this->inner->set($key, $value, $ttlS);
+        }
+
+        public function delete(string $key): void
+        {
+            $this->inner->delete($key);
+        }
+
+        public function update(string $key, callable $fn, int $ttlS = 0)
+        {
+            $this->keys[$key] = true;
+            return $this->inner->update($key, $fn, $ttlS);
+        }
+
+        public function gc(): array
+        {
+            return $this->inner->gc();
+        }
+
+        public function name(): string
+        {
+            return 'memory';
+        }
+
+        /** How many keys of one kind ("q", "qs", "st", "b") were written. */
+        public function kind(string $kind): int
+        {
+            return count(array_filter(array_keys($this->keys), static function ($k) use ($kind) {
+                return strncmp($k, $kind . '/', strlen($kind) + 1) === 0;
+            }));
+        }
+    };
+}
+
+test('quarantine holds an IPv6 /64 as one visitor: any address of it is refused, and a /64 is one entry', static function () {
+    $store = keyed_store();
+    $s = sh(['store' => $store]);
+    T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '2001:db8:1:2::1'])), 200);
+    foreach (['2001:db8:1:2::2', '2001:db8:1:2:ffff:ffff:ffff:ffff', '2001:db8:1:2:dead:beef:0:1', '2001:0DB8:1:2:0:0:0:9'] as $ip) {
+        T::eq(st($s->decideRequest(['path' => '/', 'clientIp' => $ip])), 403, $ip);
+        T::eq($s->blocked(['ip' => $ip]), true, $ip);
+    }
+    T::eq($s->blocked(['ip' => '2001:db8:1:3::1']), false, 'the next /64 is another visitor');
+    T::eq(st($s->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:3::1'])), 'pass');
+    T::eq($s->blocked(['ip' => '2001:db8:2:2::1']), false, 'and so is the same /64 under another /48');
+    // A fresh engine on the same store (the next request) sees the same.
+    T::eq(st(sh(['store' => $store])->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:2:1:2:3:4'])), 403);
+    // Control: IPv4 is held by address, as before.
+    T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '198.51.100.7'])), 200);
+    T::eq($s->blocked(['ip' => '198.51.100.8']), false);
+    T::eq($s->blocked(['ip' => '198.51.100.7']), true);
+    // 300 addresses of one /64 hit decoys one after the other (a new engine each time): one quarantine entry, one escalation counter.
+    $store = keyed_store();
+    for ($i = 1; $i <= 300; $i++) {
+        sh(['store' => $store])->decideRequest(['path' => '/.env', 'clientIp' => sprintf('2001:db8:9:9:%x:%x:%x:%x', $i, $i * 3, $i * 7, $i * 11)]);
+    }
+    T::eq($store->kind('q'), 1, 'one document for the /48, not one per address');
+    T::eq(count($store->inner->get('q/2001:db8:9::/48') ?? []), 1, 'with one member');
+    // 70 different /64 of one /48 are held: the first 64 are, the 65th is not (a /48 document holds 64 entries).
+    $s = sh();
+    for ($i = 1; $i <= 70; $i++) {
+        $s->decideRequest(['path' => '/.env', 'clientIp' => sprintf('2001:db8:7:%x::1', $i)]);
+    }
+    T::eq($s->blocked(['ip' => '2001:db8:7:40::1']), true, 'the 64th /64');
+    T::eq($s->blocked(['ip' => '2001:db8:7:41::1']), false, 'the 65th /64 of one /48 is not held');
+    // stats() keeps the address that was seen, not the /64.
+    $r = sh();
+    $r->decideRequest(['path' => '/.env', 'clientIp' => '2001:db8:1:2::77']);
+    T::eq($r->stats()['recent'][0]['ip'], '2001:db8:1:2::77');
+});
+
+test('quarantine: IPv6 addresses that are not one visitor per /64 (translation prefixes, Teredo, private ranges) are held by address, private ones never', static function () {
+    $s = sh();
+    foreach (['64:ff9b::c633:6407', '2001:0:4136:e378:8000:63bf:3fff:fdd2'] as $ip) {
+        T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => $ip])), 200, $ip);
+        T::eq($s->blocked(['ip' => $ip]), true, $ip);
+    }
+    T::eq($s->blocked(['ip' => '64:ff9b::c633:6408']), false, 'NAT64: a different address is another visitor');
+    T::eq($s->blocked(['ip' => '2001:0:4136:e378:8000:63bf:3fff:fdd3']), false, 'Teredo: a different address is another visitor');
+    foreach (['fd12:3456:789a:1::5', 'fe80::1:2:3:4', 'fc00::1', '::1'] as $ip) {
+        T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => $ip])), 200, $ip);
+        T::eq($s->blocked(['ip' => $ip]), false, "{$ip} is never quarantined");
+    }
+    // A scoped quarantine (peer + claimed client) is per /64 of the peer too.
+    $q = sh();
+    $quarantine = new ReflectionMethod(Shield::class, 'quarantineIp');
+    if (PHP_VERSION_ID < 80100) {
+        $quarantine->setAccessible(true);
+    }
+    T::eq($quarantine->invoke($q, '2001:db8:1:2::1', null, 'ua~abc'), true);
+    T::eq($q->blocked(['ip' => '2001:db8:1:2::2', 'scope' => 'ua~abc']), true, 'same peer /64, same claim');
+    T::eq($q->blocked(['ip' => '2001:db8:1:2::2', 'scope' => 'ua~other']), false, 'same peer /64, another claim');
+    T::eq($q->blocked(['ip' => '2001:db8:1:3::2', 'scope' => 'ua~abc']), false, 'another /64');
+    // Lifting the quarantine of one address lifts that of its /64.
+    $m = new ReflectionMethod(Shield::class, 'unquarantine');
+    if (PHP_VERSION_ID < 80100) {
+        $m->setAccessible(true);
+    }
+    $u = sh();
+    $u->decideRequest(['path' => '/.env', 'clientIp' => '2001:db8:1:2::1']);
+    T::eq($u->blocked(['ip' => '2001:db8:1:2::99']), true);
+    $m->invoke($u, '2001:db8:1:2::5');
+    T::eq($u->blocked(['ip' => '2001:db8:1:2::1']), false);
+    T::eq($u->blocked(['ip' => '2001:db8:1:2::99']), false);
+});
+
+test('quarantine: the 64 of a /24 are live quarantines only, in memory and in files; expired ones make room', static function () {
+    $dir = tmp_dir('q64');
+    try {
+        foreach (['memory', 'files'] as $kind) {
+            $now = 1000000.0;
+            $store = $kind === 'memory' ? new MemoryStore() : new FileStore($dir . '/state');
+            $mk = static function () use ($store, &$now) {
+                return sh(['store' => $store, 'clock' => static function () use (&$now) {
+                    return $now;
+                }]);
+            };
+            $s = $mk();
+            for ($i = 1; $i <= 65; $i++) {
+                $s->decideRequest(['path' => '/.env', 'clientIp' => "198.51.100.{$i}"]);
+            }
+            T::eq($mk()->blocked(['ip' => '198.51.100.64']), true, "{$kind}: the 64th");
+            T::eq($mk()->blocked(['ip' => '198.51.100.65']), false, "{$kind}: control: the 65th of a full /24 is not held");
+            $now += 1801000; // every one of the 64 has expired
+            T::eq($mk()->blocked(['ip' => '198.51.100.1']), false, "{$kind}: expired");
+            T::eq(st($mk()->decideRequest(['path' => '/.env', 'clientIp' => '198.51.100.65'])), 200);
+            T::eq($mk()->blocked(['ip' => '198.51.100.65']), true, "{$kind}: an address is held once what has expired no longer counts");
+        }
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('allowPaths: a path too long to be looked at whole, or with a control character or a dotted parameter segment, is not exempt', static function () {
+    $s = sh(['allowPaths' => ['/health']]);
+    T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.70'])), 200);
+    T::eq($s->blocked(['ip' => '203.0.113.70']), true, 'the address is quarantined');
+    $ask = static function (string $path) use ($s) {
+        return st($s->decideRequest(['path' => $path, 'clientIp' => '203.0.113.70']));
+    };
+    $forms = [
+        'too long, dots behind the cut' => '/health/' . str_repeat('a', 2100) . '/../..',
+        'too long, plain' => '/health/' . str_repeat('a', Shield::MAX_PATH),
+        'percent-encoded NUL' => '/health/a%00b', '%1F' => '/health/a%1F', '%1f' => '/health/a%1f', '%7F' => '/health/a%7F', '%7f' => '/health/a%7f', '%0a' => '/health/a%0a',
+        'raw NUL' => "/health/a\x00b", 'raw 0x01' => "/health/a\x01", 'raw 0x1f' => "/health/\x1fa", 'raw DEL' => "/health/a\x7f",
+        'dotted parameter segment' => '/health/..;/x', 'single dot with parameter' => '/health/.;x/y', 'encoded dots with parameter' => '/health/%2e%2e;/x', 'end of path' => '/health/..;', 'long parameter' => '/health/..;a=b;c=d/x',
+    ];
+    foreach ($forms as $what => $path) {
+        T::eq($ask($path), 403, "not exempt: {$what}");
+    }
+    // Controls: a path of the allowed prefix that is nothing of the kind stays exempt, for a quarantined address too.
+    foreach (['/health', '/health/ok', '/health/a;b', '/health/a;b/c', '/health/' . str_repeat('a', 1000), '/health/v1.2/ok', '/health/.well-known/x', '/health/a.b'] as $path) {
+        T::eq($ask($path), 'pass', "exempt: " . substr($path, 0, 40));
+    }
+});
+
+test('canary budget: once it is spent, a value counts only when it holds a complete look-alike, not when it holds the bare prefix', static function () {
+    $s = sh();
+    $p = $s->prefix();
+    $fake = static function (int $n) use ($p) {
+        $out = [];
+        for ($i = 0; $i < $n; $i++) {
+            $out[] = $p . '_' . str_repeat(dechex($i), 32);
+        }
+        return implode(' ', $out);
+    };
+    $ask = static function (Shield $e, string $ip, array $h, string $path = '/api/billing') {
+        return st($e->decideRequest(['path' => $path, 'clientIp' => $ip, 'headers' => $h]));
+    };
+    $bare = 'Bearer ' . str_repeat('x', 8) . $p . str_repeat('y', 40);
+    // Eight look-alikes in a cookie, then the bare prefix in a credential header: nothing to quarantine.
+    T::eq($ask($s, '198.51.100.51', ['cookie' => $fake(8), 'authorization' => $bare]), 'pass');
+    T::eq($s->blocked(['ip' => '198.51.100.51']), false, 'not quarantined');
+    // The same behind a path that holds the bare prefix.
+    T::eq($ask($s, '198.51.100.52', ['cookie' => $fake(8)], '/docs/' . $p . 'ument/' . str_repeat('a', 40)), 'pass');
+    T::eq($s->blocked(['ip' => '198.51.100.52']), false);
+    // Controls: a complete look-alike, or a real canary, after the spent budget still counts, as before.
+    T::eq($ask($s, '198.51.100.53', ['cookie' => $fake(8), 'authorization' => 'Bearer ' . $fake(1)]), 403, 'a complete look-alike behind the spent budget');
+    T::eq($s->blocked(['ip' => '198.51.100.53']), true);
+    T::eq($ask($s, '198.51.100.54', ['cookie' => $fake(8), 'authorization' => 'Bearer ' . str_repeat('y', 30) . $s->mintCanary('203.0.113.9')]), 403, 'a real canary');
+    T::eq($s->blocked(['ip' => '198.51.100.54']), true);
+    // Also in the form that is sent with a percent-encoded underscore.
+    T::eq($ask($s, '198.51.100.55', ['cookie' => $fake(8), 'authorization' => 'Bearer ' . str_replace('_', '%5F', $fake(1))]), 403);
+    T::eq($s->blocked(['ip' => '198.51.100.55']), true);
+    // The value during whose scan the budget runs out still counts as stuffed.
+    T::eq($ask($s, '198.51.100.56', ['authorization' => 'Bearer ' . $fake(8)]), 403);
+    T::eq($s->blocked(['ip' => '198.51.100.56']), true);
+});
+
+test('burst: quarantine: answers to requests a browser assembled are reported but never move an address towards a quarantine', static function () {
+    $browser = ['sec-fetch-site' => 'cross-site'];
+    $answer = static function (Shield $s, string $ip, int $n, array $headers) {
+        for ($i = 0; $i < $n; $i++) {
+            $s->noteResponse(404, ['ip' => $ip, 'scope' => ''], '/missing-' . $i, 'GET', '', '', '', $headers);
+        }
+    };
+    $s = sh(['burst' => 'quarantine']);
+    $answer($s, '203.0.113.80', 120, $browser);
+    T::eq($s->blocked(['ip' => '203.0.113.80']), false, '120 answers to browser requests: not quarantined');
+    T::eq($s->stats()['bursts'], 1, 'but reported');
+    $answer($s, '203.0.113.81', 119, []);
+    T::eq($s->blocked(['ip' => '203.0.113.81']), false, 'control: 119 without browser headers');
+    $answer($s, '203.0.113.81', 1, []);
+    T::eq($s->blocked(['ip' => '203.0.113.81']), true, 'the 120th quarantines, as before');
+    // Browser requests do not count towards the 120 of the others, and do not stop them from counting.
+    $answer($s, '203.0.113.82', 500, $browser);
+    $answer($s, '203.0.113.82', 119, []);
+    T::eq($s->blocked(['ip' => '203.0.113.82']), false, '500 browser requests and 119 others');
+    $answer($s, '203.0.113.82', 1, []);
+    T::eq($s->blocked(['ip' => '203.0.113.82']), true, 'the 120th request of the others');
+    // The origin header and the page-load header count as a browser's too; a plain Origin-less client does not.
+    $s2 = sh(['burst' => 'quarantine']);
+    $answer($s2, '203.0.113.83', 200, ['origin' => 'https://forum.example']);
+    T::eq($s2->blocked(['ip' => '203.0.113.83']), false);
+    $answer($s2, '203.0.113.84', 200, ['user-agent' => 'curl/8']);
+    T::eq($s2->blocked(['ip' => '203.0.113.84']), true, 'a client with headers that are no browser marker is counted');
+    // Through handle() and finish(): the request headers reach the count.
+    $s3 = sh(['burst' => 'quarantine']);
+    for ($i = 0; $i < 130; $i++) {
+        [$d, $ctx] = $s3->handle(['REQUEST_URI' => '/nothing-' . $i, 'REMOTE_ADDR' => '203.0.113.85', 'HTTP_SEC_FETCH_SITE' => 'cross-site']);
+        $s3->finish($ctx, 404);
+    }
+    T::eq($s3->blocked(['ip' => '203.0.113.85']), false, 'handle(): browser requests');
+    for ($i = 0; $i < 130; $i++) {
+        [$d, $ctx] = $s3->handle(['REQUEST_URI' => '/nothing-' . $i, 'REMOTE_ADDR' => '203.0.113.86']);
+        $s3->finish($ctx, 404);
+    }
+    T::eq($s3->blocked(['ip' => '203.0.113.86']), true, 'handle(): control without browser headers');
+    // The default (observe) is unchanged: reported, never quarantined.
+    $o = sh();
+    $answer($o, '203.0.113.87', 300, []);
+    T::eq($o->blocked(['ip' => '203.0.113.87']), false);
+    T::eq($o->stats()['bursts'], 1);
+});
+
+test('clientIpHeader: a value of the header that is one of the declared proxies is not the client', static function () {
+    $ranges = ['private', '203.0.113.0/24']; // a private load balancer, then the edge
+    $s = sh(['clientIpHeader' => 'x-forwarded-for', 'trustedProxies' => $ranges]);
+    $absent = sh(['trustedProxies' => $ranges]);
+    $peer = '10.0.0.5';
+    T::eq($s->resolveClient($peer, ['x-forwarded-for' => '198.51.100.9, 203.0.113.7'])['ip'], '198.51.100.9', 'the right-most value that is not a declared proxy');
+    T::eq($s->resolveClient($peer, ['x-forwarded-for' => '198.51.100.9, 192.0.2.44, 203.0.113.7, 203.0.113.8'])['ip'], '192.0.2.44', 'more than one proxy value at the end');
+    // A second visitor through the same edge is not refused after the first hit a decoy.
+    T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '198.51.100.9'])), 200);
+    T::eq($s->blocked(['ip' => '198.51.100.9']), true, 'the visitor');
+    $second = $s->resolveClient($peer, ['x-forwarded-for' => '198.51.100.10, 203.0.113.7']);
+    T::eq($second['ip'], '198.51.100.10');
+    T::eq($s->blocked(['ip' => $second['ip']]), false, 'another visitor behind the same edge');
+    T::eq($s->blocked(['ip' => '203.0.113.7']), false, 'the edge itself');
+    // End to end through handle(): the edge is never the address that is quarantined.
+    $e = sh(['clientIpHeader' => 'x-forwarded-for', 'trustedProxies' => $ranges]);
+    [$d, $ctx] = $e->handle(['REQUEST_URI' => '/.env', 'REMOTE_ADDR' => $peer, 'HTTP_X_FORWARDED_FOR' => '198.51.100.9, 203.0.113.7']);
+    T::eq($d->status, 200);
+    T::eq($e->blocked(['ip' => '203.0.113.7']), false);
+    [$d2] = $e->handle(['REQUEST_URI' => '/', 'REMOTE_ADDR' => $peer, 'HTTP_X_FORWARDED_FOR' => '198.51.100.10, 203.0.113.7']);
+    T::eq($d2 === null ? 'pass' : $d2->status, 'pass', 'a second visitor through the same edge');
+    // Only proxies, or an entry that cannot be read: resolved as if the header were absent.
+    foreach (['203.0.113.7, 203.0.113.8', '198.51.100.9, not-an-address, 203.0.113.7'] as $h) {
+        T::eq($s->resolveClient($peer, ['x-forwarded-for' => $h]), $absent->resolveClient($peer, ['x-forwarded-for' => $h]), $h);
+    }
+    // Controls: the last value when it is not a proxy; and without declared ranges the last value is used, as before.
+    T::eq($s->resolveClient($peer, ['x-forwarded-for' => '203.0.113.7, 198.51.100.9'])['ip'], '198.51.100.9');
+    T::eq(sh(['clientIpHeader' => 'x-forwarded-for'])->resolveClient($peer, ['x-forwarded-for' => '198.51.100.9, 203.0.113.7'])['ip'], '203.0.113.7');
+    $cf = sh(['clientIpHeader' => 'cf-connecting-ip', 'trustedProxies' => $ranges]);
+    T::eq($cf->resolveClient($peer, ['x-forwarded-for' => '198.51.100.9, 203.0.113.7', 'cf-connecting-ip' => '198.51.100.77'])['ip'], '198.51.100.77', 'a header that holds one address is used as before');
+});
+
+test('rules answer: only a signed document or a signed "not modified" confirms the rules; a 200 that is no JSON object confirms nothing', static function () {
+    $now = 1800000000000.0;
+    $clock = static function () use (&$now) {
+        return $now;
+    };
+    $srv = rule_server();
+    $srv->doc = ['version' => 'v4', 'ip' => ['45.1.2.3']];
+    $raw = null;
+    $signRaw = false;
+    $transport = static function ($method, $url, $headers, $body) use ($srv, &$raw, &$signRaw) {
+        if ($raw !== null && (string) parse_url($url, PHP_URL_PATH) === '/v1/lists') {
+            $h = [];
+            if ($signRaw) {
+                $h['x-shield-resp-sig'] = hash_hmac('sha256', "resp\n{$headers['x-shield-nonce']}\n200\n" . hash('sha256', $raw), $srv->secret);
+            }
+            return ['status' => 200, 'headers' => $h, 'body' => $raw, 'error' => ''];
+        }
+        return ($srv->transport)($method, $url, $headers, $body);
+    };
+    $mk = static function (array $extra = []) use ($srv, $clock, $transport) {
+        return ($srv->make)($extra + ['clock' => $clock, 'transport' => $transport]);
+    };
+    $age = static function (Shield $e) {
+        return $e->stats()['cloud']['listsAgeS'];
+    };
+    T::eq($mk()->refreshNow(), true);
+    // Control: a signed "not modified" confirms.
+    $now += 50000;
+    $srv->notModified = true;
+    $e = $mk();
+    T::eq($e->refreshNow(), true);
+    T::eq($age($e), 0, 'signed 304');
+    // The same engine, the next call is an unsigned 304: the earlier signature is not carried over.
+    $now += 20000;
+    $srv->sign304 = false;
+    T::eq($e->refreshNow(), true);
+    T::eq($age($mk()), 20, 'an unsigned 304 after a signed one confirms nothing');
+    $srv->sign304 = true;
+    // Answers that are no JSON object, signed or not, with the rules required to be signed or not.
+    foreach (['null', '0', 'false', '""', '"x"', '[]', '[1,2]', '1.5', 'true', ' null'] as $body) {
+        foreach ([[true, true], [false, true], [true, false], [false, false]] as [$signed, $require]) {
+            $now += 10000;
+            $srv->notModified = false;
+            $raw = $body;
+            $signRaw = $signed;
+            $before = $age($mk());
+            $e = $mk(['requireSignedLists' => $require]);
+            T::eq($e->refreshNow(), false, "{$body} signed=" . json_encode($signed) . ' required=' . json_encode($require));
+            T::ok(is_string($e->lastError) && $e->lastError !== '', 'an error is recorded');
+            T::eq($age($mk()), $before, "{$body}: the rules keep their age");
+            T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => '45.1.2.3'])), 403, "{$body}: the rules in use stay");
+        }
+    }
+    // Control: a JSON object (also an empty one, with leading space) is a document.
+    $raw = ' {"version":"v5","ip":["45.1.2.3"]}';
+    $signRaw = true;
+    $now += 10000;
+    T::eq($mk()->refreshNow(), true);
+    T::eq($age($mk()), 0);
+    $raw = '{}';
+    T::eq($mk()->refreshNow(), true, 'an empty object is a document');
+});
+
+test('reports to the rule server: a flood of decoy reports leaves room for the report of a quarantine', static function () {
+    $kinds = static function (stdClass $srv) {
+        $out = [];
+        foreach ($srv->events as $e) {
+            $out[] = (string) ($e['kind'] ?? '');
+        }
+        return $out;
+    };
+    $run = static function (bool $withCanary) use ($kinds) {
+        $now = 1800000000000.0;
+        $srv = rule_server();
+        $s = ($srv->make)(['clock' => static function () use (&$now) {
+            return $now;
+        }]);
+        for ($i = 1; $i <= 40; $i++) {
+            $s->decideRequest(['path' => '/.env', 'clientIp' => "198.51.100.{$i}"]);
+            $s->finish();
+        }
+        if ($withCanary) {
+            $s->decideRequest(['path' => '/api/billing', 'clientIp' => '203.0.113.99', 'headers' => ['authorization' => 'Bearer ' . $s->mintCanary('203.0.113.9')]]);
+            $s->finish();
+        }
+        T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '203.0.113.99'])), $withCanary ? 403 : 'pass');
+        for ($i = 0; $i < 6; $i++) { // ten reports go out with each tick
+            $now += 11000;
+            ($srv->make)(['clock' => static function () use (&$now) {
+                return $now;
+            }])->tick();
+        }
+        return $kinds($srv);
+    };
+    $with = $run(true);
+    T::ok(count(array_keys($with, 'canary_trip', true)) === 1, 'the canary trip is sent: ' . json_encode($with));
+    $decoys = count(array_keys($with, 'decoy_hit', true));
+    T::ok($decoys > 0 && $decoys <= 15, "{$decoys} of the 40 decoy reports are sent, and the rest are dropped (the last 5 of 20 are kept back)");
+    // Control: without the canary the same flood sends the same number of decoy reports.
+    $without = $run(false);
+    T::eq(count(array_keys($without, 'decoy_hit', true)), $decoys);
+    T::eq(count(array_keys($without, 'canary_trip', true)), 0);
+});
+
+test('the path in local events and in stats().recent holds no control character', static function () {
+    $events = [];
+    $s = sh(['onEvent' => static function ($e) use (&$events) {
+        $events[] = $e;
+    }]);
+    $tok = $s->mintCanary('203.0.113.9');
+    $n = 0;
+    foreach (["/api/a\x00b", "/api/\x1fx", "/api/z\x7f", "/api/\x1b[31mred", "/api/a\r\nb"] as $path) {
+        T::eq(st($s->decideRequest(['path' => $path, 'clientIp' => '198.51.100.' . (++$n), 'headers' => ['authorization' => "Bearer {$tok}"]])), 403);
+    }
+    $s->decideRequest(['path' => '/api/plain/path', 'clientIp' => '198.51.100.99', 'headers' => ['authorization' => "Bearer {$tok}"]]);
+    $paths = array_merge(array_column($events, 'path'), array_column($s->stats()['recent'], 'path'));
+    T::ok(count($paths) >= 12, 'events and rows were produced: ' . count($paths));
+    foreach ($paths as $p) {
+        T::eq(preg_match('/[\x00-\x1f\x7f]/', (string) $p), 0, 'no control character in ' . json_encode($p));
+    }
+    T::ok(in_array('/api/a?b', $paths, true) && in_array('/api/z?', $paths, true), 'each such byte is a question mark');
+    T::ok(in_array('/api/plain/path', $paths, true), 'control: an ordinary path is shown as it was');
+});
+
+test('crawler DNS: at most 2 lookups run at once per installation and one per client network; a worker with no slot leaves the address queued', static function () {
+    $store = new MemoryStore();
+    $now = 1800000000000.0;
+    $make = null;
+    $looked = [];
+    $inner = null; // what to do from inside the first lookup
+    $resolver = [
+        'reverse' => static function (string $addr) use (&$looked, &$inner) {
+            $looked[] = $addr;
+            if ($inner !== null) {
+                $f = $inner;
+                $inner = null;
+                $f($addr);
+            }
+            return [];
+        },
+        'resolve' => static function () {
+            return [];
+        },
+    ];
+    $make = static function () use ($store, &$resolver, &$now) {
+        return new Shield(['store' => $store, 'seed' => 'unit-test-seed-0123456789', 'background' => 'off', 'crawlerDns' => true, 'crawlerDnsResolver' => $resolver, 'clock' => static function () use (&$now) {
+            return $now;
+        }]);
+    };
+    $queue = static function (array $ips) use ($store) {
+        $store->set('meta/dnsq', $ips, 600);
+    };
+    // One client network: while one address of a /24 is being looked up, another worker looks up nothing of that /24.
+    $queue(['203.0.113.10', '203.0.113.20']);
+    $seen = null;
+    $inner = static function () use ($make, $queue, $store, &$looked, &$seen) {
+        $before = count($looked);
+        $seen = ['done' => $make()->processDnsQueue(), 'looked' => count($looked) - $before, 'queue' => $store->get('meta/dnsq')];
+    };
+    T::eq($make()->processDnsQueue(1), 1);
+    T::eq($looked, ['203.0.113.10']);
+    T::eq($seen, ['done' => 0, 'looked' => 0, 'queue' => ['203.0.113.20']], 'the second worker did not look the same /24 up, and left the address queued');
+    T::eq($store->get('dns/slots'), null, 'the slot was given back');
+    T::eq($make()->processDnsQueue(), 1, 'afterwards it is looked up');
+    T::eq($looked, ['203.0.113.10', '203.0.113.20']);
+    T::eq($store->get('meta/dnsq'), null);
+    // Two networks look up at once; a third has to wait (installation-wide limit).
+    $looked = [];
+    $queue(['198.51.100.1', '192.0.2.1', '203.0.113.50']);
+    $seen = null;
+    $inner = static function () use ($make, $store, &$looked, &$seen, &$resolver) {
+        // 198.51.100.1 is under way. A worker for 192.0.2.1 gets the second slot; from inside that lookup a third worker gets none.
+        $third = null;
+        $deep = static function () use ($make, $store, &$third) {
+            $store->set('meta/dnsq', ['203.0.113.50'], 600);
+            $third = ['done' => $make()->processDnsQueue(), 'queue' => $store->get('meta/dnsq')];
+        };
+        $resolver['reverse'] = static function (string $addr) use (&$looked, $deep) {
+            $looked[] = $addr;
+            $deep();
+            return [];
+        };
+        $second = $make(); // built after the resolver was changed
+        $store->set('meta/dnsq', ['192.0.2.1'], 600);
+        $seen = ['second' => $second->processDnsQueue(1)];
+        $seen['third'] = $third;
+    };
+    $make()->processDnsQueue(1);
+    T::eq($seen, ['second' => 1, 'third' => ['done' => 0, 'queue' => ['203.0.113.50']]], 'two at once, the third waits and stays queued');
+    T::eq($looked, ['198.51.100.1', '192.0.2.1'], 'the third address was not looked up');
+    T::eq($store->get('dns/slots'), null);
+    // IPv6: one lookup per /48.
+    $looked = [];
+    $resolver['reverse'] = static function (string $addr) use (&$looked, &$inner) {
+        $looked[] = $addr;
+        if ($inner !== null) {
+            $f = $inner;
+            $inner = null;
+            $f();
+        }
+        return [];
+    };
+    $queue(['2001:db8:1:1::1']);
+    $v6 = null;
+    $inner = static function () use ($make, $store, &$v6) {
+        $out = [];
+        foreach (['2001:db8:1:9::1' => 'same /48, another /64', '2001:db8:2:1::1' => 'another /48'] as $ip => $what) {
+            $store->set('meta/dnsq', [$ip], 600);
+            $out[$what] = $make()->processDnsQueue();
+        }
+        $v6 = $out;
+    };
+    $make()->processDnsQueue(1);
+    T::eq($v6, ['same /48, another /64' => 0, 'another /48' => 1]);
+    // A slot whose worker never came back is free after its lease (10 s).
+    $looked = [];
+    $store->set('dns/slots', ['aaaa' => [$now + 9000, '198.51.100.'], 'bbbb' => [$now + 9500, '192.0.2.']], 60);
+    $queue(['203.0.113.77']);
+    T::eq($make()->processDnsQueue(), 0, 'both slots are held');
+    T::eq($store->get('meta/dnsq'), ['203.0.113.77']);
+    $now += 9100;
+    T::eq($make()->processDnsQueue(), 1, 'one lease is over');
+    T::eq($looked, ['203.0.113.77']);
+    // A request-path verification without a slot queues the address and answers "not known".
+    $looked = [];
+    $store->set('dns/slots', ['aaaa' => [$now + 9000, '198.51.100.'], 'bbbb' => [$now + 9500, '192.0.2.']], 60);
+    T::eq($make()->verifyCrawler('203.0.113.88'), '', 'nothing known yet');
+    T::eq($looked, []);
+    T::eq($store->get('meta/dnsq'), ['203.0.113.88']);
+    // Control: with a free slot it is looked up at once.
+    $store->delete('dns/slots');
+    T::eq($make()->verifyCrawler('203.0.113.89'), '');
+    T::eq($looked, ['203.0.113.89']);
+});
+
+test('REDME_SHIELD_TRUST_PROXY=0 (false, off, no) ignores every forwarding header; any other value, or none, leaves them trusted as before', static function () {
+    $forged = static function (Shield $s, string $xff) {
+        return $s->resolveClient('10.0.0.5', ['x-forwarded-for' => $xff])['ip'];
+    };
+    foreach (['0', 'false', 'FALSE', 'off', 'Off', 'no', ' no '] as $word) {
+        with_env(['REDME_SHIELD_TRUST_PROXY' => $word], static function () use ($word, $forged) {
+            $s = sh();
+            T::eq($s->trustProxy, false, "'{$word}'");
+            T::eq($forged($s, '198.51.100.9'), '10.0.0.5', "'{$word}': the forwarded address is not used");
+            T::eq($s->resolveClient('203.0.113.10', ['x-forwarded-for' => '198.51.100.9']), ['ip' => '203.0.113.10', 'scope' => '']);
+            T::eq($s->stats()['clientIp']['trustProxy'], false);
+        });
+    }
+    foreach ([null, '', '1', 'true', 'on', 'yes', 'garbage'] as $word) {
+        with_env(['REDME_SHIELD_TRUST_PROXY' => $word], static function () use ($word, $forged) {
+            $s = sh();
+            T::eq($s->trustProxy, true, json_encode($word));
+            T::eq($forged($s, '198.51.100.9'), '198.51.100.9', json_encode($word));
+        });
+    }
+    // The option given in code wins over the environment.
+    with_env(['REDME_SHIELD_TRUST_PROXY' => '0'], static function () {
+        T::eq(sh(['trustProxy' => true])->trustProxy, true);
+    });
+    T::eq(sh(['trustProxy' => false])->trustProxy, false);
+    // What it is for: a client that writes a new X-Forwarded-For on every request stays quarantined.
+    $hit = static function (Shield $s, int $i) {
+        [$d] = $s->handle(['REQUEST_URI' => $i === 0 ? '/.env' : '/wp-login.php', 'REMOTE_ADDR' => '203.0.113.10', 'HTTP_X_FORWARDED_FOR' => '198.18.0.' . ($i + 1)]);
+        return $d === null ? 'pass' : $d->status;
+    };
+    with_env(['REDME_SHIELD_TRUST_PROXY' => '0'], static function () use ($hit) {
+        $s = sh();
+        T::eq([$hit($s, 0), $hit($s, 1), $hit($s, 2)], [200, 403, 403], 'switched off: refused from the second request on');
+    });
+    $s = sh();
+    T::eq([$hit($s, 0), $hit($s, 1), $hit($s, 2)], [200, 'pass', 'pass'], 'control: by default (nothing declared) the made-up header still gets a fresh scope each time');
+});
+
+test('CLI doctor: with no proxy declared it names REDME_SHIELD_TRUST_PROXY=0 and REDME_SHIELD_TRUST_PROXY_HOPS=1; with the switch off it says so', static function () {
+    $dir = tmp_dir('doc-tp');
+    try {
+        $run = static function (string $env) use ($dir) {
+            file_put_contents($dir . '/.env', 'REDME_SHIELD_SEED=' . str_repeat('d', 64) . "\n" . $env);
+            chmod($dir . '/.env', 0600);
+            $out = [];
+            $cli = cli_with(static function () {
+                return ['status' => 0, 'headers' => [], 'body' => '', 'error' => 'network'];
+            }, $out);
+            $cli->run(['redme-shield', 'doctor', '--offline'], $dir);
+            return implode("\n", $out);
+        };
+        $text = $run('');
+        T::ok(strpos($text, 'Proxy topology not declared') !== false, $text);
+        T::ok(strpos($text, 'REDME_SHIELD_TRUST_PROXY=0') !== false && strpos($text, 'REDME_SHIELD_TRUST_PROXY_HOPS=1') !== false, 'both settings are named');
+        T::ok(strpos($text, 'nothing to set') === false, 'and it no longer says there is nothing to set');
+        $text = $run("REDME_SHIELD_TRUST_PROXY=0\n");
+        T::ok(strpos($text, 'REDME_SHIELD_TRUST_PROXY is off') !== false && strpos($text, 'Proxy topology not declared') === false, $text);
+        $text = $run("REDME_SHIELD_TRUST_PROXY=off\nREDME_SHIELD_TRUST_PROXY_HOPS=1\n");
+        T::ok(strpos($text, 'have no effect') !== false, 'a switch that is off and a topology that is declared together: said');
+        $text = $run("REDME_SHIELD_TRUST_PROXY_HOPS=1\n");
+        T::ok(strpos($text, 'Proxy topology declared') !== false && strpos($text, 'is off') === false, 'control: a declared topology is as before');
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('a state directory inside the document root is refused when the engine starts, as a settings file there is; one outside is used', static function () {
+    $dir = tmp_dir('inroot');
+    try {
+        mkdir($dir . '/public', 0700);
+        symlink($dir . '/public', $dir . '/link');
+        $codes = [];
+        $forget = static function () { // a notice is given once a day: start each case without yesterday's note
+            foreach ((array) glob(sys_get_temp_dir() . '/redme-shield-*.note') as $f) {
+                @unlink($f);
+            }
+        };
+        $mk = static function (string $state, string $root) use (&$codes, $forget) {
+            $forget();
+            return new Shield(['stateDir' => $state, 'documentRoot' => $root, 'seed' => 'unit-test-seed-0123456789', 'background' => 'off', 'onEvent' => static function ($e) use (&$codes) {
+                if (($e['type'] ?? '') === 'log') {
+                    $codes[] = $e['code'];
+                }
+            }]);
+        };
+        foreach (['direct' => $dir . '/public/state', 'deeper, not made yet' => $dir . '/public/a/b/state', 'through a link' => $dir . '/link/state', 'the root itself' => $dir . '/public'] as $what => $state) {
+            $codes = [];
+            $s = $mk($state, $dir . '/public');
+            T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.10'])), 200, $what);
+            $stats = $s->stats();
+            T::eq($stats['store'], 'memory', "{$what}: quarantine is not written there");
+            T::ok(strpos((string) $stats['storeFault'], 'document root') !== false, "{$what}: " . json_encode($stats['storeFault']));
+            T::ok(in_array('state_dir_in_root', $codes, true), "{$what}: said: " . json_encode($codes));
+            T::eq(file_exists($dir . '/public/state') || file_exists($dir . '/public/a'), false, "{$what}: nothing was made inside the root");
+        }
+        // Controls: outside the root (also one whose name starts like it), and an engine that was not told the root.
+        foreach (['outside' => [$dir . '/state', $dir . '/public'], 'a sibling with the same start' => [$dir . '/public-state', $dir . '/public'], 'no root known' => [$dir . '/public/state2', '']] as $what => [$state, $root]) {
+            $codes = [];
+            $s = $mk($state, $root);
+            $s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.10']);
+            T::eq($s->stats()['store'], 'file', $what);
+            T::ok(!in_array('state_dir_in_root', $codes, true), $what);
+            T::eq($mk($state, $root)->blocked(['ip' => '203.0.113.10']), true, "{$what}: kept for the next request");
+        }
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('CLI doctor: a state directory inside the web root is a failure, the root is taken from the project when the command line has none, and it says when it cannot tell', static function () {
+    $dir = tmp_dir('doc-root');
+    $had = $_SERVER['DOCUMENT_ROOT'] ?? null;
+    try {
+        $run = static function (string $project, string $state, ?string $docroot = null) use ($dir) {
+            $d = $dir . '/' . $project;
+            @mkdir($d, 0700, true);
+            file_put_contents($d . '/.env', 'REDME_SHIELD_SEED=' . str_repeat('d', 64) . "\nREDME_SHIELD_STATE_DIR={$state}\n");
+            chmod($d . '/.env', 0600);
+            $_SERVER['DOCUMENT_ROOT'] = $docroot ?? '';
+            $out = [];
+            $cli = cli_with(static function () {
+                return ['status' => 0, 'headers' => [], 'body' => '', 'error' => 'network'];
+            }, $out);
+            $rc = $cli->run(['redme-shield', 'doctor', '--offline'], $d);
+            return [$rc, implode("\n", $out)];
+        };
+        // Laravel layout: public/ is the web root.
+        mkdir($dir . '/app/public', 0700, true);
+        touch($dir . '/app/artisan');
+        [$rc, $text] = $run('app', $dir . '/app/public/state');
+        T::eq($rc, 1, $text);
+        T::ok(strpos($text, 'lies inside the web root') !== false && strpos($text, 'QUARANTINE IS OFF') !== false, $text);
+        [$rc, $text] = $run('app', $dir . '/app/storage/framework/redme-shield');
+        T::eq($rc, 0, $text);
+        T::ok(strpos($text, 'lies inside the web root') === false && strpos($text, 'Could not tell') === false, 'control: outside it, and the layout is known: ' . $text);
+        // Plain PHP with a public_html folder; the old check looked for "public/" only.
+        mkdir($dir . '/plain/public_html', 0700, true);
+        [$rc, $text] = $run('plain', $dir . '/plain/public_html/state');
+        T::eq($rc, 1, $text);
+        T::ok(strpos($text, 'lies inside the web root') !== false, $text);
+        // The web server's own DOCUMENT_ROOT, when there is one, is used (also through a link).
+        mkdir($dir . '/site/www', 0700, true);
+        symlink($dir . '/site/www', $dir . '/site/current');
+        [$rc, $text] = $run('site', $dir . '/site/current/data/state', $dir . '/site/www');
+        T::eq($rc, 1, $text);
+        T::ok(strpos($text, 'DOCUMENT_ROOT') !== false, $text);
+        // A project that does not show where its web root is: it says it cannot tell (and is not a failure).
+        [$rc, $text] = $run('mystery', $dir . '/mystery/state');
+        T::eq($rc, 0, $text);
+        T::ok(strpos($text, 'Could not tell whether the state directory lies inside the web root') !== false, $text);
+        // WordPress: the project folder is the web root.
+        mkdir($dir . '/wp', 0700, true);
+        touch($dir . '/wp/wp-config.php');
+        [$rc, $text] = $run('wp', $dir . '/wp/wp-content/redme-state');
+        T::eq($rc, 1, $text);
+        [$rc, $text] = $run('wp', $dir . '/wp-state');
+        T::ok(strpos($text, 'lies inside the web root') === false, 'control: a sibling of the WordPress folder: ' . $text);
+    } finally {
+        if ($had === null) {
+            unset($_SERVER['DOCUMENT_ROOT']);
+        } else {
+            $_SERVER['DOCUMENT_ROOT'] = $had;
+        }
+        rm_rf($dir);
+    }
+});
+
+test('without ext-posix a marker that says the store failed cannot be checked for its owner: the engine follows it, and says so once a day', static function () {
+    if (!function_exists('proc_open')) {
+        return;
+    }
+    $root = tmp_dir('noposix');
+    try {
+        $script = $root . '/child.php';
+        file_put_contents($script, '<?php
+require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . ';
+$dir = $argv[1];
+$plant = $argv[2] === "plant";
+$marker = RedmeShield\Shield::downMarkers($dir)[0];
+if ($plant) {
+    file_put_contents($marker, json_encode(["at" => time(), "logged" => time(), "why" => "planted"]));
+}
+$codes = [];
+$s = new RedmeShield\Shield(["stateDir" => $dir, "seed" => "unit-test-seed-0123456789", "background" => "off", "onEvent" => function ($e) use (&$codes) { if (($e["type"] ?? "") === "log") { $codes[] = $e["code"]; } }]);
+$s->decideRequest(["path" => "/.env", "clientIp" => "203.0.113.10"]);
+$st = $s->stats();
+echo json_encode(["posix" => function_exists("posix_geteuid"), "store" => $st["store"], "fault" => $st["storeFault"], "codes" => $codes]);
+');
+        $child = static function (string $dir, string $plant, bool $noPosix) use ($script, $root) {
+            $args = [PHP_BINARY, '-d', 'display_errors=0'];
+            if ($noPosix) {
+                $args[] = '-d';
+                $args[] = 'disable_functions=posix_geteuid,posix_getpwuid,posix_getuid';
+            }
+            $p = proc_open(array_merge($args, [$script, $dir, $plant]), [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, $root, ['PATH' => getenv('PATH') ?: '/usr/bin:/bin', 'TMPDIR' => sys_get_temp_dir(), 'REDME_SHIELD_QUIET' => '1']);
+            if (!is_resource($p)) {
+                throw new RuntimeException('cannot start php');
+            }
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]);
+            $err = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            proc_close($p);
+            $doc = json_decode($out, true);
+            T::ok(is_array($doc), 'the child answered: ' . $out . $err);
+            return $doc;
+        };
+        $note = static function () {
+            foreach ((array) glob(sys_get_temp_dir() . '/redme-shield-*.note') as $f) {
+                @unlink($f);
+            }
+        };
+        // Without ext-posix: the marker is followed and that is said.
+        $note();
+        $r = $child($root . '/s1', 'plant', true);
+        T::eq($r['posix'], false, 'the child really has no posix');
+        T::eq($r['store'], 'memory', 'the marker is followed');
+        T::ok(in_array('store_marker_unchecked', $r['codes'], true), json_encode($r));
+        // Said once a day, not once per request.
+        $r = $child($root . '/s1', 'plant', true);
+        T::eq($r['store'], 'memory');
+        T::ok(!in_array('store_marker_unchecked', $r['codes'], true), 'the second request in the same day says nothing: ' . json_encode($r));
+        // Control: no marker, no posix: files are used and nothing is said.
+        $note();
+        $r = $child($root . '/s2', 'none', true);
+        T::eq([$r['store'], $r['codes']], ['file', []]);
+        // Control: with ext-posix the marker is ours and followed as before, without that notice.
+        if (function_exists('posix_geteuid')) {
+            $note();
+            $r = $child($root . '/s3', 'plant', false);
+            T::eq($r['posix'], true);
+            T::eq($r['store'], 'memory');
+            T::ok(!in_array('store_marker_unchecked', $r['codes'], true), json_encode($r));
+        }
+    } finally {
+        rm_rf($root);
+    }
+});
+
+test('CLI doctor: without ext-posix it warns that the owner of the state directory and of the failure marker cannot be checked', static function () {
+    if (!function_exists('proc_open')) {
+        return;
+    }
+    $root = tmp_dir('doc-noposix');
+    try {
+        mkdir($root . '/site', 0700);
+        file_put_contents($root . '/site/.env', 'REDME_SHIELD_SEED=' . str_repeat('d', 64) . "\nREDME_SHIELD_STATE_DIR={$root}/state\n");
+        chmod($root . '/site/.env', 0600);
+        $doctor = static function (bool $noPosix) use ($root) {
+            $args = [PHP_BINARY, '-d', 'display_errors=0'];
+            if ($noPosix) {
+                $args = array_merge($args, ['-d', 'disable_functions=posix_geteuid,posix_getpwuid,posix_getuid']);
+            }
+            $p = proc_open(array_merge($args, [repo_file('php/bin/redme-shield'), 'doctor', '--offline']), [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, $root . '/site', ['PATH' => getenv('PATH') ?: '/usr/bin:/bin', 'TMPDIR' => sys_get_temp_dir()]);
+            if (!is_resource($p)) {
+                throw new RuntimeException('cannot start php');
+            }
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]) . (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            return [proc_close($p), $out];
+        };
+        [$rc, $out] = $doctor(true);
+        T::ok(preg_match('/! store +ext-posix is not loaded/', $out) === 1, $out);
+        T::eq($rc, 0, 'a warning, not a failure: ' . $out);
+        if (function_exists('posix_geteuid')) {
+            [, $out] = $doctor(false);
+            T::ok(strpos($out, 'ext-posix is not loaded') === false, 'control: with it, no such line: ' . $out);
+        }
+    } finally {
+        rm_rf($root);
+    }
+});
+
+test('a store that is full gives up expired and spent entries and reporting state before a quarantine that has not expired', static function () {
+    $dir = tmp_dir('fullq');
+    try {
+        $live = (time() + 3600) * 1000;
+        $spent = (time() - 5) * 1000;
+        $liveLeft = static function (FileStore $fs) {
+            $n = 0;
+            for ($i = 0; $i < 60; $i++) {
+                $n += $fs->get("q/11.0.{$i}.") !== null ? 1 : 0;
+            }
+            return $n;
+        };
+        // 60 quarantines that run out first by the file's own time, 150 documents with nothing live in them that are kept
+        // for a day, and some other state: over the cap by 14, with no reporting state to give up.
+        $a = new FileStore($dir . '/a', 256);
+        for ($i = 0; $i < 60; $i++) {
+            $a->set("q/11.0.{$i}.", ["11.0.{$i}.5" => $live], 3600);
+        }
+        for ($i = 0; $i < 150; $i++) {
+            $a->set("q/12.0.{$i}.", ["12.0.{$i}.5" => $spent, "12.0.{$i}.6" => $spent], 86400);
+        }
+        for ($i = 0; $i < 60; $i++) {
+            $a->set("st/13.0.{$i}.1", 2, 86400);
+        }
+        $gc = $a->gc();
+        T::ok($gc['kept'] <= 256, "the cap holds ({$gc['kept']} kept)");
+        T::eq($liveLeft($a), 60, 'every quarantine that has not expired is still there');
+        $spentLeft = 0;
+        for ($i = 0; $i < 150; $i++) {
+            $spentLeft += $a->get("q/12.0.{$i}.") !== null ? 1 : 0;
+        }
+        T::ok($spentLeft < 150, 'the documents with nothing live in them made room');
+        // With reporting state as well, and a flood of it: that goes first too.
+        $b = new FileStore($dir . '/b', 256);
+        for ($i = 0; $i < 60; $i++) {
+            $b->set("q/11.0.{$i}.", ["11.0.{$i}.5" => $live], 3600);
+        }
+        for ($i = 0; $i < 60; $i++) {
+            $b->set("st/13.0.{$i}.1", 2, 86400);
+        }
+        for ($i = 0; $i < 800; $i++) {
+            $b->set(($i % 2 ? 'is/' : 'b/') . $i, 1, 86400);
+            if ($i % 4 === 0) {
+                $b->set("q/12.0.{$i}.", ["12.0.{$i}.5" => $spent], 86400);
+            }
+        }
+        T::ok($b->gc()['kept'] <= 256);
+        T::eq($liveLeft($b), 60, 'a flood of reporting state and spent documents does not push a live quarantine out');
+        T::eq($b->get('st/13.0.0.1'), 2, 'nor the other state');
+        // Control: with nothing but live quarantines the cap still holds.
+        $c = new FileStore($dir . '/c', 256);
+        for ($i = 0; $i < 400; $i++) {
+            $c->set("q/14.0.{$i}.", ["14.0.{$i}.5" => $live], 3600);
+        }
+        T::ok($c->gc()['kept'] <= 256, 'the cap holds when everything is live');
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('memory store: when a kind is full, documents with nothing live in them go before any quarantine that has not expired', static function () {
+    $live = (microtime(true) + 3600) * 1000;
+    $spent = (microtime(true) - 5) * 1000;
+    foreach (['q', 'qs'] as $kind) {
+        $m = new MemoryStore(16); // 16 entries of each kind
+        for ($i = 0; $i < 10; $i++) {
+            $m->set("{$kind}/live{$i}", ["198.51.100.{$i}" => $live], 3600);
+        }
+        for ($i = 0; $i < 6; $i++) {
+            $m->set("{$kind}/spent{$i}", ["198.51.100.{$i}" => $spent], 3600);
+        }
+        $m->set("{$kind}/new", ['203.0.113.1' => $live], 3600);
+        $left = 0;
+        for ($i = 0; $i < 10; $i++) {
+            $left += $m->get("{$kind}/live{$i}") !== null ? 1 : 0;
+        }
+        T::eq($left, 10, "{$kind}: all ten live documents are kept");
+        T::ok($m->get("{$kind}/new") !== null, "{$kind}: and the new one is stored");
+        T::eq($m->get("{$kind}/spent0"), null, "{$kind}: a spent document made room");
+    }
+    // Control: other kinds are unchanged (the oldest quarter goes).
+    $o = new MemoryStore(16);
+    for ($i = 0; $i < 17; $i++) {
+        $o->set("is/{$i}", 1, 3600);
+    }
+    T::eq($o->get('is/0'), null);
+    T::eq($o->get('is/16'), 1);
+});
+
+test('canonical e-mail: the cases that can be run here (ext-intl and ext-mbstring both present; ext-mbstring switched off in a child process) are pinned; the ones without ext-intl are pinned at the folding step', static function () {
+    if (!function_exists('proc_open')) {
+        return;
+    }
+    $root = tmp_dir('canon');
+    try {
+        $script = $root . '/child.php';
+        file_put_contents($script, '<?php
+require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . ';
+$in = ["k" => "k@example.com", "kelvin" => "\u{212A}@example.com", "dotted_i" => "\u{0130}@example.com", "umlaut" => "\u{00C4}@example.com", "ligature" => "\u{FB01}@example.com", "circled" => "\u{24D0}@example.com", "fullwidth" => "\u{FF21}\u{FF20}\u{FF45}\u{FF58}\u{FF41}\u{FF4D}\u{FF50}\u{FF4C}\u{FF45}\u{FF0E}\u{FF43}\u{FF4F}\u{FF4D}", "ascii_capital" => "K.Tag+x@GMail.com"];
+$out = ["intl" => class_exists("Normalizer"), "mbstring" => function_exists("mb_strtolower") && function_exists("mb_substr"), "canon" => []];
+foreach ($in as $k => $v) {
+    $out["canon"][$k] = RedmeShield\Shield::canonicalEmail($v);
+}
+echo json_encode($out);
+');
+        $child = static function (array $ini) use ($script, $root) {
+            $args = [PHP_BINARY, '-d', 'display_errors=0'];
+            foreach ($ini as $x) {
+                $args[] = '-d';
+                $args[] = $x;
+            }
+            $p = proc_open(array_merge($args, [$script]), [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, $root, ['PATH' => getenv('PATH') ?: '/usr/bin:/bin']);
+            if (!is_resource($p)) {
+                throw new RuntimeException('cannot start php');
+            }
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]);
+            $err = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            proc_close($p);
+            $doc = json_decode($out, true);
+            T::ok(is_array($doc), 'the child answered: ' . $out . $err);
+            return $doc;
+        };
+        $k = 'k@example.com';
+        $plain = ['k' => $k, 'fullwidth' => 'a@example.com', 'ascii_capital' => 'ktag@gmail.com'];
+        $sorted = static function (array $a) {
+            ksort($a);
+            return $a;
+        };
+        $both = $child([]);
+        if ($both['intl'] && $both['mbstring']) {
+            // This PHP has both. Full normalisation: the Kelvin sign is k, the ligature is "fi", a circled letter is its letter, capitals outside ASCII are lower-cased.
+            T::eq($sorted($both['canon']), $sorted($plain + ['kelvin' => $k, 'dotted_i' => "i\u{0307}@example.com", 'umlaut' => "\u{00E4}@example.com", 'ligature' => 'fi@example.com', 'circled' => 'a@example.com']), 'both');
+            // ext-intl without ext-mbstring (the functions are switched off in the child): compatibility forms are
+            // folded and ASCII capitals lower-cased; a capital outside ASCII stays as it is.
+            $intlOnly = $child(['disable_functions=mb_strtolower,mb_substr']);
+            T::eq([$intlOnly['intl'], $intlOnly['mbstring']], [true, false], 'the child really has no mbstring functions');
+            T::eq($sorted($intlOnly['canon']), $sorted($plain + ['kelvin' => $k, 'dotted_i' => "\u{0130}@example.com", 'umlaut' => "\u{00C4}@example.com", 'ligature' => 'fi@example.com', 'circled' => 'a@example.com']), 'intl only');
+        }
+        // Without ext-intl (it cannot be switched off in a running PHP, and the engine has no setting for it): the text goes
+        // through foldWidth() instead of NFKC. That step is pinned: full-width ASCII and look-alike stops are folded, a
+        // Kelvin sign, a dotted capital I, a ligature and a circled letter are left as they are (lower-casing is then done
+        // by ext-mbstring where it is there, by ASCII lower-casing where it is not).
+        $fold = new ReflectionMethod(Shield::class, 'foldWidth');
+        if (PHP_VERSION_ID < 80100) {
+            $fold->setAccessible(true);
+        }
+        T::eq($fold->invoke(null, "\u{FF21}\u{FF20}\u{FF45}\u{FF58}\u{FF41}\u{FF4D}\u{FF50}\u{FF4C}\u{FF45}\u{FF0E}\u{FF43}\u{FF4F}\u{FF4D}"), 'A@example.com');
+        foreach (["\u{212A}@example.com", "\u{0130}@example.com", "\u{00C4}@example.com", "\u{FB01}@example.com", "\u{24D0}@example.com"] as $left) {
+            T::eq($fold->invoke(null, $left), $left, bin2hex($left) . ' is left as it is');
+        }
+        // What that means for a blocklist entry made from k@example.com (the hash of its canonical form, in every engine):
+        // a spelling that the full normalisation reads as k and the folding does not is not matched without ext-intl.
+        // Fewer people are matched, never more.
+        T::eq(Shield::emailHash("\u{212A}@example.com"), Shield::emailHash($k), 'with ext-intl: the Kelvin sign is the entry');
+        T::ok(hash('sha256', mb_strtolower($fold->invoke(null, "\u{212A}@example.com"), 'UTF-8')) === Shield::emailHash($k), 'without ext-intl but with ext-mbstring: lower-casing reads it as k');
+        T::ok(hash('sha256', strtolower($fold->invoke(null, "\u{212A}@example.com"))) !== Shield::emailHash($k), 'without both: it is not the entry');
+    } finally {
+        rm_rf($root);
+    }
+});
+
+test('CLI doctor: says as a warning that ext-intl, or ext-mbstring, is missing and what that means for non-ASCII e-mail addresses', static function () {
+    $rows = Cli::emailExtensionRows(false, true);
+    T::eq(count($rows), 1);
+    T::eq($rows[0][0], 'warn');
+    T::ok(strpos($rows[0][1], 'ext-intl is not loaded') !== false && strpos($rows[0][1], 'without full Unicode normalisation') !== false && strpos($rows[0][1], 'Kelvin sign') !== false && strpos($rows[0][1], 'blocking fewer people') !== false, $rows[0][1]);
+    T::ok(strpos($rows[0][2], 'ext-intl') !== false);
+    $rows = Cli::emailExtensionRows(true, false);
+    T::eq([count($rows), $rows[0][0]], [1, 'warn']);
+    T::ok(strpos($rows[0][1], 'ext-mbstring is not loaded') !== false, $rows[0][1]);
+    T::eq(count(Cli::emailExtensionRows(false, false)), 2);
+    T::eq(Cli::emailExtensionRows(true, true), [], 'control: nothing is said when both are there');
+    // The command itself: with ext-mbstring switched off in a child process, doctor shows the row (and still succeeds).
+    if (!function_exists('proc_open')) {
+        return;
+    }
+    $root = tmp_dir('doc-intl');
+    try {
+        mkdir($root . '/site', 0700);
+        file_put_contents($root . '/site/.env', 'REDME_SHIELD_SEED=' . str_repeat('d', 64) . "\nREDME_SHIELD_STATE_DIR={$root}/state\n");
+        chmod($root . '/site/.env', 0600);
+        $doctor = static function (array $ini) use ($root) {
+            $args = [PHP_BINARY, '-d', 'display_errors=0'];
+            foreach ($ini as $x) {
+                $args[] = '-d';
+                $args[] = $x;
+            }
+            $p = proc_open(array_merge($args, [repo_file('php/bin/redme-shield'), 'doctor', '--offline']), [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, $root . '/site', ['PATH' => getenv('PATH') ?: '/usr/bin:/bin', 'TMPDIR' => sys_get_temp_dir()]);
+            if (!is_resource($p)) {
+                throw new RuntimeException('cannot start php');
+            }
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]) . (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            return [proc_close($p), $out];
+        };
+        if (class_exists('Normalizer') && function_exists('mb_strtolower')) {
+            [, $out] = $doctor([]);
+            T::ok(strpos($out, 'ext-mbstring is not loaded') === false && strpos($out, 'ext-intl is not loaded') === false, 'control: with both, no such line');
+            [$rc, $out] = $doctor(['disable_functions=mb_strtolower,mb_substr']);
+            T::ok(preg_match('/! extensions +ext-mbstring is not loaded/', $out) === 1, $out);
+            T::eq($rc, 0, 'a warning, not a failure');
+        }
+    } finally {
+        rm_rf($root);
     }
 });

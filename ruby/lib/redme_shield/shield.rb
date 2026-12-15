@@ -44,6 +44,8 @@ module RedmeShield
       an = 'abcdefghijklmnopqrstuvwxyz0123456789'
       @pfx = (az[b[0] % 26] + an[b[1] % 36] + an[b[2] % 36] + an[b[3] % 36]).freeze
       @pfx_u = "#{@pfx}_".freeze
+      # A canary in the form this installation writes them (the prefix, `_` or an encoded one, 32 hex digits), whether or not it is one.
+      @look_alike = Regexp.new("#{Regexp.escape(@pfx)}(?:_|%5[fF])[0-9a-f]{32}", Regexp::NOENCODING)
       @issued = {}
       # Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
       @disabled = opts[:disabled] == true || RedmeShield.env_flag(env['REDME_SHIELD_DISABLED'])
@@ -72,7 +74,6 @@ module RedmeShield
       # Rule updates are signed by default: a rules document without a valid response signature is refused as a whole
       # (require_signed_lists: false / REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches that off: the 6.4.0 behaviour).
       @require_signed_lists = opts[:require_signed_lists] != false && !OFF_WORDS.include?(env['REDME_SHIELD_REQUIRE_SIGNED_LISTS'].to_s.strip.downcase)
-      @last_304_signed = false
       @extra_decoys = {}
       (opts[:extra_decoys] || {}).each { |k, v| @extra_decoys[k.to_s.downcase] = v.to_s if k.to_s.start_with?('/') }
       allow_paths = opts.key?(:allow_paths) && !opts[:allow_paths].nil? ? opts[:allow_paths] : RedmeShield.env_list(env['REDME_SHIELD_ALLOW_PATHS'])
@@ -86,6 +87,8 @@ module RedmeShield
       @quarantine = {}
       @quarantine_scoped = {}
       @q_sub = Hash.new(0)
+      @q_swept = nil
+      @imported = {} # entries taken from the shared state => when their file was last looked at
       @pending_probes = {}
       @etag = ''
       @last_error = nil
@@ -277,14 +280,26 @@ module RedmeShield
     # header value reaches us (bytes): the ASCII ones and the no-break space, as the Node.js engine counts it.
     SEC_FETCH_SITE_VALUES = %w[cross-site same-origin same-site none].freeze
     ORIGIN_RX = %r{\A(?:null|[a-z][a-z0-9+.-]{0,31}://[^ \t\n\v\f\r\xA0/]{1,255})\z}in
-    HEADER_TRIM_RX = /\A[ \t\n\v\f\r\xA0]+|[ \t\n\v\f\r\xA0]+\z/n
-    private_constant :SEC_FETCH_SITE_VALUES, :ORIGIN_RX, :HEADER_TRIM_RX
+    HEADER_SPACE = Array.new(256) { |b| [0x20, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0xa0].include?(b) }.freeze
+    BROWSER_HEADER_MAX = 300 # bytes: a longer value of one of the headers read here is taken as not there
+    private_constant :SEC_FETCH_SITE_VALUES, :ORIGIN_RX, :HEADER_SPACE, :BROWSER_HEADER_MAX
 
-    # The first value of a header that came more than once, as bytes; '' when it is not a string.
-    def first_header_value(v)
+    # The first value of a header that came more than once, as bytes; '' when it is not a string or longer than `max`.
+    def first_header_value(v, max = nil)
       v = v.first if v.is_a?(Array)
-      v.is_a?(String) ? v.b : ''
+      v.is_a?(String) && (max.nil? || v.bytesize <= max) ? v.b : ''
     end
+
+    # `v` (bytes) without the white space at both ends. Each byte is looked at once: no pattern is run over a value
+    # that the sender chose the length of.
+    def trim_header_value(v)
+      first = 0
+      last = v.bytesize
+      first += 1 while first < last && HEADER_SPACE[v.getbyte(first)]
+      last -= 1 while last > first && HEADER_SPACE[v.getbyte(last - 1)]
+      v.byteslice(first, last - first)
+    end
+    private :trim_header_value
 
     # True when the request was assembled by a web browser: it carries Sec-Fetch-Site or Origin in the form a browser
     # writes them, or (`page_load`) Upgrade-Insecure-Requests: 1, which a browser sends with a page load, also to
@@ -293,14 +308,16 @@ module RedmeShield
     # Basic credential, so such a request does not prove who wanted it. Requests from tools carry none of these
     # headers. `page_load` is false where a page load cannot be the cause: a page cannot make a browser load a page
     # with a credential header of its own choosing (other than Basic, through the address).
+    # A value of Sec-Fetch-Site, Origin or Upgrade-Insecure-Requests longer than BROWSER_HEADER_MAX bytes is taken as
+    # not there: a browser writes none of them that long.
     def sent_by_browser?(headers, page_load = true)
-      sfs = first_header_value(headers['sec-fetch-site'])
-      return true if !sfs.empty? && SEC_FETCH_SITE_VALUES.include?(sfs.gsub(HEADER_TRIM_RX, '').downcase)
+      sfs = first_header_value(headers['sec-fetch-site'], BROWSER_HEADER_MAX)
+      return true if !sfs.empty? && SEC_FETCH_SITE_VALUES.include?(trim_header_value(sfs).downcase)
 
-      origin = first_header_value(headers['origin'])
-      return true if !origin.empty? && origin.bytesize <= 300 && ORIGIN_RX.match?(origin.gsub(HEADER_TRIM_RX, ''))
+      origin = first_header_value(headers['origin'], BROWSER_HEADER_MAX)
+      return true if !origin.empty? && ORIGIN_RX.match?(trim_header_value(origin))
 
-      page_load && first_header_value(headers['upgrade-insecure-requests']).gsub(HEADER_TRIM_RX, '') == '1'
+      page_load && trim_header_value(first_header_value(headers['upgrade-insecure-requests'], BROWSER_HEADER_MAX)) == '1'
     end
 
     # Where a replayed canary can arrive, and what it proves. Returns nil or [nonce, where]:
@@ -317,12 +334,16 @@ module RedmeShield
 
         v = v.b
         v = v.byteslice(0, CANARY_SCAN_BYTES) if v.bytesize > CANARY_SCAN_BYTES
+        spent = budget[0] <= 0 || budget[1] <= 0
         hit = canary_in(v, budget)
         hit = canary_in(v.gsub(/%5f/i, '_'), budget) if hit.empty? && budget[0].positive? && v.include?('%5')
         # The budget is spent: the request holds eight values in the exact form of this installation's canaries that
         # are none, or its canary prefix hundreds of times. Nothing ordinary looks like that. It counts as a canary,
-        # so that filling a request with look-alikes does not hide a real one behind them.
-        hit = CANARY_STUFFED if hit.empty? && (budget[0] <= 0 || budget[1] <= 0)
+        # so that filling a request with look-alikes does not hide a real one behind them. That holds for the value
+        # during which the budget ran out; a value after that counts when it holds a whole look-alike (the prefix,
+        # `_` and a body in the form of a canary), and the four characters of the prefix alone, which ordinary text
+        # can contain, do not.
+        hit = CANARY_STUFFED if hit.empty? && (budget[0] <= 0 || budget[1] <= 0) && (!spent || @look_alike.match?(v))
         hit
       end
       weak = nil
@@ -391,11 +412,33 @@ module RedmeShield
 
     def q_delete(map, key)
       return if map.delete(key).nil?
-      return unless map.equal?(@quarantine) && !key.include?(':')
 
-      sub = key[0..key.rindex('.')]
+      @imported.delete(key)
+      return unless map.equal?(@quarantine)
+
+      sub = Net.quarantine_subnet(key)
+      return unless sub
+
       n = @q_sub[sub] - 1
       n.positive? ? @q_sub[sub] = n : @q_sub.delete(sub)
+    end
+
+    # Is there room for one more quarantine in the neighbourhood `sub` (at most MAX_PER_SUBNET)? When the count is at
+    # the limit, the quarantines that have run out are dropped first (they stand in the table until their address
+    # comes back or the table is full), at most once a second and over at most the 4096 entries the table holds.
+    def q_room?(sub)
+      return true if @q_sub[sub] < MAX_PER_SUBNET
+
+      now = now_ms
+      if @q_swept.nil? || now - @q_swept >= 1000
+        @q_swept = now
+        left = 4096
+        @quarantine.each do |k, exp|
+          q_delete(@quarantine, k) if exp <= now
+          break if (left -= 1) <= 0
+        end
+      end
+      @q_sub[sub] < MAX_PER_SUBNET
     end
 
     # `scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
@@ -407,46 +450,70 @@ module RedmeShield
 
       ttl = [[(ttl_ms.to_f.zero? ? @quarantine_ttl_ms : ttl_ms).to_f, 1000].max, MAX_QUARANTINE_MS].min
       scope = raw_scope.to_s.empty? ? '' : (raw_scope.start_with?('ua~') ? raw_scope : Net.clean_ip(raw_scope))
+      # The address itself was tested above; from here on it goes by the name it is quarantined under (see Net.quarantine_key).
+      name = Net.quarantine_key(ip)
       @lock.synchronize do
         if @escalate
           # Optional: first offence 2 minutes, second 10 minutes, then the full duration.
-          n = @strikes[ip] || 0
+          n = @strikes[name] || 0
           @strikes.delete(@strikes.first[0]) if @strikes.size >= 4096 && n.zero?
-          @strikes[ip] = n + 1
+          @strikes[name] = n + 1
           ttl = [ttl, n.zero? ? 120_000 : (n == 1 ? 600_000 : ttl)].min
         end
         if !scope.empty? && scope != ip
-          key = "#{ip}|#{scope}"
+          key = "#{name}|#{scope_name(scope)}"
           fresh = !q_hit(@quarantine_scoped, key)
           q_evict(@quarantine_scoped, 2048)
           @quarantine_scoped[key] = now_ms + ttl
           @shared&.put(key, ttl)
           return fresh
         end
-        fresh = !@quarantine.key?(ip)
+        fresh = !@quarantine.key?(name)
         if fresh
-          unless ip.include?(':')
-            sub = ip[0..ip.rindex('.')]
-            return false if @q_sub[sub] >= 64
+          # At most 64 quarantines in one IPv4 /24, and 64 quarantined /64s in one IPv6 /48.
+          sub = Net.quarantine_subnet(name)
+          if sub
+            return false unless q_room?(sub)
 
             @q_sub[sub] += 1
           end
           q_evict(@quarantine, 4096)
         end
-        @quarantine[ip] = now_ms + ttl
-        @shared&.put(ip, ttl)
+        @quarantine[name] = now_ms + ttl
+        @shared&.put(name, ttl)
         fresh
       end
     end
 
+    # The name a forwarded client goes by inside the name of a scoped quarantine.
+    def scope_name(scope)
+      scope.start_with?('ua~') ? scope : Net.quarantine_key(scope)
+    end
+
     def q_hit(map, key)
+      recheck = false
       @lock.synchronize do
         exp = map[key]
         if exp
-          return true if exp > now_ms
+          now = now_ms
+          if exp > now
+            # An entry that came from the shared state is looked at again while its client is being refused (at most
+            # once a second): when its file is gone, another worker has lifted the quarantine.
+            at = @imported[key]
+            return true if at.nil? || now - at < 1000
 
-          q_delete(map, key)
+            @imported[key] = now
+            recheck = true
+          else
+            q_delete(map, key)
+          end
         end
+      end
+      if recheck
+        return true unless @shared&.gone?(key)
+
+        @lock.synchronize { q_delete(map, key) }
+        return false
       end
       # Another worker of this server may have quarantined the address (only with state_dir).
       left = @shared&.remaining_ms(key)
@@ -457,23 +524,35 @@ module RedmeShield
 
       @lock.synchronize do
         unless map.key?(key)
-          if map.equal?(@quarantine) && !key.include?(':')
-            sub = key[0..key.rindex('.')]
-            @q_sub[sub] += 1
+          if map.equal?(@quarantine)
+            # Taken only while there is room in its neighbourhood, so that the count never passes the limit.
+            sub = Net.quarantine_subnet(key)
+            if sub
+              return false unless q_room?(sub)
+
+              @q_sub[sub] += 1
+            end
           end
           q_evict(map, map.equal?(@quarantine) ? 4096 : 2048)
         end
         map[key] = now_ms + left
+        @imported[key] = now_ms
       end
       true
     end
 
+    # Lifts the quarantine of an address (of its /64 for an IPv6 address in global unicast space), the scoped ones that
+    # name it, and with `state_dir` their entries in the shared folder.
     def unquarantine(ip)
+      cip = Net.clean_ip(ip)
+      return if cip.empty?
+
+      name = Net.quarantine_key(cip)
       @lock.synchronize do
-        q_delete(@quarantine, ip)
-        @quarantine_scoped.keys.each { |key| @quarantine_scoped.delete(key) if key.start_with?("#{ip}|") }
+        q_delete(@quarantine, name)
+        @quarantine_scoped.keys.each { |key| q_delete(@quarantine_scoped, key) if key.start_with?("#{name}|") }
       end
-      @shared&.drop(ip)
+      @shared&.drop_owner(name)
     end
 
     # Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''.
@@ -482,8 +561,9 @@ module RedmeShield
       if cip.empty? || Net.protected_ip?(cip)
         return !scope.empty? && !Net.protected_ip?(scope) && block.include?(scope) ? 'blocklist' : ''
       end
-      return 'quarantine' if (@shared || !@quarantine.empty?) && q_hit(@quarantine, cip)
-      return 'quarantine' if !scope.empty? && (@shared || !@quarantine_scoped.empty?) && q_hit(@quarantine_scoped, "#{cip}|#{scope}")
+      name = Net.quarantine_key(cip)
+      return 'quarantine' if (@shared || !@quarantine.empty?) && q_hit(@quarantine, name)
+      return 'quarantine' if !scope.empty? && (@shared || !@quarantine_scoped.empty?) && q_hit(@quarantine_scoped, "#{name}|#{scope_name(scope)}")
       return 'blocklist' if block.include?(cip)
       return 'blocklist' if !scope.empty? && !Net.protected_ip?(scope) && block.include?(scope)
 
@@ -584,6 +664,7 @@ module RedmeShield
                   ip
                 end
         at = Time.now.utc.strftime('%Y-%m-%dT%H:%M:%S.%LZ')
+        shown_path = event_path(path) # no control characters: the path goes into the operator's logs
         unless crawler.empty?
           # Crawler reports have a budget of their own, so they cannot use up the budget of other detections.
           b = v[:b_crawler]
@@ -595,13 +676,13 @@ module RedmeShield
           end
           b[:tokens] -= 1
           @recent.shift if @recent.length >= 20
-          @recent << { at: at, type: type, ip: shown, path: path[0, 120], rule: rule, crawler: crawler }
-          evt = { type: type, ip: shown, path: path[0, 120], rule: rule, crawler: crawler }
+          @recent << { at: at, type: type, ip: shown, path: shown_path, rule: rule, crawler: crawler }
+          evt = { type: type, ip: shown, path: shown_path, rule: rule, crawler: crawler }
           next
         end
         if type != 'refused'
           @recent.shift if @recent.length >= 20
-          @recent << { at: at, type: type, ip: shown, path: path[0, 120], rule: rule }
+          @recent << { at: at, type: type, ip: shown, path: shown_path, rule: rule }
           # `canary_trip` and `quarantine` each have a small budget of their own, so a flood of cheaper events
           # cannot keep them from the operator.
           b = type == 'canary_trip' ? v[:b_canary] : (type == 'quarantine' ? v[:b_quarantine] : v)
@@ -610,7 +691,7 @@ module RedmeShield
           b[:refill] = now
           if b[:tokens] >= 1
             b[:tokens] -= 1
-            evt = { type: type, ip: shown, path: path[0, 120], rule: rule }
+            evt = { type: type, ip: shown, path: shown_path, rule: rule }
           else
             v[:suppressed] += 1
           end
@@ -629,6 +710,14 @@ module RedmeShield
         arm_summary
       end
       notify(evt) if evt
+    end
+
+    CONTROL_RX = /[\x00-\x1f\x7f]/
+    private_constant :CONTROL_RX
+
+    # The first 120 characters of a path, with each control character replaced by `?`.
+    def event_path(path)
+      RedmeShield.bin(path.to_s[0, 120]).gsub(CONTROL_RX, '?')
     end
 
     def arm_summary
@@ -674,34 +763,41 @@ module RedmeShield
 
     # 404 / 401 answers per address. Default: observe and report. Quarantine is opt-in (`burst: 'quarantine'`),
     # because a shared address or a page with broken asset links can produce the same pattern.
-    def note_status(status, ip, scope, path)
+    # `browser`: the request was assembled by a browser (see sent_by_browser?). A page can make a visitor's browser ask
+    # for any number of missing paths, so such a request is counted and reported, and never moves the address towards a
+    # quarantine.
+    def note_status(status, ip, scope, path, browser = false)
       return if (status != 404 && status != 401) || ip.to_s.empty? || @burst == 'off' || Net.protected_ip?(ip)
 
-      tell = @lock.synchronize do
+      name = Net.quarantine_key(ip)
+      tell, act = @lock.synchronize do
         now = now_ms
-        b = @bursts[ip]
+        b = @bursts[name]
         if b.nil? || now - b[:t] > 60_000
           @bursts.delete(@bursts.first[0]) if b.nil? && @bursts.size >= 4096
-          b = { t: now, n: 0, told: false }
-          @bursts[ip] = b
+          b = { t: now, n: 0, own: 0, told: false, acted: false }
+          @bursts[name] = b
         end
         b[:n] += 1
-        if b[:n] >= @burst_threshold && !b[:told]
-          b[:told] = true
-        else
-          false
-        end
+        b[:own] += 1 unless browser
+        tell = b[:n] >= @burst_threshold && !b[:told]
+        act = !browser && b[:own] >= @burst_threshold && !b[:acted]
+        b[:told] = true if tell
+        b[:acted] = true if act
+        [tell, act]
       end
-      return unless tell
+      return unless tell || act
 
       crawler = @crw[:on] ? crawler_of_internal(ip, true) : ''
-      unless crawler.empty?
-        crawler_pass(crawler, 'burst', ip, path)
-        return
+      if tell
+        if crawler.empty?
+          @lock.synchronize { @cv[:bursts] += 1 }
+          seen('burst', ip, path, 'burst')
+        else
+          crawler_pass(crawler, 'burst', ip, path)
+        end
       end
-      @lock.synchronize { @cv[:bursts] += 1 }
-      seen('burst', ip, path, 'burst')
-      return unless @burst == 'quarantine' && @mode == 'enforce' && !@allow_ips.include?(ip)
+      return unless act && crawler.empty? && @burst == 'quarantine' && @mode == 'enforce' && !@allow_ips.include?(ip)
 
       seen('quarantine', ip, path, 'burst') if quarantine_ip(ip, @quarantine_ttl_ms, scope)
     end
@@ -723,6 +819,25 @@ module RedmeShield
       # the one the nearest proxy wrote; anything before it came with the request.
       hdr_raw = @client_ip_header.empty? ? '' : forwarded_text(headers[@client_ip_header])
       hdr_ip = hdr_raw.empty? ? '' : Net.clean_ip(hdr_raw[((hdr_raw.rindex(',') || -1) + 1)..])
+      if !hdr_ip.empty? && @tp_has_ranges && @trusted_proxies.include?(hdr_ip)
+        # The named header ends in one of the declared proxies (it is a list the proxies append to): the client is the
+        # right-most value that is not one of them. Without such a value the header says nothing.
+        hdr_ip = ''
+        rest = hdr_raw[0, [hdr_raw.rindex(',') || 0, 0].max]
+        n = 0
+        while !rest.empty? && n < 16
+          n += 1
+          i = rest.rindex(',')
+          c = Net.clean_ip(rest[((i || -1) + 1)..])
+          rest = i ? rest[0, i] : ''
+          break if c.empty? # a value that is no address: what is left of it says nothing
+          next if @trusted_proxies.include?(c)
+
+          hdr_ip = c
+          break
+        end
+        log('warn', 'header_holds_proxy', "#{@client_ip_header} (client_ip_header) ended in the address of one of the proxies declared in trusted_proxies. The right-most value that is not a declared proxy was taken as the client. Name a header in which your proxy puts the client address alone, if it sets one.")
+      end
 
       unless peer_trusted
         # Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -918,7 +1033,7 @@ module RedmeShield
         end
         if prot
           @lock.synchronize { @c[:protected_hits] += 1 }
-          notify({ type: 'protected_hit', rule: rule, ip: ip, path: path_l[0, 120] })
+          notify({ type: 'protected_hit', rule: rule, ip: ip, path: event_path(path_l) })
           # A protected caller is a real user: only the shape of the path leaves the process.
           auto_event('protected_hit', ip, { rule: rule, path: RedmeShield.shape_path(path_l, false) })
           return false
@@ -941,7 +1056,7 @@ module RedmeShield
         @c[:likely_legit] += 1 if !headers['cookie'].to_s.empty? || !headers['authorization'].to_s.empty?
         next if rule == 'quarantine' # follow-up requests of an already detected client would bury the paths that matter
 
-        key = path_l[0, 80]
+        key = event_path(path_l[0, 80])
         if @top_paths.key?(key)
           @top_paths[key] += 1
         elsif @top_paths.size < 64
@@ -952,7 +1067,8 @@ module RedmeShield
 
     # The verdict for one request: nil (let it through) or a Decision (answer with it and stop).
     # `headers`: a Hash with lower-case names. `req` is handed to the is_protected hook. Never raises.
-    def decide_request(method: 'GET', path: '/', query: '', host: '', client_ip: '', client_scope: '', headers: {}, req: nil)
+    # `_long`, from the Rack middleware of this gem only: the path as it was received is longer than MAX_PATH.
+    def decide_request(method: 'GET', path: '/', query: '', host: '', client_ip: '', client_scope: '', headers: {}, req: nil, _long: false)
       return nil if @disabled
 
       start_background if @cloud_enabled && @bg_pid != Process.pid
@@ -960,7 +1076,7 @@ module RedmeShield
       sample = (n & 31) == 1
       t0 = sample ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_microsecond) : 0
       begin
-        decide(method.to_s, RedmeShield.bin(path), RedmeShield.bin(query), RedmeShield.bin(host), client_ip, client_scope, headers || {}, req)
+        decide(method.to_s, RedmeShield.bin(path), RedmeShield.bin(query), RedmeShield.bin(host), client_ip, client_scope, headers || {}, req, _long == true)
       rescue StandardError => e
         @last_error = e.message.to_s[0, 120]
         nil # strict fail-open
@@ -975,13 +1091,17 @@ module RedmeShield
       end
     end
 
-    def decide(method, path, query, host, client_ip, client_scope, headers, req)
+    def decide(method, path, query, host, client_ip, client_scope, headers, req, long = false)
       raw = path.empty? ? '/' : RedmeShield.utf8(path)
-      raw = raw[0, MAX_PATH] if raw.length > MAX_PATH
+      if raw.length > MAX_PATH
+        raw = raw[0, MAX_PATH]
+        long = true
+      end
       pl = raw.downcase
-      # A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
-      # behind it) makes of such a path need not lie under the exempt prefix.
-      if !@allow_paths.empty? && !UNSETTLED_PATH_RX.match?(pl) && @allow_paths.any? { |ap| pl.start_with?(ap) }
+      # A path with a `..` or `.` segment, a doubled slash or a control character is never exempt, and neither is one
+      # longer than MAX_PATH (only its beginning is looked at): what the application (or a server behind it) makes of
+      # such a path need not lie under the exempt prefix.
+      if !@allow_paths.empty? && !long && !UNSETTLED_PATH_RX.match?(pl) && @allow_paths.any? { |ap| pl.start_with?(ap) }
         @lock.synchronize { @c[:passed] += 1 }
         return nil
       end
@@ -1138,10 +1258,12 @@ module RedmeShield
     end
 
     # Tell the engine how the application answered a request it let through (the Rack middleware does).
-    def note_response(status, ip, scope, path, method: 'GET', host: '', query: '', ua: '')
+    # `headers` (lower-case names), when given, are those of the request: a request a browser assembled never counts
+    # towards a burst quarantine.
+    def note_response(status, ip, scope, path, method: 'GET', host: '', query: '', ua: '', headers: nil)
       return if @disabled || (status != 404 && status != 401)
 
-      note_status(status, ip, scope, path)
+      note_status(status, ip, scope, path, @burst == 'quarantine' && headers.is_a?(Hash) && sent_by_browser?(headers))
       record_probe('recon_404', method, host, path, query, 404, ip, ua) if status == 404 && @cloud_enabled
     rescue StandardError
       nil # fail open

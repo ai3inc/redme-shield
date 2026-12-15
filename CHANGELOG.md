@@ -1,5 +1,83 @@
 # Changelog
 
+## 6.4.2 — fixes
+
+Upgrade is recommended for every install. Nothing has to be configured. Ordinary requests are answered as in 6.4.1.
+
+### Fixed (all five engines)
+
+- **An IPv6 client is quarantined together with its /64.** A client on IPv6 usually holds a whole /64 and can use
+  any address in it. A quarantine therefore names the /64 of an address in global unicast space (`2000::/3`); before,
+  it named one address, and the next request came from another one. At most 64 such networks of one /48 are
+  quarantined at a time, as at most 64 addresses of an IPv4 /24 are. Teredo and NAT64 addresses, which stand for one
+  IPv4 client each, are quarantined one by one as before. Reports, `stats()` and events show the client address
+  itself, as before. Block lists from the rule server are matched as sent.
+- **The limit of 64 quarantines in one /24 counts the ones that are still running.** Before (Node.js, Python, Go),
+  quarantines that had run out kept their place until their address came back, so a network that had once reached
+  the limit got no new quarantine until the process was restarted. Ruby: an entry read from the shared state folder
+  is taken only while the network is below the limit.
+- **`allowPaths` and unusual paths, continued.** A path longer than 2048 characters, a path with a control character
+  (as written or percent-encoded), and a path with a `.` or `..` segment that ends at a `;` are never exempt.
+- **A request filled with look-alike canaries.** Once the look-alikes have used up what a request may cost, a later
+  value counts only when it holds a complete look-alike. Before, a later value that merely contained the four
+  characters of the prefix counted as a canary.
+- **`burst: quarantine` and browsers.** A request a browser assembled (see 6.4.1) is still counted and reported, and
+  no longer moves an address towards a quarantine: a page can make a browser ask for any number of missing paths.
+  The default (`observe`) is unchanged.
+- **`clientIpHeader` naming a header your proxies append to.** With proxy ranges declared (`trustedProxies`), a
+  value of that header that is one of your own proxies is never taken as the client: the client is the right-most
+  value that is not one of them, and when there is none the header counts as absent. One line is logged. Without
+  declared ranges nothing changes.
+- **Rule updates** (paired installs): an answer whose body is not a rules document (`null`, a number, a list)
+  confirms nothing, and whether a "not modified" answer was signed is judged from that answer alone.
+- **Reports to the rule server:** of the 20 reports a burst may send, the last 5 are kept for a returned canary, so
+  a flood of decoy hits cannot keep that report from being sent.
+- **Paths in `onEvent` and `stats().recent`** show `?` in place of a control character.
+
+### Fixed (the response check: Node.js, Python, Go)
+
+- **The path of a request no longer switches the check off.** Before, a response to a path that ended like a static
+  file (`.png`, `.css`, `.js`, …) was not looked at, whatever the response was. Now a `.js`, `.mjs`, `.css` or `.svg`
+  response is left alone only when its `Content-Type` is that kind of file. Images, fonts, media and archives are
+  not text and were never looked at. The excluded prefixes of the check (`dlpAllowPaths` and the policy's own)
+  follow the rule for unusual paths above.
+- **A changed response does not keep a validator of the unchanged one.** When a value is replaced or masked before
+  the headers have gone out, `ETag`, `Content-MD5`, `Digest`, `Content-Digest` and `Repr-Digest` are removed: they
+  were computed from the body the application wrote. A response in which nothing was changed keeps them. See
+  SECURITY.md for the case in which the headers are already out.
+- **Node.js: responses over HTTP/2** (the compatibility API of `node:http2`) arrive whole. Before, with the check
+  on, a body that ended in a digit, a hyphen or the first character of a prefix lost its last characters.
+- **Go: the wait for the second piece of a value** never writes to the response while the handler may be setting
+  headers. A first piece that is held as a whole goes out with the handler's next `Write`, `Flush` or return, and
+  whether the response is looked at is decided from the headers of that moment.
+
+### Fixed (one engine)
+
+- **Ruby: `Sec-Fetch-Site`, `Origin` and `Upgrade-Insecure-Requests` of any length are read in a fixed, small amount
+  of work.** A value longer than 300 bytes counts as absent. Ruby installs should upgrade.
+- **Ruby:** `unquarantine` also lifts the entries that name a forwarded client and removes them from the shared
+  state folder, and a worker that had taken an entry from the folder drops it within about a second. The calls to
+  the rule server count every byte they read against their size limit, and connecting is inside their time limit.
+  The command line sets mode and owner of `.env` on the open file and reads it without following a link. A mount
+  point and a path in different encodings are joined as bytes.
+- **PHP: DNS verification of crawlers** (when switched on) runs at most two lookups at a time for the installation
+  and one per client network; a worker that finds no free place leaves the address queued and returns at once.
+- **PHP:** `REDME_SHIELD_TRUST_PROXY=0` makes the engine ignore forwarding headers (for a web server that clients
+  reach directly), and `doctor` names it. A state folder inside the document root is not used, and `doctor` reports
+  it. When the store is full, quarantines that are still running are the last to go. `doctor` says when `ext-intl`
+  or `ext-mbstring` is missing and what that means for the comparison of e-mail addresses, and one line is logged
+  when the shared store is not used because its owner could not be checked (no `ext-posix`).
+- **Python (ASGI, WSGI):** a request the engine decided to answer itself is never passed on to the application,
+  also when sending that answer fails. `doctor`
+  reads a response signature that is not plain text as invalid, and notes that a WSGI server cannot tell
+  `X_Forwarded_For` from `X-Forwarded-For`.
+- **Node.js:** a rule that names an unknown kind of decoy gets the default decoy. `util.inspect` and
+  `JSON.stringify` of an engine show no key material. `npx redme-shield scan` sends a key to the address that is set
+  in the same place as the key (the environment, or `.env`), as `doctor` does; `--url` decides otherwise.
+- **Go:** a single IPv6 address in a block list is taken from global unicast space only, as ranges already were.
+  `MaskIPs` also applies to the log line about an undeclared proxy. `CallbackHost` with an empty suffix finds
+  nothing. The command line takes content, mode and owner of `.env` from the same open file.
+
 ## 6.4.1 — fixes
 
 Upgrade is recommended for every install. Nothing has to be configured. Ordinary requests are answered as in 6.4.0.

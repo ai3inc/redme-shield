@@ -57,7 +57,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "6.4.1"
+SDK_VERSION = "6.4.2"
 __version__ = SDK_VERSION
 
 _MAX_RESP_BYTES = 4 * 1024 * 1024
@@ -113,7 +113,12 @@ _CANARY_MAX_HEADERS = 64
 _CANARY_MAX_PREFIXES = 256  # places per request where the canary prefix stands without a canary after it
 _CREDENTIAL_HEADER_RX = re.compile(r"auth|key|token|secret|passw|credential")
 _CANARY_STUFFED = "000000000000"  # stands for the nonce when a request was filled with look-alike tokens
-_UNSETTLED_PATH_RX = re.compile(r"/\.{1,2}(?:/|\Z)|//|\\|%2f|%5c|%2e")
+# A path in one of these forms is not settled: a dot segment (also one that ends at a `;`), a doubled or encoded
+# slash, a backslash, an encoded dot, or a control character (as it is or encoded). Applied to the lower-case path.
+_UNSETTLED_PATH_RX = re.compile(r"/\.{1,2}(?:[/;]|\Z)|//|\\|%2f|%5c|%2e|[\x00-\x1f\x7f]|%[01][0-9a-f]|%7f")
+_CTL_RX = re.compile(r"[\x00-\x1f\x7f]")
+_Q_SUB_MAX = 64    # quarantined addresses per IPv4 /24, and quarantined IPv6 /64s per /48
+_EV_RESERVE = 5.0  # of the 20 reports to the rule server a process may have ready, these are kept for a canary replay
 _ETAG_RX = re.compile(r"[\x21-\x7e]{1,128}\Z")
 _CACHE_MAGIC = b"redme-shield-cache 2 "
 
@@ -365,6 +370,42 @@ def _is_protected_ip(a) -> bool:
     if a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified:
         return True
     return any(a in n for n in _RFC1918_NETS if n.version == 6)
+
+
+def _q_key(a, sa: str) -> str:
+    """The name an address has in the quarantine tables. An IPv6 address in global unicast space (2000::/3, Teredo
+    2001::/32 left out) is named by its /64, because whoever holds one such address holds the whole /64. Every
+    other address is named by itself."""
+    if a.version == 4:
+        return sa
+    n = int(a) >> 64
+    if (n >> 61) != 1 or (n >> 32) == 0x20010000:
+        return sa
+    # The network address in its canonical text (lower case, zeros compressed), written out here because this runs
+    # for every IPv6 request while an address is quarantined: the first group is never zero, the last four always are.
+    g = [n >> 48, (n >> 32) & 0xFFFF, (n >> 16) & 0xFFFF, n & 0xFFFF]
+    while not g[-1]:
+        g.pop()
+    return ":".join(["%x" % x for x in g]) + "::/64"
+
+
+def _q_net(key: str) -> str:
+    """The wider network a quarantine name is counted under: the /24 of an IPv4 address, the /48 of an IPv6 /64.
+    '' for a name that is not counted."""
+    if ":" not in key:
+        return key[:key.rfind(".") + 1]
+    if key.endswith("/64"):
+        try:
+            return str(ipaddress.IPv6Address((int(ipaddress.IPv6Address(key[:-3])) >> 80) << 80)) + "/48"
+        except ValueError:
+            return ""
+    return ""
+
+
+def _event_path(path: str) -> str:
+    """A path as `on_event` and `stats().recent` show it: cut to 120 characters, control characters replaced."""
+    p = path[:120]
+    return _CTL_RX.sub("?", p) if _CTL_RX.search(p) else p
 
 
 def _is_protected_net(n) -> bool:
@@ -1004,7 +1045,17 @@ _DLP_VAULT_MAX = 64
 _DLP_VAULT_MIN_LEN = 20
 _DLP_TOKEN_MAX = 512
 _DLP_CT_DEFAULT = ("text/", "application/json", "application/xml", "application/x-ndjson")
-_DLP_STATIC_RX = re.compile(r"\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|gz|br|wasm)\Z")
+# A static file is not looked at. What says so is the response: its Content-Type must be the type the extension of
+# the path stands for. (Images, fonts, media and archives need no entry: their types are never looked at.)
+_DLP_STATIC_RX = re.compile(r"\.(m?js|css|svg)\Z")
+_DLP_STATIC_CT_RX = {
+    "js": re.compile(r"(?:text|application)/(?:x-)?(?:javascript|ecmascript)\s*(?:;|\Z)"),
+    "mjs": re.compile(r"(?:text|application)/(?:x-)?(?:javascript|ecmascript)\s*(?:;|\Z)"),
+    "css": re.compile(r"text/css\s*(?:;|\Z)"),
+    "svg": re.compile(r"image/svg\+xml\s*(?:;|\Z)"),
+}
+# Headers that describe the bytes of a body. They are taken off a response in which a value was replaced.
+_DLP_VALIDATORS = frozenset(("etag", "content-md5", "digest", "content-digest", "repr-digest"))
 _DLP_SHAPE_RX = re.compile(r"(?:/(?:~[0-9]{1,3})?){1,12}")   # what a reported path looks like: `/~7/~5`
 _DLP_ID_RX = re.compile(r"[A-Za-z0-9_.-]{1,24}")
 _DLP_SCHEME_RX = re.compile(r"[a-z][a-z0-9+.-]{1,15}")
@@ -1970,13 +2021,19 @@ class _DlpEngine:
             return c
 
 
-def _dlp_target(eng: _DlpEngine, status: int, header) -> bool:
-    """Whether a response is looked at, decided once from its status line and headers (`header(name)` -> lower-case value or '')."""
+def _dlp_target(eng: _DlpEngine, status: int, header, path: str = "") -> bool:
+    """Whether a response is looked at, decided once from its status line and headers (`header(name)` -> lower-case
+    value or ''). `path` is the request path: a script, a style sheet or an SVG image is left alone when the
+    response says it is one. The path alone decides nothing, because whoever sends the request chooses it."""
     if status < 200 or status in (204, 206, 304):
         return False
     ct = header("content-type")
     if not ct or not ct.startswith(eng.ct) or _DLP_UTF16_RX.search(ct):
         return False
+    if path and len(path) <= _MAX_PATH:
+        m = _DLP_STATIC_RX.search(path.lower())
+        if m is not None and _DLP_STATIC_CT_RX[m.group(1)].match(ct.strip()):
+            return False
     ce = header("content-encoding")
     if ce and ce != "identity":
         # Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
@@ -2794,6 +2851,7 @@ class Shield:
         _az, _an = "abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz0123456789"
         self._pfx = _az[_b[0] % 26] + _an[_b[1] % 36] + _an[_b[2] % 36] + _an[_b[3] % 36]
         self._pfx_u = self._pfx + "_"
+        self._lookalike_rx = re.compile(self._pfx + "(?:_|%5[fF])[0-9a-f]{32}")
         self._issued: dict[str, str] = {}
         br = block_response if isinstance(block_response, dict) else {}
         b_status = br.get("status")
@@ -2875,6 +2933,7 @@ class Shield:
         self._local_quarantine: dict[str, float] = {}
         self._scoped_quarantine: dict[str, float] = {}
         self._q_sub: dict[str, int] = {}
+        self._q_swept = float("-inf")
         self._etag: str | None = None
         self._q: queue.Queue = queue.Queue(maxsize=256)
         self._pending_probes: dict[str, dict] = {}
@@ -3209,6 +3268,10 @@ class Shield:
             return ""
         if len(v) > _CANARY_SCAN_BYTES:
             v = v[:_CANARY_SCAN_BYTES]
+        if budget[0] <= 0 or budget[1] <= 0:
+            # The budget was spent on an earlier value. This one counts only when it holds a complete look-alike
+            # (prefix, `_`, 32 hex characters); the four characters of the prefix alone can stand in any value.
+            return _CANARY_STUFFED if self._lookalike_rx.search(v) else ""
         hit = self._canary_in(v, budget)
         if not hit and budget[0] > 0 and "%5" in v:
             hit = self._canary_in(_PCT5F_RX.sub("_", v), budget)
@@ -3285,13 +3348,33 @@ class Shield:
     def _q_delete(self, store: dict, key: str) -> None:
         if store.pop(key, None) is None:
             return
-        if store is self._local_quarantine and ":" not in key:
-            sub = key[:key.rfind(".") + 1]
+        if store is self._local_quarantine:
+            sub = _q_net(key)
+            if not sub:
+                return
             n = self._q_sub.get(sub, 1) - 1
             if n > 0:
                 self._q_sub[sub] = n
             else:
                 self._q_sub.pop(sub, None)
+
+    def _q_sweep(self, now_m: float) -> None:
+        """Drops the quarantines that are over, so that the count per /24 (or /48) holds live ones only. Called with
+        the lock held, when a count stands at its limit, and at most once a second; the table has at most 4096 entries."""
+        if now_m - self._q_swept < 1.0:
+            return
+        self._q_swept = now_m
+        store = self._local_quarantine
+        for k in [k for k, exp in store.items() if exp <= now_m]:
+            self._q_delete(store, k)
+
+    def _unquarantine(self, a, sa: str) -> None:
+        """Lifts the quarantine an address is under (for an IPv6 address: the one of its /64), scoped ones included."""
+        key = _q_key(a, sa)
+        with self._lock:
+            self._q_delete(self._local_quarantine, key)
+            for k in [x for x in self._scoped_quarantine if x.startswith(key + "|")]:
+                self._scoped_quarantine.pop(k, None)
 
     def _q_evict(self, store: dict, cap: int) -> None:
         if len(store) <= cap:
@@ -3321,33 +3404,45 @@ class Shield:
             ssc = scope
         else:
             sc = _parse_ip(scope) if scope else None
-            ssc = str(sc) if sc is not None else ""
+            ssc = _q_key(sc, str(sc)) if sc is not None else ""
+        # The tables name an IPv6 client by its /64 (see _q_key); reports keep naming the address itself.
+        qa = _q_key(a, sa)
         with self._lock:
             if self._escalate:
                 # Optional: first offence 2 minutes, second 10 minutes, then the full duration.
-                n = self._strikes.get(sa, 0)
+                n = self._strikes.get(qa, 0)
                 if len(self._strikes) >= 4096 and not n:
                     self._strikes.pop(next(iter(self._strikes)), None)
-                self._strikes[sa] = n + 1
+                self._strikes[qa] = n + 1
                 ttl = min(ttl, 120.0 if n == 0 else 600.0 if n == 1 else ttl)
             now_m = time.monotonic()
-            if ssc and ssc != sa:
-                key = f"{sa}|{ssc}"
+            if ssc and ssc != qa:
+                key = f"{qa}|{ssc}"
                 fresh = not (self._scoped_quarantine.get(key, 0.0) > now_m)
                 self._q_evict(self._scoped_quarantine, 2048)
                 self._scoped_quarantine[key] = now_m + ttl
                 return fresh
-            fresh = sa not in self._local_quarantine
+            fresh = qa not in self._local_quarantine
             if fresh:
-                if a.version == 4:
-                    sub = sa[:sa.rfind(".") + 1]
+                sub = _q_net(qa)
+                if sub:
+                    # At most 64 quarantined addresses per IPv4 /24 and 64 quarantined /64s per IPv6 /48. The count
+                    # holds live quarantines only: at the limit, those that are over are dropped before it decides.
                     n = self._q_sub.get(sub, 0)
-                    if n >= 64:
-                        return False
+                    if n >= _Q_SUB_MAX:
+                        self._q_sweep(now_m)
+                        n = self._q_sub.get(sub, 0)
+                        if n >= _Q_SUB_MAX:
+                            return False
                     self._q_sub[sub] = n + 1
                 self._q_evict(self._local_quarantine, 4096)
-            self._local_quarantine[sa] = now_m + ttl
+            self._local_quarantine[qa] = now_m + ttl
             return fresh
+
+    def _q_held(self, ip: str) -> bool:
+        """Whether this address (text) is in the local quarantine at this moment."""
+        a = _parse_ip(ip)
+        return a is not None and self._q_hit(self._local_quarantine, _q_key(a, str(a)))
 
     def _q_hit(self, store: dict, key: str) -> bool:
         exp = store.get(key)
@@ -3368,9 +3463,9 @@ class Shield:
         scope_ok = sc is not None and not _is_protected_ip(sc)
         if a is None or _is_protected_ip(a):
             return "blocklist" if scope_ok and block.has(sc, ssc) else ""
-        if self._local_quarantine and self._q_hit(self._local_quarantine, sa):
+        if self._local_quarantine and self._q_hit(self._local_quarantine, _q_key(a, sa)):
             return "quarantine"
-        if sc is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{sa}|{ssc}"):
+        if sc is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{_q_key(a, sa)}|{_q_key(sc, ssc)}"):
             return "quarantine"
         if fleet and self._fleet and self._fleet_hit(sa):
             return "fleet"
@@ -3464,7 +3559,7 @@ class Shield:
                 body = body.replace("{N}", f"{_NOTICE_PREFIX[k]}{self._decoy_notice}\n" if self._decoy_notice and k in _NOTICE_PREFIX else "")
         # The link goes only to an address that is in the quarantine at this moment.
         mz = self._maze
-        if link and mz is not None and k in _MAZE_DECOY_LINK and self._q_hit(self._local_quarantine, ip):
+        if link and mz is not None and k in _MAZE_DECOY_LINK and self._q_held(ip):
             body += self._maze_link(mz, k, ip, path)
         raw_body = body.encode("utf-8")
         # Served the way a static file is: a stable validator and modification date (the same on every request and
@@ -3481,6 +3576,7 @@ class Shield:
         shown = ip
         if self._mask_ips and ip:
             shown = re.sub(r"\.\d+$", ".x", ip) if ":" not in ip else ":".join(ip.split(":")[:3]) + "::x"
+        shown_path = _event_path(path)
         if crawler:
             # Crawler reports have a budget of their own (10, one more every 6 s), so they cannot use up the budget
             # of other detections or fill the ring of recent ones.
@@ -3494,13 +3590,13 @@ class Shield:
             b["tokens"] -= 1.0
             if len(self._recent) >= 20:
                 self._recent.pop(0)
-            self._recent.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": typ, "ip": shown, "path": path[:120], "rule": rule, "crawler": crawler})
-            self._notify({"type": typ, "ip": shown, "path": path[:120], "rule": rule, "crawler": crawler})
+            self._recent.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": typ, "ip": shown, "path": shown_path, "rule": rule, "crawler": crawler})
+            self._notify({"type": typ, "ip": shown, "path": shown_path, "rule": rule, "crawler": crawler})
             return
         if typ != "refused":
             if len(self._recent) >= 20:
                 self._recent.pop(0)
-            self._recent.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": typ, "ip": shown, "path": path[:120], "rule": rule})
+            self._recent.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": typ, "ip": shown, "path": shown_path, "rule": rule})
             now = time.monotonic()
             # `canary_trip` and `quarantine` each have a small budget of their own (10, one more every 6 s), so a
             # flood of cheaper events cannot keep them from the operator.
@@ -3510,7 +3606,7 @@ class Shield:
             b["refill"] = now
             if b["tokens"] >= 1.0:
                 b["tokens"] -= 1.0
-                self._notify({"type": typ, "ip": shown, "path": path[:120], "rule": rule})
+                self._notify({"type": typ, "ip": shown, "path": shown_path, "rule": rule})
             else:
                 v["suppressed"] += 1
         if typ == "quarantine":
@@ -3571,28 +3667,41 @@ class Shield:
         except Exception:
             pass
 
-    def _note_status(self, status: int, a, scope, path: str) -> None:
+    def _note_status(self, status: int, a, scope, path: str, browser: bool = False) -> None:
         """404 / 401 answers per address. Default: observe and report. Quarantine is opt-in (burst="quarantine"),
-        because a shared address or a page with broken asset links can produce the same pattern."""
+        because a shared address or a page with broken asset links can produce the same pattern. `browser` says that
+        a browser assembled the request (see _sent_by_browser): it is counted and reported like any other, and it
+        never moves an address towards a quarantine, because a page on another site can make a visitor's browser
+        send any number of such requests."""
         if (status != 404 and status != 401) or a is None or self._burst == "off" or _is_protected_ip(a):
             return
         sa = str(a)
+        qa = _q_key(a, sa)
         now = time.monotonic()
-        b = self._bursts.get(sa)
+        # [start of the minute, requests, reported, requests no browser assembled, quarantine decided]
+        b = self._bursts.get(qa)
         if b is None or now - b[0] > 60.0:
             if b is None and len(self._bursts) >= 4096:
                 self._bursts.pop(next(iter(self._bursts)), None)
-            b = self._bursts[sa] = [now, 0, False]
+            b = self._bursts[qa] = [now, 0, False, 0, False]
         b[1] += 1
-        if b[1] >= self._burst_threshold and not b[2]:
+        if not browser:
+            b[3] += 1
+        report = b[1] >= self._burst_threshold and not b[2]
+        act = self._burst == "quarantine" and b[3] >= self._burst_threshold and not b[4]
+        if not report and not act:
+            return
+        crawler = self._crawler_of(a, sa) if self._crw["on"] else ""
+        if report:
             b[2] = True
-            crawler = self._crawler_of(a, sa) if self._crw["on"] else ""
             if crawler:
                 self._crawler_pass(crawler, "burst", sa, path)
-                return
-            self._cv["bursts"] += 1
-            self._seen("burst", sa, path, "burst")
-            if self._burst == "quarantine" and self.mode == "enforce" and not (len(self._allow_ips) and self._allow_ips.has(a, sa)):
+            else:
+                self._cv["bursts"] += 1
+                self._seen("burst", sa, path, "burst")
+        if act:
+            b[4] = True
+            if not crawler and self.mode == "enforce" and not (len(self._allow_ips) and self._allow_ips.has(a, sa)):
                 if self._quarantine_ip(sa, self.quarantine_ttl, str(scope) if scope is not None else ""):
                     self._seen("quarantine", sa, path, "burst")
 
@@ -3616,9 +3725,23 @@ class Shield:
         # When the header holds several values (a second header line, or a proxy that appends), the last one is the
         # one the nearest proxy wrote; anything before it came with the request.
         hdr_raw = (headers.get(self.client_ip_header) or "") if self.client_ip_header else ""
-        if len(hdr_raw) > _MAX_XFF:
+        hdr_cut = len(hdr_raw) > _MAX_XFF
+        if hdr_cut:
             hdr_raw = hdr_raw[-_MAX_XFF:]
         hdr_a = _parse_ip(hdr_raw[hdr_raw.rfind(",") + 1:]) if hdr_raw else None
+        if hdr_a is not None and self._tp_has_ranges and tp.has(hdr_a, str(hdr_a)):
+            # The last value is one of the declared proxies (the header is one that proxies append to, such as
+            # X-Forwarded-For): a proxy is never the client. The client is the right-most value outside the declared
+            # ranges; when there is none, the header counts as absent.
+            self._log("warn", "header_proxy_value", f"{self.client_ip_header} ended with an address inside trusted_proxies, so the nearest value outside those ranges was used as the client. client_ip_header is meant for a header that holds the client address alone (CF-Connecting-IP, True-Client-IP); with trusted_proxies declared, X-Forwarded-For is read without naming it there.")
+            hdr_a = None
+            for piece in hdr_raw.split(",")[(1 if hdr_cut else 0):-1][:-17:-1]:
+                cand = _parse_ip(piece)
+                if cand is None:
+                    break  # a value that is no address: what is left of it says nothing
+                if not tp.has(cand, str(cand)):
+                    hdr_a = cand
+                    break
 
         if not peer_trusted:
             # Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -3905,10 +4028,9 @@ class Shield:
             d["n"]["verified" if op else "unverified" if sure else "failed"] += 1
         if op:
             # Whatever the ordinary rules did to this address while the lookup ran is undone.
-            with self._lock:
-                self._q_delete(self._local_quarantine, sa)
-                for key in [x for x in self._scoped_quarantine if x.startswith(sa + "|")]:
-                    self._scoped_quarantine.pop(key, None)
+            qa = _parse_ip(sa)
+            if qa is not None:
+                self._unquarantine(qa, sa)
             self._seen("crawler_verified", sa, "", host[:120], op)
         job["done"].set()
 
@@ -4061,7 +4183,7 @@ class Shield:
                 self._log("warn", "hook_error", "is_protected raised an exception; the caller was treated as protected (not blocked). Fix the hook: while it raises, matched rules do not act.")
             if prot:
                 self._c["protected_hits"] += 1
-                self._notify({"type": "protected_hit", "rule": rule, "ip": sa, "path": pl[:120]})
+                self._notify({"type": "protected_hit", "rule": rule, "ip": sa, "path": _event_path(pl)})
                 # A protected caller is a real user: only the shape of the path leaves the process.
                 self._auto_event("protected_hit", sa, {"rule": rule, "path": shape_path(pl, False)})
                 return False
@@ -4113,12 +4235,14 @@ class Shield:
         if not lower and hdr:
             hdr = {str(k).lower(): str(v) for k, v in hdr.items()}
         pl = path or "/"
-        if len(pl) > _MAX_PATH:
+        long_path = len(pl) > _MAX_PATH
+        if long_path:
             pl = pl[:_MAX_PATH]
         pl = pl.lower()
-        # A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
-        # behind it) makes of such a path need not lie under the exempt prefix.
-        if self._allow_paths and not _UNSETTLED_PATH_RX.search(pl):
+        # A path with a `..` or `.` segment, a doubled slash or a control character is never exempt, and neither is
+        # one longer than the part that is looked at: what the application (or a server behind it) makes of such a
+        # path need not lie under the exempt prefix.
+        if self._allow_paths and not long_path and not _UNSETTLED_PATH_RX.search(pl):
             for ap in self._allow_paths:
                 if pl.startswith(ap):
                     c["passed"] += 1
@@ -4195,7 +4319,7 @@ class Shield:
 
         # 2. Local quarantine and the paired blocklist.
         ip_rule = self._ip_rule(a, sa, sc, ssc, not ssc and not test)
-        if not ip_rule and q_scope and not ssc and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{sa}|{q_scope}"):
+        if not ip_rule and q_scope and not ssc and a is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{_q_key(a, sa)}|{q_scope}"):
             ip_rule = "quarantine"
         if ip_rule and self._may_act(ip_rule, a, sa, sc, ssc, pl, req, test):
             if ip_rule == "fleet":
@@ -4577,7 +4701,7 @@ class Shield:
             return None
         own = tok["orig"] == self._orig(sa)
         # Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
-        held = self._q_hit(self._local_quarantine, sa) or (own and wall - tok["t"] < (120.0 if self._escalate else self.quarantine_ttl))
+        held = self._q_hit(self._local_quarantine, _q_key(a, sa)) or (own and wall - tok["t"] < (120.0 if self._escalate else self.quarantine_ttl))
         if not held:
             # Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
             if not own:
@@ -4716,15 +4840,18 @@ class Shield:
 
     def _dlp_begin(self, method: str, path: str, hdr: dict):
         """The engine to use for the response to this request, or None when the response is not looked at whatever
-        it turns out to be: the check is off, a HEAD request, an excluded path, a static file or a request with the
-        test token. (An `Upgrade` header of the request decides nothing: whoever sends the request could switch the
-        check off with it.)"""
+        it turns out to be: the check is off, a HEAD request, an excluded path or a request with the test token.
+        (An `Upgrade` header of the request decides nothing, and neither does the extension of the path: whoever
+        sends the request could switch the check off with either. See _dlp_target for static files.)"""
         eng = self._dlp
         if eng is None or method == "HEAD":
             return None
-        pl = (path or "/")[:_MAX_PATH].lower()
-        if pl.startswith(eng.skip) or _DLP_STATIC_RX.search(pl):
-            return None
+        # An excluded path counts only in a settled form (see _UNSETTLED_PATH_RX) and within the length limit.
+        pl = path or "/"
+        if eng.skip and len(pl) <= _MAX_PATH:
+            pl = pl.lower()
+            if pl.startswith(eng.skip) and not _UNSETTLED_PATH_RX.search(pl):
+                return None
         if self._test_digest is not None:
             got = hdr.get("x-redme-shield-test")
             if got and len(got) <= 256 and hmac.compare_digest(hashlib.sha256(got.encode("utf-8", "replace")).digest(), self._test_digest):
@@ -4783,12 +4910,12 @@ class Shield:
                 continue
             e[0] = now
             count, e[1] = min(e[1], 1_000_000), 0
-            self._notify({"type": "dlp_hit", "class": h["cls"], "rule": h["rule"], "act": h["act"], "n": count, "path": pl[:120], "status": status})
+            self._notify({"type": "dlp_hit", "class": h["cls"], "rule": h["rule"], "act": h["act"], "n": count, "path": _event_path(pl), "status": status})
             if not self.cloud_enabled:
                 continue
             self._ev_tokens = min(20.0, self._ev_tokens + (now - self._ev_refill))
             self._ev_refill = now
-            if self._ev_tokens < 1.0 or not self._cloud_ready():
+            if self._ev_tokens < 1.0 + _EV_RESERVE or not self._cloud_ready():
                 self._c["dropped_events"] += 1
                 continue
             self._ev_tokens -= 1.0
@@ -4813,7 +4940,9 @@ class Shield:
         self._ev_seen[key] = now
         self._ev_tokens = min(20.0, self._ev_tokens + (now - self._ev_refill))
         self._ev_refill = now
-        if self._ev_tokens < 1.0 or not self._cloud_ready():
+        # The last tokens are kept for the report of a canary replay, so that a flood of other reports (decoy hits
+        # from many addresses, for instance) cannot keep it from being sent.
+        if self._ev_tokens < (1.0 if kind == "canary_trip" else 1.0 + _EV_RESERVE) or not self._cloud_ready():
             self._c["dropped_events"] += 1
             return
         self._ev_tokens -= 1.0
@@ -4895,7 +5024,7 @@ class Shield:
                 signed = False
                 if rsig:
                     want = hmac.new(self._sec.encode(), f"resp\n{nonce}\n{resp.status}\n{hashlib.sha256(data).hexdigest()}".encode(), hashlib.sha256).hexdigest()
-                    if not hmac.compare_digest(rsig, want):
+                    if not hmac.compare_digest(str(rsig).encode("utf-8", "replace"), want.encode()):
                         if not aux:
                             self._cloud_fail("http", "bad response signature")
                         raise RuntimeError("bad_response_signature")
@@ -5358,6 +5487,10 @@ class ShieldMiddleware:
         host = ""
         client_ip = ""
         headers: dict = {}
+        pre = (None, None)
+        decision = None
+        # Only the decision is inside the fail-open `try`. Once the engine has decided to answer a request itself,
+        # the application is not called for it, also when sending that answer fails.
         try:
             for hk, hv in (scope.get("headers") or []):
                 name = hk.decode("latin1").lower()
@@ -5373,7 +5506,10 @@ class ShieldMiddleware:
             host = headers.get("host", "")
             decision = sh.decide_request(method, path, query, host, None, headers, req=scope, _lower=True, _pre=pre,
                                          _stream=sh._maze is not None and _on_asyncio())
-            if decision is not None:
+        except Exception:
+            decision = None
+        if decision is not None:
+            try:
                 code, ct, body = decision
                 extra = getattr(decision, "headers", None) or []
                 out = [(k.lower().encode("latin1"), v.encode("latin1")) for k, v in extra]
@@ -5387,9 +5523,9 @@ class ShieldMiddleware:
                 out += [(b"content-type", ct.encode("latin1")), (b"content-length", str(len(body)).encode("latin1"))]
                 await send({"type": "http.response.start", "status": code, "headers": out})
                 await send({"type": "http.response.body", "body": b"" if method == "HEAD" else body})
-                return
-        except Exception:
-            pass
+            except Exception:
+                pass  # the connection is gone; the request stays answered by the engine
+            return
         eng = None
         try:
             eng = sh._dlp_begin(method, path, headers) if sh._dlp is not None else None
@@ -5409,7 +5545,7 @@ class ShieldMiddleware:
             await self._dlp_run(eng, scope, receive, send, status_holder, client_ip, path)
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
-                sh._note_status(status_holder[0], pre[0], pre[1], path)
+                sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _sent_by_browser(headers))
             except Exception:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
@@ -5502,7 +5638,8 @@ class ShieldMiddleware:
         application's messages are passed on as they are.
 
         The start message of a response that has a Content-Length waits for the first body message (which follows at
-        once), so that `Cache-Control: private, no-store` can be set when a value in it is replaced. A streamed
+        once), so that `Cache-Control: private, no-store` can be set, and a validator of the old bytes (ETag,
+        Content-MD5, a digest header) taken off, when a value in it is replaced. A streamed
         response is never made to wait. An unfinished candidate at the end of a piece is passed on as it is when no
         next piece comes within 100 ms (asyncio only; on another event loop it waits for the next piece)."""
         sh = self.shield
@@ -5517,15 +5654,21 @@ class ShieldMiddleware:
                 except Exception:
                     pass
 
-        async def flush_start(no_store=False):
+        async def flush_start(changed=False):
             msg = state["start"]
             if msg is None:
                 return
             state["start"] = None
-            if no_store:
+            if changed:
+                # A value in the body was replaced: a validator the application made from the old bytes does not go
+                # out with the new ones, and (unless dlp_no_store is off) the response is not to be stored.
                 try:
+                    drop = _DLP_VALIDATORS | {"cache-control"} if sh._dlp_no_store else _DLP_VALIDATORS
+                    hs = [h for h in (msg.get("headers") or []) if bytes(h[0]).decode("latin1").lower() not in drop]
+                    if sh._dlp_no_store:
+                        hs.append((b"cache-control", b"private, no-store"))
                     msg = dict(msg)
-                    msg["headers"] = [h for h in (msg.get("headers") or []) if bytes(h[0]).lower() != b"cache-control"] + [(b"cache-control", b"private, no-store")]
+                    msg["headers"] = hs
                 except Exception:
                     pass
             await send(msg)
@@ -5563,9 +5706,9 @@ class ShieldMiddleware:
                     hs = {}
                     for hk, hv in (msg.get("headers") or []):
                         hs[bytes(hk).decode("latin1").lower()] = bytes(hv).decode("latin1").lower()
-                    if state["st"] is None and _dlp_target(eng, status_holder[0], lambda name: hs.get(name, "")):
+                    if state["st"] is None and _dlp_target(eng, status_holder[0], lambda name: hs.get(name, ""), path):
                         state["st"] = sh._dlp_start(eng, client_ip)
-                        if eng.swap and sh._dlp_no_store and "content-length" in hs:
+                        if eng.swap and "content-length" in hs:
                             state["start"] = msg
                             return
                     elif state["st"] is None:
@@ -5638,6 +5781,10 @@ class ShieldWSGIMiddleware:
         host = ""
         client_ip = ""
         headers = {}
+        pre = (None, None)
+        decision = None
+        # Only the decision is inside the fail-open `try`. Once the engine has decided to answer a request itself,
+        # the application is not called for it: an error while the answer is handed to the server goes to the server.
         try:
             method = environ.get("REQUEST_METHOD", "GET")
             path = environ.get("PATH_INFO", "/") or "/"
@@ -5647,18 +5794,20 @@ class ShieldWSGIMiddleware:
                 if k.startswith("HTTP_"):
                     headers[k[5:].replace("_", "-").lower()] = str(v)
             pre = sh._resolve(environ.get("REMOTE_ADDR", "") or "", headers)
+            # The address every decision for this request uses; what is reported about the request names the same one.
+            client_ip = str(pre[0]) if pre[0] is not None else ""
             decision = sh.decide_request(method, path, query, host, None, headers, req=environ, _lower=True, _pre=pre)
-            if decision is not None:
-                code, ct, body = decision
-                extra = list(getattr(decision, "headers", None) or [])
-                etag = next((v for k, v in extra if k == "ETag"), None)
-                if etag and headers.get("if-none-match") == etag:
-                    start_response("304 Not Modified", extra)
-                    return [b""]
-                start_response(f"{code} {_REASONS.get(code, 'Error')}", extra + [("Content-Type", ct), ("Content-Length", str(len(body)))])
-                return [b"" if method == "HEAD" else body]
         except Exception:
-            pass
+            decision = None
+        if decision is not None:
+            code, ct, body = decision
+            extra = list(getattr(decision, "headers", None) or [])
+            etag = next((v for k, v in extra if k == "ETag"), None)
+            if etag and headers.get("if-none-match") == etag:
+                start_response("304 Not Modified", extra)
+                return [b""]
+            start_response(f"{code} {_REASONS.get(code, 'Error')}", extra + [("Content-Type", ct), ("Content-Length", str(len(body)))])
+            return [b"" if method == "HEAD" else body]
         eng = None
         try:
             eng = sh._dlp_begin(method, path, headers) if sh._dlp is not None else None
@@ -5669,17 +5818,23 @@ class ShieldWSGIMiddleware:
         status_holder = [200]
         # Response check: `st` is None until the application has given status and headers, then a state or False.
         # The call to the server's start_response waits for the first piece of a response that has a Content-Length,
-        # so that `Cache-Control: private, no-store` can be set when a value in it is replaced.
+        # so that `Cache-Control: private, no-store` can be set, and a validator of the old bytes (ETag, Content-MD5,
+        # a digest header) taken off, when a value in it is replaced.
         d = {"st": None, "pending": None, "write": None} if eng is not None else None
 
-        def _dlp_flush(no_store=False):
+        def _dlp_flush(changed=False):
             pend = d["pending"]
             if pend is None:
                 return
             d["pending"] = None
             status, hs, exc_info = pend
-            if no_store:
-                hs = [h for h in hs if str(h[0]).lower() != "cache-control"] + [("Cache-Control", "private, no-store")]
+            if changed:
+                # A value in the body was replaced: a validator the application made from the old bytes does not go
+                # out with the new ones, and (unless dlp_no_store is off) the response is not to be stored.
+                drop = _DLP_VALIDATORS | {"cache-control"} if sh._dlp_no_store else _DLP_VALIDATORS
+                hs = [h for h in hs if str(h[0]).lower() not in drop]
+                if sh._dlp_no_store:
+                    hs.append(("Cache-Control", "private, no-store"))
             d["write"] = start_response(status, hs, exc_info) if exc_info else start_response(status, hs)
 
         def _dlp_write(data):
@@ -5698,10 +5853,10 @@ class ShieldWSGIMiddleware:
                 try:
                     hs = {str(k).lower(): str(v).lower() for k, v in response_headers}
                     d["pending"] = None
-                    if _dlp_target(eng, status_holder[0], lambda name: hs.get(name, "")):
+                    if _dlp_target(eng, status_holder[0], lambda name: hs.get(name, ""), path):
                         if not d["st"]:
-                            d["st"] = sh._dlp_start(eng, str(pre[0]) if pre[0] is not None else "")
-                        if eng.swap and sh._dlp_no_store and "content-length" in hs:
+                            d["st"] = sh._dlp_start(eng, client_ip)
+                        if eng.swap and "content-length" in hs:
                             d["pending"] = (status, list(response_headers), exc_info)
                             return _dlp_write
                     else:
@@ -5727,12 +5882,11 @@ class ShieldWSGIMiddleware:
                 _dlp_flush()
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
-                sh._note_status(status_holder[0], pre[0], pre[1], path)
+                sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _sent_by_browser(headers))
             except Exception:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
             try:
-                client_ip = sh.resolve_client(environ.get("REMOTE_ADDR", "") or "", headers)[0]
                 sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""))
             except Exception:
                 pass

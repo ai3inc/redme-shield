@@ -39,7 +39,8 @@ class HardeningTest < Minitest::Test
       'CRAWLER_MIN_V4' => c::MIN_V4, 'CRAWLER_MIN_V6' => c::MIN_V6, 'CRAWLER_MAX_BYTES' => c::MAX_BYTES, 'CRAWLER_MAX_ENTRIES' => c::MAX_ENTRIES,
       'CRAWLER_DNS_CACHE' => c::DNS_CACHE, 'CRAWLER_DNS_FLYING' => c::DNS_FLYING, 'CRAWLER_DNS_OK_MS' => c::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => c::DNS_NO_MS,
       'CRAWLER_DNS_ERR_MS' => c::DNS_ERR_MS, 'CRAWLER_GROW' => c::GROW, 'CRAWLER_GROW_ENTRIES' => c::GROW_ENTRIES, 'CRAWLER_GROW_V4' => c::GROW_V4,
-      'CRAWLER_GROW_V6' => c::GROW_V6, 'CRAWLER_MAX_V4' => c::MAX_V4, 'CRAWLER_MAX_V6' => c::MAX_V6, 'CRAWLER_TOTAL_V4' => c::TOTAL_V4, 'CRAWLER_TOTAL_V6' => c::TOTAL_V6
+      'CRAWLER_GROW_V6' => c::GROW_V6, 'CRAWLER_MAX_V4' => c::MAX_V4, 'CRAWLER_MAX_V6' => c::MAX_V6, 'CRAWLER_TOTAL_V4' => c::TOTAL_V4, 'CRAWLER_TOTAL_V6' => c::TOTAL_V6,
+      'EVENT_RESERVE' => RedmeShield::EVENT_RESERVE
     }
     map.each do |name, mine|
       assert node.key?(name), "#{name} is no longer a constant of the Node.js engine: update this table"
@@ -184,6 +185,191 @@ class HardeningTest < Minitest::Test
         assert_equal ino, File.stat(env).ino, 'rewritten in place where the file cannot be replaced'
         assert_includes File.read(env), 'REDME_SHIELD_MODE="observe"'
       end
+      assert_equal [], Dir.glob(File.join(dir, '**', '*.tmp.*'), File::FNM_DOTMATCH)
+    end
+  end
+
+  # ---- 6.4.2 -----------------------------------------------------------------------------------------------------------
+
+  def test_a_browser_header_of_any_length_is_decided_at_once_and_one_longer_than_300_bytes_is_taken_as_not_there
+    s = shield
+    by = ->(h, page_load = true) { s.send(:sent_by_browser?, h, page_load) }
+    spaces = ' ' * 80_000
+    # Pure white space on both sides of a letter, around a valid Origin: the answer comes at once. (Timed on Ruby 4.0;
+    # the check runs no pattern over the value, so it does not depend on the regular expression engine of any version.)
+    [{ 'sec-fetch-site' => "x#{spaces}x", 'origin' => 'https://example.com' }, { 'sec-fetch-site' => "#{spaces}x#{spaces}", 'origin' => 'https://example.com' },
+     { 'origin' => "x#{spaces}x" }, { 'upgrade-insecure-requests' => "x#{spaces}x", 'origin' => 'https://example.com' }, { 'upgrade-insecure-requests' => "\t#{spaces}1" }].each do |h|
+      best = Array.new(3) do
+        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        got = by.call(h)
+        [Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0, got]
+      end
+      assert_operator best.map(&:first).min, :<, 0.05, h.keys.inspect
+      assert_equal h.key?('origin') && h['origin'].start_with?('https'), best.last.last, h.transform_values { |v| v[0, 12] }.inspect
+    end
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    d = s.decide_request(path: '/.env', client_ip: '203.0.113.30', headers: { 'sec-fetch-site' => "x#{spaces}x", 'origin' => 'https://example.com' })
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0, :<, 0.25, 'a whole decoy request'
+    assert_equal 200, d.status
+    assert_equal false, s.blocked(ip: '203.0.113.30'), 'a browser request quarantines nobody'
+    # Ordinary values decide as before, with the white space the engine has always trimmed (including 0xA0 and \v).
+    ["\v\xA0none\f\r".b, " \tSame-Origin\n", 'cross-site'].each { |v| assert by.call('sec-fetch-site' => v), v.inspect }
+    ["\xA0https://example.com\xA0".b, "\vnull\f", ' https://a.example '].each { |v| assert by.call('origin' => v), v.inspect }
+    assert by.call('upgrade-insecure-requests' => "\xA0 1\v".b)
+    ['none!', "\xA0\xA0".b, '', ' '].each { |v| refute by.call('sec-fetch-site' => v), v.inspect }
+    # 300 bytes still count, 301 do not (the value is taken as absent).
+    assert by.call('sec-fetch-site' => 'none' + (' ' * 296))
+    refute by.call('sec-fetch-site' => 'none' + (' ' * 297))
+    assert by.call('origin' => 'null' + (' ' * 296))
+    refute by.call('origin' => 'null' + (' ' * 297))
+    assert by.call('upgrade-insecure-requests' => '1' + (' ' * 299))
+    refute by.call('upgrade-insecure-requests' => '1' + (' ' * 300))
+    refute by.call('sec-fetch-site' => ['x' * 400, 'none']), 'only the first value of a repeated header counts'
+    assert by.call('sec-fetch-site' => ['none', 'x' * 400])
+  end
+
+  # The names of the files and the open descriptors a test replaces: only while `armed` is set.
+  module Swap
+    class << self
+      attr_accessor :armed, :on_open, :seen, :at
+    end
+  end
+
+  module SwapOpen
+    def open(path, *rest, **kw, &blk)
+      Swap.on_open.call(path.to_s) if Swap.armed && Swap.at == :open && !Swap.seen
+      super
+    end
+  end
+  File.singleton_class.prepend(SwapOpen)
+
+  module SwapFsync
+    def fsync
+      r = super
+      Swap.on_open.call(path.to_s) if Swap.armed && Swap.at == :fsync && !Swap.seen
+      r
+    end
+  end
+  File.prepend(SwapFsync)
+
+  # Runs the block with `hook` called with the name of the file just before the next `File.open` (at: :open) or right
+  # after the next `fsync` (at: :fsync) of one.
+  def with_swap(hook, at: :open)
+    Swap.armed = true
+    Swap.at = at
+    Swap.seen = false
+    Swap.on_open = hook
+    yield
+  ensure
+    Swap.armed = false
+    Swap.on_open = nil
+  end
+
+  def test_cli_the_mode_and_owner_of_a_new_env_are_set_on_the_open_file_never_on_a_name_that_may_have_been_swapped
+    Dir.mktmpdir('rms-swap') do |dir|
+      victim = File.join(dir, 'victim')
+      File.write(victim, "the victim's own bytes\n")
+      File.chmod(0o644, victim)
+      env = File.join(dir, '.env')
+      File.write(env, "A=1\n")
+      File.chmod(0o600, env)
+      # Between the write of the temporary file and the change of its mode, its name is made a link to another file.
+      with_swap(lambda do |name|
+        next unless name.include?('.tmp.')
+
+        Swap.seen = true
+        File.delete(name)
+        File.symlink(victim, name)
+      end, at: :fsync) do
+        RedmeShield::CLI.upsert_env_file(env, { 'REDME_SHIELD_MODE' => 'observe' })
+      end
+      assert Swap.seen, 'the hook ran (control)'
+      assert_equal 0o644, File.stat(victim).mode & 0o777, 'the file the name pointed to was not touched'
+      assert_equal "the victim's own bytes\n", File.read(victim)
+      # Control: without the swap the new file has the mode of the old one.
+      other = File.join(dir, 'other')
+      Dir.mkdir(other)
+      File.write(File.join(other, '.env'), "B=2\n")
+      File.chmod(0o640, File.join(other, '.env'))
+      RedmeShield::CLI.upsert_env_file(File.join(other, '.env'), { 'REDME_SHIELD_MODE' => 'observe' })
+      assert_equal 0o640, File.stat(File.join(other, '.env')).mode & 0o777
+    end
+  end
+
+  def test_cli_the_env_is_read_through_one_descriptor_that_does_not_follow_a_link_and_the_output_of_crawlers_update_is_treated_the_same
+    Dir.mktmpdir('rms-read') do |dir|
+      secret = File.join(dir, 'other-file')
+      File.write(secret, "NOT_YOURS=1\n")
+      env = File.join(dir, '.env')
+      File.write(env, "A=1\n")
+      # The name becomes a link between the moment the file is looked at and the moment it is read.
+      with_swap(lambda do |name|
+        next unless name == env
+
+        Swap.seen = true
+        File.delete(env)
+        File.symlink(secret, env)
+      end) do
+        assert_equal 'symlink', RedmeShield::CLI.upsert_env_file(env, { 'REDME_SHIELD_MODE' => 'observe' })[:state]
+      end
+      assert Swap.seen
+      assert_equal "NOT_YOURS=1\n", File.read(secret), 'nothing was written through the link and nothing read from it was copied'
+      assert File.symlink?(env)
+      # The same for the environment settings read by `doctor` and for `crawlers update --out`.
+      File.delete(env)
+      File.write(env, "REDME_SHIELD_MODE=observe\n")
+      known, = RedmeShield::CLI.read_settings(dir)
+      assert_equal 'observe', known.dig('REDME_SHIELD_MODE', 0), 'control'
+      with_swap(lambda do |name|
+        next unless name == env
+
+        Swap.seen = true
+        File.delete(env)
+        File.symlink(secret, env)
+      end) do
+        known, = RedmeShield::CLI.read_settings(dir)
+        assert_nil known['NOT_YOURS']
+        assert_nil known['REDME_SHIELD_MODE'], 'a link is not read'
+      end
+      src = RedmeShield::Crawlers::SPEC['src']
+      transport = lambda do |_m, url, _h, _b, _t, _max|
+        id = src.key(url)
+        { status: 200, headers: {}, body: RedmeShield::Crawlers.builtin_lists[id].join("\n"), error: '' }
+      end
+      run = lambda do |target|
+        out = StringIO.new
+        err = StringIO.new
+        rc = RedmeShield::CLI.new(out: out, err: err, transport: transport, sleeper: ->(*) {}).run(['crawlers', 'update', '--out', target], dir)
+        [rc, out.string + err.string]
+      end
+      out_file = File.join(dir, 'ranges.json')
+      File.write(out_file, '{}')
+      File.chmod(0o640, out_file)
+      rc, text = run.call(out_file)
+      assert_equal 0, rc, text
+      assert_equal 0o640, File.stat(out_file).mode & 0o777, 'control: an ordinary output file keeps its mode'
+      assert_includes File.read(out_file), '"ops"'
+      victim = File.join(dir, 'victim')
+      File.write(victim, 'precious')
+      File.chmod(0o644, victim)
+      linked = File.join(dir, 'linked.json')
+      File.symlink(victim, linked)
+      rc, text = run.call(linked)
+      assert_equal [1, 'precious', 0o644], [rc, File.read(victim), File.stat(victim).mode & 0o777], text
+      assert_match(/symbolic link/, text)
+      swapped = File.join(dir, 'swapped.json')
+      File.write(swapped, '{}')
+      with_swap(lambda do |name|
+        next unless name == swapped
+
+        Swap.seen = true
+        File.delete(swapped)
+        File.symlink(victim, swapped)
+      end) do
+        rc, text = run.call(swapped)
+        assert_equal 1, rc, text
+      end
+      assert_equal 'precious', File.read(victim)
       assert_equal [], Dir.glob(File.join(dir, '**', '*.tmp.*'), File::FNM_DOTMATCH)
     end
   end
@@ -547,11 +733,14 @@ require 'socket'
 # nothing leaves the process, and the other end plays the server.
 module FakeTcp
   class << self
-    attr_accessor :sock
+    attr_accessor :sock, :delay
   end
 
   def open(*args, **kw, &blk)
-    FakeTcp.sock || super
+    return super unless FakeTcp.sock
+
+    sleep FakeTcp.delay if FakeTcp.delay
+    FakeTcp.sock
   end
 end
 TCPSocket.singleton_class.prepend(FakeTcp)
@@ -679,6 +868,77 @@ class HttpLimitsTest < Minitest::Test
     assert_equal [0, 'RESPONSE_TOO_LARGE'], [res[:status], res[:error]]
     res, = call_server(max_bytes: 10) { |w, _| w.write(reply('HTTP/1.1 200 OK', { 'Transfer-Encoding' => 'chunked' }, "14\r\n#{'a' * 20}\r\n0\r\n\r\n")) }
     assert_equal [0, 'RESPONSE_TOO_LARGE'], [res[:status], res[:error]]
+  end
+
+  def test_everything_read_for_one_call_counts_against_the_body_limit_and_the_head_limit_chunk_lines_and_trailers_included
+    # A chunk-size line that never ends.
+    res, secs, sock, written = call_server(timeout_ms: 5000, max_bytes: 100) do |w, over|
+      w.write(reply('HTTP/1.1 200 OK', { 'Transfer-Encoding' => 'chunked' }))
+      w.write('1' * 8000) until over.call
+    end
+    assert_equal [0, 'RESPONSE_TOO_LARGE'], [res[:status], res[:error]]
+    assert_operator secs, :<, 2, 'it did not wait for the time limit'
+    assert_operator written, :<, 4 * 1024 * 1024
+    assert sock.closed?
+    # Trailer lines that never end, after a body that fits.
+    res, secs, = call_server(timeout_ms: 5000, max_bytes: 100) do |w, over|
+      w.write(reply('HTTP/1.1 200 OK', { 'Transfer-Encoding' => 'chunked' }, "5\r\nhello\r\n0\r\n"))
+      w.write("X-Trailer: #{'a' * 8000}\r\n") until over.call
+    end
+    assert_equal [0, 'RESPONSE_TOO_LARGE'], [res[:status], res[:error]]
+    assert_operator secs, :<, 2
+    # Control: the same answer with a short trailer and the same limits is read.
+    res, = call_server(max_bytes: 100) { |w, _| w.write(reply('HTTP/1.1 200 OK', { 'Transfer-Encoding' => 'chunked' }, "5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n")) }
+    assert_equal [200, 'hello'], [res[:status], res[:body]]
+    # Control: a body of exactly the limit, chunked in many pieces, is read.
+    res, = call_server(max_bytes: 40) { |w, _| w.write(reply('HTTP/1.1 200 OK', { 'Transfer-Encoding' => 'chunked' }, ("a\r\n#{'b' * 10}\r\n" * 4) + "0\r\n\r\n")) }
+    assert_equal [200, 'b' * 40], [res[:status], res[:body]]
+    # Interim responses count as well (three of them are the most that is accepted, and they are small).
+    res, = call_server(max_bytes: 10) { |w, _| w.write(("HTTP/1.1 100 Continue\r\n\r\n" * 3) + reply('HTTP/1.1 200 OK', { 'Content-Length' => 2 }, 'ok')) }
+    assert_equal [200, 'ok'], [res[:status], res[:body]]
+  end
+
+  def test_a_status_line_that_net_http_reads_as_interim_is_counted_as_interim_here_too
+    variants = ["HTTP 100 Continue", "HTTP/1.1\t100 Continue", "HTTP/1.1   100", "http/1.1 100 continue", "HTTP/1.1\r\n".sub("\r\n", ' ') + '100 Continue', 'HTTP/1.1 100']
+    variants.each do |line|
+      res, = call_server { |w, _| w.write(("#{line}\r\n\r\n" * 3) + reply('HTTP/1.1 200 OK', { 'Content-Length' => 2 }, 'ok')) }
+      assert_equal [200, 'ok'], [res[:status], res[:body]], "control: three of #{line.inspect}"
+      res, _, sock, = call_server { |w, _| w.write(("#{line}\r\n\r\n" * 4) + reply('HTTP/1.1 200 OK', { 'Content-Length' => 2 }, 'ok')) }
+      assert_equal [0, 'network: too many interim responses'], [res[:status], res[:error]], "four of #{line.inspect}"
+      assert sock.closed?
+    end
+    # Endless interim responses without a version stop the call after the third.
+    res, secs, = call_server(timeout_ms: 5000) { |w, over| w.write("HTTP 100 Continue\r\n\r\n") until over.call }
+    assert_equal [0, 'network: too many interim responses'], [res[:status], res[:error]]
+    assert_operator secs, :<, 2
+    # Control: answers that are not interim are final, whatever the spelling.
+    ['HTTP/1.1 200 OK', 'HTTP/1.1  204 No Content', "HTTP/1.0\t404 x"].each do |line|
+      res, = call_server { |w, _| w.write("#{line}\r\nContent-Length: 0\r\n\r\n") }
+      assert_equal 0, res[:body].bytesize, line
+      assert_equal line[/\d{3}/].to_i, res[:status], line
+    end
+  end
+
+  def test_connecting_and_the_tls_handshake_are_inside_the_time_limit_of_the_call
+    a, b = UNIXSocket.pair
+    a.define_singleton_method(:setsockopt) { |*_x| 0 }
+    FakeTcp.sock = a
+    FakeTcp.delay = 0.6
+    res = nil
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    th = Thread.new { res = RedmeShield::Http.request('GET', 'https://rules.example/v1/lists', { 'x-test' => 'a' }, '', 1000, 1 << 20) }
+    finished = th.join(8)
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    flunk 'the call did not come back within 8 seconds' unless finished
+    assert_equal 0, res[:status]
+    assert_equal 'network: time limit', res[:error]
+    assert_operator elapsed, :>=, 0.9, 'the handshake was waited for'
+    assert_operator elapsed, :<, 1.4, 'the time limit of the call is the total, not a second one after the connect'
+  ensure
+    FakeTcp.sock = nil
+    FakeTcp.delay = nil
+    th&.kill
+    [a, b].each { |io| io&.close unless io&.closed? }
   end
 
   def test_the_head_counter_sees_the_same_through_any_cut_of_the_bytes

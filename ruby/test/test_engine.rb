@@ -921,4 +921,344 @@ class EngineTest < Minitest::Test
     assert_nil s.last_error
   end
 
+
+  # ---- 6.4.2: quarantine by /64, the count of a neighbourhood, unsettled paths, canary budget, bursts, proxies -----------
+
+  APP404 = ->(_env) { [404, {}, ['no']] }
+
+  def test_an_ipv6_client_is_quarantined_by_its_64_and_a_65th_64_of_one_48_is_not
+    s = shield
+    assert_equal 200, hit(s, '/.env', '2001:db8:1:2::1')
+    # Any other address of the same /64 is refused, whatever its spelling.
+    (2..201).each { |i| assert_equal 403, hit(s, '/', "2001:db8:1:2::#{i.to_s(16)}"), i.to_s }
+    assert_equal 403, hit(s, '/', '2001:DB8:1:2:aaaa:bbbb:cccc:dddd')
+    assert_equal true, s.blocked(ip: '2001:db8:1:2:0:0:0:9999')
+    # Control: another /64 (and another /48) is an ordinary client.
+    assert_equal 'pass', hit(s, '/', '2001:db8:1:3::1')
+    assert_equal 'pass', hit(s, '/', '2001:db8:2:2::1')
+    assert_equal false, s.blocked(ip: '2001:db8:1:3::1')
+    # Lifting the quarantine of one address lifts the /64.
+    s.unquarantine('2001:db8:1:2::77')
+    assert_equal 'pass', hit(s, '/', '2001:db8:1:2::1')
+    assert_equal false, s.blocked(ip: '2001:db8:1:2:5::')
+    # At most 64 /64s of one /48.
+    t = shield
+    (1..70).each { |i| hit(t, '/.env', "2001:db8:7:#{i.to_s(16)}::1") }
+    assert_equal true, t.blocked(ip: '2001:db8:7:40::5'), 'the 64th /64'
+    assert_equal false, t.blocked(ip: '2001:db8:7:41::5'), 'the 65th /64 is not quarantined'
+    assert_equal 200, hit(t, '/.env', '2001:db8:8:1::1'), 'another /48 has its own 64'
+    assert_equal true, t.blocked(ip: '2001:db8:8:1::2')
+  end
+
+  def test_nat64_teredo_and_addresses_outside_global_unicast_stay_per_address_and_private_ones_are_never_quarantined
+    s = shield
+    pairs = [%w[64:ff9b::c633:6401 64:ff9b::c633:6402], %w[2001:0:4136:e378:8000:63bf:3fff:fdd2 2001:0:4136:e378:8000:63bf:3fff:fdd3]]
+    pairs.each do |a, b|
+      assert_equal 200, hit(s, '/.env', a)
+      assert_equal 403, hit(s, '/', a), a
+      assert_equal 'pass', hit(s, '/', b), "#{b} shares only the /64 with #{a}"
+    end
+    %w[fd00::1 fe80::1 ::1 fc00::5].each do |ip|
+      assert_equal 200, hit(s, '/.env', ip), ip
+      assert_equal false, s.blocked(ip: ip), ip
+      assert_equal 'pass', hit(s, '/', ip)
+    end
+  end
+
+  def test_the_cap_of_a_neighbourhood_counts_live_quarantines_only
+    now = 1_000_000.0
+    s = shield(clock: -> { now })
+    (1..64).each { |i| hit(s, '/.env', "198.51.100.#{i}") }
+    assert_equal 200, hit(s, '/.env', '198.51.100.65')
+    assert_equal false, s.blocked(ip: '198.51.100.65'), 'control: while the 64 are live the 65th is not quarantined'
+    swept = s.instance_variable_get(:@q_swept)
+    now += 500
+    hit(s, '/.env', '198.51.100.66')
+    assert_equal swept, s.instance_variable_get(:@q_swept), 'the table is swept once a second at most'
+    now += 1_800_000
+    assert_equal 200, hit(s, '/.env', '198.51.100.67')
+    assert_equal true, s.blocked(ip: '198.51.100.67'), 'the quarantines have run out: the new address is quarantined'
+    assert_equal false, s.blocked(ip: '198.51.100.1'), 'and an old one is an ordinary client'
+    assert_operator s.instance_variable_get(:@q_sub)['198.51.100.'], :<=, 64
+    # The same for the /64s of an IPv6 /48.
+    t = shield(clock: -> { now })
+    (1..64).each { |i| hit(t, '/.env', "2001:db8:9:#{i.to_s(16)}::1") }
+    assert_equal false, (hit(t, '/.env', '2001:db8:9:ffff::1') && t.blocked(ip: '2001:db8:9:ffff::1'))
+    now += 1_900_000
+    hit(t, '/.env', '2001:db8:9:ffff::1')
+    assert_equal true, t.blocked(ip: '2001:db8:9:ffff::1')
+  end
+
+  def test_an_entry_of_the_shared_state_is_taken_only_while_the_neighbourhood_holds_fewer_than_64
+    Dir.mktmpdir('rms-room') do |dir|
+      a = shield(state_dir: dir)
+      (1..64).each { |i| a.quarantine_ip("198.51.100.#{i}") }
+      # A worker that has 64 quarantines of its own in the same /24 takes none more from the folder.
+      b = shield(state_dir: dir)
+      (101..164).each { |i| b.quarantine_ip("198.51.100.#{i}") }
+      assert_equal 64, b.instance_variable_get(:@q_sub)['198.51.100.']
+      assert_equal false, b.blocked(ip: '198.51.100.1')
+      assert_operator b.instance_variable_get(:@q_sub)['198.51.100.'], :<=, 64
+      # Control: a worker with room takes it.
+      c = shield(state_dir: dir)
+      assert_equal true, c.blocked(ip: '198.51.100.1')
+      (2..64).each { |i| c.blocked(ip: "198.51.100.#{i}") }
+      assert_equal 64, c.instance_variable_get(:@q_sub)['198.51.100.']
+      assert_equal false, c.blocked(ip: '198.51.100.164'), 'a 65th, from the folder, is not taken once the 64 are live'
+    end
+  end
+
+  def test_lifting_a_quarantine_removes_it_from_the_folder_and_a_worker_that_took_it_drops_it_within_a_second
+    Dir.mktmpdir('rms-lift') do |dir|
+      now = 7_000_000.0
+      a = shield(state_dir: dir, clock: -> { now })
+      b = shield(state_dir: dir, clock: -> { now })
+      a.quarantine_ip('203.0.113.10')
+      a.quarantine_ip('203.0.113.10', 600_000, '198.51.100.9')
+      a.quarantine_ip('2001:db8:5:5::1')
+      a.quarantine_ip('2001:db8:5:5::2', 600_000, '198.51.100.9')
+      assert_equal 4, Dir.children(File.join(dir, 'q')).size
+      assert_equal 403, hit(b, '/', '203.0.113.10')
+      assert_equal 403, hit(b, '/', '2001:db8:5:5::77')
+      # Control: the folder keeps what is not lifted.
+      a.unquarantine('203.0.113.11')
+      assert_equal 4, Dir.children(File.join(dir, 'q')).size
+      a.unquarantine('203.0.113.10')
+      assert_equal 2, Dir.children(File.join(dir, 'q')).size, 'the entry and the scoped entry of that address are gone from the folder'
+      a.unquarantine('2001:db8:5:5::9')
+      assert_equal [], Dir.children(File.join(dir, 'q')), 'for an IPv6 address: its /64, scoped entries too'
+      # The other worker looks at a file it took at most once a second, and only while it refuses that client.
+      assert_equal 403, hit(b, '/', '203.0.113.10'), 'not looked at again within a second'
+      now += 1_100
+      assert_equal 'pass', hit(b, '/', '203.0.113.10'), 'the file is gone: not refused any more'
+      assert_equal false, b.blocked(ip: '203.0.113.10')
+      assert_equal 'pass', hit(b, '/', '2001:db8:5:5::77')
+      # Control: a file that is still there keeps the client refused, after any number of looks.
+      a.quarantine_ip('203.0.113.20')
+      3.times do
+        now += 1_100
+        assert_equal 403, hit(b, '/', '203.0.113.20')
+      end
+    end
+  end
+
+  def test_an_allowed_path_does_not_exempt_a_control_character_a_dot_segment_with_a_semicolon_or_a_path_past_the_cap
+    s = shield(allow_paths: ['/health/', '/hook'])
+    s.quarantine_ip('203.0.113.50')
+    ok = ['/health/ok', '/health/a;b', '/health/a.b/c', '/hook', '/health/.well-known', '/health/' + ('a' * 100)]
+    ok.each { |path| assert_equal 'pass', hit(s, path, '203.0.113.50'), "control: #{path[0, 30]}" }
+    bad = ['/health/..;/x', '/health/.;x/', '/health/..;', '/health/%2e%2e;/x', '/health/%2E;/x', "/health/a\x00b", '/health/a%00b', '/health/%1F', '/health/%1f', '/health/a%7f',
+           '/health/a%7F', "/health/a\x01", "/health/\x7f", "/health/a\nb", '/health/a%0ab']
+    bad.each { |path| assert_equal 403, hit(s, path, '203.0.113.50'), path.inspect }
+    # A path longer than the cap is cut before it is looked at: its end cannot be exempt.
+    assert_equal 403, hit(s, '/health/' + ('a' * 2100) + '/../x', '203.0.113.50')
+    assert_equal 403, hit(s, '/health/' + ('a' * 2100), '203.0.113.50')
+    assert_equal 'pass', hit(s, '/health/' + ('a' * 2000), '203.0.113.50'), 'control: under the cap'
+    # The same through the Rack middleware, where the path is decoded (and cut) before the engine sees it.
+    mw = RedmeShield::Middleware.new(APP, shield: s)
+    status = ->(path) { mw.call(env_for(path, '203.0.113.50'))[0] }
+    assert_equal 200, status.call('/health/ok')
+    assert_equal 200, status.call('/health/a;b')
+    ['/health/..;/x', '/health/%00', '/health/' + ('a' * 2100) + '/%2e%2e/x', '/health/%61' + ('a' * 2100), '/health/' + ('a' * 2100)].each do |path|
+      assert_equal 403, status.call(path), path[0, 30]
+    end
+    assert_equal 403, mw.call(env_for('/x' * 1100, '203.0.113.50', 'SCRIPT_NAME' => '/health'))[0], 'a path made of two parts counts as a whole'
+  end
+
+  def test_a_script_name_and_a_path_info_in_different_encodings_are_joined_as_bytes_and_still_judged
+    utf8 = ->(str) { str.dup.force_encoding(Encoding::UTF_8) }
+    [['/é', "/\xff\xfe/x".b], [utf8.call('/é'), utf8.call("/\xff\xfe/x")], [utf8.call('/é'), "/\xe9/x".b], ["/\xe9".b, utf8.call('/é/x')], ['/mount', "/\xff/x".b]].each do |script, info|
+      s = shield
+      s.quarantine_ip('203.0.113.91')
+      mw = RedmeShield::Middleware.new(APP, shield: s)
+      # A client the engine refuses is refused, whatever the encodings of the two parts: joining them must not fail
+      # (a failure there would hand the request to the application as if the engine were not there).
+      assert_equal 403, mw.call(env_for(info, '203.0.113.91', 'SCRIPT_NAME' => script))[0], [script, info].inspect
+      assert_nil s.last_error
+      # Control: another client, and a path that is no decoy, go to the application.
+      assert_equal 200, mw.call(env_for(info, '203.0.113.92', 'SCRIPT_NAME' => script))[0], [script, info].inspect
+    end
+    # Control: the same with plain ASCII parts.
+    s = shield
+    s.quarantine_ip('203.0.113.91')
+    assert_equal 403, RedmeShield::Middleware.new(APP, shield: s).call(env_for('/x', '203.0.113.91', 'SCRIPT_NAME' => '/mount'))[0]
+    # A decoy path under a mount point whose name is not ASCII is still a decoy when the mount point is the root of the rule.
+    t = shield(allow_paths: ['/é/ok'])
+    t.quarantine_ip('203.0.113.93')
+    m = RedmeShield::Middleware.new(APP, shield: t)
+    assert_equal 200, m.call(env_for('/ok', '203.0.113.93', 'SCRIPT_NAME' => utf8.call('/é')))[0], 'an exempt path stays exempt'
+    assert_equal 403, m.call(env_for("/ok/\xff".b, '203.0.113.93', 'SCRIPT_NAME' => utf8.call('/é/x')))[0]
+  end
+
+  def test_a_spent_canary_budget_counts_a_later_value_only_when_it_holds_a_whole_look_alike
+    s = shield
+    tok = s.mint_canary('198.51.100.1', 'env')
+    pfx = tok[0, 4]
+    fakes = Array.new(9) { |i| "#{pfx}_#{i.to_s(16) * 32}" }.join(' ')
+    cookie = { 'cookie' => "session=#{fakes}" }
+    ask = lambda do |ip, path, extra|
+      d = s.decide_request(path: path, client_ip: ip, headers: cookie.merge(extra))
+      [d&.status, s.blocked(ip: ip)]
+    end
+    # The budget goes in the cookie; a value after it that only holds the four characters of the prefix is ordinary text.
+    assert_equal [nil, false], ask.call('203.0.113.100', '/api', 'authorization' => "Bearer xx#{pfx}yy" + ('z' * 40))
+    assert_equal [nil, false], ask.call('203.0.113.101', "/docs/#{pfx}/intro", {})
+    assert_equal [nil, false], ask.call('203.0.113.102', '/api', 'x-note' => "#{pfx}-#{pfx}_not-a-token-because-it-is-short-" + ('z' * 20))
+    # Control: a whole look-alike after the budget is spent still counts, and so does a real canary after a cookie full of them.
+    assert_equal 403, ask.call('203.0.113.103', '/api', 'authorization' => "Bearer #{pfx}_#{'c' * 32}")[0]
+    assert_equal [403, true], ask.call('203.0.113.104', '/api', 'authorization' => "Bearer #{tok}")
+    # And the value during whose scan the budget ran out counts as stuffed, as before.
+    t = shield
+    r = t.decide_request(path: '/', client_ip: '203.0.113.105', headers: { 'authorization' => "Bearer #{Array.new(300) { |i| "#{pfx}_#{(i % 16).to_s(16) * 32}" }.join(' ')}" })
+    assert_equal 403, r&.status
+    assert t.blocked(ip: '203.0.113.105')
+  end
+
+  def test_a_burst_of_missing_paths_that_a_browser_asked_for_is_reported_and_never_quarantines
+    run = lambda do |ip, headers, n = 120|
+      s = shield(burst: 'quarantine')
+      mw = RedmeShield::Middleware.new(APP404, shield: s)
+      n.times { |i| mw.call(env_for("/missing-#{i}", ip, headers)) }
+      [s.blocked(ip: ip), s.stats[:bursts]]
+    end
+    assert_equal [false, 1], run.call('203.0.113.110', { 'HTTP_SEC_FETCH_SITE' => 'cross-site' })
+    assert_equal [false, 1], run.call('203.0.113.111', { 'HTTP_ORIGIN' => 'https://example.org' })
+    assert_equal [true, 1], run.call('203.0.113.112', {}), 'control: the same without browser headers'
+    # Browser requests are counted for the report; only the others count for the quarantine.
+    s = shield(burst: 'quarantine')
+    mw = RedmeShield::Middleware.new(APP404, shield: s)
+    100.times { |i| mw.call(env_for("/b-#{i}", '203.0.113.113', 'HTTP_SEC_FETCH_SITE' => 'cross-site')) }
+    100.times { |i| mw.call(env_for("/o-#{i}", '203.0.113.113')) }
+    assert_equal [false, 1], [s.blocked(ip: '203.0.113.113'), s.stats[:bursts]]
+    20.times { |i| mw.call(env_for("/o2-#{i}", '203.0.113.113')) }
+    assert_equal true, s.blocked(ip: '203.0.113.113')
+    # By default a burst is only reported, with or without browser headers.
+    o = shield
+    m2 = RedmeShield::Middleware.new(APP404, shield: o)
+    130.times { |i| m2.call(env_for("/x-#{i}", '203.0.113.114')) }
+    assert_equal [false, 1], [o.blocked(ip: '203.0.113.114'), o.stats[:bursts]]
+  end
+
+  def test_a_client_header_that_ends_in_a_declared_proxy_names_the_right_most_value_that_is_not_one
+    opts = { trust_proxy: true, client_ip_header: 'x-forwarded-for', trusted_proxies: ['private', '203.0.113.0/24'] }
+    s = shield(**opts)
+    mw = RedmeShield::Middleware.new(APP, shield: s)
+    env = ->(path, xff) { env_for(path, '10.0.0.5', 'HTTP_X_FORWARDED_FOR' => xff) }
+    assert_equal ['198.51.100.9', ''], s.resolve_client('10.0.0.5', { 'x-forwarded-for' => '198.51.100.9, 203.0.113.7' })
+    assert_equal ['198.51.100.9', ''], s.resolve_client('10.0.0.5', { 'x-forwarded-for' => '198.51.100.9, 203.0.113.7, 203.0.113.8' })
+    assert_equal ['198.51.100.9', ''], s.resolve_client('10.0.0.5', { 'x-forwarded-for' => '198.51.100.9' }), 'control: no proxy at the end'
+    assert_equal 200, mw.call(env.call('/.env', '198.51.100.9, 203.0.113.7'))[0]
+    assert_equal true, s.blocked(ip: '198.51.100.9')
+    assert_equal false, s.blocked(ip: '203.0.113.7'), 'the edge is not the visitor'
+    # A second visitor through the same edge is an ordinary client.
+    assert_equal 200, mw.call(env.call('/', '198.51.100.77, 203.0.113.7'))[0]
+    assert_equal 403, mw.call(env.call('/', '198.51.100.9, 203.0.113.7'))[0], 'the first visitor stays refused'
+    # With nothing but proxies in the header the header says nothing.
+    assert_equal false, s.resolve_client('10.0.0.5', { 'x-forwarded-for' => '203.0.113.7, 203.0.113.8' })[0] == '203.0.113.8'
+    # Without declared ranges the last value is taken, as before.
+    plain = shield(trust_proxy: true, client_ip_header: 'x-forwarded-for')
+    assert_equal ['203.0.113.7', ''], plain.resolve_client('10.0.0.5', { 'x-forwarded-for' => '198.51.100.9, 203.0.113.7' })
+  end
+
+  def test_a_json_document_that_is_not_an_object_confirms_nothing_and_a_not_modified_is_judged_by_its_own_signature
+    srv = RuleServer.new
+    s = paired(srv, lists_max_stale_ms: 60_000)
+    cl = s.instance_variable_get(:@cloud)
+    srv.doc = { 'version' => 'v1', 'ip' => ['45.1.2.3'] }
+    assert_equal true, s.refresh_now
+    srv.not_modified = true
+    assert_equal true, s.refresh_now, 'a signed 304'
+    cl[:lists_ok] -= 20_000
+    age = cl[:lists_ok]
+    [nil, 0, false, '', [], 7, 'x'].each do |doc|
+      srv.not_modified = false
+      srv.doc = doc
+      srv.sign = false
+      assert_equal false, s.refresh_now, doc.inspect
+      srv.sign = true
+      assert_equal false, s.refresh_now, "signed #{doc.inspect}"
+      assert_equal age, cl[:lists_ok], "#{doc.inspect}: the rules keep their age"
+      assert refused?(s, '45.1.2.3'), "#{doc.inspect}: the rules in use stay"
+    end
+    # Unsigned documents too, where signatures are not required.
+    u = paired(srv, require_signed_lists: false, lists_max_stale_ms: 60_000)
+    ucl = u.instance_variable_get(:@cloud)
+    srv.not_modified = false
+    srv.sign = true
+    srv.doc = { 'version' => 'v1', 'ip' => ['45.1.2.3'] }
+    assert_equal true, u.refresh_now
+    ucl[:lists_ok] -= 20_000
+    uage = ucl[:lists_ok]
+    [nil, 0].each do |doc|
+      srv.sign = false
+      srv.doc = doc
+      assert_equal false, u.refresh_now, doc.inspect
+      assert_equal uage, ucl[:lists_ok], doc.inspect
+    end
+    # A signed 304, then an unsigned one: the second is not confirmed by the first.
+    srv.not_modified = true
+    srv.sign = true
+    srv.sign304 = true
+    assert_equal true, s.refresh_now
+    signed_at = cl[:signed_at]
+    assert_operator signed_at, :>=, age
+    srv.sign304 = false
+    cl[:lists_ok] -= 20_000
+    again = cl[:lists_ok]
+    s.refresh_now
+    assert_equal again, cl[:lists_ok], 'an unsigned 304 after a signed one confirms nothing'
+    assert_equal signed_at, cl[:signed_at]
+    srv.sign304 = true
+    s.refresh_now
+    assert_operator cl[:lists_ok], :>, again, 'control: a signed one does'
+    # A document that is an object is taken as before.
+    srv.not_modified = false
+    srv.doc = { 'version' => 'v2', 'ip' => ['45.9.9.9'] }
+    assert_equal true, s.refresh_now
+    assert refused?(s, '45.9.9.9')
+  end
+
+  def test_a_flood_of_decoy_reports_does_not_use_up_the_budget_of_a_replayed_canary
+    srv = RuleServer.new
+    s = paired(srv)
+    assert_equal true, s.refresh_now
+    run = -> { (s.instance_variable_get(:@jobs) || []).dup.each(&:call).tap { s.instance_variable_set(:@jobs, []) } }
+    40.times { |i| s.decide_request(path: '/.env', client_ip: "45.4.#{i}.1", host: 'app.example.com') }
+    run.call
+    assert_operator srv.events.count { |e| e['kind'] == 'decoy_hit' }, :<=, 15, 'the flood is cut where the reserve begins'
+    assert_operator srv.events.count { |e| e['kind'] == 'decoy_hit' }, :>=, 10
+    tok = s.mint_canary('198.51.100.1', 'env')
+    d = s.decide_request(path: '/api', client_ip: '45.5.0.1', headers: { 'authorization' => "Bearer #{tok}" })
+    assert_equal 403, d&.status
+    run.call
+    assert srv.events.any? { |e| e['kind'] == 'canary_trip' }, srv.events.map { |e| e['kind'] }.tally.inspect
+    # Control: nothing else draws on the reserve (a second flood still finds it empty of decoy reports only).
+    s.decide_request(path: '/.env', client_ip: '45.6.0.1', host: 'app.example.com')
+    before = srv.events.size
+    run.call
+    assert_equal before, srv.events.size
+  end
+
+  def test_the_path_in_an_event_and_in_the_recent_list_holds_no_control_character
+    events = []
+    s = shield(on_event: ->(e) { events << e })
+    tok = s.mint_canary('198.51.100.1', 'env')
+    ["/#{tok}\r\nforged: line", "/#{tok}\x00x", "/#{tok}\e[2Jx", "/#{tok}\x7f"].each_with_index do |path, i|
+      s.decide_request(path: path, client_ip: "203.0.113.#{120 + i}")
+    end
+    shown = s.stats[:recent].map { |r| r[:path] } + events.map { |e| e[:path] }
+    refute_empty shown
+    assert_operator events.size, :>=, 4
+    shown.each { |p| refute_match(/[\x00-\x1f\x7f]/n, p.to_s.b, p.inspect) }
+    assert(s.stats[:recent].any? { |r| r[:path].to_s.include?('?') }, 'each control character became a question mark')
+    # The paths an observing engine lists as would-be blocks as well.
+    o = shield(mode: 'observe')
+    otok = o.mint_canary('198.51.100.1', 'env')
+    o.decide_request(path: "/#{otok}\r\nx", client_ip: '203.0.113.150')
+    refute_empty o.stats[:observe][:top_paths]
+    o.stats[:observe][:top_paths].each { |t| refute_match(/[\x00-\x1f\x7f]/n, t[:path].to_s.b) }
+    # Control: an ordinary path is shown as it is.
+    s.decide_request(path: "/#{tok}.bak", client_ip: '203.0.113.140')
+    assert_equal "/#{tok}.bak", s.stats[:recent].last[:path]
+  end
 end

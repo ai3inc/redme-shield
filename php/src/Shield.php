@@ -29,7 +29,7 @@ final class Shield
     /** Wire-compatible family tag sent in payloads. */
     public const VERSION = '6-oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '6.4.1';
+    public const SDK_VERSION = '6.4.2';
 
     public const LEGACY_KINDS = ['git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env'];
     public const NOTICE_PREFIX = ['env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- '];
@@ -49,12 +49,16 @@ final class Shield
     public const CANARY_MAX_WINDOWS = 32;
     public const CANARY_MAX_CHECKS = 8;
     public const CANARY_MAX_HEADERS = 64;
+    public const DNS_SLOTS = 2; // crawler lookups that run at once for one installation
+    public const DNS_LEASE_MS = 10000; // how long a lookup slot is held when its worker does not give it back
+    public const EVENT_RESERVE = 5; // of the 20 automatic-report tokens: kept for a canary trip
     public const CANARY_MAX_PREFIXES = 256; // places per request where the canary prefix stands without a canary after it
     public const CREDENTIAL_HEADER_RX = '/auth|key|token|secret|passw|credential/';
     // Stands for the nonce when a request was filled with look-alike tokens.
     public const CANARY_STUFFED = '000000000000';
-    // A path with a `.` or `..` segment, a doubled slash, a backslash or an encoded slash or dot (lower-cased path).
-    public const UNSETTLED_PATH_RX = '#/\.{1,2}(?:/|$)|//|\\\\|%2f|%5c|%2e#D';
+    // A path with a `.` or `..` segment (also with a `;` parameter after it), a doubled slash, a backslash, an encoded
+    // slash or dot, or a control character, raw or encoded (lower-cased path).
+    public const UNSETTLED_PATH_RX = '#/\.{1,2}(?:;[^/]*)?(?:/|$)|//|\\\\|%2f|%5c|%2e|%(?:[01][0-9a-f]|7f)|[\x00-\x1f\x7f]#D';
     // The version of a rules document goes back to the rule server in a request header.
     public const ETAG_RX = '/^[\x21-\x7e]{1,128}$/D';
     public const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
@@ -182,12 +186,16 @@ final class Shield
         if ($keyBase !== '') {
             $this->ck = hash_hmac('sha256', 'redme-shield/v1/canary', $keyBase, true);
         }
+        $this->documentRoot = rtrim((string) ($opts['documentRoot'] ?? ''), '/\\');
         $this->storeOpts = [$opts['store'] ?? null, $opts['storeKind'] ?? null, $opts['stateDir'] ?? null, $opts['stateMax'] ?? null, $keyBase, ($opts['stateCreate'] ?? true) !== false];
         $this->initStore();
 
         $this->mode = ($opts['mode'] ?? null) === 'observe' ? 'observe' : 'enforce';
         $this->mirageMode = in_array($opts['mirageMode'] ?? null, ['off', 'observe', 'deceive'], true) ? $opts['mirageMode'] : 'deceive';
-        $this->trustProxy = ($opts['trustProxy'] ?? true) !== false;
+        // REDME_SHIELD_TRUST_PROXY=0 (also false, off, no): no forwarding header is trusted. For an origin that no HTTP proxy
+        // writes a header for, which is reached directly or through a load balancer that only passes packets on.
+        $trustOff = in_array(strtolower(trim((string) (self::env('REDME_SHIELD_TRUST_PROXY') ?? ''))), ['0', 'false', 'off', 'no'], true);
+        $this->trustProxy = ($opts['trustProxy'] ?? !$trustOff) !== false;
         $hopsRaw = $opts['trustProxyHops'] ?? self::env('REDME_SHIELD_TRUST_PROXY_HOPS');
         $this->trustProxyHops = max(1, min(16, (int) floor(is_numeric($hopsRaw) ? (float) $hopsRaw : 1))) ?: 1;
         $proxies = $opts['trustedProxies'] ?? self::envList(self::env('REDME_SHIELD_TRUSTED_PROXIES'));
@@ -250,7 +258,6 @@ final class Shield
                 $this->realPrefixes[] = $p;
             }
         }
-        $this->documentRoot = rtrim((string) ($opts['documentRoot'] ?? ''), '/\\');
         $this->scriptName = strtolower((string) ($opts['scriptName'] ?? ''));
         $base = strtolower(rtrim((string) ($opts['basePath'] ?? ''), '/'));
         $this->basePath = $base !== '' && $base[0] === '/' ? $base : '';
@@ -714,13 +721,20 @@ final class Shield
             if (strlen($v) > self::CANARY_SCAN_BYTES) {
                 $v = substr($v, 0, self::CANARY_SCAN_BYTES);
             }
+            // A value that comes after the budget was spent counts only when it holds a complete look-alike (the
+            // prefix, `_` and a body in the form of a canary): a value that merely contains the four characters does not.
+            if ($budget <= 0 || $prefixes <= 0) {
+                $pu = preg_quote($pfx . '_', '/');
+                $whole = preg_match('/' . $pu . '[0-9a-f]{32}/', $v) === 1 || (strpos($v, '%5') !== false && preg_match('/' . $pu . '[0-9a-f]{32}/', str_ireplace('%5f', '_', $v)) === 1);
+                return $whole ? self::CANARY_STUFFED : '';
+            }
             $hit = $this->canaryIn($v, $budget, $prefixes);
             if ($hit === '' && $budget > 0 && strpos($v, '%5') !== false) {
                 $hit = $this->canaryIn(str_ireplace('%5f', '_', $v), $budget, $prefixes);
             }
-            // The budget is spent: the request holds eight values in the exact form of this installation's canaries
-            // that are none, or its canary prefix hundreds of times. Nothing ordinary looks like that. It counts as a
-            // canary, so that filling a request with look-alikes does not hide a real one behind them.
+            // The budget ran out during this value: the request holds eight values in the exact form of this
+            // installation's canaries that are none, or its canary prefix hundreds of times. Nothing ordinary looks like
+            // that. It counts as a canary, so that filling a request with look-alikes does not hide a real one behind them.
             if ($hit === '' && ($budget <= 0 || $prefixes <= 0)) {
                 $hit = self::CANARY_STUFFED;
             }
@@ -781,13 +795,45 @@ final class Shield
 
     // ---- quarantine ---------------------------------------------------------------------------------------------------
 
-    /** Store key of the document that holds an address: one per IPv4 /24 (at most 64 addresses of a /24 are held), one per IPv6 address. */
-    private static function qKey(string $ip): string
+    /**
+     * The name an address is held under: its /64 (the network address and `/64`) for an IPv6 address in global unicast
+     * space (2000::/3, except Teredo 2001:0::/32), because whoever holds one address of a /64 can use any other; the
+     * address itself for everything else (IPv4, NAT64, Teredo, other IPv6).
+     */
+    private static function netKey(string $ip): string
     {
         if (strpos($ip, ':') === false) {
-            return 'q/' . substr($ip, 0, (int) strrpos($ip, '.') + 1);
+            return $ip;
         }
-        return 'q/' . $ip;
+        $bin = Ip::bin($ip);
+        if ($bin === null || strlen($bin) !== 16 || (ord($bin[0]) & 0xe0) !== 0x20 || strncmp($bin, "\x20\x01\x00\x00", 4) === 0) {
+            return $ip;
+        }
+        return Ip::v6text(substr($bin, 0, 8) . str_repeat("\0", 8)) . '/64';
+    }
+
+    /**
+     * [store key of the document, name inside it] for an address: one document per IPv4 /24 (at most 64 addresses of a
+     * /24 are held) and one per /48 for the /64s of global unicast IPv6 (at most 64 /64s of a /48 are held); any other
+     * IPv6 address has a document of its own.
+     */
+    private static function qSlot(string $ip): array
+    {
+        if (strpos($ip, ':') === false) {
+            return ['q/' . substr($ip, 0, (int) strrpos($ip, '.') + 1), $ip];
+        }
+        $net = self::netKey($ip);
+        if ($net === $ip) {
+            return ['q/' . $ip, $ip];
+        }
+        $bin = (string) Ip::bin($ip);
+        return ['q/' . Ip::v6text(substr($bin, 0, 6) . str_repeat("\0", 10)) . '/48', $net];
+    }
+
+    /** The name a scope (a forwarded client, or a User-Agent digest) is held under inside the document of its peer. */
+    private static function scopeKey(string $scope): string
+    {
+        return strncmp($scope, 'ua~', 3) === 0 ? $scope : self::netKey($scope);
     }
 
     // `scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
@@ -804,33 +850,36 @@ final class Shield
         $ttl = max(1000, min(86400000, (float) ($ttlMs ?: $this->quarantineTtlMs)));
         if ($this->escalate) {
             // Optional: first offence 2 minutes, second 10 minutes, then the full duration.
-            $n = (int) $this->sget('st/' . $ip);
-            $this->sset('st/' . $ip, $n + 1, 86400);
+            $n = (int) $this->sget('st/' . self::netKey($ip));
+            $this->sset('st/' . self::netKey($ip), $n + 1, 86400);
             $ttl = min($ttl, $n === 0 ? 120000 : ($n === 1 ? 600000 : $ttl));
         }
         $scope = $rawScope !== '' ? (strncmp($rawScope, 'ua~', 3) === 0 ? $rawScope : Ip::clean($rawScope)) : '';
         $now = $this->nowMs();
         $fresh = false;
         if ($scope !== '' && $scope !== $ip) {
-            $doc = $this->supd('qs/' . $ip, static function ($cur) use ($scope, $now, $ttl, &$fresh) {
+            $skey = 'qs/' . self::netKey($ip);
+            $member = self::scopeKey($scope);
+            $doc = $this->supd($skey, static function ($cur) use ($member, $now, $ttl, &$fresh) {
                 $cur = self::prune(is_array($cur) ? $cur : [], $now, 64);
-                $fresh = !isset($cur[$scope]);
-                $cur[$scope] = $now + $ttl;
+                $fresh = !isset($cur[$member]);
+                $cur[$member] = $now + $ttl;
                 return $cur;
             }, 86400);
-            $this->qMemo['qs/' . $ip] = is_array($doc) ? $doc : [];
+            $this->qMemo[$skey] = is_array($doc) ? $doc : [];
             return $fresh;
         }
-        $key = self::qKey($ip);
+        [$key, $member] = self::qSlot($ip);
         $capped = false;
-        $doc = $this->supd($key, static function ($cur) use ($ip, $now, $ttl, &$fresh, &$capped) {
+        $doc = $this->supd($key, static function ($cur) use ($member, $now, $ttl, &$fresh, &$capped) {
+            // What has expired is dropped before the count is made: the 64 are live quarantines only.
             $cur = self::prune(is_array($cur) ? $cur : [], $now, 0);
-            $fresh = !isset($cur[$ip]);
+            $fresh = !isset($cur[$member]);
             if ($fresh && count($cur) >= 64) {
                 $capped = true;
                 return $cur;
             }
-            $cur[$ip] = $now + $ttl;
+            $cur[$member] = $now + $ttl;
             return $cur;
         }, 86400);
         $this->qMemo[$key] = is_array($doc) ? $doc : [];
@@ -866,20 +915,22 @@ final class Shield
         return is_numeric($exp) && $exp > $this->nowMs();
     }
 
+    // Lifts the quarantine of an address, which is that of its /64 where an IPv6 address is held by its /64.
     private function unquarantine(string $ip): void
     {
-        $key = self::qKey($ip);
-        if (isset($this->qDoc($key)[$ip])) {
-            $doc = $this->supd($key, static function ($cur) use ($ip) {
+        [$key, $member] = self::qSlot($ip);
+        if (isset($this->qDoc($key)[$member])) {
+            $doc = $this->supd($key, static function ($cur) use ($member) {
                 if (is_array($cur)) {
-                    unset($cur[$ip]);
+                    unset($cur[$member]);
                 }
                 return $cur ?: null;
             }, 86400);
             $this->qMemo[$key] = is_array($doc) ? $doc : [];
         }
-        $this->sdel('qs/' . $ip);
-        $this->qMemo['qs/' . $ip] = [];
+        $skey = 'qs/' . self::netKey($ip);
+        $this->sdel($skey);
+        $this->qMemo[$skey] = [];
     }
 
     // Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''.
@@ -889,10 +940,11 @@ final class Shield
         if ($cip === '' || Ip::isProtected($cip)) {
             return $lists !== null && $scope !== '' && !Ip::isProtected($scope) && $lists->has($scope) ? 'blocklist' : '';
         }
-        if ($this->qHit(self::qKey($cip), $cip)) {
+        [$qkey, $qmember] = self::qSlot($cip);
+        if ($this->qHit($qkey, $qmember)) {
             return 'quarantine';
         }
-        if ($scope !== '' && $this->qHit('qs/' . $cip, $scope)) {
+        if ($scope !== '' && $this->qHit('qs/' . self::netKey($cip), self::scopeKey($scope))) {
             return 'quarantine';
         }
         if ($lists === null) {
@@ -1079,6 +1131,15 @@ final class Shield
         }
         $hdrCut = $hdrRaw !== '' ? strrpos($hdrRaw, ',') : false;
         $hdrIp = $hdrRaw !== '' ? Ip::clean($hdrCut === false ? $hdrRaw : substr($hdrRaw, $hdrCut + 1)) : '';
+        if ($hdrIp !== '' && $this->tpHasRanges && $this->trustedProxies->has($hdrIp)) {
+            // The last value is one of the operator's own proxies (the header is one every proxy appends to, such as
+            // X-Forwarded-For named as the client-address header): the client is the right-most value that is not.
+            $hdrIp = $this->clientBeyondProxies($hdrRaw);
+            if (!self::$proxyValueSaid) {
+                self::$proxyValueSaid = true;
+                $this->log('warn', 'header_proxy_value', "{$this->clientIpHeader} ends with an address inside trustedProxies, so the client is taken to be the right-most value in it that is not. If this is X-Forwarded-For, set REDME_SHIELD_CLIENT_IP_HEADER to a header that holds the client address alone (cf-connecting-ip, x-real-ip), or declare the proxies with trustProxyHops / trustedProxies and leave the header unset.");
+            }
+        }
 
         if (!$peerTrusted) {
             // Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -1184,6 +1245,26 @@ final class Shield
         return $this->checkResolved($parts[$idx]);
     }
 
+    /** @var bool the notice that the client-address header held a declared proxy was given by this process */
+    private static $proxyValueSaid = false;
+
+    /** The right-most address in a client-address header that is not inside trustedProxies; '' when there is none or a value is no address. */
+    private function clientBeyondProxies(string $raw): string
+    {
+        for ($rest = $raw, $n = 0; $rest !== '' && $n < 17; $n++) {
+            $i = strrpos($rest, ',');
+            $c = Ip::clean($i === false ? $rest : substr($rest, $i + 1));
+            $rest = $i === false ? '' : substr($rest, 0, $i);
+            if ($c === '') {
+                return '';
+            }
+            if (!$this->trustedProxies->has($c)) {
+                return $c;
+            }
+        }
+        return '';
+    }
+
     private function checkResolved(string $ip): array
     {
         if (Ip::isProtected($ip)) {
@@ -1237,7 +1318,7 @@ final class Shield
             }
             if ($prot) {
                 $this->bump('c', 'protectedHits');
-                $this->notify(['type' => 'protected_hit', 'rule' => $rule, 'ip' => $ip, 'path' => substr($pl, 0, 120)]);
+                $this->notify(['type' => 'protected_hit', 'rule' => $rule, 'ip' => $ip, 'path' => self::plainPath(substr($pl, 0, 120))]);
                 // A protected caller is a real user: only the shape of the path leaves the process.
                 $this->autoEvent('protected_hit', $ip, ['rule' => $rule, 'path' => self::shapePath($pl, false)]);
                 return false;
@@ -1264,7 +1345,7 @@ final class Shield
         if ($rule === 'quarantine') {
             return;
         }
-        $this->bump('top', substr($pl, 0, 80));
+        $this->bump('top', self::plainPath(substr($pl, 0, 80)));
     }
 
     /**
@@ -1310,9 +1391,9 @@ final class Shield
     {
         $raw = strlen($path) > self::MAX_PATH ? substr($path, 0, self::MAX_PATH) : $path;
         $pl = strtolower($raw);
-        // A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
-        // behind it) makes of such a path need not lie under the exempt prefix.
-        if ($this->allowPaths && preg_match(self::UNSETTLED_PATH_RX, $pl) !== 1) {
+        // A path with a `..` or `.` segment, a doubled slash, a control character or more than MAX_PATH bytes is never
+        // exempt: what the application (or a server behind it) makes of such a path need not lie under the exempt prefix.
+        if ($this->allowPaths && strlen($path) <= self::MAX_PATH && preg_match(self::UNSETTLED_PATH_RX, $pl) !== 1) {
             foreach ($this->allowPaths as $ap) {
                 if (strncmp($pl, $ap, strlen($ap)) === 0) {
                     $this->c['passed']++;
@@ -1528,14 +1609,14 @@ final class Shield
      * Tell the engine how the application answered a request it let through (call it once the status is known).
      * 404 and 401 answers are counted per address (`burst`), and a 404 is reported to a paired rule server.
      */
-    public function noteResponse(int $status, array $who, string $path, string $method = 'GET', string $host = '', string $query = '', string $ua = ''): void
+    public function noteResponse(int $status, array $who, string $path, string $method = 'GET', string $host = '', string $query = '', string $ua = '', array $headers = []): void
     {
         if ($this->disabled || ($status !== 404 && $status !== 401)) {
             return;
         }
         try {
             $ip = (string) ($who['ip'] ?? '');
-            $this->noteStatus($status, $ip, (string) ($who['scope'] ?? ''), $path);
+            $this->noteStatus($status, $ip, (string) ($who['scope'] ?? ''), $path, $headers);
             if ($status === 404 && $this->cloudEnabled) {
                 $this->recordProbe('recon_404', $method, $host, $path, $query, 404, $ip, $ua);
             }
@@ -1545,27 +1626,36 @@ final class Shield
         }
     }
 
-    // 404 / 401 answers per address. Default: observe and report. Quarantine is opt-in (`burst: 'quarantine'`),
-    // because a shared address or a page with broken asset links can produce the same pattern.
-    private function noteStatus(int $status, string $ip, string $scope, string $path): void
+    // 404 / 401 answers per address (per /64 for global unicast IPv6). Default: observe and report. Quarantine is opt-in
+    // (`burst: 'quarantine'`), because a shared address or a page with broken asset links can produce the same pattern.
+    // A request a browser assembled is counted and reported, but never moves an address towards a quarantine: a page on
+    // another site can make a visitor's browser ask for any address.
+    private function noteStatus(int $status, string $ip, string $scope, string $path, array $headers = []): void
     {
         if ($ip === '' || $this->burst === 'off' || Ip::isProtected($ip)) {
             return;
         }
         $now = $this->nowMs();
         $threshold = $this->burstThreshold;
+        $viaBrowser = $headers !== [] && self::sentByBrowser($headers);
         $tell = false;
-        $this->supd('b/' . $ip, static function ($b) use ($now, $threshold, &$tell) {
+        $quarantine = false;
+        $this->supd('b/' . self::netKey($ip), static function ($b) use ($now, $threshold, $viaBrowser, &$tell, &$quarantine) {
             if (!is_array($b) || !is_numeric($b['t'] ?? null) || !is_int($b['n'] ?? null) || $now - $b['t'] > 60000) {
-                $b = ['t' => $now, 'n' => 0, 'told' => false];
+                $b = ['t' => $now, 'n' => 0, 'm' => 0, 'told' => false, 'quar' => false];
             }
+            $b['m'] = is_int($b['m'] ?? null) ? $b['m'] : 0; // answers to requests no browser assembled
             if (++$b['n'] >= $threshold && empty($b['told'])) {
                 $b['told'] = true;
                 $tell = true;
             }
+            if (!$viaBrowser && ++$b['m'] >= $threshold && empty($b['quar'])) {
+                $b['quar'] = true;
+                $quarantine = true;
+            }
             return $b;
         }, 120);
-        if (!$tell) {
+        if (!$tell && !$quarantine) {
             return;
         }
         $crawler = $this->crw['on'] ? $this->crawlerOfInternal($ip, true) : '';
@@ -1573,9 +1663,11 @@ final class Shield
             $this->crawlerPass($crawler, 'burst', $ip, $path);
             return;
         }
-        $this->bump('cv', 'bursts');
-        $this->seen('burst', $ip, $path, 'burst');
-        if ($this->burst === 'quarantine' && $this->mode === 'enforce' && !($this->allowIps !== null && $this->allowIps->has($ip))) {
+        if ($tell) {
+            $this->bump('cv', 'bursts');
+            $this->seen('burst', $ip, $path, 'burst');
+        }
+        if ($quarantine && $this->burst === 'quarantine' && $this->mode === 'enforce' && !($this->allowIps !== null && $this->allowIps->has($ip))) {
             if ($this->quarantineIp($ip, $this->quarantineTtlMs, $scope)) {
                 $this->seen('quarantine', $ip, $path, 'burst');
             }
@@ -1588,7 +1680,7 @@ final class Shield
      */
     public function handle(array $server): array
     {
-        $ctx = ['who' => ['ip' => '', 'scope' => ''], 'path' => '/', 'method' => 'GET', 'host' => '', 'query' => '', 'ua' => '', 'inm' => ''];
+        $ctx = ['who' => ['ip' => '', 'scope' => ''], 'path' => '/', 'method' => 'GET', 'host' => '', 'query' => '', 'ua' => '', 'inm' => '', 'headers' => []];
         if ($this->disabled) {
             return [null, $ctx];
         }
@@ -1614,6 +1706,7 @@ final class Shield
             $ctx['host'] = (string) ($headers['host'] ?? '');
             $ctx['ua'] = (string) ($headers['user-agent'] ?? '');
             $ctx['inm'] = (string) ($headers['if-none-match'] ?? '');
+            $ctx['headers'] = $headers;
             $ctx['who'] = $this->resolveClient($server['REMOTE_ADDR'] ?? '', $headers);
             $dec = $this->decideRequest(['method' => $ctx['method'], 'path' => $pathname, 'query' => $ctx['query'], 'host' => $ctx['host'], 'clientIp' => $ctx['who']['ip'], 'clientScope' => $ctx['who']['scope'], 'headers' => $headers, 'req' => $server]);
             return [$dec, $ctx];
@@ -1717,6 +1810,15 @@ final class Shield
         if ($dir === '') {
             $dir = FileStore::defaultDir($secret);
         }
+        // A state directory inside the document root can be read through the web server: it holds the installation seed
+        // and recent addresses under names that never change. It is refused, as a settings file there is.
+        if ($this->documentRoot !== '' && self::insideRoot($dir, $this->documentRoot)) {
+            $this->store = new MemoryStore();
+            $this->storeFault = 'the state directory lies inside the document root';
+            $this->storeRetryAt = time() + self::STORE_RETRY_S;
+            $this->log('warn', 'state_dir_in_root', 'The state directory lies inside the document root, so the web server could serve what is kept in it. It was not used: quarantine is NOT kept between requests. Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user) and run `redme-shield doctor`.');
+            return;
+        }
         $max = (int) ($maxOpt ?? self::env('REDME_SHIELD_STATE_MAX') ?? 0);
         $this->store = new FileStore($dir, $max > 0 ? $max : FileStore::DEFAULT_MAX, $create);
         // A directory that could not be used a moment ago is not tried again on every request.
@@ -1728,8 +1830,42 @@ final class Shield
                 $this->store = new MemoryStore();
                 $this->storeFault = 'the state directory could not be used less than a minute ago; not tried again yet';
                 $this->storeRetryAt = $st['mtime'] + self::STORE_RETRY_S;
+                if (!function_exists('posix_geteuid')) {
+                    // Without ext-posix nobody can tell whose file the marker is: any user of this server who can write to the
+                    // temporary directory could have made it. It is followed (the store was reported down), but not silently.
+                    $this->log('warn', 'store_marker_unchecked', 'The state store is switched off for a minute because a marker file says it failed. Its owner cannot be checked (ext-posix is not loaded): it may be this engine\'s own note, or a file another user of this server left. Quarantine is not kept between requests while it lasts. Install ext-posix, and run `redme-shield doctor`.');
+                }
             }
         }
+    }
+
+    /**
+     * True when $file lies inside the document root $root, after symbolic links are resolved. A path that does not
+     * exist yet is judged by the nearest folder above it that does.
+     */
+    public static function insideRoot(string $file, string $root): bool
+    {
+        $r = $root === '' ? false : @realpath($root);
+        if (!is_string($r) || $r === '' || $file === '') {
+            return false;
+        }
+        $rest = [];
+        $p = $file;
+        for ($n = 0; $n < 64; $n++) {
+            $real = @realpath($p);
+            if (is_string($real)) {
+                $f = $rest ? rtrim($real, '/\\') . DIRECTORY_SEPARATOR . implode(DIRECTORY_SEPARATOR, array_reverse($rest)) : $real;
+                $r = rtrim($r, '/\\') . DIRECTORY_SEPARATOR;
+                return strncmp($f . DIRECTORY_SEPARATOR, $r, strlen($r)) === 0;
+            }
+            $up = dirname($p);
+            if ($up === $p || $up === '') {
+                return false;
+            }
+            array_push($rest, basename($p));
+            $p = $up;
+        }
+        return false;
     }
 
     private static function mine(int $uid): bool
@@ -2124,8 +2260,9 @@ final class Shield
             foreach ($evq as $e) {
                 [$type, $ip, $path, $rule, $crawler] = $e;
                 $shown = $mask ? self::maskIp($ip) : $ip;
-                $row = ['at' => gmdate('Y-m-d\TH:i:s', (int) ($now / 1000)) . sprintf('.%03dZ', (int) fmod($now, 1000)), 'type' => $type, 'ip' => $shown, 'path' => substr($path, 0, 120), 'rule' => $rule];
-                $evt = ['type' => $type, 'ip' => $shown, 'path' => substr($path, 0, 120), 'rule' => $rule];
+                $shownPath = self::plainPath(substr($path, 0, 120));
+                $row = ['at' => gmdate('Y-m-d\TH:i:s', (int) ($now / 1000)) . sprintf('.%03dZ', (int) fmod($now, 1000)), 'type' => $type, 'ip' => $shown, 'path' => $shownPath, 'rule' => $rule];
+                $evt = ['type' => $type, 'ip' => $shown, 'path' => $shownPath, 'rule' => $rule];
                 if ($crawler !== '') {
                     // Crawler reports have a budget of their own, so they cannot use up the budget of other detections.
                     if (!$take($v['bR'], 10, 6000)) {
@@ -2190,6 +2327,13 @@ final class Shield
                 // never break the host app
             }
         }
+    }
+
+    /** A path as it is handed to callbacks and shown by stats(): control characters (0x00-0x1f, 0x7f) become `?`. */
+    private static function plainPath(string $path): string
+    {
+        $t = preg_replace('/[\x00-\x1f\x7f]/', '?', $path);
+        return is_string($t) ? $t : '';
     }
 
     /** An address as it is shown when maskIps is on: the last group of an IPv4 address and the end of an IPv6 address left out. */
@@ -2590,6 +2734,10 @@ final class Shield
             return (string) ($known['id'] ?? '');
         }
         $id = $this->crawlerDnsRun($cip);
+        if ($id === null) {
+            $this->crawlerDnsQueue($cip); // no slot free: it stays queued for a worker that has one
+            $id = '';
+        }
         $this->flush();
         return $id;
     }
@@ -2674,19 +2822,106 @@ final class Shield
             return $rest ?: null;
         }, 600);
         $done = 0;
+        $back = [];
         $budget = microtime(true) + 4 * $this->crw['dns']['timeoutMs'] / 1000 + 1;
-        foreach ($take as $ip) {
+        foreach ($take as $k => $ip) {
             if (!is_string($ip) || microtime(true) > $budget) {
                 break;
             }
-            $this->crawlerDnsRun($ip);
+            if ($this->crawlerDnsRun($ip) === null) {
+                // No lookup slot is free: this address and the ones behind it stay queued, and the worker is done.
+                $back = array_slice($take, $k);
+                break;
+            }
             $done++;
+        }
+        if ($back) {
+            $this->supd('meta/dnsq', static function ($q) use ($back) {
+                $out = [];
+                foreach (array_merge($back, is_array($q) ? array_values($q) : []) as $x) {
+                    if (is_string($x) && !in_array($x, $out, true) && count($out) < Crawlers::DNS_QUEUE) {
+                        $out[] = $x;
+                    }
+                }
+                return $out ?: null;
+            }, 600);
         }
         $this->flush();
         return $done;
     }
 
-    private function crawlerDnsRun(string $ip): string
+    /** The client network an address is counted under for lookup slots: its IPv4 /24 or IPv6 /48. */
+    private static function dnsNet(string $ip): string
+    {
+        if (strpos($ip, ':') === false) {
+            return substr($ip, 0, (int) strrpos($ip, '.') + 1);
+        }
+        $bin = Ip::bin($ip);
+        return $bin === null ? $ip : Ip::v6text(substr($bin, 0, 6) . str_repeat("\0", 10)) . '/48';
+    }
+
+    /**
+     * A lookup slot, leased for DNS_LEASE_MS (one whose worker died frees itself): at most DNS_SLOTS lookups run at once
+     * for the installation and at most one for a client network (an IPv4 /24, an IPv6 /48), so that a resolver that is
+     * slow for one range of addresses holds one worker and not all of them. Returns the lease, or '' when there is no
+     * slot for this address.
+     */
+    private function dnsSlotTake(string $ip): string
+    {
+        $net = self::dnsNet($ip);
+        $now = $this->nowMs();
+        $lease = bin2hex(random_bytes(6));
+        $taken = false;
+        $this->supd('dns/slots', static function ($cur) use ($lease, $net, $now, &$taken) {
+            $taken = false;
+            $cur = is_array($cur) ? $cur : [];
+            $busy = false;
+            foreach ($cur as $k => $row) {
+                if (!is_array($row) || !is_numeric($row[0] ?? null) || $row[0] <= $now || !is_string($row[1] ?? null)) {
+                    unset($cur[$k]);
+                } elseif ($row[1] === $net) {
+                    $busy = true;
+                }
+            }
+            if (!$busy && count($cur) < self::DNS_SLOTS) {
+                $cur[$lease] = [$now + self::DNS_LEASE_MS, $net];
+                $taken = true;
+            }
+            return $cur ?: null;
+        }, 60);
+        return $taken ? $lease : '';
+    }
+
+    private function dnsSlotFree(string $lease): void
+    {
+        $this->supd('dns/slots', static function ($cur) use ($lease) {
+            if (is_array($cur)) {
+                unset($cur[$lease]);
+            }
+            return $cur ?: null;
+        }, 60);
+    }
+
+    /** Returns the operator id found ('' for none), or null when no lookup slot was free (nothing was looked up). */
+    private function crawlerDnsRun(string $ip): ?string
+    {
+        $now = $this->nowMs();
+        $known = $this->sget('dns/' . $ip);
+        if (is_array($known) && is_numeric($known['until'] ?? null) && $known['until'] > $now) {
+            return (string) ($known['id'] ?? '');
+        }
+        $lease = $this->dnsSlotTake($ip);
+        if ($lease === '') {
+            return null;
+        }
+        try {
+            return $this->crawlerDnsLookup($ip);
+        } finally {
+            $this->dnsSlotFree($lease);
+        }
+    }
+
+    private function crawlerDnsLookup(string $ip): string
     {
         // One lookup (a reverse and a forward query) per address per window. The address is marked before the lookup
         // starts, so that a lookup that is slow, fails or never returns (the worker is stopped) is not started again,
@@ -3156,13 +3391,13 @@ final class Shield
             }
             $this->lastSigned = true;
         }
+        // An answer is a JSON object. Anything else (null, a number, a string, true, false, a list) is a malformed
+        // answer like invalid JSON: nothing is confirmed by it.
         $doc = json_decode($txt, true);
-        if (!is_array($doc)) {
-            if (json_last_error() !== JSON_ERROR_NONE) {
-                $this->cloudFail('http', 'invalid JSON in response');
-                throw new \RuntimeException('invalid JSON in response');
-            }
-            $doc = [];
+        if (!is_array($doc) || substr(ltrim($txt, " \t\r\n"), 0, 1) !== '{') {
+            $why = json_last_error() !== JSON_ERROR_NONE ? 'invalid JSON in response' : 'response is not a JSON object';
+            $this->cloudFail('http', $why);
+            throw new \RuntimeException($why);
         }
         $this->cloudOk();
         return $doc;
@@ -3344,7 +3579,9 @@ final class Shield
                     $cur['evSeen'][$k] = $now;
                     $cur['evTokens'] = min(20, $cur['evTokens'] + (($now - $cur['evRefill']) / 1000));
                     $cur['evRefill'] = $now;
-                    if ($cur['evTokens'] < 1) {
+                    // The last 5 of the 20 tokens are kept for a canary trip: a flood of other reports cannot use up the
+                    // report of a quarantine.
+                    if ($cur['evTokens'] < ($e['kind'] === 'canary_trip' ? 1 : 1 + self::EVENT_RESERVE)) {
                         $dropped++;
                         continue;
                     }
@@ -3514,7 +3751,7 @@ final class Shield
         }
         try {
             if ($ctx !== null && $status !== null) {
-                $this->noteResponse($status, (array) ($ctx['who'] ?? []), (string) ($ctx['path'] ?? '/'), (string) ($ctx['method'] ?? 'GET'), (string) ($ctx['host'] ?? ''), (string) ($ctx['query'] ?? ''), (string) ($ctx['ua'] ?? ''));
+                $this->noteResponse($status, (array) ($ctx['who'] ?? []), (string) ($ctx['path'] ?? '/'), (string) ($ctx['method'] ?? 'GET'), (string) ($ctx['host'] ?? ''), (string) ($ctx['query'] ?? ''), (string) ($ctx['ua'] ?? ''), is_array($ctx['headers'] ?? null) ? $ctx['headers'] : []);
             }
             $this->flush();
         } catch (\Throwable $e) {

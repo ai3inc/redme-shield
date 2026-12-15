@@ -33,12 +33,16 @@ module RedmeShield
             headers[k.downcase.tr('_', '-')] = RedmeShield.bin(v)
           end
         end
-        path = RedmeShield.decode_path("#{RedmeShield.bin(env['SCRIPT_NAME'])}#{RedmeShield.bin(env['PATH_INFO'])}")
+        # The two parts are joined as the bytes they are: one that is valid UTF-8 and one that is not cannot be joined as text.
+        script = RedmeShield.bin(env['SCRIPT_NAME']).b
+        whole = RedmeShield.bin((script << RedmeShield.bin(env['PATH_INFO']).b).force_encoding(Encoding::UTF_8))
+        long = whole.length > MAX_PATH
+        path = RedmeShield.decode_path(whole)
         path = '/' if path.empty?
         ip, scope = @shield.resolve_client(env['REMOTE_ADDR'], headers)
         method = RedmeShield.bin(env['REQUEST_METHOD'])
-        ctx = [ip, scope, path, method, headers['host'].to_s, RedmeShield.bin(env['QUERY_STRING']), headers['user-agent'].to_s]
-        dec = @shield.decide_request(method: method, path: path, query: ctx[5], host: ctx[4], client_ip: ip, client_scope: scope, headers: headers, req: env)
+        ctx = [ip, scope, path, method, headers['host'].to_s, RedmeShield.bin(env['QUERY_STRING']), headers['user-agent'].to_s, headers]
+        dec = @shield.decide_request(method: method, path: path, query: ctx[5], host: ctx[4], client_ip: ip, client_scope: scope, headers: headers, req: env, _long: long)
         if dec
           h = dec.headers.dup
           return [304, h, []] if h['etag'] && headers['if-none-match'] == h['etag']
@@ -53,7 +57,7 @@ module RedmeShield
       response = @app.call(env)
       if ctx
         status = response[0].to_i
-        @shield.note_response(status, ctx[0], ctx[1], ctx[2], method: ctx[3], host: ctx[4], query: ctx[5], ua: ctx[6]) if [404, 401].include?(status)
+        @shield.note_response(status, ctx[0], ctx[1], ctx[2], method: ctx[3], host: ctx[4], query: ctx[5], ua: ctx[6], headers: ctx[7]) if [404, 401].include?(status)
       end
       response
     end

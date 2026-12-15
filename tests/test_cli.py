@@ -183,7 +183,7 @@ class CliInit(unittest.TestCase):
             _, init_out = run(["init", "--offline"], d)
             for want in ("Open source", "$0, free forever", "Stopping common scans", "Shield Pro", "$49/mo", "$490/yr (2 months free)", "Live services that handle customer data", "Shield Ultra", "$199/mo", "$1,990/yr (2 months free)", "Attacks that keep coming back"):
                 self.assertIn(want, help_out)
-            self.assertTrue(help_out.startswith("Redme Shield CLI v6.4.1 — open-source AI hacking shield\n"))
+            self.assertTrue(help_out.startswith("Redme Shield CLI v6.4.2 — open-source AI hacking shield\n"))
             self.assertIn("\n  Latest prices: https://redme.ai\n\nCommands:", help_out)
             self.assertRegex(help_out, r"Cloud connection: see https://redme\.ai\n?$")
             for out in (help_out, init_out):
@@ -942,6 +942,44 @@ class CliEntry(unittest.TestCase):
         self.assertEqual(redme_shield.__version__, PKG_VERSION)
         self.assertEqual(cli.VERSION, PKG_VERSION)
         self.assertEqual(redmeshield.VERSION, "6-oss", "the family tag in the payloads does not change")
+
+
+class DoctorNotes(unittest.TestCase):
+    KEY = 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_FILE_SECRET_0123456789"\n'
+
+    def test_a_response_signature_that_is_not_ascii_is_an_invalid_signature(self):
+        class Srv:
+            def __init__(self, sig):
+                self.sig = sig
+
+            def open(self, req, timeout=None):
+                return _Resp(200, {"ip": [], "cidr": []}, {"x-shield-resp-sig": self.sig})
+
+        d = _tmp_project({".env": self.KEY})
+        os.chmod(os.path.join(d, ".env"), 0o600)
+        for sig in ("é" * 64, "0" * 63 + " ", "0" * 64):
+            code, out = run(["doctor", "--json"], d, Srv(sig))
+            rows = [c for c in json.loads(out)["checks"] if c["area"] == "rule-signature"]
+            self.assertEqual([(c["level"], c["msg"]) for c in rows], [("fail", "Rule update carries an INVALID response signature.")], repr(sig))
+            self.assertEqual(code, 1)
+
+    def test_a_wsgi_project_with_a_declared_client_header_is_told_about_underscores(self):
+        def rows(files, env=None):
+            d = _tmp_project(files)
+            with mock.patch.dict(os.environ, env or {}):
+                code, out = run(["doctor", "--json", "--offline"], d)
+            return [c for c in json.loads(out)["checks"] if c["area"] == "wsgi"]
+
+        for files in ({"requirements.txt": "flask\n"}, {"manage.py": ""}, {}):
+            for env in ({"REDME_SHIELD_CLIENT_IP_HEADER": "x-real-ip"}, {"REDME_SHIELD_TRUST_PROXY_HOPS": "1"}):
+                got = rows(files, env)
+                self.assertEqual(len(got), 1, f"{files} {env}")
+                self.assertEqual(got[0]["level"], "info")
+                self.assertIn("X_Forwarded_For cannot be told from X-Forwarded-For", got[0]["msg"])
+                self.assertIn("underscore", got[0]["fix"])
+        self.assertEqual(rows({"requirements.txt": "flask\n"}), [], "nothing declared: nothing to say")
+        self.assertEqual(rows({"requirements.txt": "flask\n"}, {"REDME_SHIELD_TRUSTED_PROXIES": "private"}), [])
+        self.assertEqual(rows({"requirements.txt": "fastapi\n"}, {"REDME_SHIELD_CLIENT_IP_HEADER": "x-real-ip"}), [], "an ASGI project")
 
 
 if __name__ == "__main__":

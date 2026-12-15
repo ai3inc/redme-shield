@@ -180,16 +180,16 @@ module RedmeShield
     #   state 'symlink' — .env is a symbolic link and was left untouched.
     # The content goes to a temporary file next to .env and is renamed over it; when the owner cannot be kept that
     # way (or the directory cannot be written) an existing file is rewritten in place. .gitignore is never edited.
+    # What .env holds, its mode and its owner are taken from one open descriptor that does not follow a link (see
+    # RedmeShield.read_regular), never from a second look at the path.
     def self.upsert_env_file(env_path, pairs)
       notes = []
-      st = begin
-        File.lstat(env_path)
-      rescue StandardError
-        nil
-      end
-      return { state: 'symlink', notes: notes } if st&.symlink?
+      got = RedmeShield.read_regular(env_path)
+      return { state: 'symlink', notes: notes } if got == :link
+      raise '.env is not a regular file; it was left untouched.' if got == :other
 
-      lines = st ? File.read(env_path, encoding: 'UTF-8').scrub('').split(/\r?\n/, -1) : []
+      st, text = got
+      lines = st ? text.scrub('').split(/\r?\n/, -1) : []
       remaining = pairs.transform_keys(&:to_s)
       updated = lines.map do |ln|
         m = /\A\s*(?:export\s+)?([A-Z0-9_]+)\s*=/.match(ln)
@@ -204,8 +204,6 @@ module RedmeShield
         updated << '# Redme Shield'
         remaining.each { |k, v| updated << %(#{k}="#{clean_val(v)}") if /\A[A-Z0-9_]+\z/.match?(k) }
       end
-      raise '.env is not a regular file; it was left untouched.' if st && !st.file?
-
       mode = st ? st.mode & 0o777 : 0o600
       notes.concat(write_keeping(env_path, updated.join("\n").sub(/\n*\z/, "\n"), st, mode))
       notes << ".env can be read by other users on this machine (mode #{mode.to_s(8)}); its mode and owner were left as they were. Consider chmod 600 .env (or 640 with the application's group)." if st && (mode & 0o044).positive?
@@ -240,6 +238,7 @@ module RedmeShield
           raise "cannot write next to #{File.basename(path)} (is the directory writable?)" if st.nil?
         end
         if f
+          kept = true
           begin
             f.binmode
             f.write(body)
@@ -249,19 +248,19 @@ module RedmeShield
             rescue NotImplementedError, Errno::EINVAL, Errno::ENOTSUP
               nil # not supported here
             end
+            # Owner and mode are set on the open file, not on its name: the name may have been swapped for a link by now.
+            if own && File::ALT_SEPARATOR.nil? && (own.uid != Process.euid || own.gid != Process.egid)
+              # Only root can give a file away; a member of the group can at least keep the group.
+              begin
+                f.chown(own.uid == Process.euid ? nil : own.uid, own.gid == Process.egid ? nil : own.gid)
+              rescue SystemCallError
+                kept = false
+              end
+            end
+            f.chmod(mode)
           ensure
             f.close unless f.closed?
           end
-          kept = true
-          if own && File::ALT_SEPARATOR.nil? && (own.uid != Process.euid || own.gid != Process.egid)
-            # Only root can give a file away; a member of the group can at least keep the group.
-            begin
-              File.chown(own.uid == Process.euid ? nil : own.uid, own.gid == Process.egid ? nil : own.gid, tmp)
-            rescue SystemCallError
-              kept = false
-            end
-          end
-          File.chmod(mode, tmp)
           if kept || st.nil?
             begin
               File.rename(tmp, path)
@@ -275,7 +274,7 @@ module RedmeShield
       ensure
         File.delete(tmp) if File.exist?(tmp)
       end
-      rewrite_in_place(path, body) if !done && st
+      rewrite_in_place(path, body, st) if !done && st
       raise "cannot write next to #{File.basename(path)} (is the directory writable?)" unless done || st
 
       notes
@@ -283,13 +282,20 @@ module RedmeShield
 
     # Writes `body` over an existing file without cutting it first: the bytes from the first one that differs are
     # written, the length is then set, and a failure puts the old bytes back.
-    def self.rewrite_in_place(path, body)
-      orig = File.binread(path)
-      data = body.b
-      same = 0
-      same += 1 while same < orig.bytesize && same < data.bytesize && orig.getbyte(same) == data.getbyte(same)
-      File.open(path, File::WRONLY | File::NOFOLLOW) do |f|
+    #
+    # The file is opened once, without following a link; what it held, and whether it is an ordinary file (and, when
+    # `st` is given, still the one that `st` described), is read from that descriptor.
+    def self.rewrite_in_place(path, body, st = nil)
+      File.open(path, File::RDWR | File::NOFOLLOW | (File.const_defined?(:NONBLOCK) ? File::NONBLOCK : 0)) do |f|
+        now = f.stat
+        raise "#{File.basename(path)} is not a regular file; it was left untouched." unless now.file?
+        raise "#{File.basename(path)} was replaced while it was being updated; it was left untouched." if st && (now.ino != st.ino || now.dev != st.dev)
+
         f.binmode
+        orig = f.read || +''
+        data = body.b
+        same = 0
+        same += 1 while same < orig.bytesize && same < data.bytesize && orig.getbyte(same) == data.getbyte(same)
         f.sync = true # a write that fails must fail here, not later in a buffer that would also break the way back
         begin
           f.seek(same)
@@ -325,10 +331,11 @@ module RedmeShield
       env_file = nil
       p = File.join(cwd, '.env')
       begin
-        st = File.lstat(p)
-        if st.file? && st.size <= 1024 * 1024
+        got = RedmeShield.read_regular(p, 1024 * 1024)
+        if got.is_a?(Array)
+          st, text = got
           env_file = { mode: st.mode & 0o777 }
-          File.read(p, encoding: 'UTF-8').scrub('').each_line do |ln|
+          text.scrub('').each_line do |ln|
             m = /\A\s*(?:export\s+)?(REDME_SHIELD_[A-Z0-9_]+)\s*=\s*(.*?)\s*\z/.match(ln.chomp)
             next unless m
 
@@ -524,9 +531,11 @@ module RedmeShield
         say "  updated: #{rep[:updated].empty? ? '(none)' : rep[:updated].join(', ')}"
         rep[:kept].each { |id, why| say "  kept the built-in list for #{id}: #{why}" }
         return 1 if rep[:updated].empty?
-        raise 'the output file is a symbolic link; it was left untouched' if File.symlink?(target)
+        got = RedmeShield.read_regular(target, bytes: false)
+        raise 'the output file is a symbolic link; it was left untouched' if got == :link
+        raise 'the output file is not an ordinary file; it was left untouched' if got == :other
 
-        st = File.exist?(target) ? File.stat(target) : nil
+        st = got&.first
         self.class.write_keeping(target, "#{JSON.generate({ 'format' => 1, 'updated' => doc['updated'], 'ops' => doc['ops'].slice(*rep[:updated]) })}\n", st, st ? st.mode & 0o777 : 0o644)
         say "\nWrote #{target}\nPoint the engine at it and restart: REDME_SHIELD_CRAWLERS_FILE=#{target}"
         0

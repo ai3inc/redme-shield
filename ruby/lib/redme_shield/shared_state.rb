@@ -8,6 +8,10 @@ module RedmeShield
   # Each quarantined address is an empty file whose modification time is the moment the quarantine ends, so asking
   # "is this address quarantined by another worker?" is one lstat() call.
   #
+  # The name of the file is the same for every address that is quarantined by itself; an entry that holds an address
+  # together with a forwarded client (`address|client`) starts with the same 20 characters as the entry of the address,
+  # so that lifting the quarantine of an address can find all of them.
+  #
   # The directory you name must be a real directory (not a symbolic link) owned by the server's user that group and
   # others cannot write to. The folder `q` inside it must be owned by the same user with mode 0700. Anything else is
   # refused, and the engine then runs with per-process state only. A file is an entry only if it is an ordinary,
@@ -75,7 +79,9 @@ module RedmeShield
     end
 
     def path(key)
-      File.join(@dir, Digest::SHA256.hexdigest(key)[0, 40])
+      owner = key.split('|', 2)[0].to_s
+      name = owner == key ? Digest::SHA256.hexdigest(key)[0, 40] : Digest::SHA256.hexdigest(owner)[0, 20] + Digest::SHA256.hexdigest(key)[0, 20]
+      File.join(@dir, name)
     end
 
     def put(key, ttl_ms)
@@ -116,6 +122,39 @@ module RedmeShield
       File.delete(path(key)) if usable?
     rescue StandardError
       nil
+    end
+
+    # Removes the entry of the address `owner` and every entry that holds it together with a forwarded client.
+    def drop_owner(owner)
+      return unless usable?
+
+      prefix = Digest::SHA256.hexdigest(owner)[0, 20]
+      seen = 0
+      Dir.each_child(@dir) do |name|
+        break if (seen += 1) > MAX_ENTRIES * 2
+        next unless name.length == 40 && name.start_with?(prefix)
+
+        begin
+          File.delete(File.join(@dir, name))
+        rescue StandardError
+          next
+        end
+      end
+    rescue StandardError
+      nil
+    end
+
+    # True when the entry of `key` is certainly not there any more (no file, or one that is not an entry); false when it
+    # is there, and when that cannot be told.
+    def gone?(key)
+      return false unless usable?
+
+      st = File.lstat(path(key))
+      !(st.file? && st.uid == Process.euid && st.size.zero?)
+    rescue Errno::ENOENT
+      true
+    rescue StandardError
+      false
     end
 
     def sweep

@@ -797,3 +797,152 @@ test('text without a value comes out unchanged however it is cut and wherever th
   }
   assert.ok(checked > texts * 0.75, `only ${checked} texts were checked`);
 });
+
+// ---- 6.4.2 ---------------------------------------------------------------------------------------------------------
+
+test('the path of a request does not switch the check off: a file extension counts only with the type it stands for', async () => {
+  const h = await paired();
+  try {
+    // A route that answers everything below it the same way.
+    for (const url of ['/api/me/', '/api/me/x.png', '/api/me/a.css', '/api/me/.js', '/api/me/app.mjs', '/api/me/logo.svg', '/api/me/app.js.map', '/api/me/x.woff2', '/api/me/x.pdf', '/api/me/x.PNG?v=1']) {
+      for (const type of ['application/json', 'text/html; charset=utf-8']) {
+        const r = respond(h.s, { url, type, body: BODY });
+        assert.notEqual(r.body, BODY, `${url} as ${type}`);
+        assert.equal(r.body.length, BODY.length);
+        assert.ok(!r.body.includes(KEY));
+      }
+    }
+    // The type of another kind of file does not excuse the path either.
+    assert.notEqual(respond(h.s, { url: '/api/me/a.css', type: 'text/javascript', body: BODY }).body, BODY);
+    assert.notEqual(respond(h.s, { url: '/api/me/a.js', type: 'text/css', body: BODY }).body, BODY);
+    assert.notEqual(respond(h.s, { url: '/api/me/a.css', type: 'text/css-like', body: BODY }).body, BODY);
+    // A script or a style sheet served as one is left alone, and is not counted as looked at.
+    const before = h.s.stats().dlp.responses;
+    const files = [
+      ['/a.css', 'text/css'], ['/a.css', 'text/css; charset=utf-8'], ['/A.CSS', 'Text/CSS;charset=UTF-8'], ['/assets/app.3f9a.js', 'text/javascript'], ['/app.js', 'application/javascript; charset=utf-8'],
+      ['/app.mjs', 'application/x-javascript'], ['/app.js', 'text/ecmascript'], ['/logo.svg', 'image/svg+xml'], ['/x.png', 'image/png'], ['/x.woff2', 'font/woff2'], ['/x.pdf', 'application/pdf'],
+    ];
+    for (const [url, type] of files) assert.equal(respond(h.s, { url, type, body: BODY }).body, BODY, `${url} as ${type}`);
+    assert.equal(h.s.stats().dlp.responses, before);
+  } finally { h.restore(); }
+});
+
+test('a path that is not settled is under no excluded prefix of the check', async () => {
+  const h = await paired({ dlpAllowPaths: ['/account/keys'] }, { skip_prefixes: ['/Downloads/'] });
+  try {
+    for (const url of ['/account/keys/new', '/account/keys/a;b', '/downloads/report', '/downloads/a;v=2/x']) assert.equal(respond(h.s, { url, body: BODY }).body, BODY, url);
+    const unsettled = [
+      '/account/keys/..;/me', '/account/keys/.;x/me', '/account/keys/../me', '/account/keys//me', '/account/keys/%2e%2e%3b/me', '/account/keys/..%00/me', '/account/keys/%09',
+      `/account/keys/${'a'.repeat(2100)}`, `/account/keys/${'%61'.repeat(700)}`, '/downloads/..;/api/me', `/downloads/${'a'.repeat(2100)}/../../api/me`,
+    ];
+    for (const url of unsettled) assert.notEqual(respond(h.s, { url, body: BODY }).body, BODY, url.slice(0, 40));
+  } finally { h.restore(); }
+});
+
+test('a response in which bytes were changed does not keep a validator of the body the application wrote', async () => {
+  const h = await paired();
+  try {
+    const validators = { ETag: 'W/"34-zzMadeUpValidator"', 'Content-MD5': 'enpNYWRlVXBWYWx1ZQ==', Digest: 'sha-256=enpNYWRlVXA=', 'Content-Digest': 'sha-256=:enpNYWRlVXA=:', 'Repr-Digest': 'sha-256=:enpNYWRlVXA=:' };
+    const names = Object.keys(validators).map((k) => k.toLowerCase());
+    const card = '<p>Card on file: 4539 1488 0343 6467 (exp 12/29)</p>';
+    // One write, a card number masked.
+    let r = respond(h.s, { url: '/billing', type: 'text/html; charset=utf-8', body: card, extra: validators });
+    assert.notEqual(r.body, card);
+    assert.match(r.body, /4539 14\*\* \*\*\*\* 6467/);
+    for (const n of names) assert.equal(r.headers[n], undefined, n);
+    assert.equal(r.headers['cache-control'], 'private, no-store');
+    // A value replaced, in a response written in two pieces before anything went out.
+    r = respond(h.s, { url: '/api/me', body: BODY, extra: validators });
+    assert.notEqual(r.body, BODY);
+    for (const n of names) assert.equal(r.headers[n], undefined, n);
+    // With dlpNoStore: false the caching headers stay as they are; the validators still go.
+    const keep = await paired({ dlpNoStore: false });
+    try {
+      r = respond(keep.s, { url: '/api/me', body: BODY, extra: { ...validators, 'Cache-Control': 'max-age=60' } });
+      assert.notEqual(r.body, BODY);
+      assert.equal(r.headers['cache-control'], 'max-age=60');
+      for (const n of names) assert.equal(r.headers[n], undefined, n);
+    } finally { keep.restore(); }
+    // Control: nothing was changed, every header goes out as the application set it.
+    const plain = '<p>No card on file.</p>';
+    r = respond(h.s, { url: '/billing', type: 'text/html; charset=utf-8', body: plain, extra: validators });
+    assert.equal(r.body, plain);
+    for (const [k, v] of Object.entries(validators)) assert.equal(r.headers[k.toLowerCase()], v, k);
+    assert.equal(r.headers['cache-control'], undefined);
+    // Control: a value that is only counted changes nothing either.
+    const seen = await paired({ dlp: 'detect' });
+    try {
+      r = respond(seen.s, { url: '/api/me', body: BODY, extra: validators });
+      assert.equal(r.body, BODY);
+      assert.equal(r.headers.etag, validators.ETag);
+    } finally { seen.restore(); }
+  } finally { h.restore(); }
+});
+
+// An HTTP/2 exchange without a listening socket: server and client are the two ends of an in-memory stream pair.
+async function h2Exchange(shield, write) {
+  const http2 = await import('node:http2');
+  const stream = await import('node:stream');
+  const pair = stream.duplexPair ? stream.duplexPair() : (() => {
+    const ends = [];
+    for (const i of [0, 1]) ends.push(new Duplex({ read() {}, write(c, e, cb) { ends[1 - i].push(c); cb(); }, final(cb) { ends[1 - i].push(null); cb(); } }));
+    return ends;
+  })();
+  const [a, b] = pair;
+  a.remoteAddress = V.ip;
+  const mw = shield.expressMiddleware();
+  const server = http2.createServer((req, res) => mw(req, res, () => write(res)));
+  server.emit('connection', a);
+  const client = http2.connect('http://app.example.com', { createConnection: () => b });
+  client.on('error', () => {});
+  try {
+    return await new Promise((resolve) => {
+      const rq = client.request({ ':path': '/api/me' });
+      let data = '';
+      let err = '';
+      let headers = {};
+      const t = setTimeout(() => resolve({ data, err: err || 'no end', headers }), 2000);
+      rq.setEncoding('utf8');
+      rq.on('response', (hs) => { headers = hs; });
+      rq.on('data', (d) => { data += d; });
+      rq.on('error', (e) => { err = e.code || e.message; });
+      rq.on('close', () => { clearTimeout(t); resolve({ data, err, headers }); });
+      rq.end();
+    });
+  } finally { client.destroy(); a.destroy(); b.destroy(); }
+}
+
+test('HTTP/2: a response arrives whole whatever its last byte is, and a value in it is replaced once', async () => {
+  const h = await paired();
+  try {
+    const first = V.policy.rules.filter((r) => typeof r.anchor === 'string').map((r) => r.anchor[0]);
+    const bodies = ['pong', 'status: ok - 2024', 'build 4242', 'a-b-', '{"ok":true}\n', 'Hello, world.', 'total: 7', 'range 1-', ...first.map((c) => `ends with the first byte of a prefix: ${c}`), `ends inside a prefix: ${V.policy.rules[0].anchor.slice(0, 3)}`];
+    for (const body of bodies) {
+      for (const how of ['end', 'write+end', 'writeHead+end']) {
+        const r = await h2Exchange(h.s, (res) => {
+          if (how === 'writeHead+end') { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); res.end(body); return; }
+          res.setHeader('content-type', 'text/plain; charset=utf-8');
+          if (how === 'end') res.end(body); else { res.write(body.slice(0, 2)); res.end(body.slice(2)); }
+        });
+        assert.deepEqual([r.data, r.err], [body, ''], `${JSON.stringify(body)} (${how})`);
+        // HTTP/1 control.
+        assert.equal(respond(h.s, { url: '/api/me', type: 'text/plain; charset=utf-8', body: how === 'write+end' ? [body.slice(0, 2), body.slice(2)] : body, how: how === 'writeHead+end' ? 'writeHead' : 'end' }).body, body);
+      }
+    }
+    // The check is on for those responses: a value is replaced, the length kept, the validator dropped.
+    const scanned = h.s.stats().dlp.responses;
+    assert.ok(scanned >= bodies.length * 6);
+    for (const how of ['end', 'write+end']) {
+      const r = await h2Exchange(h.s, (res) => {
+        res.setHeader('content-type', 'application/json');
+        res.setHeader('etag', '"zz-made-up"');
+        if (how === 'end') res.end(BODY); else { res.write(BODY.slice(0, 20)); res.end(BODY.slice(20)); }
+      });
+      assert.equal(r.err, '', how);
+      assert.equal(r.data.length, BODY.length, how);
+      assert.ok(!r.data.includes(KEY) && r.data.startsWith('{"key":"zz-test-'), how);
+      if (how === 'end') assert.equal(r.headers.etag, undefined);
+    }
+    assert.equal(h.s.stats().dlp.partial, 0, 'nothing was released on the timer');
+  } finally { h.restore(); }
+});

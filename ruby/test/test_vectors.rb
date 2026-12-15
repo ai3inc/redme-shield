@@ -175,16 +175,17 @@ class SharedVectorsTest < Minitest::Test
 
   def test_seeded_canaries_and_decoy_bodies_are_byte_identical_in_every_engine
     sv = V['seeded']
-    s = mk_shield({}, seed: sv['seed'])
-    assert_equal sv['prefix'], s.prefix
+    assert_equal sv['prefix'], mk_shield({}, seed: sv['seed']).prefix
     sv['cases'].each do |c|
+      # One engine per case: a quarantine (of a whole /64 for an IPv6 address) must not answer the next case.
+      s = mk_shield({}, seed: sv['seed'])
       d = s.decide_request(path: c['path'], client_ip: c['ip'])
       assert_equal c['body_sha256'], Digest::SHA256.hexdigest(d.body), c['path']
       assert_equal c['content_type'], d.content_type
       assert_equal c['etag'], d.headers['etag']
       assert_equal c['last_modified'], d.headers['last-modified']
     end
-    assert_equal sv['mint_env_203_0_113_10'], s.mint_canary('203.0.113.10', 'env')
+    assert_equal sv['mint_env_203_0_113_10'], mk_shield({}, seed: sv['seed']).mint_canary('203.0.113.10', 'env')
   end
 
   def test_one_snapshot_is_the_text_the_other_engines_embed

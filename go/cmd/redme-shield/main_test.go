@@ -302,7 +302,7 @@ func TestHelpShowsTheThreePlansOfTheReadmeWithTheirPricesAndThePointerToTheLates
 			t.Errorf("the help does not show %q:\n%s", want, help)
 		}
 	}
-	if !strings.HasPrefix(help, "Redme Shield CLI v6.4.1 — open-source AI hacking shield\n") {
+	if !strings.HasPrefix(help, "Redme Shield CLI v6.4.2 — open-source AI hacking shield\n") {
 		t.Errorf("first line:\n%s", help)
 	}
 	if !strings.Contains(help, "\n  Latest prices: https://redme.ai\n\nCommands") || !strings.HasSuffix(strings.TrimRight(help, "\n"), "\nCloud connection: see https://redme.ai") {
@@ -588,7 +588,7 @@ func TestHelperInPlace(t *testing.T) {
 		t.Skip("helper process")
 	}
 	data, _ := os.ReadFile(os.Getenv("RMS_NEW"))
-	if err := rewriteInPlace(os.Getenv("RMS_FILE"), data); err != nil {
+	if err := rewriteInPlace(os.Getenv("RMS_FILE"), data, nil); err != nil {
 		os.Stdout.WriteString("RESULT failed\n")
 		return
 	}
@@ -626,7 +626,7 @@ func TestATemporaryFileThatCannotBeCreatedBecauseTheNameIsTooLongLeavesTheExisti
 	if err := os.WriteFile(p, []byte("A=1\nB=2\n"), 0o600); err != nil {
 		t.Skip("this file system does not take a 250-character name")
 	}
-	if err := replaceFile(p, []byte("A=1\nB=2\nC=3\n"), 0o600); err == nil {
+	if err := replaceFile(p, []byte("A=1\nB=2\nC=3\n"), 0o600, lstatOf(t, p)); err == nil {
 		t.Fatal("the write was reported as done")
 	}
 	if raw, _ := os.ReadFile(p); string(raw) != "A=1\nB=2\n" {
@@ -675,7 +675,7 @@ func TestRewritingInPlaceMustPutTheOldBytesBackWhenTheNewOnesDoNotFitAndCutsNoth
 	_ = os.Chmod(p, 0o640)
 	before, _ := os.Stat(p)
 	for _, next := range []string{body, "short\n", old + "more\n", old[:5000] + "X" + old[5001:], ""} {
-		if err := replaceFile(p, []byte(next), 0o600); err != nil {
+		if err := replaceFile(p, []byte(next), 0o600, lstatOf(t, p)); err != nil {
 			t.Fatal(err)
 		}
 		raw, _ := os.ReadFile(p)
@@ -701,7 +701,7 @@ func TestALinkIsNeverFollowedAndWhatIsNotARegularFileIsRefusedBeforeAnythingIsIs
 	if st, _, _ := upsertEnvFile(filepath.Join(dir, ".env"), []kv{{"REDME_SHIELD_SEED", "x"}}); st != "symlink" {
 		t.Errorf("state %s", st)
 	}
-	if err := replaceFile(filepath.Join(dir, ".env"), []byte("x"), 0o600); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+	if err := replaceFile(filepath.Join(dir, ".env"), []byte("x"), 0o600, lstatOf(t, filepath.Join(dir, ".env"))); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Errorf("%v", err)
 	}
 	if raw, _ := os.ReadFile(filepath.Join(dir, "shared.env")); string(raw) != "OTHER=1\n" {

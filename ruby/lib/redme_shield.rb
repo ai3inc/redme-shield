@@ -57,10 +57,13 @@ module RedmeShield
   CANARY_MAX_HEADERS = 64
   CANARY_MAX_PREFIXES = 256 # places per request where the canary prefix stands without a canary after it
   CANARY_STUFFED = '000000000000' # stands for the nonce when a request was filled with look-alike tokens
+  EVENT_RESERVE = 5 # of the 20 automatic reports in a burst, kept for a replayed canary
+  MAX_PER_SUBNET = 64 # quarantined addresses in one IPv4 /24, quarantined /64s in one IPv6 /48
   MAX_QUARANTINE_MS = 86_400_000 # the longest any quarantine lasts, here and in a shared state directory
   OFF_WORDS = %w[off 0 false no].freeze
-  # A path with a `.` or `..` segment, a doubled slash, a backslash or an encoded slash or dot (lower case).
-  UNSETTLED_PATH_RX = %r{/\.{1,2}(?:/|\z)|//|\\|%2f|%5c|%2e}
+  # A path with a `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control
+  # character, or one of them percent-encoded (lower case).
+  UNSETTLED_PATH_RX = %r{/\.{1,2}(?:[/;]|\z)|//|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f}
   ETAG_RX = /\A[\x21-\x7e]{1,128}\z/
   CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/
   CDN_MARKER_HEADERS = %w[cf-ray cf-connecting-ip cdn-loop x-amz-cf-id x-vercel-id fastly-client-ip true-client-ip x-azure-fdid x-akamai-edgescape].freeze
@@ -225,12 +228,14 @@ module RedmeShield
   # Reads REDME_SHIELD_* lines (and nothing else) from a .env file into ENV, without replacing what is already set.
   # Returns the number of values taken. `redme-shield init` writes that file; apps that already use dotenv need not call this.
   def load_env(path = '.env')
-    st = File.lstat(path)
-    return 0 unless st.file? && st.size <= 1024 * 1024
+    got = read_regular(path, 1024 * 1024)
+    return 0 unless got.is_a?(Array)
+
+    st, text = got
     return 0 if File::ALT_SEPARATOR.nil? && (st.mode & 0o002).positive? # a file anyone on the machine can write is not read
 
     n = 0
-    File.read(path, encoding: 'UTF-8').each_line do |ln|
+    text.each_line do |ln|
       m = /\A\s*(?:export\s+)?(REDME_SHIELD_[A-Z0-9_]+)\s*=\s*(.*?)\s*\z/.match(ln.chomp)
       next unless m
 
@@ -244,6 +249,35 @@ module RedmeShield
     n
   rescue StandardError
     0
+  end
+
+  # Opening a file for reading: a pipe is not waited for, and a symbolic link is not followed (where the system has
+  # the flag; the check of the name just before the open covers a system that has not).
+  OPEN_READ = File::RDONLY | (File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0) | (File.const_defined?(:NONBLOCK) ? File::NONBLOCK : 0)
+
+  # The details and the text of an ordinary file, taken through one open descriptor that does not follow a symbolic
+  # link: what is checked is what is read, and the path is not looked at a second time. Returns [stat, text] (text is
+  # '' with `bytes: false`), nil when there is no such file, :link for a symbolic link, and :other for anything else
+  # that is not an ordinary file of at most `max` bytes (a pipe, a directory, a device).
+  def read_regular(path, max = nil, bytes: true)
+    return :link if File.symlink?(path)
+
+    f = File.open(path, OPEN_READ)
+    begin
+      st = f.stat
+      return :other unless st.file? && (max.nil? || st.size <= max)
+      return [st, +''] unless bytes
+
+      f.binmode
+      text = (f.read(max.nil? ? nil : max + 1) || +'').force_encoding(Encoding::UTF_8)
+      max && text.bytesize > max ? :other : [st, text]
+    ensure
+      f.close
+    end
+  rescue Errno::ENOENT, Errno::ENOTDIR
+    nil
+  rescue Errno::ELOOP, Errno::EMLINK
+    :link
   end
 
   # The same view of the path as the other engines: /%2eenv is /.env; a malformed escape leaves the path as it came.

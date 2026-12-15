@@ -30,7 +30,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
 
-const VERSION = '6.4.1';
+const VERSION = '6.4.2';
 const DEFAULT_BASE = 'https://redme.ai';
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -106,27 +106,37 @@ function parseArgs(argv) {
   return out;
 }
 
+// The key and the address it is sent to. A key goes only to an address that is set in the same place as the key:
+// a key from the environment to the environment's REDME_SHIELD_URL, a key from .env to the one in .env, and to the
+// default address when that place names none (or the key is split between the two). `urlElsewhere` names the place
+// of an address that was left unused for that reason.
 function readEnvCredentials(cwd = process.cwd()) {
-  const out = {
+  const env = {
     url: process.env.REDME_SHIELD_URL || '',
     keyId: process.env.REDME_SHIELD_KEY_ID || '',
     secret: process.env.REDME_SHIELD_SECRET || '',
   };
+  const file = { url: '', keyId: '', secret: '' };
   const envPath = path.join(cwd, '.env');
-  if ((!out.keyId || !out.secret) && fs.existsSync(envPath)) {
+  if ((!env.keyId || !env.secret) && fs.existsSync(envPath)) {
     try {
       const txt = fs.readFileSync(envPath, 'utf8');
       for (const ln of txt.split(/\r?\n/)) {
         const m = /^\s*(REDME_SHIELD_URL|REDME_SHIELD_KEY_ID|REDME_SHIELD_SECRET)\s*=\s*(.+?)\s*$/.exec(ln);
         if (!m) continue;
         const val = m[2].replace(/^['"]|['"]$/g, '').trim();
-        if (m[1] === 'REDME_SHIELD_URL' && !out.url) out.url = val;
-        if (m[1] === 'REDME_SHIELD_KEY_ID' && !out.keyId) out.keyId = val;
-        if (m[1] === 'REDME_SHIELD_SECRET' && !out.secret) out.secret = val;
+        if (m[1] === 'REDME_SHIELD_URL' && !file.url) file.url = val;
+        if (m[1] === 'REDME_SHIELD_KEY_ID' && !file.keyId) file.keyId = val;
+        if (m[1] === 'REDME_SHIELD_SECRET' && !file.secret) file.secret = val;
       }
     } catch { /* ignore */ }
   }
-  out.url = String(out.url || DEFAULT_BASE).replace(/\/+$/, '');
+  const out = { keyId: env.keyId || file.keyId, secret: env.secret || file.secret, url: '', urlElsewhere: '' };
+  const from = (name) => (env[name] ? 'environment' : file[name] ? '.env' : '');
+  const keyFrom = from('keyId') === from('secret') ? from('keyId') : '';
+  const url = keyFrom === 'environment' ? env.url : keyFrom === '.env' ? file.url : '';
+  if (!url && out.keyId && out.secret) out.urlElsewhere = env.url ? 'the environment' : file.url ? '.env' : '';
+  out.url = String(url || DEFAULT_BASE).replace(/\/+$/, '');
   return out;
 }
 
@@ -870,7 +880,11 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
       return 0;
     }
     const creds = readEnvCredentials(cwd);
-    const targetUrl = String(opts.url || creds.url || DEFAULT_BASE).replace(/\/+$/, '');
+    // --url is the person's own choice; otherwise the address comes from where the key was read.
+    const targetUrl = String((opts.urlExplicit ? opts.url : creds.url) || DEFAULT_BASE).replace(/\/+$/, '');
+    if (!opts.urlExplicit && !opts.standalone && creds.urlElsewhere) {
+      console.error(`  ${C.yellow}ℹ REDME_SHIELD_URL is set in ${creds.urlElsewhere}, but the key is not set in the same place: this scan goes to ${printable(targetUrl, 120)}. Set the address and the key in the same place, or pass --url.${C.reset}`);
+    }
     if (!opts.json) {
       console.log(`  Stack & App  : ${C.bold}${detected.framework}${C.reset} (${C.cyan}${appSlug}${C.reset})`);
       console.log(`  Manifests    : ${sbom.runtime_info.manifests.length ? sbom.runtime_info.manifests.join(', ') : 'none detected'}`);

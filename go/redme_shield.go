@@ -50,7 +50,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "6.4.1"
+	SDKVersion = "6.4.2"
 )
 
 // Input bounds (identical in the Node.js, Python and Go engines): every per-request string is cut to these lengths
@@ -72,6 +72,8 @@ const (
 	canaryMaxPrefixes = 256
 	// Stands for the nonce when a request was filled with look-alike tokens (see look).
 	canaryStuffed = "000000000000"
+	// Of the 20 reports the rule server is sent in a burst, the last ones only a returned canary may use.
+	evReserve = 5
 )
 
 // Decoy table. The same JSON text is embedded in the Node.js, Python and Go engines (one generated source), so the
@@ -973,9 +975,10 @@ func (s *Shield) seenCrawler(typ, ip, path, rule, crawler string) {
 	if len(s.recent) >= 20 {
 		s.recent = s.recent[1:]
 	}
-	s.recent = append(s.recent, Detection{At: now.UTC().Format("2006-01-02T15:04:05Z"), Type: typ, IP: shown, Path: cut(path, 120), Rule: rule, Crawler: crawler})
+	path = plainPath(cut(path, 120))
+	s.recent = append(s.recent, Detection{At: now.UTC().Format("2006-01-02T15:04:05Z"), Type: typ, IP: shown, Path: path, Rule: rule, Crawler: crawler})
 	s.mu.Unlock()
-	s.notify(Event{Type: typ, IP: shown, Path: cut(path, 120), Rule: rule, Crawler: crawler})
+	s.notify(Event{Type: typ, IP: shown, Path: path, Rule: rule, Crawler: crawler})
 }
 
 // crawlerDNSSuffix maps a host name to an operator id when the name lies under an accepted suffix and, where the rule
@@ -1055,20 +1058,7 @@ func (s *Shield) crawlerDNSStart(a netip.Addr) {
 		d.mu.Unlock()
 		if id != "" {
 			// Whatever the ordinary rules did to this address while the lookup ran is undone.
-			pre := a.String() + "|"
-			s.mu.Lock()
-			s.qDeleteLocked(a)
-			for key := range s.scopedQ {
-				if key[0] == a {
-					delete(s.scopedQ, key)
-				}
-			}
-			for key := range s.uaQ {
-				if strings.HasPrefix(key, pre) {
-					delete(s.uaQ, key)
-				}
-			}
-			s.mu.Unlock()
+			s.unquarantineAddr(a)
 			s.seenCrawler("crawler_verified", a.String(), "", cut(host, 120), id)
 		}
 		close(job)
@@ -1495,6 +1485,9 @@ func (d *listsDoc) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
+	if raw == nil {
+		return errors.New("a rules document is a JSON object") // `null` is no document
+	}
 	text := func(k string) string {
 		var s string
 		_ = json.Unmarshal(raw[k], &s)
@@ -1778,6 +1771,8 @@ type burstState struct {
 	t    time.Time
 	n    int
 	told bool
+	tool int  // of n: the requests no browser assembled; only these lead to a quarantine
+	held bool // the quarantine for this minute was asked for
 }
 
 type visState struct {
@@ -1879,6 +1874,7 @@ type Shield struct {
 	quarantine   map[netip.Addr]time.Time
 	scopedQ      map[[2]netip.Addr]time.Time
 	qSub         map[netip.Prefix]int
+	qSwept       time.Time
 	etag         string
 	warned       map[string]bool
 	proxySeen    map[netip.Addr]map[netip.Addr]struct{}
@@ -2368,7 +2364,8 @@ func compile(d listsDoc) compiledLists {
 		if i >= 50000 {
 			break
 		}
-		if a, ok := parseIP(raw); ok && !isProtected(a) {
+		// As for a range: an IPv6 address of a block list lies in global unicast space (2000::/3).
+		if a, ok := parseIP(raw); ok && !isProtected(a) && (a.Is4() || a.As16()[0]&0xe0 == 0x20) {
 			out.block.exact[a] = struct{}{}
 		}
 	}
@@ -2609,14 +2606,38 @@ func (s *Shield) look(v string, b *canaryBudget) string {
 	if !strings.Contains(v, s.pfx) {
 		return ""
 	}
+	// The budget was spent on an earlier value: this one counts only when it holds a value in the whole form of a
+	// canary. The prefix alone, four characters that any text may contain, says nothing.
+	spent := b.n <= 0 || b.w <= 0
 	hit := s.canaryScan(v, b)
 	if hit == "" && b.n > 0 && strings.Contains(v, "%5") {
 		hit = s.canaryScan(pct5f(v), b)
 	}
 	if hit == "" && (b.n <= 0 || b.w <= 0) {
+		if spent && !s.canaryShaped(v) && !(strings.Contains(v, "%5") && s.canaryShaped(pct5f(v))) {
+			return ""
+		}
 		hit = canaryStuffed
 	}
 	return hit
+}
+
+// canaryShaped: the text holds the prefix, `_` and 32 characters in the form of a canary's body. No keyed hash is
+// computed; the first canaryMaxPrefixes places where the prefix stands are looked at.
+func (s *Shield) canaryShaped(t string) bool {
+	off := 0
+	for k := 0; k < canaryMaxPrefixes; k++ {
+		i := strings.Index(t[off:], s.pfxU)
+		if i < 0 {
+			return false
+		}
+		i += off
+		if i+37 <= len(t) && isHex32(t[i+5:i+37]) {
+			return true
+		}
+		off = i + 5
+	}
+	return false
 }
 
 // scannerSig: which scanner signature a User-Agent carries ("" = none). Remembered per distinct string (bounded).
@@ -2858,20 +2879,89 @@ func credentialHeader(name string) bool {
 	return false
 }
 
-// caller holds s.mu
-func (s *Shield) qDeleteLocked(a netip.Addr) {
-	if _, ok := s.quarantine[a]; !ok {
+// qKey is what a quarantine names for a client address. An IPv6 address in global unicast space (2000::/3, without
+// Teredo 2001:0::/32) is named by its /64, the network a provider hands to one customer: the key is the network
+// address, and every address of that /64 has the same one. Every other address is its own key.
+func qKey(a netip.Addr) netip.Addr {
+	if !a.Is6() {
+		return a
+	}
+	b := a.As16()
+	if b[0]&0xe0 != 0x20 || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) {
+		return a
+	}
+	for i := 8; i < 16; i++ {
+		b[i] = 0
+	}
+	return netip.AddrFrom16(b)
+}
+
+// qSubnet is the network whose quarantines are counted together for a key: the /24 of an IPv4 address, the /48 of a
+// /64. Other keys are not counted.
+func qSubnet(k netip.Addr) (netip.Prefix, bool) {
+	if k.Is4() {
+		return netip.PrefixFrom(k, 24).Masked(), true
+	}
+	if k.Is6() && qKey(k) == k {
+		// a key in the space where qKey names /64s is one of them (an address there is never its own key otherwise)
+		if b := k.As16(); b[0]&0xe0 == 0x20 && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) {
+			return netip.PrefixFrom(k, 48).Masked(), true
+		}
+	}
+	return netip.Prefix{}, false
+}
+
+// caller holds s.mu; k is a key (see qKey)
+func (s *Shield) qDeleteLocked(k netip.Addr) {
+	if _, ok := s.quarantine[k]; !ok {
 		return
 	}
-	delete(s.quarantine, a)
-	if a.Is4() {
-		sub := netip.PrefixFrom(a, 24).Masked()
+	delete(s.quarantine, k)
+	if sub, ok := qSubnet(k); ok {
 		if n := s.qSub[sub] - 1; n > 0 {
 			s.qSub[sub] = n
 		} else {
 			delete(s.qSub, sub)
 		}
 	}
+}
+
+// qSweepLocked drops the quarantines that have run out, so that the count of a network holds live ones only. At most
+// once a second, and never more entries than the table may hold. Caller holds s.mu.
+func (s *Shield) qSweepLocked(now time.Time) {
+	if now.Sub(s.qSwept) < time.Second && !now.Before(s.qSwept) {
+		return
+	}
+	s.qSwept = now
+	n := 0
+	for k, exp := range s.quarantine {
+		if n++; n > 4096 {
+			break
+		}
+		if !now.Before(exp) {
+			s.qDeleteLocked(k)
+		}
+	}
+}
+
+// unquarantineAddr lifts the local quarantine of an address: its own entry (for an IPv6 address the one of its /64)
+// and the entries that name it together with a forwarded client or a User-Agent.
+func (s *Shield) unquarantineAddr(a netip.Addr) {
+	k := qKey(a)
+	pre := k.String() + "|"
+	s.mu.Lock()
+	s.qDeleteLocked(k)
+	for key := range s.scopedQ {
+		if key[0] == k {
+			delete(s.scopedQ, key)
+		}
+	}
+	for key := range s.uaQ {
+		if strings.HasPrefix(key, pre) {
+			delete(s.uaQ, key)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Shield) quarantineIP(raw string, ttl time.Duration) {
@@ -2904,6 +2994,12 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 		ttl = 24 * time.Hour
 	}
 	now := time.Now()
+	// The tables name the key of an address (its /64 for IPv6, see qKey); what is reported stays the address.
+	rawA, rawScope := a, scope
+	a = qKey(a)
+	if scope.IsValid() {
+		scope = qKey(scope)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.escalate {
@@ -2922,7 +3018,7 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 			ttl = 10 * time.Minute
 		}
 	}
-	if uaKey != "" && !(scope.IsValid() && scope != a) {
+	if uaKey != "" && !(rawScope.IsValid() && rawScope != rawA) {
 		key := a.String() + "|" + uaKey
 		exp, had := s.uaQ[key]
 		if len(s.uaQ) > 2048 {
@@ -2938,7 +3034,7 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 		s.uaQ[key] = now.Add(ttl)
 		return !(had && now.Before(exp))
 	}
-	if scope.IsValid() && scope != a {
+	if rawScope.IsValid() && rawScope != rawA {
 		if len(s.scopedQ) > 2048 {
 			for k, exp := range s.scopedQ {
 				if !now.Before(exp) {
@@ -2963,10 +3059,13 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 		return !(had && now.Before(exp))
 	}
 	if _, exists := s.quarantine[a]; !exists {
-		if a.Is4() {
-			sub := netip.PrefixFrom(a, 24).Masked()
+		// At most 64 quarantines per /24 (IPv4) or /48 (the /64s of IPv6), counting the live ones only.
+		if sub, ok := qSubnet(a); ok {
 			if s.qSub[sub] >= 64 {
-				return false
+				s.qSweepLocked(now)
+				if s.qSub[sub] >= 64 {
+					return false
+				}
 			}
 			s.qSub[sub]++
 		}
@@ -3007,15 +3106,20 @@ func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists, fleetOK bool) str
 		return ""
 	}
 	now := time.Now()
+	// The local quarantine names the key of an address (see qKey); the lists of the rule server are matched as sent.
+	k, ks := qKey(a), scope
+	if ks.IsValid() {
+		ks = qKey(ks)
+	}
 	s.mu.RLock()
 	nq, ns := len(s.quarantine), len(s.scopedQ)
 	var exp, expS, expF time.Time
 	var qok, sok, fok bool
 	if nq > 0 {
-		exp, qok = s.quarantine[a]
+		exp, qok = s.quarantine[k]
 	}
 	if ns > 0 && scope.IsValid() {
-		expS, sok = s.scopedQ[[2]netip.Addr{a, scope}]
+		expS, sok = s.scopedQ[[2]netip.Addr{k, ks}]
 	}
 	if fleetOK && len(s.fleet) > 0 {
 		expF, fok = s.fleet[a]
@@ -3026,7 +3130,9 @@ func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists, fleetOK bool) str
 			return "quarantine"
 		}
 		s.mu.Lock()
-		s.qDeleteLocked(a)
+		if cur, still := s.quarantine[k]; still && !now.Before(cur) {
+			s.qDeleteLocked(k)
+		}
 		s.mu.Unlock()
 	}
 	if sok {
@@ -3034,7 +3140,9 @@ func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists, fleetOK bool) str
 			return "quarantine"
 		}
 		s.mu.Lock()
-		delete(s.scopedQ, [2]netip.Addr{a, scope})
+		if cur, still := s.scopedQ[[2]netip.Addr{k, ks}]; still && !now.Before(cur) {
+			delete(s.scopedQ, [2]netip.Addr{k, ks})
+		}
 		s.mu.Unlock()
 	}
 	if fok {
@@ -3103,6 +3211,30 @@ func (s *Shield) ResolveClient(r *http.Request) (ip, scope netip.Addr) {
 		// When the header holds several values (a second header line, or a proxy that appends), the last one is the one
 		// the nearest proxy wrote; anything before it came with the request.
 		hdr, _ = parseIP(lastEntry(r.Header.Values(s.clientIPHeader)))
+		// With proxy ranges declared, a value that names one of those proxies is not the client: a proxy that appends to
+		// the header wrote it. The client is the right-most value that is none of them; when there is none, the header
+		// counts as absent.
+		if hdr.IsValid() && s.trustedProxies != nil && s.trustedProxies.size() > 0 && s.trustedProxies.has(hdr) {
+			hdr = netip.Addr{}
+			rest := headerTail(r.Header.Values(s.clientIPHeader), maxXFF)
+			for n := 0; rest != "" && n < 17; n++ {
+				i := strings.LastIndexByte(rest, ',')
+				c, ok := parseIP(rest[i+1:])
+				if i < 0 {
+					rest = ""
+				} else {
+					rest = rest[:i]
+				}
+				if !ok {
+					break // a value that is no address: what is left of it says nothing
+				}
+				if !s.trustedProxies.has(c) {
+					hdr = c
+					break
+				}
+			}
+			s.logOnce("warn", "header_proxy", "The last value of "+s.clientIPHeader+" was the address of one of the proxies declared in TrustedProxies, so the header names the proxies a request passed, not only the client. The right-most value that is not a declared proxy is taken as the client. Name a header that the first proxy sets to the client address alone if there is one.")
+		}
 	}
 	if !peerTrusted {
 		// Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -3297,7 +3429,7 @@ func (s *Shield) noteProxy(peer, claimed netip.Addr) {
 	}
 	s.mu.Unlock()
 	if n >= 3 {
-		s.logOnce("warn", "untrusted_proxy", fmt.Sprintf("Requests from %s carry forwarding headers for several different clients, so it looks like a reverse proxy or CDN that is not declared. Client addresses are not trusted from it (quarantine stays scoped per forwarded client). Declare it with TrustedProxies / REDME_SHIELD_TRUSTED_PROXIES, plus ClientIPHeader if your CDN sets one.", peer))
+		s.logOnce("warn", "untrusted_proxy", fmt.Sprintf("Requests from %s carry forwarding headers for several different clients, so it looks like a reverse proxy or CDN that is not declared. Client addresses are not trusted from it (quarantine stays scoped per forwarded client). Declare it with TrustedProxies / REDME_SHIELD_TRUSTED_PROXIES, plus ClientIPHeader if your CDN sets one.", s.shownIP(peer.String())))
 	}
 }
 
@@ -3342,7 +3474,7 @@ func (s *Shield) mayAct(rule string, ip, scope netip.Addr, pl string, r *http.Re
 			if ip.IsValid() {
 				ipStr = ip.String()
 			}
-			s.notify(Event{Type: "protected_hit", Rule: rule, IP: ipStr, Path: p})
+			s.notify(Event{Type: "protected_hit", Rule: rule, IP: ipStr, Path: plainPath(p)})
 			// A protected caller is a real user: only the shape of the path leaves the process.
 			s.autoEvent("protected_hit", ipStr, ShapePath(pl, false), "", rule)
 			return false
@@ -3513,17 +3645,40 @@ func (s *Shield) renderDecoy(kind, ip, path string, link *mazeState, addr netip.
 	return decision{code: http.StatusOK, ct: dk.contentType, body: []byte(body), hdr: [][2]string{{"ETag", etag}, {"Last-Modified", lm}, {"Cache-Control", "private, no-cache"}, {"X-Robots-Tag", "noindex, nofollow"}}}
 }
 
+// shownIP is an address as events, Stats().Recent and log lines show it: with its last part masked when MaskIPs is on.
+func (s *Shield) shownIP(ip string) string {
+	if s.maskIPs && ip != "" {
+		if i := strings.LastIndexByte(ip, '.'); i >= 0 && !strings.Contains(ip, ":") {
+			return ip[:i] + ".x"
+		} else if parts := strings.Split(ip, ":"); len(parts) > 3 {
+			return strings.Join(parts[:3], ":") + "::x"
+		}
+	}
+	return ip
+}
+
+// plainPath is a path as OnEvent and Stats().Recent show it: every control character (0x00-0x1F, 0x7F) is a `?`. A
+// path without one is returned as it is.
+func plainPath(p string) string {
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			b := []byte(p)
+			for j := i; j < len(b); j++ {
+				if b[j] < 0x20 || b[j] == 0x7f {
+					b[j] = '?'
+				}
+			}
+			return string(b)
+		}
+	}
+	return p
+}
+
 // seen records what happened, for the operator: bounded callbacks, a ring of recent detections and one summary line
 // a minute.
 func (s *Shield) seen(typ, ip, path, rule string) {
-	shown := ip
-	if s.maskIPs && ip != "" {
-		if i := strings.LastIndexByte(ip, '.'); i >= 0 && !strings.Contains(ip, ":") {
-			shown = ip[:i] + ".x"
-		} else if parts := strings.Split(ip, ":"); len(parts) > 3 {
-			shown = strings.Join(parts[:3], ":") + "::x"
-		}
-	}
+	shown := s.shownIP(ip)
+	path = plainPath(path)
 	notify := false
 	s.mu.Lock()
 	v := &s.vis
@@ -3637,13 +3792,14 @@ func (s *Shield) flushSummary() {
 // noteStatus counts 404 / 401 answers per address. Default: observe and report. Quarantine is opt-in
 // (Options.Burst = "quarantine"), because a shared address or a page with broken asset links can produce the same
 // pattern.
-func (s *Shield) noteStatus(status int, ip, scope netip.Addr, path string) {
+func (s *Shield) noteStatus(status int, ip, scope netip.Addr, path string, browser bool) {
 	if (status != http.StatusNotFound && status != http.StatusUnauthorized) || s.burstMode == "off" || isProtected(ip) {
 		return
 	}
 	now := time.Now()
+	bk := qKey(ip) // counted the way a quarantine names the client
 	s.mu.Lock()
-	b := s.bursts[ip]
+	b := s.bursts[bk]
 	if b == nil || now.Sub(b.t) > time.Minute {
 		if b == nil && len(s.bursts) >= 4096 {
 			for k := range s.bursts {
@@ -3652,24 +3808,35 @@ func (s *Shield) noteStatus(status int, ip, scope netip.Addr, path string) {
 			}
 		}
 		b = &burstState{t: now}
-		s.bursts[ip] = b
+		s.bursts[bk] = b
 	}
 	b.n++
 	fire := b.n >= s.burstLimit && !b.told
 	if fire {
 		b.told = true
 	}
+	// A request a browser assembled is counted and reported, and leads to no quarantine: a page on another site can
+	// make a visitor's browser ask for any number of paths that do not exist.
+	if !browser {
+		b.tool++
+	}
+	hold := s.burstMode == "quarantine" && b.tool >= s.burstLimit && !b.held
+	if hold {
+		b.held = true
+	}
 	s.mu.Unlock()
-	if !fire {
+	if !fire && !hold {
 		return
 	}
 	if id := s.crawlerOf(ip, true); id != "" {
 		s.crawlerPass(id, "burst", ip.String(), path)
 		return
 	}
-	s.cBursts.Add(1)
-	s.seen("burst", ip.String(), path, "burst")
-	if s.burstMode == "quarantine" && s.Mode == "enforce" && !(s.allowIPs.size() > 0 && s.allowIPs.has(ip)) {
+	if fire {
+		s.cBursts.Add(1)
+		s.seen("burst", ip.String(), path, "burst")
+	}
+	if hold && s.Mode == "enforce" && !(s.allowIPs.size() > 0 && s.allowIPs.has(ip)) {
 		if s.quarantineAddr(ip, scope, s.quarantineTTL) {
 			s.seen("quarantine", ip.String(), path, "burst")
 		}
@@ -3719,12 +3886,18 @@ func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(struct{ io.Writer }{w.ResponseWriter}, r)
 }
 
-// unsettledPath: the (lower-cased) path holds a `/.` or `/..` segment, `//`, a backslash or an encoded `/`, `\` or `.`
-// (%2f, %5c, %2e): what a server behind the application makes of it need not be what the prefix says.
+// unsettledPath: the (lower-cased) path holds a `/.` or `/..` segment (also one that goes on with `;`, as in `/..;/`),
+// `//`, a backslash, a control character, or an encoded `/`, `\`, `.` or control character (%2f, %5c, %2e, %00-%1f,
+// %7f): what a server behind the application makes of it need not be what the prefix says. A path longer than the
+// engine looks at is unsettled as well; that is asked before it is cut (see exemptPath).
 func unsettledPath(pl string) bool {
 	n := len(pl)
 	for i := 0; i < n; i++ {
-		switch pl[i] {
+		c := pl[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+		switch c {
 		case '\\':
 			return true
 		case '/':
@@ -3736,22 +3909,32 @@ func unsettledPath(pl string) bool {
 				return true
 			case '.':
 				j := i + 2
-				if j == n || pl[j] == '/' {
+				if j == n || pl[j] == '/' || pl[j] == ';' {
 					return true
 				}
-				if pl[j] == '.' && (j+1 == n || pl[j+1] == '/') {
+				if pl[j] == '.' && (j+1 == n || pl[j+1] == '/' || pl[j+1] == ';') {
 					return true
 				}
 			}
 		case '%':
 			if i+2 < n {
-				if c, d := pl[i+1], pl[i+2]; (c == '2' && (d == 'f' || d == 'e')) || (c == '5' && d == 'c') {
+				c, d := pl[i+1], pl[i+2]
+				if (c == '2' && (d == 'f' || d == 'e')) || (c == '5' && d == 'c') || (c == '7' && d == 'f') {
+					return true
+				}
+				if (c == '0' || c == '1') && isHexDigit(d) {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// exemptPath: a path may be exempt by its prefix only when it is no longer than the engine looks at and is settled.
+// raw is the path as it came, pl its lower-cased first maxPath bytes.
+func exemptPath(raw, pl string) bool {
+	return len(raw) <= maxPath && !unsettledPath(pl)
 }
 
 // decide returns (status, contentType, body); status 0 means "pass to the application".
@@ -3761,7 +3944,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 	// it) makes of such a path need not lie under the exempt prefix.
 	for _, ap := range s.allowPaths {
 		if strings.HasPrefix(pl, ap) {
-			if unsettledPath(pl) {
+			if !exemptPath(r.URL.Path, pl) {
 				break
 			}
 			s.cPassed.Add(1)
@@ -3883,7 +4066,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 	rule := s.ipRule(ip, scope, &L, !test && !(scope.IsValid() && scope != ip))
 	if rule == "" && uaKey != "" && ip.IsValid() {
 		s.mu.RLock()
-		exp, ok := s.uaQ[ipStr+"|"+uaKey]
+		exp, ok := s.uaQ[qKey(ip).String()+"|"+uaKey]
 		s.mu.RUnlock()
 		if ok && time.Now().Before(exp) {
 			rule = "quarantine"
@@ -4101,7 +4284,7 @@ func (s *Shield) Middleware(next http.Handler) http.Handler {
 			if ip.IsValid() {
 				ipStr = ip.String()
 			}
-			dw := &dlpWriter{ResponseWriter: w, s: s, eng: eng, path: r.URL.Path, ip: ipStr}
+			dw := &dlpWriter{ResponseWriter: w, s: s, eng: eng, path: r.URL.Path, static: dlpStaticKind(r.URL.Path), ip: ipStr}
 			func() {
 				defer dw.finish() // also when the application panics: what was held back is written first
 				next.ServeHTTP(dw, r)
@@ -4118,7 +4301,7 @@ func (s *Shield) Middleware(next http.Handler) http.Handler {
 		if burst && (status == http.StatusNotFound || status == http.StatusUnauthorized) {
 			func() {
 				defer func() { _ = recover() }()
-				s.noteStatus(status, ip, scope, r.URL.Path)
+				s.noteStatus(status, ip, scope, r.URL.Path, sentByBrowser(r, true))
 			}()
 		}
 	})
@@ -5236,6 +5419,9 @@ func CallbackHost(path, query string, suffixes []string) (host, kind string) {
 		if si >= chainMax {
 			break
 		}
+		if sfx == "" {
+			continue // an empty suffix names no host
+		}
 		at := strings.Index(t, sfx)
 		for tries := 0; at >= 0 && tries < 4; tries++ {
 			end := at + len(sfx)
@@ -5850,7 +6036,7 @@ func (s *Shield) heldLocally(a netip.Addr) bool {
 		return false
 	}
 	s.mu.RLock()
-	exp, ok := s.quarantine[a]
+	exp, ok := s.quarantine[qKey(a)]
 	s.mu.RUnlock()
 	return ok && time.Now().Before(exp)
 }
@@ -6202,7 +6388,6 @@ const (
 var (
 	dlpModes     = []string{"off", "detect", "swap"}
 	dlpCTDefault = []string{"text/", "application/json", "application/xml", "application/x-ndjson"}
-	dlpStaticRx  = regexp.MustCompile(`\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|gz|br|wasm)$`)
 	dlpShapeRx   = regexp.MustCompile(`^(?:/(?:~[0-9]{1,3})?){1,12}$`) // what a reported path looks like: /~7/~5
 	dlpCTRx      = regexp.MustCompile(`^(?:text|application)/[a-z0-9.+*-]{0,60}$`)
 	dlpIDRx      = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,24}$`)
@@ -7744,9 +7929,10 @@ func (s *Shield) dlpApply(v *DLPSection) {
 }
 
 // dlpWanted: false when the response to this request is not looked at whatever it turns out to be: a HEAD request,
-// an excluded path, a static file or a request with the test token. (An Upgrade header of the request decides nothing:
-// whoever sends the request could switch the check off with it. A connection that is upgraded is the application's,
-// see Hijack.)
+// an excluded path or a request with the test token. An excluded prefix exempts a settled path only (see exemptPath).
+// (An Upgrade header of the request decides nothing, nor does the ending of its path: whoever sends the request could
+// switch the check off with either. A connection that is upgraded is the application's, see Hijack; a static file is
+// known by the type of the response, see dlpStatic.)
 func (s *Shield) dlpWanted(e *dlpEngine, r *http.Request) bool {
 	if r.Method == http.MethodHead {
 		return false
@@ -7754,13 +7940,61 @@ func (s *Shield) dlpWanted(e *dlpEngine, r *http.Request) bool {
 	pl := strings.ToLower(cut(r.URL.Path, maxPath))
 	for _, p := range e.skip {
 		if strings.HasPrefix(pl, p) {
-			return false
+			if exemptPath(r.URL.Path, pl) {
+				return false
+			}
+			break
 		}
 	}
-	if dlpStaticRx.MatchString(pl) || (s.testDigest != nil && s.isTest(r)) {
+	if s.testDigest != nil && s.isTest(r) {
 		return false
 	}
 	return true
+}
+
+// dlpStaticKind: the kind of static text file the ending of a path stands for ("js", "css", "svg"), "" for any other
+// path. Other static files (images, fonts, media, archives) are no text and are not looked at anyway.
+func dlpStaticKind(path string) string {
+	if len(path) > 8 {
+		path = path[len(path)-8:]
+	}
+	pl := strings.ToLower(path)
+	switch {
+	case strings.HasSuffix(pl, ".js"), strings.HasSuffix(pl, ".mjs"):
+		return "js"
+	case strings.HasSuffix(pl, ".css"):
+		return "css"
+	case strings.HasSuffix(pl, ".svg"):
+		return "svg"
+	}
+	return ""
+}
+
+// dlpStatic: the response is the static file the path of its request names, by its Content-Type: a script, a style
+// sheet or an SVG image. Such a response is not looked at. A path with one of these endings that is answered with
+// another type (JSON, HTML) is looked at like any other.
+func dlpStatic(kind string, h http.Header) bool {
+	if kind == "" {
+		return false
+	}
+	ct := strings.ToLower(h.Get("Content-Type"))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	ct = strings.TrimSpace(ct)
+	switch kind {
+	case "js":
+		switch ct {
+		case "text/javascript", "application/javascript", "application/x-javascript", "text/x-javascript",
+			"text/ecmascript", "application/ecmascript", "application/x-ecmascript", "text/x-ecmascript":
+			return true
+		}
+	case "css":
+		return ct == "text/css"
+	case "svg":
+		return ct == "image/svg+xml"
+	}
+	return false
 }
 
 // dlpAfter does the bookkeeping after a piece was looked at. Never panics.
@@ -7834,7 +8068,7 @@ func (s *Shield) dlpNote(st *dlpState, pl string, status int) {
 		}
 		e.n = 0
 		c.mu.Unlock()
-		s.notify(Event{Type: "dlp_hit", Class: h.class, Rule: h.rule, Reason: h.act, N: count, Path: cut(pl, 120), Status: status})
+		s.notify(Event{Type: "dlp_hit", Class: h.class, Rule: h.rule, Reason: h.act, N: count, Path: plainPath(cut(pl, 120)), Status: status})
 		if !s.cloudEnabled || s.events == nil {
 			continue
 		}
@@ -7844,7 +8078,7 @@ func (s *Shield) dlpNote(st *dlpState, pl string, status int) {
 			s.evTokens = 20
 		}
 		s.evRefill = now
-		ok := s.evTokens >= 1
+		ok := s.evTokens >= 1+evReserve
 		if ok {
 			s.evTokens--
 		}
@@ -7862,33 +8096,46 @@ func (s *Shield) dlpNote(st *dlpState, pl string, status int) {
 }
 
 // dlpWriter puts the response check between the application and the server for one response. Whether the response
-// is looked at is decided once, from the headers that are sent (the server takes them when the status line goes out,
+// is looked at is decided from the headers that are sent (the server takes them when the status line goes out,
 // whatever the application does with them afterwards). Everything here fails open: whatever goes wrong, the
 // application's bytes are written as they are.
 //
 // The status line of a response that has a Content-Length waits for the first body bytes (the server would not have
-// sent it earlier either), so that `Cache-Control: private, no-store` can be set when a value is replaced. The
-// application may still change the headers until then, so the decision is taken again from them when the status line
-// goes out (settle). A response whose status line is out (a flush, a status without a Content-Length) cannot get that
-// header any more.
+// sent it earlier either), so that `Cache-Control: private, no-store` can be set when a value is replaced. While no
+// byte and no status line has gone to the server (the first piece is waiting as a whole, or the status line is), the
+// application may still change the headers, so the decision is taken again from them at every call that can send them
+// (settle). A response whose status line is out (a flush, a status without a Content-Length) cannot get that header
+// any more.
+//
+// The server reads the headers when the first call reaches it. That call is always one the application makes (Write,
+// Flush, WriteHeader, or its return): the timer that lets waiting bytes go writes only to a response whose headers
+// are out, and otherwise leaves the bytes to the application's next call (due).
 type dlpWriter struct {
 	http.ResponseWriter
 	s       *Shield
 	eng     *dlpEngine
 	path    string
+	static  string // the kind of static file the path names (see dlpStaticKind)
 	ip      string
 	mu      sync.Mutex
 	status  int
 	st      *dlpState
 	decided bool
-	wrote   bool // the status line went to the server
+	wrote   bool // the status line went to the server (a call that sends the headers reached it)
 	pending int  // a status code that waits for the first body bytes (0 = none)
 	timer   *time.Timer
 	flushed bool // the application asked for a flush while a candidate was waiting
+	due     bool // the waiting bytes have waited their time; they go out with the application's next call
 	closed  bool
 }
 
 func (w *dlpWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// target: whether the response is looked at, with the headers as they are now.
+func (w *dlpWriter) target(code int) bool {
+	h := w.Header()
+	return dlpTarget(w.eng, code, h) && !dlpStatic(w.static, h)
+}
 
 func (w *dlpWriter) decide(code int) {
 	w.decided = true
@@ -7897,7 +8144,7 @@ func (w *dlpWriter) decide(code int) {
 			w.st = nil
 		}
 	}()
-	if dlpTarget(w.eng, code, w.Header()) {
+	if w.target(code) {
 		w.st = w.eng.begin(w.ip, nil)
 		w.s.dlpN.scanned.Add(1)
 		w.s.dlpN.winScanned.Add(1)
@@ -7914,22 +8161,48 @@ func (w *dlpWriter) sendHeader() {
 	}
 }
 
-// settle takes the decision again for a status line that has been waiting (mu held): the application may have changed
+// settle takes the decision again while nothing has gone to the server (mu held): the application may have changed
 // the headers since (a Content-Encoding, another type). What is looked at is what is sent; a response that has become
-// one the check does not look at is let go as it is.
-func (w *dlpWriter) settle() {
-	if w.pending == 0 || w.st == nil {
-		return
+// one the check does not look at is let go as it is, and the bytes that were waiting are returned to be written first.
+func (w *dlpWriter) settle() (held []byte) {
+	if w.wrote || w.st == nil {
+		return nil
 	}
 	defer func() {
 		if recover() != nil {
 			w.st = nil
 		}
 	}()
-	if !dlpTarget(w.eng, w.pending, w.Header()) {
+	code := w.pending
+	if code == 0 {
+		code = w.status
+	}
+	if !w.target(code) {
+		held = w.st.carry
 		w.st = nil
+		w.due = false
 		w.s.dlpN.scanned.Add(-1)
 		w.s.dlpN.winScanned.Add(-1)
+	}
+	return held
+}
+
+// changed: a value was replaced or masked and the headers are not out yet (mu held). The response is for this client
+// only, and the headers that say what the bytes of the body are (ETag, Content-MD5, Digest, Content-Digest,
+// Repr-Digest) no longer hold: they were computed from the body as it was.
+func (w *dlpWriter) changed() {
+	if w.wrote {
+		return
+	}
+	h := w.Header()
+	if !w.s.dlpKeepCaching {
+		h.Set("Cache-Control", "private, no-store")
+	}
+	for k := range h {
+		switch strings.ToLower(k) {
+		case "etag", "content-md5", "digest", "content-digest", "repr-digest":
+			delete(h, k)
+		}
 	}
 }
 
@@ -7949,6 +8222,8 @@ func (w *dlpWriter) WriteHeader(code int) {
 			w.pending = code
 			return
 		}
+	} else if w.st != nil && !w.wrote {
+		return // the response has begun (its first piece is waiting): the server would ignore the call as well
 	}
 	if w.pending != 0 {
 		return // a second call: the server would ignore it as well
@@ -7964,6 +8239,8 @@ func (w *dlpWriter) stopTimer() {
 	}
 }
 
+// onTime runs on the timer's goroutine. It writes only to a response whose headers are out: the first call that
+// reaches the server makes it read the headers, which the application may be changing at this moment.
 func (w *dlpWriter) onTime() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -7972,9 +8249,17 @@ func (w *dlpWriter) onTime() {
 		return
 	}
 	w.timer = nil
+	if !w.wrote {
+		w.due = true
+		return
+	}
+	w.letGo()
+}
+
+// letGo writes the bytes that have waited their time (mu held, the headers are out or go out with this call).
+func (w *dlpWriter) letGo() {
 	c := w.eng.release(w.st)
-	// What was found when the waiting bytes were looked at as the end of the response is counted now (the status line
-	// is out already, so the headers cannot change any more).
+	// What was found when the waiting bytes were looked at as the end of the response is counted now.
 	w.s.dlpAfter(w.st, w.path, w.status)
 	if len(c) > 0 {
 		w.s.dlpN.partial.Add(1)
@@ -7997,23 +8282,28 @@ func (w *dlpWriter) Write(p []byte) (int, error) {
 		}
 		w.decide(http.StatusOK)
 	}
-	w.settle()
+	held := w.settle()
 	st := w.st
 	if st == nil || st.done {
 		w.sendHeader()
 		w.wrote = true
+		if len(held) > 0 {
+			if _, err := w.ResponseWriter.Write(held); err != nil {
+				return 0, err
+			}
+		}
 		return w.ResponseWriter.Write(p)
 	}
 	w.stopTimer()
+	w.due = false
 	out := w.eng.feed(st, p, false)
 	w.s.dlpAfter(st, w.path, w.status)
-	if st.changed && !w.wrote && !w.s.dlpKeepCaching {
-		// A response with a made-up value in it is for this client only. Possible while the headers are not out yet.
-		w.Header().Set("Cache-Control", "private, no-store")
+	if st.changed {
+		w.changed()
 	}
-	w.sendHeader()
-	w.wrote = true
 	if len(out) > 0 || len(p) == 0 {
+		w.sendHeader()
+		w.wrote = true
 		if _, err := w.ResponseWriter.Write(out); err != nil {
 			return 0, err
 		}
@@ -8027,8 +8317,11 @@ func (w *dlpWriter) Write(p []byte) (int, error) {
 func (w *dlpWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.settle()
-	w.sendHeader()
+	if held := w.settle(); len(held) > 0 {
+		w.sendHeader()
+		w.wrote = true
+		_, _ = w.ResponseWriter.Write(held)
+	}
 	f, canFlush := w.ResponseWriter.(http.Flusher)
 	if canFlush && !w.decided {
 		// Nothing was written yet: the status line goes out with this flush, with the headers as they are now. What is
@@ -8038,13 +8331,35 @@ func (w *dlpWriter) Flush() {
 		}
 		w.decide(http.StatusOK)
 	}
-	if w.st != nil && len(w.st.carry) > 0 {
-		w.flushed = true
+	if !canFlush {
+		w.sendHeader()
+		return
 	}
-	if canFlush {
-		w.wrote = true
-		f.Flush()
+	if st := w.st; st != nil && !st.done && len(st.carry) > 0 {
+		if w.due {
+			// The bytes have waited their time while the headers were not out: they go out with this flush.
+			w.due = false
+			func() {
+				defer func() { _ = recover() }()
+				c := w.eng.release(st)
+				w.s.dlpAfter(st, w.path, w.status)
+				if st.changed {
+					w.changed()
+				}
+				w.sendHeader()
+				w.wrote = true
+				if len(c) > 0 {
+					w.s.dlpN.partial.Add(1)
+					_, _ = w.ResponseWriter.Write(c)
+				}
+			}()
+		} else {
+			w.flushed = true
+		}
 	}
+	w.sendHeader()
+	w.wrote = true
+	f.Flush()
 }
 
 func (w *dlpWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -8076,11 +8391,14 @@ func (w *dlpWriter) ReadFrom(r io.Reader) (int64, error) {
 		}
 		w.decide(http.StatusOK)
 	}
-	w.settle()
+	held := w.settle()
 	direct := w.st == nil || w.st.done
 	if direct {
 		w.sendHeader()
 		w.wrote = true
+		if len(held) > 0 {
+			_, _ = w.ResponseWriter.Write(held)
+		}
 	}
 	w.mu.Unlock()
 	if direct {
@@ -8102,13 +8420,17 @@ func (w *dlpWriter) finish() {
 		return
 	}
 	w.closed = true
-	w.settle()
+	if held := w.settle(); len(held) > 0 {
+		w.sendHeader()
+		w.wrote = true
+		_, _ = w.ResponseWriter.Write(held)
+	}
 	st := w.st
 	if st != nil && !st.done {
 		out := w.eng.feed(st, nil, true)
 		w.s.dlpAfter(st, w.path, w.status)
-		if st.changed && !w.wrote && !w.s.dlpKeepCaching {
-			w.Header().Set("Cache-Control", "private, no-store")
+		if st.changed {
+			w.changed()
 		}
 		w.sendHeader()
 		if len(out) > 0 {
@@ -8935,7 +9257,13 @@ func (s *Shield) autoEventFull(kind, ip, path, ua, rule string, narrow int8, tra
 		s.evTokens = 20
 	}
 	s.evRefill = now
-	ok := s.evTokens >= 1
+	// The last evReserve reports of the budget are kept for a returned canary, so that a flood of another kind cannot
+	// use up what the report of a quarantine needs.
+	need := 1.0 + evReserve
+	if kind == "canary_trip" {
+		need = 1
+	}
+	ok := s.evTokens >= need
 	if ok {
 		s.evTokens--
 	}

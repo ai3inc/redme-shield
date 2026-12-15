@@ -148,8 +148,9 @@ module RedmeShield
       notify({ type: 'cloud_degraded', reason: detail.to_s })
     end
 
-    # One signed call. Returns [document, signed?], or nil for 304. Raises on every failure.
-    def signed_call(method, path, body_str = '', etag = '', probe: false)
+    # One signed call. Returns [document, signed?], or [nil, signed?] for 304 (signed? says whether this answer carried a
+    # signature of its own). Raises on every failure. With `object`, a document that is not a JSON object is a failure.
+    def signed_call(method, path, body_str = '', etag = '', probe: false, object: false)
       raise 'CLOUD_PAUSED' if !probe && now_ms < @cloud[:paused_until]
 
       ts = Time.now.to_i.to_s
@@ -208,8 +209,7 @@ module RedmeShield
           end
         end
         cloud_ok
-        @last_304_signed = ok304
-        return nil
+        return [nil, ok304]
       end
       unless status.between?(200, 299)
         cloud_fail('http', "HTTP #{status}") if status >= 500
@@ -234,6 +234,12 @@ module RedmeShield
         cloud_fail('http', 'invalid JSON in response')
         raise 'invalid JSON in response'
       end
+      # A rules document is a JSON object. Any other value (null, a number, a list) is a malformed answer like the one
+      # above: it confirms nothing.
+      if object && !doc.is_a?(Hash)
+        cloud_fail('http', 'invalid JSON in response')
+        raise 'invalid JSON in response'
+      end
       cloud_ok
       [doc, signed]
     end
@@ -253,7 +259,9 @@ module RedmeShield
         @ev_seen[key] = now
         @ev_tokens = [20.0, @ev_tokens + ((now - @ev_refill) / 1000.0)].min
         @ev_refill = now
-        if @ev_tokens < 1 || !cloud_ready?
+        # The last EVENT_RESERVE tokens are kept for the report of a replayed canary, so that a flood of other reports
+        # cannot use up its budget.
+        if @ev_tokens < (kind == 'canary_trip' ? 1 : 1 + EVENT_RESERVE) || !cloud_ready?
           @c[:dropped_events] += 1
           next false
         end
@@ -315,15 +323,14 @@ module RedmeShield
       ok = false
       unconfirmed = false
       begin
-        got = signed_call('GET', '/v1/lists', '', @etag, probe: now_ms >= cl[:paused_until])
-        if got
-          doc, signed = got
+        doc, signed = signed_call('GET', '/v1/lists', '', @etag, probe: now_ms >= cl[:paused_until], object: true)
+        if doc
           raise 'UNSIGNED_LISTS_REJECTED' if !signed && @require_signed_lists
 
           cl[:signed_at] = now_ms if signed
           @lists = compile_lists(doc)
           # The version comes back in a request header: anything that is not a short printable token is not kept.
-          version = doc.is_a?(Hash) ? doc['version'] : nil
+          version = doc['version']
           @etag = version.is_a?(String) && ETAG_RX.match?(version) ? version : ''
           cl[:signed_lists] = signed
           if @lists[:rejected].positive?
@@ -332,14 +339,14 @@ module RedmeShield
         else
           # Not modified. Where signatures are required (the default), an unsigned "not modified" confirms nothing: the
           # rules in use keep their age, and after a jittered 45-75 minutes without a signed answer the whole document
-          # is asked for again.
-          if @require_signed_lists && !@last_304_signed
+          # is asked for again. Whether this answer was signed is taken from this answer alone.
+          if @require_signed_lists && !signed
             if now_ms - cl[:signed_at] > cl[:recheck_ms]
               @etag = ''
               cl[:recheck_ms] = (45 + (rand * 30)) * 60_000
             end
             unconfirmed = true
-          elsif @last_304_signed
+          elsif signed
             cl[:signed_at] = now_ms
           end
         end

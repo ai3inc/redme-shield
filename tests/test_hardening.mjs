@@ -587,7 +587,8 @@ test('shared vectors: seeded canaries and decoy bodies are byte-identical in eve
   const s = new Shield({ seed: sv.seed });
   assert.equal(s._pfx, sv.prefix);
   for (const c of sv.cases) {
-    const d = s.decideRequest({ path: c.path, clientIp: c.ip });
+    // One instance per case: the IPv6 cases lie in one /64, which is quarantined as a whole after the first of them.
+    const d = new Shield({ seed: sv.seed }).decideRequest({ path: c.path, clientIp: c.ip });
     assert.equal(crypto.createHash('sha256').update(d.body).digest('hex'), c.body_sha256, c.path);
     assert.equal(d.contentType, c.content_type);
     assert.equal(d.headers.ETag, c.etag);
@@ -753,4 +754,303 @@ test('loopback and private clients are not reported to the cloud; rules the engi
     assert.match(sent, /\/v1\/events .*"ip":"8\.8\.4\.4"/);
     assert.ok(!/127\.0\.0\.1|10\.1\.2\.3|192\.168|172\.16|169\.254|fd00/.test(sent));
   } finally { h.restore(); }
+});
+
+// ---- 6.4.2 ---------------------------------------------------------------------------------------------------------
+
+const SEED_642 = 'unit-test-seed-0123456789';
+const expireAll = (s) => { for (const k of [...s._quarantine.keys()]) s._quarantine.set(k, performance.now() - 1); };
+
+test('IPv6: a quarantine names the /64 of a global unicast address, and the client address is what gets reported', () => {
+  const ev = [];
+  const s = new Shield({ seed: SEED_642, onEvent: (e) => ev.push(e) });
+  const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
+  assert.equal(ask('2001:db8:1:2::1', '/.env').status, 200);
+  let refused = 0;
+  for (let i = 2; i <= 200; i++) if (ask(`2001:db8:1:2:${i.toString(16)}:0:${(i * 7).toString(16)}:1`, i % 2 ? '/.env' : '/account')?.status === 403) refused++;
+  assert.equal(refused, 199, 'every later request from any address of that /64 is refused');
+  assert.deepEqual([...s._quarantine.keys()], ['2001:db8:1:2::/64']);
+  assert.equal(ask('2001:0DB8:1:2:0:0:0:9').status, 403, 'however the address is spelled');
+  assert.equal(s.blocked({ ip: '2001:db8:1:2:ffff::7' }), true);
+  assert.equal(ask('2001:db8:1:3::1'), null, 'another /64 is not touched');
+  assert.equal(s.blocked({ ip: '2001:db8:1:3::1' }), false);
+  // Events and the ring of recent detections name the client address, not the network.
+  assert.equal(ev.find((e) => e.type === 'quarantine').ip, '2001:db8:1:2::1');
+  assert.ok(s.stats().recent.every((r) => !String(r.ip).includes('/')));
+  // IPv4 is named by the address, as before.
+  assert.equal(ask('203.0.113.10', '/.env').status, 200);
+  assert.equal(ask('203.0.113.10').status, 403);
+  assert.equal(ask('203.0.113.11'), null);
+  assert.ok(s._quarantine.has('203.0.113.10'));
+});
+
+test('IPv6: at most 64 quarantined /64s in one /48', () => {
+  const s = new Shield({ seed: SEED_642 });
+  const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
+  for (let i = 0; i < 64; i++) {
+    assert.equal(ask(`2001:db8:7:${i.toString(16)}::1`, '/.env').status, 200);
+    assert.equal(ask(`2001:db8:7:${i.toString(16)}::2`).status, 403, `/64 number ${i + 1}`);
+  }
+  assert.equal(ask('2001:db8:7:40::1', '/.env').status, 200, 'the decoy is still served');
+  assert.equal(ask('2001:db8:7:40::1'), null, 'the 65th /64 of the /48 is not quarantined');
+  assert.equal(s._quarantine.size, 64);
+  assert.equal(ask('2001:db8:8::1', '/.env').status, 200);
+  assert.equal(ask('2001:db8:8::2').status, 403, 'a /64 of another /48 is');
+});
+
+test('IPv6: NAT64 and Teredo addresses are quarantined one by one; private and link-local ones never', () => {
+  const s = new Shield({ seed: SEED_642 });
+  const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
+  for (const [hit, other] of [['64:ff9b::c633:6407', '64:ff9b::c633:6408'], ['2001:0:4136:e378:8000:63bf:3fff:fdd2', '2001:0:4136:e378:8000:63bf:3fff:fdd3'], ['2001::1', '2001::2']]) {
+    assert.equal(ask(hit, '/.env').status, 200);
+    assert.equal(ask(hit).status, 403, hit);
+    assert.equal(ask(other), null, `${other} is another client`);
+  }
+  assert.ok([...s._quarantine.keys()].every((k) => !k.includes('/')));
+  const before = s._quarantine.size;
+  for (const ip of ['fd00::1', 'fd12:3456:789a:1::5', 'fe80::1', '::1', '10.1.2.3']) {
+    assert.equal(ask(ip, '/.env').status, 200);
+    assert.equal(ask(ip), null, `${ip} is never quarantined`);
+  }
+  assert.equal(s._quarantine.size, before);
+  // 2001:db8::/32 is not Teredo.
+  assert.equal(ask('2001:db8::1', '/.env').status, 200);
+  assert.equal(ask('2001:db8::ffff').status, 403);
+});
+
+test('IPv6: lifting the quarantine of one address lifts that of its /64; quarantine by address + forwarded client names both by /64', async () => {
+  const A = '2001:db8:5:6::10';
+  const s = new Shield({
+    seed: SEED_642, crawlerDns: true,
+    crawlerDnsResolver: { reverse: async (ip) => { if (ip !== A) throw Object.assign(new Error('nx'), { code: 'ENOTFOUND' }); return ['crawl-a.web.naver.com.']; }, resolve: async () => [A] },
+  });
+  const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
+  assert.equal(ask('2001:db8:5:6::99', '/.env').status, 200);
+  assert.equal(ask(A).status, 403);
+  assert.equal(await s.verifyCrawler(A), 'naver');
+  assert.equal(s._quarantine.size, 0);
+  // Scoped: an undeclared proxy at one address, the forwarded client rotating inside one /64.
+  const t = new Shield({ seed: SEED_642 });
+  const via = (claim, path = '/account') => t.decideRequest({ path, clientIp: '198.51.100.7', clientScope: claim });
+  assert.equal(via('2001:db8:9:9::1', '/.env').status, 200);
+  assert.equal(via('2001:db8:9:9:1:2:3:4').status, 403);
+  assert.equal(via('2001:db8:9:a::1'), null);
+  assert.equal(t.decideRequest({ path: '/account', clientIp: '198.51.100.7' }), null, 'the shared address itself is not quarantined');
+});
+
+test('the count of quarantines in a /24 (or /48) holds live quarantines only', () => {
+  for (const [name, addr, sub] of [['IPv4 /24', (i) => `203.0.113.${i + 1}`, '203.0.113.'], ['IPv6 /48', (i) => `2001:db8:77:${(i + 1).toString(16)}::1`, '20010db80077/48']]) {
+    const s = new Shield({ seed: SEED_642 });
+    const ask = (ip, path = '/account') => s.decideRequest({ path, clientIp: ip });
+    for (let i = 0; i < 64; i++) assert.equal(s._quarantineIp(addr(i)), true);
+    assert.equal(s._qSub.get(sub), 64, name);
+    // Control: while the 64 are live, the 65th is not quarantined.
+    assert.equal(ask(addr(100), '/.env').status, 200);
+    assert.equal(ask(addr(100)), null, `${name}: 65th while 64 are live`);
+    // The quarantines run out. None of those addresses comes back.
+    expireAll(s);
+    // Expired entries are dropped at most once a second; between two sweeps the cap refuses as before.
+    assert.equal(s._quarantineIp(addr(101)), false, `${name}: no second sweep within a second`);
+    s._qSwept -= 1001;
+    assert.equal(ask(addr(102), '/.env').status, 200);
+    assert.equal(ask(addr(102)).status, 403, `${name}: a new address is quarantined once the old quarantines have run out`);
+    assert.equal(s._qSub.get(sub), 1, `${name}: the count is that of live quarantines`);
+    assert.equal(s._quarantine.size, 1);
+    // A canary in a credential header is subject to the same count.
+    const tok = s.mintCanary(addr(0));
+    for (let i = 0; i < 63; i++) s._quarantineIp(addr(i));
+    expireAll(s);
+    s._qSwept -= 1001;
+    assert.equal(s.decideRequest({ path: '/api', clientIp: addr(120), headers: { authorization: `Bearer ${tok}` } }).status, 403);
+    assert.equal(ask(addr(120)).status, 403, `${name}: quarantined for the replayed canary`);
+  }
+});
+
+test('allowPaths never exempts a path that is too long, holds a control character, or a dot segment before a semicolon', () => {
+  const s = new Shield({ seed: SEED_642, allowPaths: ['/health'] });
+  const IP = '203.0.113.10';
+  assert.equal(s.decideRequest({ path: '/.env', clientIp: IP }).status, 200);
+  const ask = (path) => s.decideRequest({ path, clientIp: IP });
+  for (const p of ['/health', '/health/ok', '/health/a;b', '/health/a;b/c;d=1', '/health/x.y/..z', '/health/%41%20b']) assert.equal(ask(p), null, `${JSON.stringify(p)} stays exempt`);
+  const bad = [
+    `/health/${'a'.repeat(2100)}/../../admin`, `/health/${'a'.repeat(2100)}`, `/health/${'%61'.repeat(700)}`,
+    '/health/..;/admin', '/health/.;x/admin', '/health/..;a=b/admin', '/health/x/.;', '/health/..;',
+    '/health/..\u0000/admin', '/health/a\tb', '/health/a\r\nb', '/health/a\u007fb', '/health/\u001f',
+    '/health/..%00/admin', '/health/%09', '/health/%0a', '/health/%0D', '/health/%1f', '/health/%1F', '/health/%7f', '/health/%7F',
+    '/health/%2e%2e;/admin', '/health/%2E;/admin',
+  ];
+  for (const p of bad) assert.equal(ask(p)?.status, 403, `${JSON.stringify(p.slice(0, 40))} is not exempt`);
+  // Through the middleware (it decodes the path, and cuts a long one before it does).
+  const mw = s.expressMiddleware();
+  const run = (url) => { let passed = false; const res = { statusCode: 0, setHeader() {}, end() {}, on() {} }; mw({ method: 'GET', url, headers: {}, socket: { remoteAddress: IP } }, res, () => { passed = true; }); return passed ? 'pass' : res.statusCode; };
+  assert.equal(run('/health/ok'), 'pass');
+  assert.equal(run('/health/a;b?x=1'), 'pass');
+  for (const u of [`/health/${'%61'.repeat(700)}`, `/health/${'%61'.repeat(700)}/../../admin`, '/health/..;/admin', '/health/..%00/admin', '/health/%2e%2e%3b/admin', '/health/%09']) assert.equal(run(u), 403, u.slice(0, 40));
+});
+
+test('a spent canary budget does not turn the bare prefix into a canary', () => {
+  const mk = () => new Shield({ seed: SEED_642 });
+  let s = mk();
+  const pfx = s._pfx;
+  const fakes = Array.from({ length: 8 }, (_, i) => `k${i}=${pfx}_${String(i).padStart(32, '0')}`).join('; ');
+  const IP = '203.0.113.10';
+  const ask = (headers, path = '/api/orders') => s.decideRequest({ path, clientIp: IP, headers });
+  // Eight look-alikes in a cookie use the budget up; a credential that merely contains the four characters is no canary.
+  assert.equal(ask({ cookie: fakes, authorization: `Bearer xx${pfx}yy0123456789abcdef0123456789abcdef0123` }), null);
+  assert.equal(ask({ cookie: fakes, 'x-api-key': `${pfx}0123456789abcdef0123456789abcdef0123456789` }), null);
+  assert.equal(ask({ cookie: fakes }, `/files/${pfx}-report-0123456789abcdef0123456789abcdef`), null, 'nor is a path that contains it');
+  assert.equal(ask({}), null, 'nobody was quarantined');
+  assert.equal(s._quarantine.size, 0);
+  assert.equal(s.stats().canarySeen, 3, 'the stuffed cookie is reported each time');
+  // A real canary behind the look-alikes is still handled: refused, and the caller quarantined.
+  const tok = s.mintCanary('198.51.100.9');
+  assert.equal(ask({ cookie: fakes, authorization: `Bearer ${tok}` }).status, 403);
+  assert.equal(ask({}).status, 403);
+  // ... and so is a ninth look-alike in a credential header, in either spelling of the underscore.
+  for (const cred of [`Bearer ${pfx}_${'9'.repeat(32)}`, `Bearer ${pfx}%5F${'9'.repeat(32)}`, `Bearer ${pfx}%5f${'a'.repeat(32)}`]) {
+    s = mk();
+    assert.equal(ask({ cookie: fakes, authorization: cred }).status, 403, cred);
+    assert.equal(ask({}).status, 403);
+  }
+  // The value during whose scan the budget ran out counts, as before.
+  s = mk();
+  assert.equal(ask({ authorization: `Bearer ${fakes}` }).status, 403);
+  // Control: without look-alikes the bare prefix was never a canary.
+  s = mk();
+  assert.equal(ask({ authorization: `Bearer xx${pfx}yy0123456789abcdef0123456789abcdef0123` }), null);
+});
+
+test('burst: quarantine does not count requests a browser assembled', () => {
+  const mk = () => { const ev = []; const s = new Shield({ seed: SEED_642, burst: 'quarantine', onEvent: (e) => ev.push(e.type) }); return { s, ev, mw: s.expressMiddleware() }; };
+  const hit = (mw, ip, status, headers = {}) => { let fin; let passed = false; const res = { statusCode: 0, setHeader() {}, end() {}, on(e, f) { fin = f; } }; mw({ method: 'GET', url: '/nope', headers, socket: { remoteAddress: ip } }, res, () => { passed = true; }); if (passed) { res.statusCode = status; fin?.(); } return passed; };
+  let { s, ev, mw } = mk();
+  for (let i = 0; i < 120; i++) assert.equal(hit(mw, '203.0.113.10', 404, { 'sec-fetch-site': 'cross-site' }), true);
+  assert.equal(ev.filter((e) => e === 'burst').length, 1, 'reported');
+  assert.equal(s.stats().bursts, 1);
+  assert.equal(hit(mw, '203.0.113.10', 200), true, 'not quarantined');
+  assert.equal(s._quarantine.size, 0);
+  // The requests of a tool from the same address still count, on their own.
+  for (let i = 0; i < 119; i++) assert.equal(hit(mw, '203.0.113.10', 404), true);
+  assert.equal(hit(mw, '203.0.113.10', 404, { origin: 'https://other.example' }), true, 'a browser request does not complete the count');
+  assert.equal(hit(mw, '203.0.113.10', 404), true);
+  assert.equal(hit(mw, '203.0.113.10', 200), false, 'quarantined after 120 requests of its own');
+  assert.equal(ev.filter((e) => e === 'burst').length, 1);
+  s.close();
+  // Control: 120 requests without browser headers are quarantined as before.
+  ({ s, ev, mw } = mk());
+  let passedN = 0;
+  for (let i = 0; i < 130; i++) if (hit(mw, '203.0.113.20', 404)) passedN++;
+  assert.equal(passedN, 120);
+  assert.deepEqual([ev.filter((e) => e === 'burst').length, ev.filter((e) => e === 'quarantine').length], [1, 1]);
+  s.close();
+});
+
+test('clientIpHeader never resolves to a declared proxy', () => {
+  const EDGE = '104.16.1.1';
+  const ev = [];
+  const s = new Shield({ seed: SEED_642, clientIpHeader: 'x-forwarded-for', trustedProxies: ['104.16.0.0/13', 'private'], onEvent: (e) => ev.push(e) });
+  assert.deepEqual(s.resolveClient('10.0.0.7', { 'x-forwarded-for': `198.51.100.9, ${EDGE}` }), { ip: '198.51.100.9', scope: '' });
+  assert.deepEqual(s.resolveClient('10.0.0.7', { 'x-forwarded-for': `203.0.113.5, 198.51.100.9, 104.17.2.2, ${EDGE}` }), { ip: '198.51.100.9', scope: '' }, 'the right-most value that is not a declared proxy');
+  const mw = s.expressMiddleware();
+  const run = (url, client) => { let passed = false; const res = { statusCode: 0, setHeader() {}, end() {}, on() {} }; mw({ method: 'GET', url, headers: { 'x-forwarded-for': `${client}, ${EDGE}` }, socket: { remoteAddress: '10.0.0.7' } }, res, () => { passed = true; }); return passed ? 'pass' : res.statusCode; };
+  assert.equal(run('/.env', '198.51.100.9'), 200);
+  assert.equal(run('/account', '198.51.100.9'), 403);
+  assert.equal(run('/account', '198.51.100.10'), 'pass', 'another visitor through the same edge is not refused');
+  assert.equal(s._quarantine.has(EDGE), false);
+  assert.equal(ev.filter((e) => e.type === 'log' && e.code === 'header_holds_proxy').length, 1, 'said once');
+  // A header of its own that names the client alone is read as before.
+  const t = new Shield({ seed: SEED_642, clientIpHeader: 'x-real-ip', trustedProxies: ['104.16.0.0/13', 'private'] });
+  assert.deepEqual(t.resolveClient('10.0.0.7', { 'x-real-ip': '198.51.100.9', 'x-forwarded-for': `198.51.100.9, ${EDGE}` }), { ip: '198.51.100.9', scope: '' });
+  // Nothing but proxies in the header: it says nothing, the request is resolved as without it.
+  assert.deepEqual(t.resolveClient('10.0.0.7', { 'x-real-ip': EDGE, 'x-forwarded-for': `198.51.100.9, ${EDGE}` }), t.resolveClient('10.0.0.7', { 'x-forwarded-for': `198.51.100.9, ${EDGE}` }));
+  // Without declared ranges the last value is taken, as before.
+  const u = new Shield({ seed: SEED_642, clientIpHeader: 'x-forwarded-for' });
+  assert.deepEqual(u.resolveClient('10.0.0.7', { 'x-forwarded-for': `198.51.100.9, ${EDGE}` }), { ip: EDGE, scope: '' });
+});
+
+test('reports to the rule server: a flood of decoy reports leaves room for the report of a replayed canary', async () => {
+  const realFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => { if (String(url).endsWith('/v1/events')) sent.push(JSON.parse(init.body).kind); return new Response('{}', { status: 200 }); };
+  process.env.REDME_SHIELD_SBOM = '0';
+  const s = new Shield({ url: 'https://rules.invalid', keyId: 'sk_test_000000000000', secret: 'shs_test', seed: SEED_642 });
+  s.close();
+  try {
+    await new Promise((r) => setTimeout(r, 15));
+    for (let i = 0; i < 40; i++) assert.equal(s.decideRequest({ path: '/.env', clientIp: `45.9.${i}.1` }).status, 200);
+    const tok = s.mintCanary('45.9.0.1');
+    assert.equal(s.decideRequest({ path: '/api', clientIp: '45.10.0.1', headers: { authorization: `Bearer ${tok}` } }).status, 403);
+    await new Promise((r) => setTimeout(r, 15));
+    const decoys = sent.filter((k) => k === 'decoy_hit').length;
+    assert.ok(decoys >= 15 && decoys < 40, `${decoys} decoy reports`);
+    assert.equal(sent.filter((k) => k === 'canary_trip').length, 1, 'the canary report is sent');
+    assert.ok(s.stats().cloud.droppedEvents >= 1);
+  } finally { globalThis.fetch = realFetch; delete process.env.REDME_SHIELD_SBOM; }
+});
+
+test('the path given to onEvent and stats().recent holds no control characters', () => {
+  const ev = [];
+  const s = new Shield({ seed: SEED_642, extraDecoys: { '/zz-made-up\r\nx-injected: 1': 'env' }, isProtected: (req) => req.vip === true, onEvent: (e) => ev.push(e) });
+  const tok = s.mintCanary('198.51.100.9');
+  const path = '/api/\u001b[2J\r\nFAKE LOG LINE\u0000\u007f/end';
+  assert.equal(s.decideRequest({ path, clientIp: '203.0.113.10', headers: { authorization: `Bearer ${tok}` } }).status, 403);
+  assert.equal(s.decideRequest({ path: '/zz-made-up\r\nx-injected: 1', clientIp: '203.0.113.20' }).status, 200);
+  assert.equal(s.decideRequest({ path: '/.env\t', clientIp: '203.0.113.30', req: { vip: true } }), null);
+  assert.equal(s.decideRequest({ path: '/zz-made-up\r\nx-injected: 1', clientIp: '203.0.113.31', req: { vip: true } }), null);
+  const paths = [...ev.filter((e) => typeof e.path === 'string').map((e) => e.path), ...s.stats().recent.map((r) => r.path)];
+  assert.ok(paths.length >= 7 && ev.some((e) => e.type === 'protected_hit'));
+  for (const p of paths) assert.ok(!/[\u0000-\u001f\u007f]/.test(p), JSON.stringify(p));
+  assert.ok(paths.includes('/api/?[2j??fake log line??/end'));
+  assert.ok(paths.includes('/zz-made-up??x-injected: 1'));
+  // Ordinary paths are reported as they are.
+  assert.equal(s.decideRequest({ path: '/.env', clientIp: '203.0.113.40' }).status, 200);
+  assert.equal(s.stats().recent.at(-1).path, '/.env');
+});
+
+test('a decoy kind that is not one is answered with the default decoy, whatever its name', () => {
+  const kinds = ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf', 'no-such-kind'];
+  const s = new Shield({ seed: SEED_642, extraDecoys: Object.fromEntries(kinds.map((k, i) => [`/zz-made-up-${i}`, k])) });
+  const env = s.decideRequest({ path: '/.env', clientIp: '203.0.113.10' });
+  kinds.forEach((k, i) => {
+    const d = s.decideRequest({ path: `/zz-made-up-${i}`, clientIp: `203.0.${i}.10` });
+    assert.equal(d.status, 200, k);
+    assert.equal(d.contentType, env.contentType, k);
+    assert.match(d.body, TOKEN_RX, k);
+  });
+  assert.equal(s._renderDecoy('constructor', '203.0.113.10', '/x').status, 200);
+  // Known and legacy kinds are rendered as before.
+  assert.match(s._renderDecoy('git', '203.0.113.10', '/x').body, /\[core\]/);
+  assert.equal(s._renderDecoy('docker', '203.0.113.10', '/x').contentType, 'application/json; charset=utf-8');
+});
+
+test('key material is not shown when an instance is printed or serialised', async () => {
+  const util = await import('node:util');
+  const SECRET = 'shs_synthetic_pairing_secret_0123456789';
+  const SEED = 'synthetic-seed-for-printing-0123456789';
+  const TEST = 'zz-test-token-0123456789';
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('{}', { status: 200 });
+  process.env.REDME_SHIELD_SBOM = '0';
+  try {
+    const paired = new Shield({ url: 'https://rules.invalid', keyId: 'sk_test_000000000000', secret: SECRET, testToken: TEST });
+    paired.close();
+    const seeded = new Shield({ seed: SEED, testToken: TEST });
+    await new Promise((r) => setTimeout(r, 15));
+    for (const s of [paired, seeded]) {
+      const shown = util.inspect(s, { depth: Infinity, maxArrayLength: Infinity, maxStringLength: Infinity, breakLength: Infinity });
+      let json = '';
+      try { json = JSON.stringify(s) || ''; } catch { json = ''; }
+      for (const text of [shown, json, Object.keys(s).join(' '), JSON.stringify(s.stats())]) {
+        for (const secret of [SECRET, SEED, TEST, s._ck.toString('hex'), s._ck.toString('base64'), s._testDigest.toString('hex'), s._pfxU]) assert.ok(!text.includes(secret), 'a secret or a value derived from one is shown');
+        for (const name of ['_sec', '_ck', '_testDigest', '_dlpKey', '_pfx']) assert.ok(!new RegExp(`\\b${name}\\b`).test(text), name);
+      }
+      for (const name of ['_sec', '_ck', '_testDigest', '_pfx', '_pfxU']) assert.equal(Object.prototype.propertyIsEnumerable.call(s, name), false, name);
+    }
+    assert.ok(JSON.stringify(seeded).length > 100, 'an instance without timers can still be serialised');
+    // The instance works as before.
+    assert.equal(paired._sec, SECRET);
+    assert.equal(seeded.verifyCanary(seeded.mintCanary('203.0.113.10')), true);
+    assert.equal(seeded.decideRequest({ path: '/.env', clientIp: '203.0.113.10', headers: { 'x-redme-shield-test': TEST } }).status, 200);
+    assert.equal(seeded.stats().testRequests, 1);
+  } finally { globalThis.fetch = realFetch; delete process.env.REDME_SHIELD_SBOM; }
 });

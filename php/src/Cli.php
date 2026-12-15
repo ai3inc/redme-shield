@@ -220,6 +220,55 @@ final class Cli
         return dirname($cwd) . '/redme-shield-' . ($name !== '' ? $name : 'site') . '.config.php';
     }
 
+    /**
+     * What doctor says when the extensions that e-mail comparison uses are missing: [level, message, fix] rows.
+     * Without ext-intl an address with characters outside ASCII is compared without full Unicode normalisation;
+     * without ext-mbstring capitals outside ASCII are not lower-cased. Either way fewer people are matched, never more.
+     */
+    public static function emailExtensionRows(bool $intl, bool $mbstring): array
+    {
+        $rows = [];
+        if (!$intl) {
+            $rows[] = ['warn', 'ext-intl is not loaded: e-mail addresses that hold characters outside ASCII are compared without full Unicode normalisation. Only full-width forms, look-alike full stops and spaces are folded, so a blocklist entry for k@example.com does not match the same address typed with a Kelvin sign (U+212A) or another compatibility form. That errs on the side of blocking fewer people. Addresses written in plain ASCII are not affected.', 'Install ext-intl (the php-intl package of your distribution).'];
+        }
+        if (!$mbstring) {
+            $rows[] = ['warn', 'ext-mbstring is not loaded: capital letters outside ASCII in an e-mail address are not lower-cased when it is compared with a blocklist. That errs on the side of blocking fewer people. Addresses written in plain ASCII are not affected.', 'Install ext-mbstring.'];
+        }
+        return $rows;
+    }
+
+    /**
+     * The folder(s) the web server serves for the project in $cwd, and how that is known: [list of folders, source].
+     * The web server's own DOCUMENT_ROOT when this process has one; otherwise what the layout of the project says
+     * (public/ for Laravel, Symfony and PSR-15 projects, the project folder for WordPress, the public/public_html/web/
+     * htdocs/www/html folders of a plain PHP project, or the project folder when it holds an index.php). An empty list
+     * means that it cannot be told.
+     */
+    public static function webRoots(string $cwd, array $project): array
+    {
+        $given = rtrim((string) ($_SERVER['DOCUMENT_ROOT'] ?? ''), '/\\');
+        if ($given !== '') {
+            return [[$given], 'DOCUMENT_ROOT'];
+        }
+        $fw = (string) ($project['framework'] ?? '');
+        if ($fw === 'laravel' || $fw === 'symfony' || $fw === 'psr15') {
+            return [[$cwd . '/public'], 'the public/ folder of the project'];
+        }
+        if ($fw === 'wordpress') {
+            return [[$cwd], 'the WordPress folder'];
+        }
+        $found = [];
+        foreach (['public', 'public_html', 'web', 'htdocs', 'www', 'html'] as $d) {
+            if (is_dir($cwd . '/' . $d)) {
+                $found[] = $cwd . '/' . $d;
+            }
+        }
+        if ($found) {
+            return [$found, 'the public folder of the project'];
+        }
+        return is_file($cwd . '/index.php') ? [[$cwd], 'the project folder, which holds index.php'] : [[], ''];
+    }
+
     /** The settings file in use: --config, REDME_SHIELD_CONFIG, the path wp-config.php names, else the default place. */
     public static function configPath(string $cwd, array $o = []): string
     {
@@ -937,7 +986,10 @@ final class Cli
             return extension_loaded($n);
         };
         $add($ext('json') && function_exists('hash_hmac') ? 'ok' : 'fail', 'extensions', 'Required: json, hash' . ($ext('json') ? ' — present' : ' — json is missing'));
-        $add('info', 'extensions', 'Optional: curl ' . ($ext('curl') ? 'yes' : 'no' . (filter_var(ini_get('allow_url_fopen'), FILTER_VALIDATE_BOOLEAN) ? ' (allow_url_fopen is used for the cloud link)' : '')) . ' · intl ' . ($ext('intl') ? 'yes' : 'no (built-in folding for e-mail look-alikes)') . ' · mbstring ' . ($ext('mbstring') ? 'yes' : 'no') . ' · posix ' . ($ext('posix') ? 'yes' : 'no'));
+        $add('info', 'extensions', 'Optional: curl ' . ($ext('curl') ? 'yes' : 'no' . (filter_var(ini_get('allow_url_fopen'), FILTER_VALIDATE_BOOLEAN) ? ' (allow_url_fopen is used for the cloud link)' : '')) . ' · intl ' . (class_exists('\Normalizer') ? 'yes' : 'no (built-in folding for e-mail look-alikes)') . ' · mbstring ' . ($ext('mbstring') ? 'yes' : 'no') . ' · posix ' . ($ext('posix') ? 'yes' : 'no'));
+        foreach (self::emailExtensionRows(class_exists('\Normalizer'), function_exists('mb_strtolower')) as $row) {
+            $add($row[0], 'extensions', $row[1], $row[2]);
+        }
         $opc = function_exists('opcache_get_status') ? @opcache_get_status(false) : false;
         $add('info', 'extensions', 'OPcache on the command line: ' . (is_array($opc) && !empty($opc['opcache_enabled']) ? 'on' : 'off') . '. Enable it for the web server (opcache.enable=1): without it PHP compiles the engine on every request.');
 
@@ -975,6 +1027,23 @@ final class Cli
             } else {
                 $add('info', 'store', 'State is kept in files (the default).');
             }
+            if (!function_exists('posix_geteuid')) {
+                $add('warn', 'store', 'ext-posix is not loaded: the owner of the state directory and of the file that notes a failed store cannot be checked. Another user of this server could leave such a file and switch quarantine off for a minute at a time; the engine says so in its log (once a day) when it follows one.', 'Install ext-posix, or run PHP under an account of its own with a temporary directory of its own.');
+            }
+            // Inside the web root the web server could serve what is kept there, so the engine does not use such a directory.
+            [$roots, $rootFrom] = self::webRoots($cwd, $p);
+            $insideRoot = '';
+            foreach ($roots as $r) {
+                if (Shield::insideRoot($dir, $r)) {
+                    $insideRoot = $r;
+                    break;
+                }
+            }
+            if ($insideRoot !== '') {
+                $add('fail', 'store', "State directory {$dir} lies inside the web root ({$insideRoot}, {$rootFrom}): the web server could serve what is kept in it. The engine does not use it where it knows the web root (the WordPress plugin, prepend.php and the Laravel service provider pass it; pass the documentRoot option from other adapters): QUARANTINE IS OFF.", 'Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user).');
+            } elseif (!$roots) {
+                $add('info', 'store', 'Could not tell whether the state directory lies inside the web root: this command line run has no DOCUMENT_ROOT and the project layout does not show where the web root is.', "Check that {$dir} is not under the folder the web server serves; if it is, set REDME_SHIELD_STATE_DIR to a directory outside it.");
+            }
             // Looked at, never made: the directory is made by the web server's first request, as the user PHP runs as.
             $in = FileStore::inspect($dir);
             $me = self::whoAmI();
@@ -1006,10 +1075,6 @@ final class Cli
                     $fs->delete($probe);
                     $ms = (microtime(true) - $t0) * 1000;
                     $add(is_array($back) ? 'ok' : 'fail', 'store', sprintf('State directory %s: private (0700, owned by this user), write + read + delete in %.2f ms', $dir, $ms), is_array($back) ? '' : 'The directory is not usable; set REDME_SHIELD_STATE_DIR.');
-                    $root = (string) ($_SERVER['DOCUMENT_ROOT'] ?? '');
-                    if (strpos($dir, $cwd . '/public') === 0 || ($root !== '' && strpos($dir, $root) === 0)) {
-                        $add('warn', 'store', 'The state directory is inside the web root.', 'Move it outside (REDME_SHIELD_STATE_DIR).');
-                    }
                     if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
                         $add('warn', 'store', 'doctor is running as root, and the directory belongs to root: the web server user will not be able to use it.', 'Run doctor (and `tick`) as the web server user, e.g. sudo -u www-data vendor/bin/redme-shield doctor.');
                     }
@@ -1069,7 +1134,13 @@ final class Cli
         $hops = $get('REDME_SHIELD_TRUST_PROXY_HOPS');
         $proxies = $get('REDME_SHIELD_TRUSTED_PROXIES');
         $hdr = $get('REDME_SHIELD_CLIENT_IP_HEADER');
-        if ($hops !== '' || $proxies !== '' || $hdr !== '') {
+        $trustOff = in_array(strtolower($get('REDME_SHIELD_TRUST_PROXY')), ['0', 'false', 'off', 'no'], true);
+        if ($trustOff) {
+            $add('ok', 'client-ip', 'REDME_SHIELD_TRUST_PROXY is off: forwarding headers (X-Forwarded-For and the like) are ignored and the client is the address that connected. That is right when nothing between the visitor and the web server writes the client address; behind a proxy or CDN every visitor would share the address of the proxy.');
+            if ($hops !== '' || $proxies !== '' || $hdr !== '') {
+                $add('warn', 'client-ip', 'REDME_SHIELD_TRUST_PROXY is off, so REDME_SHIELD_TRUST_PROXY_HOPS, REDME_SHIELD_TRUSTED_PROXIES and REDME_SHIELD_CLIENT_IP_HEADER have no effect.', 'Remove REDME_SHIELD_TRUST_PROXY if a proxy or CDN is in front of the app, or remove the other three.');
+            }
+        } elseif ($hops !== '' || $proxies !== '' || $hdr !== '') {
             $add('ok', 'client-ip', 'Proxy topology declared (' . implode(', ', array_filter([$hops !== '' ? "hops={$hops}" : '', $proxies !== '' ? 'trusted proxies=' . count(explode(',', $proxies)) : '', $hdr !== '' ? "header={$hdr}" : ''])) . '): forwarded addresses are trusted only from those proxies.');
             if ((int) $hops >= 2) {
                 $add('warn', 'client-ip', "REDME_SHIELD_TRUST_PROXY_HOPS={$hops} assumes every request passed all {$hops} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined).", 'Restrict the origin to your CDN ranges, or declare them in REDME_SHIELD_TRUSTED_PROXIES instead.');
@@ -1081,7 +1152,7 @@ final class Cli
                 $add('fail', 'client-ip', 'REDME_SHIELD_TRUST_PROXY_HOPS must be a number from 1 to 16.', 'Set it to the number of proxies in front of the app.');
             }
         } else {
-            $add('warn', 'client-ip', 'Proxy topology not declared. Default in effect: REMOTE_ADDR is the client (under nginx + PHP-FPM that is the address that connected to nginx); behind a private-address peer the right-most X-Forwarded-For entry is used; and whenever that address could be a shared proxy or CDN edge, quarantine covers only the forwarded client.', 'Declare the topology for strict per-address quarantine: no proxy in front of the web server — nothing to set; Cloudflare — REDME_SHIELD_TRUSTED_PROXIES=<ranges from https://www.cloudflare.com/ips/> and REDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip; one load balancer on a private address and no CDN — REDME_SHIELD_TRUST_PROXY_HOPS=1.');
+            $add('warn', 'client-ip', 'Proxy topology not declared. Default in effect: REMOTE_ADDR is the client (under nginx + PHP-FPM that is the address that connected to nginx); behind a private-address peer the right-most X-Forwarded-For entry is used; and whenever that address could be a shared proxy or CDN edge, quarantine covers only the forwarded client. On a site that visitors reach directly, whoever changes the X-Forwarded-For header on every request is never held by quarantine.', 'Declare the topology for strict per-address quarantine: visitors connect to the web server directly (no proxy or CDN in front, or only a load balancer or NAT that passes packets on without writing a header) — REDME_SHIELD_TRUST_PROXY=0; one proxy or load balancer on a private address and no CDN — REDME_SHIELD_TRUST_PROXY_HOPS=1; Cloudflare — REDME_SHIELD_TRUSTED_PROXIES=<ranges from https://www.cloudflare.com/ips/> and REDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip.');
             if ($get('REDME_SHIELD_ALLOW_IPS') !== '') {
                 $add('warn', 'client-ip', 'REDME_SHIELD_ALLOW_IPS is matched only against the socket address or an address attested by your own proxy hops — never against an address a client wrote into a header.');
             }

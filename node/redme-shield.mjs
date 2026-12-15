@@ -24,7 +24,7 @@ import path from 'node:path';
 // `VERSION` is the wire-compatible family tag sent in payloads since 6.0.0 (kept so 6.0.x servers keep parsing it).
 // `SDK_VERSION` is the exact release, reported in the User-Agent so a paired console can flag outdated installs.
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.4.1';
+export const SDK_VERSION = '6.4.2';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -66,7 +66,11 @@ const CANARY_MAX_HEADERS = 64;
 const CANARY_MAX_PREFIXES = 256; // places per request where the canary prefix stands without a canary after it
 const CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/;
 const CANARY_STUFFED = '000000000000';   // stands for the nonce when a request was filled with look-alike tokens
-const UNSETTLED_PATH_RX = /\/\.{1,2}(?:\/|$)|\/\/|\\|%2f|%5c|%2e/;
+// A `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control character,
+// or one of them percent-encoded.
+const UNSETTLED_PATH_RX = /\/\.{1,2}(?:[\/;]|$)|\/\/|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f/;
+const CONTROL_CHAR_RX = /[\x00-\x1f\x7f]/g;
+const plainPath = (p) => p.slice(0, 120).replace(CONTROL_CHAR_RX, '?');
 const ETAG_RX = /^[\x21-\x7e]{1,128}$/;
 
 // True when the request was assembled by a web browser: it carries Sec-Fetch-Site or Origin in the form a browser
@@ -246,6 +250,40 @@ function isProtectedIp(ip) {
   if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) return true;
   if (ip.indexOf(':') >= 0) return /^(?:f[cd]|fe[89ab]|ff)/.test(ip);
   return /^(?:22[4-9]|23\d)\./.test(ip);
+}
+
+// The name an address is quarantined under. A client in global unicast IPv6 space (2000::/3) holds a whole /64, so
+// the quarantine names that network: `2001:db8:1:2::/64`. A Teredo address (2001:0::/32) stands for one IPv4 client
+// and is named by itself, like every IPv4 address and every IPv6 address outside 2000::/3.
+function quarantineKey(ip) {
+  const c = ip.charCodeAt(0);
+  if ((c !== 50 && c !== 51) || ip.charCodeAt(4) !== 58) return ip; // canonical text: four hex digits, the first 2 or 3
+  // The first four groups of the canonical text (see cleanIp). With the last four at zero, the longest run of
+  // zero groups is the one at the end, so the network is those groups without their trailing zeros, then `::`.
+  const g = [];
+  let at = 0;
+  while (g.length < 4) {
+    const colon = ip.indexOf(':', at);
+    if (colon <= at) { // `::` among the first four groups: counted out the long way
+      const big = ipv6ToBig(ip);
+      return big === null || (big >> 96n) === 0x20010000n ? ip : `${bigToIpv6((big >> 64n) << 64n)}/64`;
+    }
+    g.push(ip.slice(at, colon));
+    at = colon + 1;
+  }
+  if (g[0] === '2001' && g[1] === '0') return ip;
+  let n = 4;
+  while (g[n - 1] === '0') n--;
+  return `${g.slice(0, n).join(':')}::/64`;
+}
+
+// What the quarantines of one neighbourhood are counted under: the /24 of an IPv4 address, the /48 of a quarantined
+// IPv6 /64. '' for a name that is not counted.
+function quarantineSubnet(key) {
+  if (key.indexOf(':') < 0) return key.slice(0, key.lastIndexOf('.') + 1);
+  if (!key.endsWith('/64')) return '';
+  const big = ipv6ToBig(key.slice(0, -3));
+  return big === null ? '' : `${(big >> 80n).toString(16)}/48`;
 }
 
 function ipv4ToInt(ip) {
@@ -660,6 +698,7 @@ const REFRESH_MIN_S = 15;
 const REFRESH_MAX_S = 300;
 const USAGE_EVERY_MS = 300_000;
 const USAGE_MAX_HOSTS = 64;
+const EVENT_RESERVE = 5;               // of the 20 automatic reports in a burst, kept for a replayed canary
 const OFF_WORDS = ['off', '0', 'false', 'no'];
 
 const isRecordObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
@@ -773,7 +812,13 @@ const DLP_VAULT_MAX = 64;
 const DLP_VAULT_MIN_LEN = 20;
 const DLP_TOKEN_MAX = 512;
 const DLP_CT_DEFAULT = ['text/', 'application/json', 'application/xml', 'application/x-ndjson'];
-const DLP_STATIC_RX = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|gz|br|wasm)$/;
+// A script, a style sheet or an SVG image served as a file is not looked at. What says so is the response: the path
+// ends in the extension and the Content-Type is the one that extension stands for. The path alone decides nothing.
+const DLP_STATIC_RX = /\.(m?js|css|svg)$/;
+const DLP_STATIC_JS = /^(?:text|application)\/(?:x-)?(?:java|ecma)script[ \t]*(?:;|$)/;
+const DLP_STATIC_CT = { js: DLP_STATIC_JS, mjs: DLP_STATIC_JS, css: /^text\/css[ \t]*(?:;|$)/, svg: /^image\/svg\+xml[ \t]*(?:;|$)/ };
+// Headers that are computed from a body: they are taken off a response in which the check changed bytes.
+const DLP_VALIDATORS = ['ETag', 'Content-MD5', 'Digest', 'Content-Digest', 'Repr-Digest'];
 const DLP_SHAPE_RX = /^(?:\/(?:~[0-9]{1,3})?){1,12}$/;   // what a reported path looks like: `/~7/~5`
 const DLP_ID_RX = /^[A-Za-z0-9_.-]{1,24}$/;
 const DLP_SCHEME_RX = /^[a-z][a-z0-9+.-]{1,15}$/;
@@ -1999,12 +2044,17 @@ const envFlag = (v) => ['1', 'true', 'on', 'yes'].includes(String(v || '').trim(
 const envList = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
 const nowMs = () => performance.now();
 const NO_STORE = Object.freeze({ 'Cache-Control': 'private, no-store' });
+// What a rules request returns for "not modified", with and without a verified signature of its own.
+const NOT_MODIFIED = Object.freeze({ notModified: true, signed: false });
+const NOT_MODIFIED_SIGNED = Object.freeze({ notModified: true, signed: true });
+// Key material is kept out of what `util.inspect` and `JSON.stringify` show of an instance.
+const hidden = (obj, name, value) => Object.defineProperty(obj, name, { value, writable: true, configurable: true, enumerable: false });
 
 export class Shield {
   constructor(opts = {}) {
     this.base = String(opts.url || 'https://redme.ai').replace(/\/+$/, '');
     this.keyId = String(opts.keyId || '').trim();
-    this._sec = String(opts.secret || '').trim();
+    hidden(this, '_sec', String(opts.secret || '').trim());
     // Canary key. With REDME_SHIELD_SEED (or a pairing secret) every process of the installation derives the same
     // key, so a canary handed out by one worker is recognised by all of them and after a restart. Without either,
     // the key is random per process. The seed itself is never logged, reported or exposed through stats().
@@ -2012,13 +2062,14 @@ export class Shield {
     this._seeded = seed.length >= 16;
     this._seedIgnored = seed.length > 0 && !this._seeded;
     const keyBase = this._seeded ? seed : this._sec;
-    this._ck = keyBase ? crypto.createHmac('sha256', keyBase).update('redme-shield/v1/canary').digest() : crypto.randomBytes(32);
+    hidden(this, '_ck', keyBase ? crypto.createHmac('sha256', keyBase).update('redme-shield/v1/canary').digest() : crypto.randomBytes(32));
     {
       const b = crypto.createHmac('sha256', this._ck).update('prefix').digest();
       const az = 'abcdefghijklmnopqrstuvwxyz';
       const an = 'abcdefghijklmnopqrstuvwxyz0123456789';
-      this._pfx = az[b[0] % 26] + an[b[1] % 36] + an[b[2] % 36] + an[b[3] % 36];
-      this._pfxU = `${this._pfx}_`;
+      hidden(this, '_pfx', az[b[0] % 26] + an[b[1] % 36] + an[b[2] % 36] + an[b[3] % 36]);
+      hidden(this, '_pfxU', `${this._pfx}_`);
+      hidden(this, '_lookAlike', new RegExp(`${this._pfx}(?:_|%5[fF])[0-9a-f]{32}`));
     }
     this._issued = new Map();
     // Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
@@ -2052,12 +2103,13 @@ export class Shield {
     this._quiet = envFlag(process.env.REDME_SHIELD_QUIET);
     this._logger = typeof opts.logger === 'function' ? opts.logger : null;
     const tt = String(opts.testToken ?? process.env.REDME_SHIELD_TEST_TOKEN ?? '');
-    this._testDigest = tt.length >= 16 ? crypto.createHash('sha256').update(tt).digest() : null;
+    hidden(this, '_testDigest', tt.length >= 16 ? crypto.createHash('sha256').update(tt).digest() : null);
 
     this._lists = compileLists({});
     this._quarantine = new Map();
     this._quarantineScoped = new Map();
     this._qSub = new Map();
+    this._qSwept = -Infinity;
     this._pendingProbes = new Map();
     this._etag = '';
     this.lastError = null;
@@ -2414,6 +2466,10 @@ export class Shield {
     const look = (v) => {
       if (v.indexOf(pfx) < 0) return '';
       if (v.length > CANARY_SCAN_BYTES) v = v.slice(0, CANARY_SCAN_BYTES);
+      // Once the budget is spent nothing more is verified. A later value still counts when it holds a whole
+      // look-alike (prefix, `_` and a body in the form of a canary); the four characters of the prefix alone,
+      // which ordinary text can contain, do not.
+      if (budget.n <= 0 || budget.w <= 0) return this._lookAlike.test(v) ? CANARY_STUFFED : '';
       let hit = this._canaryIn(v, budget);
       if (!hit && budget.n > 0 && v.indexOf('%5') >= 0) hit = this._canaryIn(v.replace(/%5f/gi, '_'), budget);
       // The budget is spent: the request holds eight values in the exact form of this installation's canaries that
@@ -2467,10 +2523,24 @@ export class Shield {
 
   _qDelete(map, key) {
     if (!map.delete(key)) return;
-    if (map === this._quarantine && key.indexOf(':') < 0) {
-      const sub = key.slice(0, key.lastIndexOf('.') + 1);
+    if (map === this._quarantine) {
+      const sub = quarantineSubnet(key);
+      if (!sub) return;
       const n = (this._qSub.get(sub) || 1) - 1;
       if (n > 0) this._qSub.set(sub, n); else this._qSub.delete(sub);
+    }
+  }
+
+  // Quarantines that have run out still stand in the table until their address comes back or the table is full.
+  // They are dropped here, at most once a second, so that the count of a neighbourhood holds live quarantines only.
+  _qSweep() {
+    const now = nowMs();
+    if (now - this._qSwept < 1000) return;
+    this._qSwept = now;
+    let left = 4096;
+    for (const [k, exp] of this._quarantine) {
+      if (exp <= now) this._qDelete(this._quarantine, k);
+      if (--left <= 0) break;
     }
   }
 
@@ -2481,32 +2551,36 @@ export class Shield {
     if (isProtectedIp(ip) || this._allowIps.has(ip)) return false;
     if (this._crw.on && this._crawlerOf(ip, false)) return false; // last line of defence: a known crawler is never quarantined
     let ttl = Math.max(1000, Math.min(86_400_000, Number(ttlMs) || this.quarantineTtlMs));
+    // The address itself was tested above; from here on it goes by the name it is quarantined under (see quarantineKey).
+    const name = quarantineKey(ip);
     if (this._escalate) {
       // Optional: first offence 2 minutes, second 10 minutes, then the full duration.
-      const n = this._strikes.get(ip) || 0;
+      const n = this._strikes.get(name) || 0;
       if (this._strikes.size >= 4096 && !n) this._strikes.delete(this._strikes.keys().next().value);
-      this._strikes.set(ip, n + 1);
+      this._strikes.set(name, n + 1);
       ttl = Math.min(ttl, n === 0 ? 120_000 : n === 1 ? 600_000 : ttl);
     }
     const scope = rawScope ? (rawScope.charCodeAt(0) === 117 && rawScope.startsWith('ua~') ? rawScope : cleanIp(rawScope)) : '';
     if (scope && scope !== ip) {
-      const key = `${ip}|${scope}`;
+      const key = `${name}|${quarantineKey(scope)}`;
       const fresh = !this._qHit(this._quarantineScoped, key);
       this._qEvict(this._quarantineScoped, 2048);
       this._quarantineScoped.set(key, nowMs() + ttl);
       return fresh;
     }
-    const fresh = !this._quarantine.has(ip);
+    const fresh = !this._qHit(this._quarantine, name);
     if (fresh) {
-      if (ip.indexOf(':') < 0) {
-        const sub = ip.slice(0, ip.lastIndexOf('.') + 1);
+      // At most 64 quarantines in one IPv4 /24, and 64 quarantined /64s in one IPv6 /48.
+      const sub = quarantineSubnet(name);
+      if (sub) {
+        if ((this._qSub.get(sub) || 0) >= 64) this._qSweep();
         const n = this._qSub.get(sub) || 0;
         if (n >= 64) return false;
         this._qSub.set(sub, n + 1);
       }
       this._qEvict(this._quarantine, 4096);
     }
-    this._quarantine.set(ip, nowMs() + ttl);
+    this._quarantine.set(name, nowMs() + ttl);
     return fresh;
   }
 
@@ -2525,8 +2599,11 @@ export class Shield {
     if (!cip || isProtectedIp(cip)) {
       return scope && !isProtectedIp(scope) && this._lists.block.has(scope) ? 'blocklist' : '';
     }
-    if (this._quarantine.size && this._qHit(this._quarantine, cip)) return 'quarantine';
-    if (scope && this._quarantineScoped.size && this._qHit(this._quarantineScoped, `${cip}|${scope}`)) return 'quarantine';
+    if (this._quarantine.size || (scope && this._quarantineScoped.size)) {
+      const name = quarantineKey(cip);
+      if (this._quarantine.size && this._qHit(this._quarantine, name)) return 'quarantine';
+      if (scope && this._quarantineScoped.size && this._qHit(this._quarantineScoped, `${name}|${quarantineKey(scope)}`)) return 'quarantine';
+    }
     if (fleet && this._fleet.size && this._fleetHit(cip)) return 'fleet';
     if (this._lists.block.has(cip)) return 'blocklist';
     if (scope && !isProtectedIp(scope) && this._lists.block.has(scope)) return 'blocklist';
@@ -2585,7 +2662,8 @@ export class Shield {
   }
 
   _renderDecoy(kind, ip, path, link = false) {
-    const k = DECOY_KINDS[kind] ? kind : (LEGACY_KINDS[kind] || 'env');
+    // An unknown kind (whatever its name) is answered with the default decoy.
+    const k = hasOwn(DECOY_KINDS, kind) ? kind : hasOwn(LEGACY_KINDS, kind) ? LEGACY_KINDS[kind] : 'env';
     const [contentType, variants] = DECOY_KINDS[k];
     const tpl = variants[parseInt(this._h(`tpl|${path}`).slice(0, 2), 16) % variants.length];
     const tok = this._token(ip, path);
@@ -2596,7 +2674,7 @@ export class Shield {
       if (body.indexOf('{N}') >= 0) body = body.split('{N}').join(this._decoyNotice && NOTICE_PREFIX[k] ? `${NOTICE_PREFIX[k]}${this._decoyNotice}\n` : '');
     }
     // The link goes only to an address that is in the quarantine at this moment.
-    if (link && this._maze !== null && hasOwn(MAZE_DECOY_LINK, k) && this._qHit(this._quarantine, ip)) body += this._mazeLink(this._maze, k, ip, path);
+    if (link && this._maze !== null && hasOwn(MAZE_DECOY_LINK, k) && this._qHit(this._quarantine, quarantineKey(ip))) body += this._mazeLink(this._maze, k, ip, path);
     // Served the way a static file is: a stable validator and modification date (the same on every request and
     // on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
     const lm = new Date((1_700_000_000 + (parseInt(this._h(`lm|${path}`).slice(0, 6), 16) % 34_560_000)) * 1000).toUTCString();
@@ -2613,6 +2691,7 @@ export class Shield {
     const v = this._vis;
     const now = nowMs();
     const shownIp = this._maskIps && ip ? (ip.indexOf(':') < 0 ? ip.replace(/\.\d+$/, '.x') : `${ip.split(':').slice(0, 3).join(':')}::x`) : ip;
+    const shownPath = plainPath(path); // no control characters: the path goes into the operator's logs
     if (crawler) {
       // Crawler reports have a budget of their own (10, one more every 6 s), so they cannot use up the budget of
       // other detections or fill the ring of recent ones.
@@ -2622,20 +2701,20 @@ export class Shield {
       if (b.tokens < 1) { v.suppressed++; return; }
       b.tokens -= 1;
       if (this._recent.length >= 20) this._recent.shift();
-      this._recent.push({ at: new Date().toISOString(), type, ip: shownIp, path: path.slice(0, 120), rule, crawler });
-      this._notify({ type, ip: shownIp, path: path.slice(0, 120), rule, crawler });
+      this._recent.push({ at: new Date().toISOString(), type, ip: shownIp, path: shownPath, rule, crawler });
+      this._notify({ type, ip: shownIp, path: shownPath, rule, crawler });
       return;
     }
     if (type !== 'refused') {
       if (this._recent.length >= 20) this._recent.shift();
-      this._recent.push({ at: new Date().toISOString(), type, ip: shownIp, path: path.slice(0, 120), rule });
+      this._recent.push({ at: new Date().toISOString(), type, ip: shownIp, path: shownPath, rule });
       // `canary_trip` and `quarantine` each have a small budget of their own (10, one more every 6 s), so a flood
       // of cheaper events cannot keep them from the operator.
       const b = type === 'canary_trip' ? v.bCanary : type === 'quarantine' ? v.bQuarantine : v;
       const cap = b === v ? 30 : 10;
       b.tokens = Math.min(cap, b.tokens + ((now - b.refill) / (b === v ? 2000 : 6000)));
       b.refill = now;
-      if (b.tokens >= 1) { b.tokens -= 1; this._notify({ type, ip: shownIp, path: path.slice(0, 120), rule }); } else v.suppressed++;
+      if (b.tokens >= 1) { b.tokens -= 1; this._notify({ type, ip: shownIp, path: shownPath, rule }); } else v.suppressed++;
     }
     if (type === 'quarantine') { if (v.quarantined.length < 5) v.quarantined.push(shownIp); v.qn = (v.qn || 0) + 1; }
     else if (type === 'decoy_hit') v.decoy++;
@@ -2674,22 +2753,33 @@ export class Shield {
 
   // 404 / 401 answers per address. Default: observe and report. Quarantine is opt-in (`burst: 'quarantine'`),
   // because a shared address or a page with broken asset links can produce the same pattern.
-  _noteStatus(status, ip, scope, path) {
+  // `viaBrowser`: the request was assembled by a browser (see sentByBrowser). A page can make a visitor's browser ask
+  // for any number of missing paths, so such a request is counted and reported, and never moves the address
+  // towards a quarantine.
+  _noteStatus(status, ip, scope, path, viaBrowser = false) {
     if ((status !== 404 && status !== 401) || !ip || this._burst === 'off' || isProtectedIp(ip)) return;
     const now = nowMs();
-    let b = this._bursts.get(ip);
+    const name = quarantineKey(ip);
+    let b = this._bursts.get(name);
     if (!b || now - b.t > 60_000) {
       if (!b && this._bursts.size >= 4096) this._bursts.delete(this._bursts.keys().next().value);
-      b = { t: now, n: 0, told: false };
-      this._bursts.set(ip, b);
+      b = { t: now, n: 0, own: 0, told: false, acted: false };
+      this._bursts.set(name, b);
     }
-    if (++b.n >= this._burstThreshold && !b.told) {
+    b.n++;
+    if (!viaBrowser) b.own++;
+    const tell = b.n >= this._burstThreshold && !b.told;
+    const act = !viaBrowser && b.own >= this._burstThreshold && !b.acted;
+    if (!tell && !act) return;
+    const crawler = this._crw.on ? this._crawlerOf(ip) : '';
+    if (tell) {
       b.told = true;
-      const crawler = this._crw.on ? this._crawlerOf(ip) : '';
-      if (crawler) { this._crawlerPass(crawler, 'burst', ip, path); return; }
-      this._cv.bursts++;
-      this._seen('burst', ip, path, 'burst');
-      if (this._burst === 'quarantine' && this.mode === 'enforce' && !this._allowIps.has(ip)) {
+      if (crawler) this._crawlerPass(crawler, 'burst', ip, path);
+      else { this._cv.bursts++; this._seen('burst', ip, path, 'burst'); }
+    }
+    if (act) {
+      b.acted = true;
+      if (!crawler && this._burst === 'quarantine' && this.mode === 'enforce' && !this._allowIps.has(ip)) {
         if (this._quarantineIp(ip, this.quarantineTtlMs, scope)) this._seen('quarantine', ip, path, 'burst');
       }
     }
@@ -2713,7 +2803,20 @@ export class Shield {
     if (Array.isArray(hdrRaw)) hdrRaw = hdrRaw.join(',');
     hdrRaw = hdrRaw ? String(hdrRaw) : '';
     if (hdrRaw.length > MAX_XFF) hdrRaw = hdrRaw.slice(hdrRaw.length - MAX_XFF);
-    const hdrIp = hdrRaw ? cleanIp(hdrRaw.slice(hdrRaw.lastIndexOf(',') + 1)) : '';
+    let hdrIp = hdrRaw ? cleanIp(hdrRaw.slice(hdrRaw.lastIndexOf(',') + 1)) : '';
+    if (hdrIp && this._tpHasRanges && this._trustedProxies.has(hdrIp)) {
+      // The named header ends in one of the declared proxies (it is a list the proxies append to): the client is
+      // the right-most value that is not one of them. Without such a value the header says nothing.
+      hdrIp = '';
+      for (let rest = hdrRaw.slice(0, Math.max(0, hdrRaw.lastIndexOf(','))), n = 0; rest && n < 16; n++) {
+        const i = rest.lastIndexOf(',');
+        const c = cleanIp(rest.slice(i + 1));
+        rest = i < 0 ? '' : rest.slice(0, i);
+        if (!c) break; // a value that is no address: what is left of it says nothing
+        if (!this._trustedProxies.has(c)) { hdrIp = c; break; }
+      }
+      this._log('warn', 'header_holds_proxy', `${this.clientIpHeader} (clientIpHeader) ended in the address of one of the proxies declared in trustedProxies. The right-most value that is not a declared proxy was taken as the client. Name a header in which your proxy puts the client address alone, if it sets one.`);
+    }
 
     if (!peerTrusted) {
       // Direct client, or a proxy we were not told about. Forwarded values are claims, never identities.
@@ -2925,8 +3028,9 @@ export class Shield {
       if (r.id) {
         d.n.verified++;
         // Whatever the ordinary rules did to this address while the lookup ran is undone.
-        if (this._quarantine.has(ip)) this._qDelete(this._quarantine, ip);
-        if (this._quarantineScoped.size) for (const key of [...this._quarantineScoped.keys()]) if (key.startsWith(`${ip}|`)) this._quarantineScoped.delete(key);
+        const name = quarantineKey(ip);
+        if (this._quarantine.has(name)) this._qDelete(this._quarantine, name);
+        if (this._quarantineScoped.size) for (const key of [...this._quarantineScoped.keys()]) if (key.startsWith(`${name}|`)) this._quarantineScoped.delete(key);
         this._seen('crawler_verified', ip, '', String(r.host || '').slice(0, 120), r.id);
       } else if (r.sure) d.n.unverified++;
       else d.n.failed++;
@@ -3081,7 +3185,7 @@ export class Shield {
       }
       if (prot) {
         this._c.protectedHits++;
-        this._notify({ type: 'protected_hit', rule, ip, path: pl.slice(0, 120) });
+        this._notify({ type: 'protected_hit', rule, ip, path: plainPath(pl) });
         // A protected caller is a real user: only the shape of the path leaves the process.
         this._autoEvent('protected_hit', ip, { rule, path: shapePath(pl, false) });
         return false;
@@ -3108,27 +3212,29 @@ export class Shield {
   }
 
   // `_stream` is set by the middleware of this module only: it can write a response piece by piece.
-  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null, _stream = false } = {}) {
+  // `_long`, from the same place: the path as it was received is longer than MAX_PATH (the middleware cuts it).
+  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null, _stream = false, _long = false } = {}) {
     if (this.disabled) return null;
     const c = this._c;
     const sample = (c.requests++ & 31) === 0;
     const t0 = sample ? process.hrtime.bigint() : 0n;
     let dec = null;
     try {
-      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req, _stream === true);
+      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req, _stream === true, _long === true);
     } finally {
       if (sample) this._samples[c.sampleN++ & 511] = Number(process.hrtime.bigint() - t0) / 1000;
     }
     return dec;
   }
 
-  _decide(method, path, query, host, clientIp, clientScope, headers, req, stream = false) {
+  _decide(method, path, query, host, clientIp, clientScope, headers, req, stream = false, long = false) {
     let pl = String(path || '/');
-    if (pl.length > MAX_PATH) pl = pl.slice(0, MAX_PATH);
+    if (pl.length > MAX_PATH) { pl = pl.slice(0, MAX_PATH); long = true; }
     pl = pl.toLowerCase();
-    // A path with a `..` or `.` segment or a doubled slash is never exempt: what the application (or a server
-    // behind it) makes of such a path need not lie under the exempt prefix.
-    if (this._allowPaths.length && !UNSETTLED_PATH_RX.test(pl)) {
+    // A path with a `..` or `.` segment, a doubled slash or a control character is never exempt, and neither is one
+    // longer than MAX_PATH (only its beginning is looked at): what the application (or a server behind it) makes
+    // of such a path need not lie under the exempt prefix.
+    if (this._allowPaths.length && !long && !UNSETTLED_PATH_RX.test(pl)) {
       for (let i = 0; i < this._allowPaths.length; i++) {
         if (pl.startsWith(this._allowPaths[i])) { this._c.passed++; this._use.skipped++; return null; }
       }
@@ -3287,6 +3393,7 @@ export class Shield {
           const sl = sch > 0 ? pathname.indexOf('/', sch + 3) : -1;
           pathname = sch > 0 ? (sl >= 0 ? pathname.slice(sl) : '/') : pathname;
         }
+        const long = pathname.length > MAX_PATH;
         if (pathname.indexOf('%') >= 0) {
           // Same view of the path as the Python and Go engines (their servers decode it): /%2eenv is /.env
           try { pathname = decodeURIComponent(pathname.length > MAX_PATH ? pathname.slice(0, MAX_PATH) : pathname); } catch { /* keep raw */ }
@@ -3295,7 +3402,7 @@ export class Shield {
         const headers = req.headers || {};
         const host = String(headers.host || '');
         const who = this.resolveClient(req.socket?.remoteAddress || '', headers, req.ip || '');
-        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req, _stream: true });
+        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req, _stream: true, _long: long });
         if (dec) {
           const h = dec.headers;
           if (h) for (const k in h) res.setHeader(k, h[k]);
@@ -3308,12 +3415,12 @@ export class Shield {
           res.setHeader('Content-Type', dec.contentType);
           return res.end(req.method === 'HEAD' ? undefined : dec.body);
         }
-        if (this._dlp !== null && req.method !== 'HEAD') this._dlpWrap(res, pathname, who.ip, headers);
+        if (this._dlp !== null && req.method !== 'HEAD') this._dlpWrap(res, pathname, who.ip, headers, long);
         if (this.cloudEnabled || this._burst !== 'off') {
           res.on('finish', () => {
             const sc = res.statusCode;
             if (sc !== 404 && sc !== 401) return;
-            this._noteStatus(sc, who.ip, who.scope, pathname);
+            this._noteStatus(sc, who.ip, who.scope, pathname, sentByBrowser(headers));
             if (sc === 404 && this.cloudEnabled) {
               this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''));
             }
@@ -3447,7 +3554,7 @@ export class Shield {
     if (narrow) return null;
     const own = tok.orig === this._orig(ip);
     // Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
-    const held = this._qHit(this._quarantine, ip) || (own && wall - tok.t < (this._escalate ? 120 : this.quarantineTtlMs / 1000));
+    const held = this._qHit(this._quarantine, quarantineKey(ip)) || (own && wall - tok.t < (this._escalate ? 120 : this.quarantineTtlMs / 1000));
     if (!held) {
       // Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
       if (!own) { N.rotated++; this._mazeTell('maze_rotate', ip, tok, tok.layer, N.sess.get(tok.sid), now, false); }
@@ -3616,11 +3723,11 @@ export class Shield {
       e.at = now;
       const n = Math.min(e.n, 1_000_000);
       e.n = 0;
-      this._notify({ type: 'dlp_hit', class: h.cls, rule: h.rule, act: h.act, n, path: pl.slice(0, 120), status });
+      this._notify({ type: 'dlp_hit', class: h.cls, rule: h.rule, act: h.act, n, path: plainPath(pl), status });
       if (!this.cloudEnabled) continue;
       this._evTokens = Math.min(20, this._evTokens + ((now - this._evRefill) / 1000));
       this._evRefill = now;
-      if (this._evTokens < 1 || !this._cloudReady()) { this._c.droppedEvents++; continue; }
+      if (this._evTokens < 1 + EVENT_RESERVE || !this._cloudReady()) { this._c.droppedEvents++; continue; }
       this._evTokens -= 1;
       this.event('dlp_hit', { detail: { class: h.cls, rule: h.rule, act: h.act, n, status, path: shape } });
     }
@@ -3630,11 +3737,16 @@ export class Shield {
   // Puts the response check between the application and the socket for one response. Whether the response is
   // looked at is decided once, when its first body bytes arrive and the headers are final. Everything here fails
   // open: whatever goes wrong, the application's bytes are written as they are.
-  _dlpWrap(res, pathname, ip, headers) {
+  _dlpWrap(res, pathname, ip, headers, long = false) {
     const eng = this._dlp;
     const pl = (pathname.length > MAX_PATH ? pathname.slice(0, MAX_PATH) : pathname).toLowerCase();
-    for (let i = 0; i < eng.skip.length; i++) if (pl.startsWith(eng.skip[i])) return;
-    if (DLP_STATIC_RX.test(pl) || (this._testDigest !== null && this._isTest(headers))) return;
+    // As with allowPaths, a path that is not settled (see UNSETTLED_PATH_RX) or was cut is under no prefix.
+    if (eng.skip.length && !long && pathname.length <= MAX_PATH && !UNSETTLED_PATH_RX.test(pl)) {
+      for (let i = 0; i < eng.skip.length; i++) if (pl.startsWith(eng.skip[i])) return;
+    }
+    if (this._testDigest !== null && this._isTest(headers)) return;
+    const ext = DLP_STATIC_RX.exec(pl);
+    const fileType = ext ? DLP_STATIC_CT[ext[1]] : null;
     const ow = res.write;
     const oe = res.end;
     const oh = res.writeHead;
@@ -3643,6 +3755,7 @@ export class Shield {
     let st = null;     // null: not decided yet, false: this response is not looked at
     let given = null;  // headers handed straight to writeHead
     let timer = null;
+    let ending = false; // end() was called: a write() that end itself makes carries bytes that were already looked at
     const header = (name) => {
       let v = given ? given[name] : undefined;
       if (v === undefined && typeof res.getHeader === 'function') v = res.getHeader(name);
@@ -3653,7 +3766,7 @@ export class Shield {
       const sc = res.statusCode;
       if (!(sc >= 200) || sc === 204 || sc === 206 || sc === 304) return;
       const ct = header('content-type');
-      if (!ct || !eng.ct.some((p) => ct.startsWith(p)) || /charset=["']?(?:utf-?16|utf-?32|ucs)/.test(ct)) return;
+      if (!ct || (fileType !== null && fileType.test(ct)) || !eng.ct.some((p) => ct.startsWith(p)) || /charset=["']?(?:utf-?16|utf-?32|ucs)/.test(ct)) return;
       const ce = header('content-encoding');
       // Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
       if (ce && ce !== 'identity') { N.skipped.encoded++; return; }
@@ -3671,8 +3784,13 @@ export class Shield {
         if (st.found) this._dlpNote(st, pl, res.statusCode);
         if (st.changed && !st.noted) {
           st.noted = true;
-          // A response with a made-up value in it is for this client only. Possible while the headers are not out yet.
-          if (this._dlpNoStore && !res.headersSent) res.setHeader('Cache-Control', 'private, no-store');
+          // A response with a made-up value in it is for this client only, and a validator computed from the body
+          // the application wrote no longer describes the bytes that go out (it would also tell values apart that
+          // were replaced by the same text). Possible while the headers are not out yet.
+          if (!res.headersSent) {
+            if (this._dlpNoStore) res.setHeader('Cache-Control', 'private, no-store');
+            for (const name of DLP_VALIDATORS) res.removeHeader(name);
+          }
         }
         if (st.done && !st.counted) { st.counted = true; if (st.why === 'budget') N.win.skipped_budget++; if (hasOwn(N.skipped, st.why)) N.skipped[st.why]++; }
       } catch { /* never break the host app */ }
@@ -3703,6 +3821,7 @@ export class Shield {
       };
     }
     res.write = function write(chunk, enc, cb) {
+      if (ending) return ow.apply(this, arguments);
       let out = null;
       try {
         if (st === null) decide();
@@ -3722,6 +3841,7 @@ export class Shield {
     res.end = function end(chunk, enc, cb) {
       let out = null;
       let used = false;
+      ending = true;
       try {
         if (st === null) decide();
         if (st && !st.done) {
@@ -3764,7 +3884,7 @@ export class Shield {
       observe: {
         wouldBlock: this._c.wouldBlock,
         byRule: { ...this._wouldByRule },
-        topPaths: [...this._topPaths.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([p, k]) => ({ path: p, n: k })),
+        topPaths: [...this._topPaths.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([p, k]) => ({ path: p.replace(CONTROL_CHAR_RX, '?'), n: k })),
         likelyLegit: this._c.likelyLegit,
         likelyLegitPct: this._c.wouldBlock ? Number(((this._c.likelyLegit / this._c.wouldBlock) * 100).toFixed(1)) : 0,
       },
@@ -3953,8 +4073,7 @@ export class Shield {
         if (!ok304) { if (!aux) this._cloudFail('http', 'bad response signature'); throw new Error('BAD_RESPONSE_SIGNATURE'); }
       }
       this._cloudOk();
-      this._last304Signed = ok304;
-      return null;
+      return ok304 ? NOT_MODIFIED_SIGNED : NOT_MODIFIED;
     }
     if (!r.ok) {
       if (r.status >= 500) this._cloudFail('http', `HTTP ${r.status}`);
@@ -3994,6 +4113,12 @@ export class Shield {
       if (!aux) this._cloudFail('http', 'invalid JSON in response');
       throw e;
     }
+    // A rules document is a JSON object. Any other value (null, a number, a list) is a malformed answer like the
+    // one above: it confirms nothing.
+    if (method === 'GET' && !isRecordObject(doc)) {
+      if (!aux) this._cloudFail('http', 'invalid JSON in response');
+      throw new Error('INVALID_RESPONSE');
+    }
     if (!aux) this._cloudOk();
     if (doc && typeof doc === 'object') Object.defineProperty(doc, '__signed', { value: signed, enumerable: false });
     return doc;
@@ -4011,7 +4136,9 @@ export class Shield {
     this._evSeen.set(key, now);
     this._evTokens = Math.min(20, this._evTokens + ((now - this._evRefill) / 1000));
     this._evRefill = now;
-    if (this._evTokens < 1 || !this._cloudReady()) { this._c.droppedEvents++; return; }
+    // The last EVENT_RESERVE tokens are kept for the report of a replayed canary, so that a flood of other reports
+    // cannot use up its budget.
+    if (this._evTokens < (kind === 'canary_trip' ? 1 : 1 + EVENT_RESERVE) || !this._cloudReady()) { this._c.droppedEvents++; return; }
     this._evTokens -= 1;
     this.event(kind, { ip, detail });
   }
@@ -4170,7 +4297,7 @@ export class Shield {
     let unconfirmed = false;
     try {
       const doc = await this._signedCall('GET', '/v1/lists', '', this._etag, { probe: nowMs() >= cl.pausedUntil, caps: true });
-      if (doc) {
+      if (doc !== NOT_MODIFIED && doc !== NOT_MODIFIED_SIGNED) {
         if (!doc.__signed && (this.requireSignedLists || (this._signedSticky && cl.sawSigned))) throw new Error('UNSIGNED_LISTS_REJECTED');
         if (doc.__signed) { cl.sawSigned = true; cl.signedAt = nowMs(); }
         // A document older than the one in use is refused as a whole. `seq` rises with every document the rule
@@ -4187,12 +4314,14 @@ export class Shield {
       } else {
         // Not modified. Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules in
         // use keep their age, and after an hour without a signed answer the whole document is asked for again.
+        // Whether this answer was signed is taken from this answer alone.
+        const signed304 = doc === NOT_MODIFIED_SIGNED;
         const mustSign = this.requireSignedLists || (this._signedSticky && cl.sawSigned);
-        if (mustSign && !this._last304Signed) {
+        if (mustSign && !signed304) {
           if (nowMs() - cl.signedAt > cl.recheckMs) { this._etag = ''; cl.recheckMs = (45 + Math.random() * 30) * 60_000; }
           unconfirmed = true;
         } else {
-          if (this._last304Signed) cl.signedAt = nowMs();
+          if (signed304) cl.signedAt = nowMs();
           if (this._pol.confirmable) this._pol.okAt = nowMs(); // the policy in force is still the server's
         }
       }

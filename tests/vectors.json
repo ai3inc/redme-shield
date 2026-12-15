@@ -791,6 +791,87 @@
    },
    "ip": "203.0.113.9",
    "scope": ""
+  },
+  {
+   "name": "client_ip_header naming X-Forwarded-For with proxy ranges declared: the right-most value outside the ranges, never the proxy itself",
+   "config": {
+    "client_ip_header": "x-forwarded-for",
+    "trusted_proxies": [
+     "private",
+     "203.0.113.0/24"
+    ]
+   },
+   "peer": "10.0.0.5",
+   "headers": {
+    "x-forwarded-for": "198.51.100.9, 203.0.113.7"
+   },
+   "ip": "198.51.100.9",
+   "scope": ""
+  },
+  {
+   "name": "client_ip_header with proxy ranges declared: two declared proxies at the end of the header are both passed over",
+   "config": {
+    "client_ip_header": "x-forwarded-for",
+    "trusted_proxies": [
+     "private",
+     "203.0.113.0/24"
+    ]
+   },
+   "peer": "10.0.0.5",
+   "headers": {
+    "x-forwarded-for": "192.0.2.1, 198.51.100.9, 203.0.113.8, 203.0.113.7"
+   },
+   "ip": "198.51.100.9",
+   "scope": ""
+  },
+  {
+   "name": "client_ip_header holding nothing but declared proxies counts as absent (X-Forwarded-For is read the declared way)",
+   "config": {
+    "client_ip_header": "x-client",
+    "trusted_proxies": [
+     "private",
+     "203.0.113.0/24"
+    ]
+   },
+   "peer": "10.0.0.5",
+   "headers": {
+    "x-client": "203.0.113.8, 203.0.113.7",
+    "x-forwarded-for": "198.51.100.20, 203.0.113.7"
+   },
+   "ip": "198.51.100.20",
+   "scope": ""
+  },
+  {
+   "name": "client_ip_header naming X-Forwarded-For without proxy ranges: the last value, as before",
+   "config": {
+    "client_ip_header": "x-forwarded-for",
+    "trusted_proxies": [
+     "private"
+    ]
+   },
+   "peer": "10.0.0.5",
+   "headers": {
+    "x-forwarded-for": "198.51.100.9, 203.0.113.7"
+   },
+   "ip": "203.0.113.7",
+   "scope": ""
+  },
+  {
+   "name": "client_ip_header ending in a declared proxy: a value that is no address ends the search, and the header counts as absent",
+   "config": {
+    "client_ip_header": "x-client",
+    "trusted_proxies": [
+     "private",
+     "203.0.113.0/24"
+    ]
+   },
+   "peer": "10.0.0.5",
+   "headers": {
+    "x-client": "198.51.100.9, nonsense, 203.0.113.7",
+    "x-forwarded-for": "198.51.100.20, 203.0.113.7"
+   },
+   "ip": "198.51.100.20",
+   "scope": ""
   }
  ],
  "scenarios": [
@@ -3120,6 +3201,211 @@
     {
      "peer": "198.51.100.254",
      "path": "/account",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "IPv6: one address of a /64 quarantines the /64, not its neighbours",
+   "config": {},
+   "steps": [
+    {
+     "peer": "2001:db8:1:2::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:1:2:aaaa:bbbb:cccc:dddd",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "2001:db8:1:2::2",
+     "path": "/.env",
+     "want": 403
+    },
+    {
+     "peer": "2001:db8:1:3::1",
+     "path": "/api/orders",
+     "want": "pass"
+    },
+    {
+     "peer": "2001:db8:2:2::1",
+     "path": "/api/orders",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "IPv6: NAT64, Teredo and addresses outside 2000::/3 are quarantined one by one; private ones never",
+   "config": {},
+   "steps": [
+    {
+     "peer": "64:ff9b::c000:201",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "64:ff9b::c000:201",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "64:ff9b::c000:202",
+     "path": "/api/orders",
+     "want": "pass"
+    },
+    {
+     "peer": "2001:0:1:2::5",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:0:1:2::5",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "2001:0:1:2::6",
+     "path": "/api/orders",
+     "want": "pass"
+    },
+    {
+     "peer": "fd00::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "fd00::1",
+     "path": "/api/orders",
+     "want": "pass"
+    },
+    {
+     "peer": "fe80::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "fe80::1",
+     "path": "/api/orders",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "allow_paths: a path with a control character, a dot segment that ends at a semicolon, or more than 2048 characters is not exempt",
+   "config": {
+    "allow_paths": [
+     "/health/"
+    ]
+   },
+   "steps": [
+    {
+     "peer": "203.0.113.61",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/ok",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/a;b",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/..;/admin",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/.;x/admin",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/%2e%2e;/admin",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/x%00",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/x%1F",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/x%7f",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/health/x\u0001y",
+     "want": 403
+    }
+   ]
+  },
+  {
+   "name": "client_ip_header naming X-Forwarded-For behind a declared CDN: one visitor's decoy hit does not refuse the next visitor through the same edge",
+   "config": {
+    "client_ip_header": "x-forwarded-for",
+    "trusted_proxies": [
+     "private",
+     "203.0.113.0/24"
+    ]
+   },
+   "steps": [
+    {
+     "peer": "10.0.0.5",
+     "headers": {
+      "x-forwarded-for": "198.51.100.9, 203.0.113.7"
+     },
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "10.0.0.5",
+     "headers": {
+      "x-forwarded-for": "198.51.100.9, 203.0.113.7"
+     },
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "10.0.0.5",
+     "headers": {
+      "x-forwarded-for": "198.51.100.10, 203.0.113.7"
+     },
+     "path": "/api/orders",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "a spent canary budget does not turn a bare prefix in another header into a canary",
+   "config": {
+    "seed": "vector-seed-0123456789abcdef0123"
+   },
+   "steps": [
+    {
+     "peer": "198.51.100.31",
+     "path": "/api/billing",
+     "want": "pass",
+     "headers": {
+      "cookie": "y3hm_00000000000000000000000000000000 y3hm_11111111111111111111111111111111 y3hm_22222222222222222222222222222222 y3hm_33333333333333333333333333333333 y3hm_44444444444444444444444444444444 y3hm_55555555555555555555555555555555 y3hm_66666666666666666666666666666666 y3hm_77777777777777777777777777777777",
+      "authorization": "Bearer xxxxxxxxy3hmyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+     }
+    },
+    {
+     "peer": "198.51.100.31",
+     "path": "/api/orders",
      "want": "pass"
     }
    ]

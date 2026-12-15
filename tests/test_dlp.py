@@ -1016,5 +1016,76 @@ class TestReports(Paired):
         self.assertGreater(n, 15)
 
 
+class TestWhatSwitchesTheCheckOff(Paired):
+    """The path of a request alone never switches the check off, and a replaced body keeps no validator of the old one."""
+
+    def test_a_static_extension_counts_only_with_the_content_type_it_stands_for(self):
+        h = self.paired()
+        n = 0
+        for path in ("/api/me/", "/api/me/x.png", "/api/me/a.css", "/api/me/.js", "/api/me/app.mjs", "/api/me/logo.svg", "/api/me/app.js.map", "/api/me/f.woff2", "/api/me/x.pdf"):
+            for call, ctypes in ((wsgi, ("application/json", "text/html; charset=utf-8")), (asgi, (b"application/json", b"text/html; charset=utf-8"))):
+                for ct in ctypes:
+                    r = call(h.s, path=path, ctype=ct)
+                    n += 1
+                    self.assertNotIn(KEY.encode(), r["body"], f"{path} {ct}")
+                    self.assertEqual(len(r["body"]), len(BODY))
+        self.assertEqual(h.s.stats()["dlp"]["responses"], n)
+        self.assertEqual(h.s.stats()["dlp"]["swapped"], n)
+        # a real style sheet, script or SVG image is left alone and not counted as looked at
+        real = (("/a.css", "text/css"), ("/a.css", "text/css; charset=utf-8"), ("/A.CSS", "Text/CSS"), ("/assets/app.3f9a.js", "text/javascript"),
+                ("/assets/app.js", "application/javascript; charset=utf-8"), ("/m/x.mjs", "application/x-javascript"), ("/m/x.js", "text/ecmascript"),
+                ("/img/logo.svg", "image/svg+xml"))
+        h2 = self.paired(dlp_content_types=["image/svg+xml"], over={"content_types": ["text/", "application/json", "application/javascript", "application/x-javascript", "image/svg+xml"]})
+        for path, ct in real:
+            self.assertEqual(wsgi(h2.s, path=path, ctype=ct)["body"], BODY, f"{path} {ct}")
+            self.assertEqual(asgi(h2.s, path=path, ctype=ct.encode())["body"], BODY, f"{path} {ct} (ASGI)")
+        self.assertEqual(h2.s.stats()["dlp"]["responses"], 0)
+        # the type of another extension, or of none, is no exemption
+        for path, ct in (("/a.css", "text/javascript"), ("/a.js", "text/css"), ("/a.css", "text/css-x"), ("/a.css", "text/plain"), ("/a.js/", "text/javascript"),
+                         ("/a.map", "application/json"), ("/x", "text/css"), ("/" + "a" * 2100 + ".css", "text/css")):
+            self.assertNotEqual(wsgi(h2.s, path=path, ctype=ct)["body"], BODY, f"{path[:30]} {ct}")
+            self.assertNotEqual(asgi(h2.s, path=path, ctype=ct.encode())["body"], BODY, f"{path[:30]} {ct} (ASGI)")
+
+    def test_an_excluded_path_that_is_not_settled_is_looked_at(self):
+        h = self.paired({"skip_prefixes": ["/Downloads/"]}, dlp_allow_paths=["/account/keys"])
+        for path in ("/account/keys/new", "/account/keys/a;b", "/downloads/report", "/DOWNLOADS/x%20y"):
+            self.assertEqual(wsgi(h.s, path=path)["body"], BODY, path)
+            self.assertEqual(asgi(h.s, path=path)["body"], BODY, path + " (ASGI)")
+        self.assertEqual(h.s.stats()["dlp"]["responses"], 0)
+        for path in ("/account/keys/../../api/me", "/account/keys/..;/api/me", "/account/keys/.;x/me", "/account/keys/%2e%2e/api/me", "/account/keys//x", "/account/keys/x%00",
+                     "/account/keys/x\x00", "/account/keys/%1f", "/account/keys/%7F", "/downloads/..;/api/me", "/account/keys/" + "a" * 2100, "/downloads/" + "a" * 2038 + "/../x"):
+            self.assertNotEqual(wsgi(h.s, path=path)["body"], BODY, repr(path[:50]))
+            self.assertNotEqual(asgi(h.s, path=path)["body"], BODY, repr(path[:50]) + " (ASGI)")
+
+    def test_a_changed_body_does_not_keep_a_validator_of_the_old_one(self):
+        card = b'{"pan":"4111111111111111","name":"A. Person"}'
+        names = ("ETag", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest")
+        for kw in ({}, {"dlp_no_store": False}):
+            h = self.paired(**kw)
+            for call in (wsgi, asgi):
+                for body in (BODY, card):
+                    extra = [(n, '"v-%d"' % i) for i, n in enumerate(names)] + [("Last-Modified", "Mon, 14 Dec 2026 00:00:00 GMT"), ("X-Request-Id", "r1")]
+                    if call is asgi:
+                        extra = [(k.lower().encode(), v.encode()) for k, v in extra]
+                    r = call(h.s, body=body, extra=extra)
+                    self.assertNotEqual(r["body"], body)
+                    self.assertEqual(len(r["body"]), len(body))
+                    for n in names:
+                        self.assertNotIn(n.lower(), r["headers"], f"{n} {kw}")
+                    self.assertEqual((r["headers"]["x-request-id"], r["headers"]["content-type"], r["headers"]["content-length"]), ("r1", "application/json", str(len(body))))
+                    self.assertEqual(r["headers"].get("cache-control"), None if kw else "private, no-store")
+                    # the same response without a value: every header is the application's
+                    plain = b'{"note":"nothing to replace in this one"}'
+                    r = call(h.s, body=plain, extra=extra)
+                    self.assertEqual(r["body"], plain)
+                    for i, n in enumerate(names):
+                        self.assertEqual(r["headers"][n.lower()], '"v-%d"' % i)
+                    self.assertNotIn("cache-control", r["headers"])
+        # detect only: nothing is changed, nothing is taken off
+        d = self.paired(dlp="detect")
+        r = wsgi(d.s, extra=[("ETag", '"v-0"')])
+        self.assertEqual((r["body"], r["headers"]["etag"]), (BODY, '"v-0"'))
+
+
 if __name__ == "__main__":
     unittest.main()

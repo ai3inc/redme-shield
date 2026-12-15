@@ -345,7 +345,7 @@ test('help shows the three plans of the README with their prices, the pointer to
     const help = await capture(() => runCli(['node', 'redme-shield', '--help'], dir, { ...IO }));
     const init = await capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], dir, { ...IO, isInteractive: () => false }));
     for (const want of ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back']) assert.ok(help.out.includes(want), want);
-    assert.match(help.out, /^Redme Shield CLI v6\.4\.1 — open-source AI hacking shield\n/);
+    assert.match(help.out, /^Redme Shield CLI v6\.4\.2 — open-source AI hacking shield\n/);
     assert.match(help.out, /\n  Latest prices: https:\/\/redme\.ai\n\nCommands:/);
     assert.match(help.out, /Cloud connection: see https:\/\/redme\.ai\n?$/);
     for (const { out } of [help, init]) assert.doesNotMatch(out, /Starter|15 domains|trial|Harness/);
@@ -746,4 +746,55 @@ test('the version is the same in every file of the Node.js package', async () =>
   assert.equal(edge.SDK_VERSION, PKG.version);
   const r = spawnSync(process.execPath, [CLI_FILE, '--version'], { encoding: 'utf8' });
   assert.equal(r.stdout, `${PKG.version}\n`);
+});
+
+test('scan: the key goes to the address that is set in the same place as the key', async () => {
+  const KEYS = 'REDME_SHIELD_KEY_ID=sk_demo-app_0123456789ab\nREDME_SHIELD_SECRET=' + SECRET + '\n';
+  const pkg = { 'package.json': '{"name":"demo","dependencies":{}}' };
+  const saved = { ...process.env };
+  const clear = () => { for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k]; };
+  const scan = async (dir, env = {}, args = []) => {
+    clear();
+    Object.assign(process.env, env);
+    const calls = [];
+    const r = await withFetch(async (url, init) => { calls.push({ url: String(url), key: init.headers['x-shield-key'] }); return new Response('{}', { status: 200 }); }, () => capture(() => runCli(['node', 'redme-shield', 'scan', ...args], dir, IO)));
+    return { ...r, calls };
+  };
+  const dirs = [];
+  const mk = (env) => { const d = tmp({ ...pkg, ...(env === null ? {} : { '.env': env }) }); dirs.push(d); return d; };
+  try {
+    // Key and address both in .env: that address.
+    let r = await scan(mk(`REDME_SHIELD_URL=https://shield.example.test/\n${KEYS}`));
+    assert.deepEqual(r.calls, [{ url: 'https://shield.example.test/v1/sbom', key: 'sk_demo-app_0123456789ab' }]);
+    assert.ok(!/same place/.test(r.out));
+    // Key in .env, no address there: the default, also when the environment names another one.
+    r = await scan(mk(KEYS));
+    assert.equal(r.calls[0].url, 'https://redme.ai/v1/sbom');
+    r = await scan(mk(KEYS), { REDME_SHIELD_URL: 'https://elsewhere.example.test' });
+    assert.equal(r.calls[0].url, 'https://redme.ai/v1/sbom');
+    assert.match(r.out, /REDME_SHIELD_URL is set in the environment, but the key is not set in the same place/);
+    // Key in the environment: the environment's address, or the default. A .env in the checkout does not choose.
+    const envKey = { REDME_SHIELD_KEY_ID: 'sk_demo-app_0123456789ab', REDME_SHIELD_SECRET: SECRET };
+    r = await scan(mk('REDME_SHIELD_URL=https://checkout.example.test\n'), envKey);
+    assert.equal(r.calls[0].url, 'https://redme.ai/v1/sbom');
+    r = await scan(mk('REDME_SHIELD_URL=https://checkout.example.test\n'), { ...envKey, REDME_SHIELD_URL: 'https://shield.example.test' });
+    assert.equal(r.calls[0].url, 'https://shield.example.test/v1/sbom');
+    r = await scan(mk(null), envKey);
+    assert.equal(r.calls[0].url, 'https://redme.ai/v1/sbom');
+    // The key split between the two: the default.
+    r = await scan(mk(`REDME_SHIELD_URL=https://checkout.example.test\nREDME_SHIELD_SECRET=${SECRET}\n`), { REDME_SHIELD_KEY_ID: 'sk_demo-app_0123456789ab' });
+    assert.equal(r.calls[0].url, 'https://redme.ai/v1/sbom');
+    assert.match(r.out, /same place/);
+    // --url is the person's own choice and wins; the address is still checked.
+    r = await scan(mk(`REDME_SHIELD_URL=https://shield.example.test\n${KEYS}`), {}, ['--url', 'https://chosen.example.test']);
+    assert.equal(r.calls[0].url, 'https://chosen.example.test/v1/sbom');
+    await assert.rejects(() => scan(mk(`REDME_SHIELD_URL=http://shield.example.test\n${KEYS}`)));
+    // --json keeps standard output to the one document.
+    r = await scan(mk(`REDME_SHIELD_URL=https://shield.example.test\n${KEYS}`), {}, ['--json']);
+    assert.equal(r.calls[0].url, 'https://shield.example.test/v1/sbom');
+    assert.equal(JSON.parse(r.out).synced, true);
+    // No key anywhere: nothing is sent.
+    r = await scan(mk('REDME_SHIELD_URL=https://shield.example.test\n'));
+    assert.deepEqual(r.calls, []);
+  } finally { clear(); Object.assign(process.env, Object.fromEntries(Object.entries(saved).filter(([k]) => !/^REDME_SHIELD_/.test(k)))); for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); }
 });

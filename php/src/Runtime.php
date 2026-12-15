@@ -98,20 +98,7 @@ final class Runtime
     /** True when $file lies inside the document root (after symbolic links are resolved). */
     public static function insideRoot(string $file, string $root): bool
     {
-        if ($root === '') {
-            return false;
-        }
-        $r = @realpath($root);
-        $f = @realpath($file);
-        if (!is_string($r) || $r === '') {
-            return false;
-        }
-        if (!is_string($f)) {
-            $d = @realpath(dirname($file));
-            $f = is_string($d) ? $d . DIRECTORY_SEPARATOR . basename($file) : $file;
-        }
-        $r = rtrim($r, '/\\') . DIRECTORY_SEPARATOR;
-        return strncmp($f . DIRECTORY_SEPARATOR, $r, strlen($r)) === 0;
+        return Shield::insideRoot($file, $root);
     }
 
     // A decoy rule received from the rule server matched a URL that is neither a file nor a WordPress preset path.
