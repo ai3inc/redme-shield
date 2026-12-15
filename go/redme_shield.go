@@ -6799,10 +6799,13 @@ const (
 // line it stands on stays as written: the sentence after an example key, an example cut short, and the END line are
 // not key material. A line whose end is not in the piece waits for the next piece (ct.waitAt; ct.last when it is a
 // short line that has ended), unless it is longer than any line of a key block (dlpPEMOpen): then it is replaced as
-// it comes. dry reads bytes that have gone out already: nothing waits. Positions of the bytes to replace are added
+// it comes. dry reads bytes that have gone out already: nothing waits. letGo reads what waited when the wait has
+// ended: a line of which dlpPEMLine characters have been read is replaced as far as it has come; a shorter start of
+// a line, and more of a line that began as written (ct.clear), goes out as written, and the rest of that line with
+// it. Positions of the bytes to replace are added
 // to ranges in pairs. Returns how many bytes of buf were read as key material; ct.stop says that the continuation
 // is over.
-func dlpPEMGo(ct *dlpCont, buf []byte, from, lim int, final, dry bool, ranges []int) (int, []int) {
+func dlpPEMGo(ct *dlpCont, buf []byte, from, lim int, final, dry, letGo bool, ranges []int) (int, []int) {
 	ln, skip, esc, pad := ct.ln, ct.skip, ct.esc, ct.pad
 	rs, cnt := -1, 0 // where the line being read starts in this piece (-1: nothing of it has been read)
 	ss, se := -1, -1 // a short line that has ended, and where it ended
@@ -6851,7 +6854,7 @@ scan:
 					ss, se = rs, end
 				}
 			}
-			rs, cnt, ln, skip, pad = -1, 0, 0, false, false
+			rs, cnt, ln, skip, pad, ct.clear = -1, 0, 0, false, false, false
 			continue
 		}
 		if ss >= 0 {
@@ -6904,8 +6907,14 @@ scan:
 		return lim, ranges
 	}
 	if rs >= 0 && !skip && !dry {
-		if ln+cnt >= dlpPEMOpen {
+		need := dlpPEMOpen
+		if letGo {
+			need = dlpPEMLine
+		}
+		if ln+cnt >= need && !(letGo && ct.clear) {
 			ranges = append(ranges, rs, open)
+		} else if letGo {
+			skip = true
 		} else if !final {
 			ct.waitAt = rs
 			if rs > lim {
@@ -6913,7 +6922,7 @@ scan:
 			}
 			esc, pad, cnt = false, false, 0
 		}
-	} else if ss >= 0 && !final {
+	} else if ss >= 0 && !final && !letGo {
 		ct.waitAt, ct.last, esc = ss, true, false
 	}
 	// What waits is never more than a line and a half: beyond that it is not a line of a key block.
@@ -6921,6 +6930,9 @@ scan:
 		at := ct.waitAt
 		ct.waitAt, ct.stop = -1, true
 		return at, ranges
+	}
+	if dry {
+		ct.clear = ln+cnt > 0 // the line that was being written when the wait ended began as written
 	}
 	ct.ln, ct.skip, ct.esc, ct.pad = ln+cnt, skip, esc, pad
 	if ct.waitAt >= 0 {
@@ -7367,6 +7379,7 @@ type dlpCont struct {
 	ln     int  // characters of the line being read that earlier pieces held
 	skip   bool // the line being read began to go out as written: the rest of it does too
 	pad    bool // padding was read on this line
+	clear  bool // the line being read began to go out as written before it counted as key material
 	waitAt int  // where a line that has only just begun starts: it waits for the next piece
 	stop   bool
 	last   bool // what waits is a short line that has ended
@@ -8108,7 +8121,7 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 			lim = ct.left
 		}
 		var ranges []int
-		from, ranges = dlpPEMGo(ct, buf, 0, lim, final, false, st.ranges[:0])
+		from, ranges = dlpPEMGo(ct, buf, 0, lim, final, false, false, st.ranges[:0])
 		if len(ranges) > 0 {
 			if !own {
 				buf = append([]byte(nil), buf...)
@@ -8360,12 +8373,35 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 			rule = e.luhn
 		}
 	}
-	// The first characters of a line of a key block waited and go out as written: the rest of that line does too.
-	if held == nil && st.cont != nil && st.cont.pem {
-		if st.cont.last {
+	// The start of a line of a key block waited (see dlpPEMGo, letGo).
+	if ct := st.cont; held == nil && ct != nil && ct.pem {
+		if ct.last || st.done {
 			st.cont = nil
 		} else {
-			st.cont.skip = true
+			_, ranges := dlpPEMGo(ct, c, 0, len(c), false, false, true, nil)
+			if len(ranges) > 0 {
+				var fill []byte
+				if !ct.mask {
+					fill = e.filler(ct.rule, len(c), ct.alpha)
+				}
+				for r := 0; r < len(ranges); r += 2 {
+					for k := ranges[r]; k < ranges[r+1]; k++ {
+						if c[k] == '\\' {
+							k++
+						} else if dlpB64[c[k]] == 1 {
+							if fill != nil {
+								c[k] = fill[k]
+							} else {
+								c[k] = '*'
+							}
+						}
+					}
+				}
+				st.changed = true
+			}
+			if ct.left -= len(c); ct.stop || ct.left <= 0 {
+				st.cont = nil
+			}
 		}
 	}
 	// Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
@@ -8392,7 +8428,7 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 			// is not key material (a sentence, the END line), nothing follows.
 			// A key block is followed as far as a whole one is looked at, no further.
 			ct := &dlpCont{pem: true, rule: rule, alpha: dlpAlphabets["b64"], mask: rule.Act == "mask", left: dlpPEMMax - len(c), waitAt: -1}
-			dlpPEMGo(ct, c, bytes.Index(c, dlpPEMHeadEnd)+len(dlpPEMHeadEnd), len(c), false, true, nil)
+			dlpPEMGo(ct, c, bytes.Index(c, dlpPEMHeadEnd)+len(dlpPEMHeadEnd), len(c), false, true, false, nil)
 			if !ct.stop && !ct.last && ct.left > 0 {
 				st.cont = ct
 			}

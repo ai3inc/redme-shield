@@ -1115,13 +1115,16 @@ function dlpUriAt(buf, colon, j) {
 // stays as written: the sentence after an example key, an example cut short, and the END line are not key
 // material. A line whose end is not in the piece waits for the next piece (`ct.waitAt`; `ct.last` when it is a short
 // line that has ended), unless it is longer than any line of a key block (DLP_PEM_OPEN): then it is replaced as it
-// comes. `dry` reads bytes that have gone out already: nothing waits. Positions of the bytes to replace are added to
+// comes. `dry` reads bytes that have gone out already: nothing waits. `letGo` reads what waited when the wait has
+// ended: a line of which DLP_PEM_LINE characters have been read is replaced as far as it has come; a shorter start
+// of a line, and more of a line that began as written (`ct.clear`), goes out as written, and the rest of that
+// line with it. Positions of the bytes to replace are added to
 // `ranges` in pairs. Returns how many bytes of `buf` were read as key material; `ct.stop` says that the
 // continuation is over.
 const DLP_PEM_LINE = 24;
 const DLP_PEM_OPEN = 80;
 const DLP_PEM_WAIT = 120;
-function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false) {
+function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false, letGo = false) {
   let ln = ct.ln;
   let skip = ct.skip;
   let esc = ct.esc;
@@ -1145,7 +1148,7 @@ function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false) {
     } else if (b === 92) { esc = true; continue; } else if (b === 10 || b === 13) end = j;
     if (end >= 0) {
       if (rs >= 0 && !skip) { if (ln + cnt >= DLP_PEM_LINE) ranges.push(rs, end); else { ss = rs; se = end; } }
-      rs = -1; cnt = 0; ln = 0; skip = false; pad = false;
+      rs = -1; cnt = 0; ln = 0; skip = false; pad = false; ct.clear = false;
       continue;
     }
     if (ss >= 0) {
@@ -1171,11 +1174,13 @@ function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false) {
     return rs >= 0 && !skip ? Math.min(rs, lim) : lim;
   }
   if (rs >= 0 && !skip && !dry) {
-    if (ln + cnt >= DLP_PEM_OPEN) ranges.push(rs, esc ? lim - 1 : lim);
+    if (letGo ? !ct.clear && ln + cnt >= DLP_PEM_LINE : ln + cnt >= DLP_PEM_OPEN) ranges.push(rs, esc ? lim - 1 : lim);
+    else if (letGo) skip = true;
     else if (!final) { ct.waitAt = rs < lim ? rs : lim; esc = false; pad = false; cnt = 0; }
-  } else if (ss >= 0 && !final) { ct.waitAt = ss; ct.last = true; esc = false; }
+  } else if (ss >= 0 && !final && !letGo) { ct.waitAt = ss; ct.last = true; esc = false; }
   // What waits is never more than a line and a half: beyond that it is not a line of a key block.
   if (ct.waitAt >= 0 && lim - ct.waitAt > DLP_PEM_WAIT) { const at = ct.waitAt; ct.waitAt = -1; ct.stop = true; return at; }
+  if (dry) ct.clear = ln + cnt > 0;   // the line that was being written when the wait ended began as written
   ct.ln = ln + cnt;
   ct.skip = skip;
   ct.esc = esc;
@@ -1647,8 +1652,27 @@ class DlpEngine {
     if (!c || !c.length) return c;
     st.partial++;
     const rule = held ? (held.rule || this.#luhn) : null;
-    // The first characters of a line of a key block waited and go out as written: the rest of that line does too.
-    if (!held && st.cont && st.cont.pem) { if (st.cont.last) st.cont = null; else st.cont.skip = true; }
+    // The start of a line of a key block waited (see dlpPemGo, `letGo`).
+    if (!held && st.cont && st.cont.pem) {
+      const ct = st.cont;
+      if (ct.last || st.done) st.cont = null;
+      else {
+        const ranges = [];
+        dlpPemGo(ct, c, 0, c.length, false, ranges, false, true);
+        if (ranges.length) {
+          const fill = ct.mask ? null : this.#filler(ct.rule, c.length, ct.alpha);
+          for (let r = 0; r < ranges.length; r += 2) {
+            for (let k = ranges[r]; k < ranges[r + 1]; k++) {
+              if (c[k] === 92) k++;
+              else if (DLP_B64[c[k]]) c[k] = fill ? fill[k] : 42;
+            }
+          }
+          st.changed = true;
+        }
+        ct.left -= c.length;
+        if (ct.stop || ct.left <= 0) st.cont = null;
+      }
+    }
     // Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
     if (!rule || !this.swap || rule.act === 'detect' || st.done || held.type === 'card') {
       for (let k = Math.max(0, c.length - 4); k < c.length; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = c[k]; }
@@ -1666,7 +1690,7 @@ class DlpEngine {
         // What waited is read once more the way what follows will be read: when it already ends in something that
         // is not key material (a sentence, the END line), nothing follows.
         // A key block is followed as far as a whole one is looked at, no further.
-        const ct = { pem: true, rule, alpha: DLP_ALPHABETS.b64, mask: rule.act === 'mask', left: DLP_PEM_MAX - c.length, ln: 0, skip: false, esc: false, pad: false, waitAt: -1, stop: false, last: false };
+        const ct = { pem: true, rule, alpha: DLP_ALPHABETS.b64, mask: rule.act === 'mask', left: DLP_PEM_MAX - c.length, ln: 0, skip: false, esc: false, pad: false, clear: false, waitAt: -1, stop: false, last: false };
         dlpPemGo(ct, c, c.indexOf(DLP_PEM_HEAD_END) + 16, c.length, false, [], true);
         if (!ct.stop && !ct.last && ct.left > 0) st.cont = ct;
         return out;

@@ -2426,6 +2426,63 @@
    ]
   },
   {
+   "name": "a second pause with 30 characters of a line read: they are replaced, and the rest of the line when its end comes",
+   "pieces": [
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+    "AgEAAoIBAQC7zzTESTzzAbCd\nzzTESTzzAgEAAoIBAQC7MIIEvQIBAD",
+    "ANBgkqhkiG9w0BAQEFAASCBKcwggSjQkLm\nAbCd==\n-----END PRIVATE KEY-----\n"
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 2,
+    "out": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjHrAEz+Y+TuQpE16bkTSlkSRs\nuCb9O6COKryYduOHphh3tZqFLGQh4nOCM0VZtJPqg74a0ALpWkoeVHvxAtemjvSU\nFcke==\n-----END PRIVATE KEY-----\n"
+   },
+   "release_after": [
+    0,
+    1
+   ]
+  },
+  {
+   "name": "a second pause inside the rest of the first line: that line goes out as written, the next is replaced",
+   "pieces": [
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+    "AgEAAoIBAQC7",
+    "zzTESTzzAbCd\nzzTESTzzAgEAAoIBAQC7MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjQkLm\n-----END PRIVATE KEY-----\n"
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 2,
+    "out": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7zzTESTzzAbCd\nfEZCjqyqIdWm2GL+2bqvqpYsWxadesDV1ZLZXlwltw7rz/KcK+OzIl1QUyyylVDK\n-----END PRIVATE KEY-----\n"
+   },
+   "release_after": [
+    0,
+    1
+   ]
+  },
+  {
+   "name": "a second pause inside a word after an example key: the word stays as written",
+   "pieces": [
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+    "AgEAAoIBAQC7zzTESTzzAbCd\nSupercalifragilistic",
+    "expialidocious words follow.\n"
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 2,
+    "out": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjHrAEz+Y+TuQpE16bkTSlkSRs\nSupercalifragilisticexpialidocious words follow.\n"
+   },
+   "release_after": [
+    0,
+    1
+   ]
+  },
+  {
    "name": "a very long key block in two pieces is followed as far as a whole block is looked at",
    "pieces": [
     "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",

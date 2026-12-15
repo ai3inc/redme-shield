@@ -1414,7 +1414,7 @@ _DLP_CARD_ENT = _DlpEnt(b"", "card", None)   # what is held when the candidate i
 class _DlpCont:
     """What a value that was let go before it was whole needs from the piece that follows (see _DlpEngine.release)."""
 
-    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at", "esc", "pem", "ln", "skip", "pad", "wait_at", "stop", "last")
+    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at", "esc", "pem", "ln", "skip", "pad", "clear", "wait_at", "stop", "last")
 
     def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int, rest=None, esc: bool = False):
         self.rule = rule
@@ -1432,12 +1432,13 @@ class _DlpCont:
         self.ln = 0             # characters of the line being read that earlier pieces held
         self.skip = False       # the line being read began to go out as written: the rest of it does too
         self.pad = False        # padding was read on this line
+        self.clear = False      # the line being read began to go out as written before it counted as key material
         self.wait_at = -1       # where a line that has only just begun starts: it waits for the next piece
         self.stop = False
         self.last = False       # what waits is a short line that has ended
 
 
-def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: list, dry: bool = False) -> int:
+def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: list, dry: bool = False, let_go: bool = False) -> int:
     """Key material that follows a first part that went out (see _DlpEngine.release). Only lines of base64 characters
     are replaced, and a line counts only when its end has been seen: a line end (CR, LF, or the two characters \\n, \\r
     of a key inside a JSON string). A line shorter than _DLP_PEM_LINE characters counts only as the last one, with the
@@ -1445,7 +1446,10 @@ def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: li
     on stays as written: the sentence after an example key, an example cut short, and the END line are not key
     material. A line whose end is not in the piece waits for the next piece (`ct.wait_at`; `ct.last` when it is a
     short line that has ended), unless it is longer than any line of a key block (_DLP_PEM_OPEN): then it is replaced
-    as it comes. `dry` reads bytes that have gone out already: nothing waits. Positions of the bytes to replace are
+    as it comes. `dry` reads bytes that have gone out already: nothing waits. `let_go` reads what waited when the wait
+    has ended: a line of which _DLP_PEM_LINE characters have been read is replaced as far as it has come; a shorter
+    start of a line, and more of a line that began as written (`ct.clear`), goes out as written, and the rest of
+    that line with it. Positions of the bytes to replace are
     added to `ranges` in pairs. Returns how many bytes of `buf` were read as key material; `ct.stop` says that the
     continuation is over."""
     ln, skip, esc, pad = ct.ln, ct.skip, ct.esc, ct.pad
@@ -1492,6 +1496,7 @@ def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: li
             ln = 0
             skip = False
             pad = False
+            ct.clear = False
             j += 1
             continue
         if ss >= 0:
@@ -1527,15 +1532,17 @@ def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: li
         ct.stop = True
         return min(rs, lim) if rs >= 0 and not skip else lim
     if rs >= 0 and not skip and not dry:
-        if ln + cnt >= _DLP_PEM_OPEN:
+        if (not ct.clear and ln + cnt >= _DLP_PEM_LINE) if let_go else ln + cnt >= _DLP_PEM_OPEN:
             ranges.append(rs)
             ranges.append(lim - 1 if esc else lim)
+        elif let_go:
+            skip = True
         elif not final:
             ct.wait_at = rs if rs < lim else lim
             esc = False
             pad = False
             cnt = 0
-    elif ss >= 0 and not final:
+    elif ss >= 0 and not final and not let_go:
         ct.wait_at = ss
         ct.last = True
         esc = False
@@ -1545,6 +1552,8 @@ def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: li
         ct.wait_at = -1
         ct.stop = True
         return at
+    if dry:
+        ct.clear = ln + cnt > 0   # the line that was being written when the wait ended began as written
     ct.ln = ln + cnt
     ct.skip = skip
     ct.esc = esc
@@ -2220,12 +2229,32 @@ class _DlpEngine:
         st.partial += 1
         try:
             rule = (held.rule or self._luhn) if held is not None else None
-            # The first characters of a line of a key block waited and go out as written: the rest of that line does too.
+            # The start of a line of a key block waited (see _dlp_pem_go, `let_go`).
             if held is None and st.cont is not None and st.cont.pem:
-                if st.cont.last:
+                ct = st.cont
+                if ct.last or st.done:
                     st.cont = None
                 else:
-                    st.cont.skip = True
+                    ranges: list = []
+                    _dlp_pem_go(ct, c, 0, len(c), False, ranges, False, True)
+                    if ranges:
+                        fill = None if ct.mask else self._filler(ct.rule, len(c), ct.alpha)
+                        out_c = bytearray(c)
+                        b64 = _DLP_B64
+                        for r in range(0, len(ranges), 2):
+                            k = ranges[r]
+                            e = ranges[r + 1]
+                            while k < e:
+                                if out_c[k] == 92:
+                                    k += 1
+                                elif b64[out_c[k]]:
+                                    out_c[k] = _DLP_STAR if fill is None else fill[k]
+                                k += 1
+                        c = bytes(out_c)
+                        st.changed = True
+                    ct.left -= len(c)
+                    if ct.stop or ct.left <= 0:
+                        st.cont = None
             # Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
             if rule is None or not self.swap or rule["act"] == "detect" or st.done or held.type == "card":
                 st.tail = (st.tail + c[-4:])[-4:]
