@@ -123,7 +123,7 @@ You can also exempt signed-in customers, payment webhooks and your office addres
 
 - It cannot spot an attacker who never touches a decoy path.
 - It does not detect password guessing or bulk data collection.
-- It does not stop API keys or personal data from leaking in your responses.
+- It does not check your responses for API keys that are leaking.
 - Each server blocks on its own. A block on one server does not reach the others.
 - People who share one address, such as an office, can be blocked together for a while if one of them touches a decoy.
 
@@ -141,7 +141,7 @@ Shield Pro and Shield Ultra cover the new attacks, data leaks and shared blockin
 | **Best for** | Stopping common scans | Live services that handle customer data | Attacks that keep coming back |
 | **Coverage** | Unlimited, on your own servers | 5 domains, 5M requests/mo | 15 domains, 20M requests/mo |
 | **Blocking rules** | Built-in rules only | Updated every 60 seconds as new attacks appear | Same as Pro |
-| **API key and personal data leaks** | No | Swapped for fake values before they leave | Pro, plus tracing attackers who use the fake values |
+| **Keys leaking in responses** | No | Found and reported; the kinds you choose can be replaced before they leave (off until you switch it on; Node.js, Python, Go) | Pro, plus tracing attackers who use a replaced value |
 | **Blocking across servers** | Each server on its own | Block once, applied to every server | Same as Pro |
 | **Decoys** | 33 common paths | Decoys that adapt to your service | A 4-layer maze that runs up the attacking AI's costs |
 | **New vulnerability alerts** | Run the `scan` command yourself | Email when a package you use is affected | Same as Pro |
