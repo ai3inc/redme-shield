@@ -905,6 +905,49 @@ func TestDLPAKeyInTwoPiecesWithTheWaitEndingBetweenDoesNotGoOutWhole(t *testing.
 	}
 }
 
+// Ordinary text that is written in two pieces, with a pause that ends the wait between them, after a piece that ends with
+// the first characters of a rule (a hyphen: the start of a key block; the start of a prefix): the first piece is let go
+// when the wait ends and what follows is not touched, as nothing began that could be a value.
+func TestDLPOrdinaryTextAfterAPieceThatEndsLikeTheStartOfARuleIsNotChanged(t *testing.T) {
+	v := loadDLPVectors(t)
+	h := dlpPaired(t, v, Options{}, nil)
+	for _, c := range []struct{ ctype, first, held, second string }{
+		{"text/plain", "Our method is state", "-", "of the art."},
+		{"application/json", `{"delta":`, "-", `12345}`},
+		{"text/plain", "The sleepy cat said ", "zz-", "plans for later, 1234 5678 9012 3456"},
+		{"text/plain", "bring the ", "-----BEGIN ", "PRIVATE KEY-----\n"},
+	} {
+		partial := h.sh.Stats().DLP.Partial
+		sink := newDLPSink()
+		h.sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", c.ctype)
+			_, _ = w.Write([]byte(c.first + c.held))
+			w.(http.Flusher).Flush()
+			if string(sink.body()) != c.first {
+				t.Errorf("%q: sent at once: %q", c.first, sink.body())
+			}
+			// The wait ends after 100 ms: look until the server has what was held, for no longer than the tests around
+			// this one wait.
+			for end := time.Now().Add(1500 * time.Millisecond); sink.count() < 2 && time.Now().Before(end); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if string(sink.body()) != c.first+c.held {
+				t.Errorf("%q: after the wait: %q", c.first, sink.body())
+			}
+			_, _ = w.Write([]byte(c.second))
+		})).ServeHTTP(sink, mkReq("45.9.9.9", "/v1/stream", "", nil))
+		if got, want := string(sink.body()), c.first+c.held+c.second; got != want {
+			t.Errorf("the text was changed: %q, want %q", got, want)
+		}
+		if p := h.sh.Stats().DLP.Partial - partial; p != 1 {
+			t.Errorf("%q: %d responses let go early", c.first, p)
+		}
+		if n := h.sh.Stats().DLP.Hits; n != 0 {
+			t.Errorf("%q: %d hits counted", c.first, n)
+		}
+	}
+}
+
 func TestDLPFilesHijackAndPanics(t *testing.T) {
 	v := loadDLPVectors(t)
 	h := dlpPaired(t, v, Options{}, nil)

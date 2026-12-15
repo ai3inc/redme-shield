@@ -1412,6 +1412,23 @@
   {
    "name": "a card number written in two pieces: the digits that follow are covered",
    "pieces": [
+    "card 4111 1111 1111",
+    " 1111 next"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "card 4111 1111 1111 **** next"
+   }
+  },
+  {
+   "name": "a few digits let go are not a card number: what follows is left as it is",
+   "pieces": [
     "card 4111 1111 11",
     "11 1111 next"
    ],
@@ -1423,7 +1440,172 @@
     "hits": [],
     "why": "",
     "partial": 1,
-    "out": "card 4111 1111 11** **** next"
+    "out": "card 4111 1111 1111 1111 next"
+   }
+  },
+  {
+   "name": "ordinary text: a piece that ends with a hyphen, then more text",
+   "pieces": [
+    "Our method is state-",
+    "of the art. {\"delta\":-",
+    "12345} - ",
+    "milk\n$ ls -",
+    "la\n"
+   ],
+   "release_after": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 3,
+    "out": "Our method is state-of the art. {\"delta\":-12345} - milk\n$ ls -la\n"
+   }
+  },
+  {
+   "name": "ordinary text: pieces that end with the first letters of a prefix",
+   "pieces": [
+    "token",
+    "s are z",
+    "z-",
+    "top and zz-te",
+    "sting zz-test-",
+    "ab "
+   ],
+   "release_after": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 4,
+    "out": "tokens are zz-top and zz-testing zz-test-ab "
+   }
+  },
+  {
+   "name": "ordinary text: an event stream in small pieces",
+   "pieces": [
+    "data: {\"t\":\"-\"}\n\ndata: ",
+    "{\"t\":\"----\"}\n\ndata: {\"t\":\"-----BEGIN",
+    " the game\"}\n\n",
+    "data: [DONE]\n\n"
+   ],
+   "release_after": [
+    0,
+    1,
+    2
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "data: {\"t\":\"-\"}\n\ndata: {\"t\":\"----\"}\n\ndata: {\"t\":\"-----BEGIN the game\"}\n\ndata: [DONE]\n\n"
+   }
+  },
+  {
+   "name": "a key block: only after its whole first line went out is what follows replaced",
+   "pieces": [
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg",
+    "kqhkiG9w0BAQEFAASCBKcwggSj\nAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgozUE5abRsl2VHG0lXjzJx+gXZ6\n4JNMpacDD4Is\n-----END PRIVATE KEY-----\n"
+   }
+  },
+  {
+   "name": "a value from the environment written in two pieces: its own rest is replaced, nothing else",
+   "pieces": [
+    "token=Qw3rTy-zz-vau",
+    "lt-value-0123456789; next=Qw3rTy"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "env": true,
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "token=Qw3rTy-zz-vauqoqHrsqXfdyR57KLXRy; next=Qw3rTy"
+   }
+  },
+  {
+   "name": "a piece that ends with the first letters of a value from the environment, then other text",
+   "pieces": [
+    "Q",
+    "uite ordinary. token=Qw3rTy-",
+    "not-it and Qw3rTy-zz-vau",
+    "dville"
+   ],
+   "release_after": [
+    0,
+    1,
+    2
+   ],
+   "split": "none",
+   "env": true,
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 3,
+    "out": "Quite ordinary. token=Qw3rTy-not-it and Qw3rTy-zz-vaudville"
+   }
+  },
+  {
+   "name": "ordinary text in very small pieces after a short word that starts like a prefixed value",
+   "pieces": [
+    "use zz-test-lear",
+    "n",
+    "ing",
+    " today"
+   ],
+   "release_after": [
+    0,
+    1,
+    2
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "use zz-test-learning today"
+   }
+  },
+  {
+   "name": "a value from the environment: text that follows it only for a few characters is left as it is",
+   "pieces": [
+    "x=Qw3rTy-zz-vau",
+    "lt-val of tears"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "env": true,
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "x=Qw3rTy-zz-vault-val of tears"
    }
   },
   {

@@ -638,6 +638,23 @@ class TestResponses(Paired):
         self.assertNotEqual(r["body"][len(first):len(first) + 21], KEY[30:].encode())
         self.assertTrue(r["body"].endswith(b" "))
 
+    def test_asgi_ordinary_text_after_a_piece_that_ends_with_a_hyphen_is_left_as_it_is(self):
+        # A piece that merely ends with the first character of a rule (here `-`, as in `-----BEGIN`) waits 100 ms; when
+        # the wait ends, what comes next is ordinary text and is not touched, whatever the policy replaces.
+        for ctype, first, second in ((b"text/plain", b"Our method is state-", b"of the art."),
+                                     (b"application/json", b'{"delta":-', b"12345}"),
+                                     (b"text/event-stream", b'data: {"t":"-----BEGIN', b' the game"}\n\n'),
+                                     (b"text/plain", b"see zz-test-lear", b"ning materials today"),
+                                     (b"text/plain", b"card 4111 1111 11", b"11 1111 next")):
+            with self.subTest(first=first):
+                h = self.paired()
+                r = asgi(h.s, body=[first, second], ctype=ctype, length=False, pause=0.5)
+                sent = [m["body"] for _, m in r["sent"] if m["type"] == "http.response.body"]
+                self.assertEqual(len(sent), 3, "the wait ended between the two pieces")
+                self.assertEqual(r["body"], first + second)
+                self.assertEqual(h.s.stats()["dlp"]["partial"], 1)
+                self.assertEqual(h.s.stats()["dlp"]["hits"], 0)
+
     def test_what_follows_of_a_value_that_was_let_go_is_replaced_within_limits(self):
         def out_of(parts):
             r = run({"release_after": [0]}, parts)

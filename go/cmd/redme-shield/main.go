@@ -1529,7 +1529,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 				case c.signed != nil:
 					add("fail", "rule-signature", "Rule update carries an INVALID response signature.", "")
 				default:
-					add("info", "rule-signature", unsignedNote(c.otherSig), "")
+					add("warn", "rule-signature", unsignedNote(c.otherSig), "")
 				}
 				planRow(add, c)
 			case c.status == 429:

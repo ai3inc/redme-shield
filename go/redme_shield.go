@@ -6246,6 +6246,7 @@ var (
 	dlpPEMBegin      = []byte("-----BEGIN ")
 	dlpPEMEnd        = []byte("-----END ")
 	dlpPEMLabel      = []byte("PRIVATE KEY")
+	dlpPEMHeadEnd    = []byte("PRIVATE KEY-----")
 	// Bytes a value can go on with after a piece of it was let go (see dlpEngine.release): [a key block, a card number,
 	// anything else]. A key block goes on over line ends, a card number over digits, spaces and dashes.
 	dlpGoesOn = func() [3]*[256]uint8 {
@@ -6691,6 +6692,8 @@ type dlpCont struct {
 	have  int         // how much of the value has been seen
 	min   int         // the shortest value of the rule (prefix and fixed rules; 0 for the others)
 	left  int         // how many more bytes at most
+	rest  []byte      // a value from the environment is known: only its own remaining bytes are replaced (nil for the others)
+	at    int         // where in rest the next byte is
 }
 
 // dlpEngine is a policy section made ready for use. It is only ever reached through a pointer.
@@ -7350,11 +7353,19 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 			lim = ct.left
 		}
 		j := 0
-		for j < lim && ct.ok[buf[j]] == 1 {
-			j++
+		if ct.rest != nil {
+			// A value the operator named is known: only its own remaining bytes are replaced.
+			for j < lim && ct.at+j < len(ct.rest) && buf[j] == ct.rest[ct.at+j] {
+				j++
+			}
+			ct.at += j
+		} else {
+			for j < lim && ct.ok[buf[j]] == 1 {
+				j++
+			}
 		}
 		open := j == len(buf) // the end of the value is not in this piece
-		if j > 0 && (open || ct.have+j >= ct.min) {
+		if j > 0 && (open || (ct.rest != nil && ct.at == len(ct.rest)) || (ct.rest == nil && ct.have+j >= ct.min)) {
 			if !own {
 				buf = append([]byte(nil), buf...)
 				own = true
@@ -7559,7 +7570,9 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 		st.carry = nil
 	}
 	st.held = nil
-	if !st.done {
+	// What follows is replaced only when what waited is the start of a value beyond doubt: a piece that merely ends
+	// with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
+	if !st.done && dlpStarted(held, c) {
 		ct := &dlpCont{rule: rule, ok: dlpGoesOn[2], alpha: dlpB62, mask: held.typ == dlpTCard || rule.Act == "mask", have: len(c), left: 512}
 		if held.alpha != "" {
 			ct.alpha = held.alpha
@@ -7571,10 +7584,42 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 			ct.ok = dlpGoesOn[1]
 		case dlpTPrefix, dlpTFixed:
 			ct.min = rule.Min
+		case dlpTVault:
+			ct.rest, ct.at, ct.left = held.a, len(c), len(held.a)-len(c)
 		}
 		st.cont = ct
 	}
 	return out
+}
+
+// dlpStarted: the bytes that waited are the start of a value of this kind, not only the start of its first word: a key
+// block with its whole first line, a prefixed value with its prefix and eight characters, a value the operator named
+// with eight characters (and not all of it), an address with the start of a password, a card number with 12 digits.
+func dlpStarted(held *dlpEnt, c []byte) bool {
+	switch held.typ {
+	case dlpTPEM:
+		return bytes.Index(c, dlpPEMHeadEnd) >= 11
+	case dlpTVault:
+		return len(c) >= 8 && len(c) < len(held.a)
+	case dlpTPrefix, dlpTFixed:
+		return len(c) >= len(held.a)+8
+	case dlpTURI:
+		at := bytes.Index(c, []byte("://"))
+		if at < 0 {
+			return false
+		}
+		colon := bytes.IndexByte(c[at+3:], ':')
+		return colon >= 0 && at+3+colon < len(c)-1
+	case dlpTCard:
+		digits := 0
+		for _, b := range c {
+			if b >= '0' && b <= '9' {
+				digits++
+			}
+		}
+		return digits >= 12
+	}
+	return false
 }
 
 // dlpTarget: whether a response is looked at, decided once from its status and headers.

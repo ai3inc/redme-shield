@@ -1308,9 +1308,9 @@ _DLP_CARD_ENT = _DlpEnt(b"", "card", None)   # what is held when the candidate i
 class _DlpCont:
     """What a value that was let go before it was whole needs from the piece that follows (see _DlpEngine.release)."""
 
-    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left")
+    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at")
 
-    def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int):
+    def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int, rest=None):
         self.rule = rule
         self.ok = ok            # the bytes the value can go on with (a compiled run)
         self.alpha = alpha
@@ -1318,6 +1318,8 @@ class _DlpCont:
         self.len = length       # bytes of the value that were let go, and then replaced
         self.min = least        # the shortest value of the rule (prefix and fixed rules)
         self.left = left        # bytes that may still be replaced
+        self.rest = rest        # a value the operator named is known: the value itself, of which `at` bytes have gone out
+        self.at = length
 
 
 class _DlpState:
@@ -1723,9 +1725,18 @@ class _DlpEngine:
             cont = st.cont
             if cont is not None:
                 lim = min(len(buf), cont.left)
-                j = cont.ok.match(buf, 0, lim).end()
+                rest = cont.rest
+                if rest is not None:
+                    # A value the operator named is known: only its own remaining bytes are replaced.
+                    j = 0
+                    at = cont.at
+                    while j < lim and buf[j] == rest[at + j]:
+                        j += 1
+                    cont.at = at + j
+                else:
+                    j = cont.ok.match(buf, 0, lim).end()
                 is_open = j == len(buf)   # the end of the value is not in this piece
-                if j > 0 and (is_open or cont.len + j >= cont.min):
+                if j > 0 and ((is_open or cont.at == len(rest)) if rest is not None else (is_open or cont.len + j >= cont.min)):
                     if not isinstance(buf, bytearray):
                         buf = bytearray(buf)
                     fill = None if cont.mask else self._filler(cont.rule, j, cont.alpha)
@@ -1854,6 +1865,24 @@ class _DlpEngine:
             st.carry = b""
             return raw
 
+    @staticmethod
+    def _started(held, c: bytes) -> bool:
+        """Whether what waited (`c`) is the start of a value beyond doubt, by the kind of entry that held it."""
+        typ = held.type
+        if typ == "pem":
+            return c.find(b"PRIVATE KEY-----") >= 11             # the whole first line went out
+        if typ == "vault":
+            return 8 <= len(c) < len(held.a)
+        if typ == "prefix" or typ == "fixed":
+            return len(c) >= len(held.a) + 8
+        if typ == "uri":
+            at = c.find(b"://")
+            colon = -1 if at < 0 else c.find(b":", at + 3)
+            return 0 <= colon < len(c) - 1
+        if typ == "card":
+            return sum(1 for b in c if 48 <= b <= 57) >= 12
+        return False
+
     def release(self, st: _DlpState):
         """What is still waiting goes out (the next piece did not come in time). It is looked at as if the response
         ended here, and when its rule replaces values, the rest of the value is replaced when it comes (see feed): a
@@ -1872,16 +1901,21 @@ class _DlpEngine:
                 return c
             st.carry = c
             out = self.feed(st, b"", True)
+            waited = out   # what waited, as the last look left it (the Node.js engine looks at the same bytes: a card number it masked has fewer digits)
             if st.carry:
                 out = (out + st.carry) if out else st.carry
                 st.carry = b""
             st.held = None
-            if not st.done:
+            # What follows is replaced only when what waited is the start of a value beyond doubt: a piece that merely
+            # ends with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
+            if not st.done and self._started(held, waited):
                 typ = held.type
                 st.cont = _DlpCont(rule, _DLP_GOES_ON[0] if typ == "pem" else _DLP_GOES_ON[1] if typ == "card" else _DLP_GOES_ON[2],
                                    _DLP_ALPHABETS["b64"] if typ == "pem" else (held.alpha or _DLP_ALPHABETS["b62"]),
                                    typ == "card" or rule["act"] == "mask", len(c),
-                                   (rule.get("min") or 0) if typ in ("prefix", "fixed") else 0, 16384 if typ == "pem" else 512)
+                                   (rule.get("min") or 0) if typ in ("prefix", "fixed") else 0,
+                                   16384 if typ == "pem" else len(held.a) - len(c) if typ == "vault" else 512,
+                                   held.a if typ == "vault" else None)
             return out
         except Exception:
             st.done = True

@@ -989,6 +989,7 @@ function dlpSkip(buf, i, n, first, pair, before) {
   return n;
 }
 
+const DLP_PEM_HEAD_END = Buffer.from('PRIVATE KEY-----');
 const DLP_CARD_ENT = Object.freeze({ type: 'card', rule: null });
 const DLP_NO = 0;
 const DLP_NEED = 1;
@@ -1309,9 +1310,12 @@ class DlpEngine {
         const ct = st.cont;
         const lim = Math.min(buf.length, ct.left);
         let j = 0;
-        while (j < lim && ct.ok[buf[j]]) j++;
+        // A value the operator named is known: only its own remaining bytes are replaced.
+        if (ct.rest) while (j < lim && buf[j] === ct.rest[ct.at + j]) j++;
+        else while (j < lim && ct.ok[buf[j]]) j++;
+        if (ct.rest) ct.at += j;
         const open = j === buf.length; // the end of the value is not in this piece
-        if (j > 0 && (open || ct.len + j >= ct.min)) {
+        if (j > 0 && (ct.rest ? open || ct.at === ct.rest.length : open || ct.len + j >= ct.min)) {
           if (!own) { buf = Buffer.from(buf); own = true; }
           const fill = ct.mask ? null : this.#filler(ct.rule, j, ct.alpha);
           for (let k = 0; k < j; k++) if (buf[k] > 32 && buf[k] !== 92) buf[k] = fill ? fill[k] : 42;
@@ -1419,7 +1423,9 @@ class DlpEngine {
     let out = this.feed(st, null, true);
     if (st.carry) { out = out && out.length ? Buffer.concat([out, st.carry]) : st.carry; st.carry = null; }
     st.held = null;
-    if (!st.done) {
+    // What follows is replaced only when what waited is the start of a value beyond doubt: a piece that merely ends
+    // with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
+    if (!st.done && DlpEngine.#started(held, c)) {
       const type = held.type;
       st.cont = {
         rule,
@@ -1428,10 +1434,29 @@ class DlpEngine {
         mask: type === 'card' || rule.act === 'mask',
         len: c.length,
         min: type === 'prefix' || type === 'fixed' ? (rule.min || 0) : 0,
-        left: type === 'pem' ? 16384 : 512,
+        left: type === 'pem' ? 16384 : type === 'vault' ? held.a.length - c.length : 512,
+        rest: type === 'vault' ? held.a : null,
+        at: c.length,
       };
     }
     return out;
+  }
+
+  // True when the bytes that waited are the start of a value of this kind, not only the start of its first word:
+  // a key block with its whole first line, a prefixed value with its prefix and eight characters, a value the
+  // operator named with eight characters, an address with the start of a password, a card number with 12 digits.
+  static #started(held, c) {
+    const type = held.type;
+    if (type === 'pem') return c.indexOf(DLP_PEM_HEAD_END) >= 11;
+    if (type === 'vault') return c.length >= 8 && c.length < held.a.length;
+    if (type === 'prefix' || type === 'fixed') return c.length >= held.a.length + 8;
+    if (type === 'uri') {
+      const at = c.indexOf('://');
+      const colon = at < 0 ? -1 : c.indexOf(58, at + 3);
+      return colon >= 0 && colon < c.length - 1;
+    }
+    if (type === 'card') { let d = 0; for (let k = 0; k < c.length; k++) if (c[k] >= 48 && c[k] <= 57) d++; return d >= 12; }
+    return false;
   }
 }
 
