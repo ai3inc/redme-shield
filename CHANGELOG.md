@@ -12,14 +12,18 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   sent in a credential header, the word list `hdr_sig` in reports it already made, and `dlp_local` in the usage
   report. `REDME_SHIELD_USAGE=0` stops the usage report, as before.
 - With `REDME_SHIELD_DLP=swap`: a value written in two pieces with a pause between them is replaced within
-  narrower bounds than in 6.4.1. A value written in one piece is handled as before, except for the password of an
-  address with a list of hosts, which is now found.
-- IPv6: when several /64s next to each other are quarantined, the quarantine widens to their /56 or /48 (see
-  below). Where a provider gives each customer one /64 out of a shared /56 or /48, neighbours of probing customers
-  are refused for that time too. `REDME_SHIELD_QUARANTINE_WIDEN=56` or `off` limits how far it goes.
+  narrower bounds than in 6.4.1. A value written in one piece is handled as before, with two exceptions that are
+  now found: the password of an address with a list of hosts, and a short private key (Ed25519, X25519, X448,
+  Ed448). If your service hands such keys to its users, exclude those paths (`REDME_SHIELD_DLP_ALLOW_PATHS`).
+- IPv6: when 8 /64s of one /56 are quarantined, the next one quarantines that /56 (see below). Where a provider gives
+  each customer one /64 out of a shared /56, the other customers of that /56 (at most 256 /64s) are refused for one
+  quarantine time too. `REDME_SHIELD_QUARANTINE_WIDEN=off` keeps every /64 apart. `48` goes further and is not the
+  default: read what it can cost below before you set it.
 - PHP: a state folder (`REDME_SHIELD_STATE_DIR`) inside the document root is no longer used. The engine keeps its
   state in the default folder and does not read the old one, so quarantines that were running end with the upgrade.
-  Set a folder outside the document root.
+  Set a folder outside the document root. Apart from that, 6.4.2 does not read the quarantines of IPv6 clients that
+  6.4.1 wrote (those of IPv4 clients are kept): they end with the upgrade, 30 minutes early at the most with the
+  default time.
 - Ruby with a shared state folder: during a rolling upgrade a 6.4.1 worker does not see the IPv6 entries and the
   entries naming a forwarded client that 6.4.2 workers write (see below).
 - Node.js with WebSocket: `upgradeMiddleware()` does nothing until you put it in front of your `upgrade` listener,
@@ -34,18 +38,26 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   neighbourhood. Reports, `stats()` and events show the client address itself, as before. Block lists from the rule
   server, and the addresses an installation shares with others through the rule server, are single addresses and
   are matched as sent.
-- **A client that holds more than a /64.** Many providers hand a customer a /56 or a /48. When 8 quarantined /64s
-  lie in one /56, the next one quarantines that /56 as a whole; when 64 quarantined /64s lie in one /48, the next
-  one quarantines that /48 (one /56 counts for at most 8 of the 64). Such an entry runs out like any quarantine and
-  is renewed only by a new hit from inside it. Only what quarantines a /64 counts: a request a browser assembled, an
-  allow-listed address and a known crawler never count, and they pass inside such an entry as they pass inside a
-  /64. **What this can cost:** where a provider gives each customer one /64 out of a shared /56 or /48, the
-  customers next to several probing ones are refused for the time of the quarantine as well. `quarantineWiden`
-  (`REDME_SHIELD_QUARANTINE_WIDEN`) sets how far this goes: `48` (default), `56` (a /56 at the most; in a /48 that
-  already holds 64 quarantined /64s a further /64 is then not quarantined) or `off` (a /64 at the most, 64 of them
-  in a /48). `stats()` shows the number of /56 and /48 entries, one line is logged when one is made (at most once
-  a minute), and `doctor` names the setting when it is not the default. The limit of 64 addresses in an IPv4 /24 is
-  unchanged: a 65th address of a /24 is not quarantined.
+- **A client that holds more than a /64.** Many providers hand a customer a /56. When 8 quarantined /64s lie in one
+  /56, the next one quarantines that /56 as a whole. Such an entry runs out like any quarantine and is renewed only by
+  a new hit from inside it; as requests from inside it are refused before they reach a decoy, it lasts one quarantine
+  time in practice. Only what quarantines a /64 counts: a request a browser assembled, an allow-listed address and a
+  known crawler never count, and they pass inside such an entry as they pass inside a /64. **What this can cost:**
+  where a provider gives each customer one /64 out of a shared /56, the other customers of that /56 (at most 256 /64s)
+  are refused for that time once 9 of its /64s took a decoy. **What it does not cover:** a client that holds a whole
+  /48 is quarantined /56 by /56, and in a /48 that already holds 64 quarantined /64s a further /64 is not quarantined,
+  as a 65th address of an IPv4 /24 is not.
+- **`quarantineWiden` (`REDME_SHIELD_QUARANTINE_WIDEN`) sets how far this goes:** `56` (default), `off` (a /64 at the
+  most, 64 of them in a /48) or `48`. With `48`, when 64 quarantined /64s lie in one /48 the next one quarantines that
+  /48 (one /56 counts for at most 8 of the 64), which closes the gap named above. Its price is the reason it is not
+  the default: 65 requests that carry no browser marking, one from each of 65 places in a /48, are enough, and all
+  65,536 /64s of that /48 are then refused for one quarantine time. Such requests also come from people who did
+  nothing wrong (an image on a plain-http page, an image a mail program loads, an old browser), so somebody else can
+  cause them on purpose; and where a proxy at a private address passes `X-Forwarded-For` on unchanged, or one hop too
+  many is declared, a single client can name the 65 places itself (SECURITY.md, promise 5). Set `48` only where
+  clients cannot choose the address the engine sees. `stats()` shows the number of /56 and /48 entries, one line is
+  logged when one is made (at most once a minute), and `doctor` names the setting when it is not the default. The
+  limit of 64 addresses in an IPv4 /24 is unchanged: a 65th address of a /24 is not quarantined.
 - **The limit of 64 quarantines in one /24 counts the ones that are still running.** Before (Node.js, Python, Go),
   quarantines that had run out kept their place until their address came back, so a network that had once reached
   the limit got no new quarantine until the process was restarted. Ruby: an entry read from the shared state folder
@@ -114,6 +126,11 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 - **Limits.** What follows a prefixed value is replaced as far as the longest value of its rule goes (it was 512
   bytes for every rule, so the end of a longer value could go out as written). A key block is followed as far as a
   whole block is looked at (8 KiB; it was 16 KiB).
+- **Short private keys.** A key block whose body was shorter than 100 characters was not taken for a key, so the keys
+  of the short curves went out as written: Ed25519 and X25519 (one line of 64 characters), X448 and Ed448. Such a
+  block now counts when its body is a whole key in the common wrapping (PKCS#8): its first bytes say "a structure of
+  exactly this length, version 0, the name of an algorithm". A short block that is anything else (a row of `x`, the
+  first line of a longer key, a placeholder, a public key) is left as it is, as before.
 
 ### Fixed (one engine)
 
@@ -147,9 +164,13 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   a key to the address that is set in the same place as the key (the environment, or `.env`), as `doctor` does;
   `--url` decides otherwise.
 - **Ruby:** `close` gives already queued event and probe reports a bounded grace period to leave before its cloud
-  thread stops. A stalled transport cannot keep shutdown open indefinitely: `close` gives up after 4 seconds. With
-  nothing queued it returns at once, and otherwise as soon as what was queued has left. It starts no rule update,
-  a second `close` does nothing, and a forked worker does not wait for anything of its parent's.
+  thread stops. With nothing queued it returns at once, and otherwise as soon as what was queued when it was called
+  has left; what requests that are still running queue after that is not waited for. A stalled transport or a busy
+  process cannot keep shutdown open indefinitely: no new send is started after 2 seconds, and `close` gives up after 4
+  seconds. Where other threads keep the interpreter busy (requests still running), it then waits for its turn and can
+  take about 5 seconds. It starts no rule update, a second `close` does nothing, and a forked worker does not wait
+  for anything of its parent's. In a multi-worker setup, the 8 quarantined /64s that widen a quarantine to a /56 are
+  counted in each worker by itself (the widened entry is then shared through the state folder).
 - **Go:** a single IPv6 address in a block list is taken from global unicast space only, as ranges already were.
   `MaskIPs` also applies to the log line about an undeclared proxy. `CallbackHost` with an empty suffix finds
   nothing. The command line takes content, mode and owner of `.env` from the same open file.
