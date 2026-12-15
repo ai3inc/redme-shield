@@ -6,6 +6,9 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { Shield, redmeShield, canonicalEmail, emailHash, collectRuntimeSbom, collectRuntimeSbomAsync } from '../node/redme-shield.mjs';
+// Time this process spent on the processor, in ms. Unlike the clock on the wall it does not move while other
+// processes keep the machine busy, so a limit on it holds on a loaded machine too.
+const cpuMs = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
 import { detectProjectStack, sanitizeSlug, upsertEnvFile, envIgnored, installBundledSdk, scanProjectSbom, runCli } from '../cli/redme-shield.mjs';
 
 // A canary is `<4-character prefix>_<32 hex>`; prefix and key derive from the installation's seed.
@@ -222,9 +225,9 @@ test('Adversarial security & performance: ReDoS <50ms, symlink escape blocked, _
     const redosDf = `FROM node:20-slim\nENTRYPOINT setpriv ${'--opt '.repeat(20000)}\nRUN pip install ${'unpinned_pkg '.repeat(15000)}\n`;
     fs.writeFileSync(path.join(dir, 'Dockerfile'), redosDf);
 
-    const t0 = performance.now();
+    const t0 = cpuMs();
     const cliSbom = scanProjectSbom(dir);
-    const cliMs = performance.now() - t0;
+    const cliMs = cpuMs() - t0;
     assert.ok(cliMs < 60, `scanProjectSbom ReDoS guard failed: took ${cliMs.toFixed(1)}ms`);
     assert.equal(cliSbom.running_as_root, true);
     assert.ok(!cliSbom.packages.some((p) => ['__proto__', 'constructor', 'prototype', '../../outside', 'leaked-secret'].includes(p.name)));

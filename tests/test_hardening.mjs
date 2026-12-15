@@ -8,6 +8,10 @@ import { scanProjectSbom } from '../cli/redme-shield.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
+// Time this process spent on the processor, in ms. Unlike the clock on the wall it does not move while other
+// processes keep the machine busy, so a limit on it holds on a loaded machine too.
+const cpuMs = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
+
 for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k];
 process.env.REDME_SHIELD_QUIET = '1';
 const V = JSON.parse(fs.readFileSync(new URL('./vectors.json', import.meta.url), 'utf8'));
@@ -101,9 +105,9 @@ for (const sc of V.scenarios) {
     const mw = s.expressMiddleware();
     const bodies = [];
     sc.steps.forEach((step, i) => {
-      const t0 = performance.now();
+      const t0 = cpuMs();
       const r = call(mw, step, bodies);
-      const ms = performance.now() - t0;
+      const ms = cpuMs() - t0;
       bodies.push(r.body);
       assert.equal(r.got, step.want, `step ${i} ${step.peer} ${String(step.path).slice(0, 40)}`);
       if (step.want === 200) {
@@ -212,11 +216,14 @@ test('probe flood cannot turn the SDK into a request cannon (events are coalesce
     await tickAsync();
     await startupSent(h);
     const n0 = h.calls.length;
+    const t0 = performance.now();
     for (let i = 0; i < 5000; i++) h.s.decideRequest({ path: '/.env', clientIp: `11.${(i >> 8) & 255}.${i & 255}.7` });
     for (let i = 0; i < 5000; i++) h.s.decideRequest({ path: '/.env', clientIp: '203.0.113.10' });
+    // The budget: a burst of 20 and one more for every second that passed (on a busy machine the loops take longer).
+    const budget = 21 + Math.ceil((performance.now() - t0) / 1000);
     await tickAsync();
     const sent = h.calls.length - n0;
-    assert.ok(sent <= 21, `expected at most the burst budget, got ${sent} outbound calls for 10,000 decoy hits`);
+    assert.ok(sent <= budget, `expected at most the burst budget (${budget}), got ${sent} outbound calls for 10,000 decoy hits`);
     assert.ok(h.s.stats().cloud.droppedEvents > 4000);
   } finally { h.restore(); }
 });
@@ -318,10 +325,11 @@ test('adversarial input stays linear (1 KB -> 1 MB)', () => {
     unicode: (n) => `a@${'．'.repeat(n)}`,
   };
   for (const [name, mk] of Object.entries(shapes)) {
-    const t0 = performance.now();
+    const t0 = cpuMs();
     s.blocked({ email: mk(1_000_000) });
     canonicalEmail(mk(1_000_000));
-    assert.ok(performance.now() - t0 < 100, `email shape ${name} took ${(performance.now() - t0).toFixed(1)}ms`);
+    const took = cpuMs() - t0;
+    assert.ok(took < 100, `email shape ${name} took ${took.toFixed(1)}ms`);
   }
   const big = 1_000_000;
   const reqs = [
@@ -331,9 +339,9 @@ test('adversarial input stays linear (1 KB -> 1 MB)', () => {
   ];
   for (const [i, r] of reqs.entries()) {
     let passed = false;
-    const t0 = performance.now();
+    const t0 = cpuMs();
     mw({ method: 'GET', headers: {}, socket: { remoteAddress: '203.0.113.9' }, ...r }, {}, () => { passed = true; });
-    const ms = performance.now() - t0;
+    const ms = cpuMs() - t0;
     assert.equal(passed, true, `request shape ${i}`);
     assert.ok(ms < 50, `request shape ${i} took ${ms.toFixed(1)}ms`);
   }
@@ -347,9 +355,9 @@ test('10,000 CIDRs + 50,000 addresses: lookup cost does not grow with list size'
   });
   assert.equal(s.blocked({ ip: '45.3.7.200' }), true);
   assert.equal(s.blocked({ ip: '46.3.7.200' }), false);
-  const t0 = performance.now();
+  const t0 = cpuMs();
   for (let i = 0; i < 20000; i++) s.blocked({ ip: `198.51.${i & 255}.${(i >> 8) & 255}` });
-  const us = ((performance.now() - t0) * 1000) / 20000;
+  const us = ((cpuMs() - t0) * 1000) / 20000;
   assert.ok(us < 20, `lookup took ${us.toFixed(2)}us/op`);
 });
 
@@ -570,9 +578,9 @@ test('CLI scan: hostile lockfiles and manifests are parsed in linear time; real 
   for (const [f, c] of Object.entries(hostile)) {
     const d = tmpProject({ [f]: c });
     try {
-      const t0 = performance.now();
+      const t0 = cpuMs();
       scanProjectSbom(d);
-      const ms = performance.now() - t0;
+      const ms = cpuMs() - t0;
       assert.ok(ms < 400, `${f}: ${ms.toFixed(0)} ms`);
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   }

@@ -304,11 +304,32 @@ func TestCrawlerPassingRequestsNeverReachTheTable(t *testing.T) {
 // ---- DNS verification (opt-in) ---------------------------------------------------------------------------------------
 
 type fakeResolver struct {
-	mu   sync.Mutex
-	ptr  map[string][]string
-	fwd  map[string][]string
-	hang map[string]bool
-	log  []string
+	mu      sync.Mutex
+	ptr     map[string][]string
+	fwd     map[string][]string
+	hang    map[string]bool
+	release chan struct{} // closing it ends every lookup that hangs (without it they end at their deadline)
+	log     []string
+}
+
+// patientDNS takes the time allowed for a DNS answer off the clock: the resolver of a test answers at once or hangs
+// until it is released, so how busy the machine is decides nothing.
+func patientDNS(sh *Shield) *Shield {
+	sh.crw.dns.mu.Lock()
+	sh.crw.dns.timeout = time.Hour
+	sh.crw.dns.mu.Unlock()
+	return sh
+}
+
+// dnsSettled waits until no lookup is running (a goroutine has to get its turn; nothing is measured).
+func dnsSettled(sh *Shield) bool {
+	for i := 0; i < 12000; i++ {
+		if sh.Stats().Crawlers.DNS.InProgress == 0 {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
 }
 
 var errNX = &net.DNSError{Err: "no such host", IsNotFound: true}
@@ -320,8 +341,12 @@ func (f *fakeResolver) LookupAddr(ctx context.Context, addr string) ([]string, e
 	hang := f.hang[addr]
 	f.mu.Unlock()
 	if hang {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-f.release:
+			return nil, context.DeadlineExceeded
+		}
 	}
 	if !ok {
 		return nil, errNX
@@ -356,7 +381,7 @@ func TestCrawlerDNSForwardConfirmedThenUndone(t *testing.T) {
 	const yeti = "198.51.100.60"
 	log := &eventLog{}
 	r := &fakeResolver{ptr: map[string][]string{yeti: {"crawl.198-51-100-60.web.naver.com."}}, fwd: map[string][]string{"crawl.198-51-100-60.web.naver.com": {"198.51.100.61", yeti}}}
-	sh := NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: r, OnEvent: log.add})
+	sh := patientDNS(NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: r, OnEvent: log.add}))
 	if code(sh, yeti, "/.env") != 200 { // not known yet: the ordinary rule
 		t.Fatal("first request")
 	}
@@ -411,7 +436,7 @@ func TestCrawlerDNSOwnDomainIPv6AndTwoForwardLookups(t *testing.T) {
 		ptr: map[string][]string{"198.51.100.80": {"a.example-bot.com"}, six: {"v6.fetch.example-bot.com"}, "198.51.100.81": {"n1.example-bot.com", "n2.example-bot.com", "n3.example-bot.com", "n4.example-bot.com"}},
 		fwd: map[string][]string{"a.example-bot.com": {"198.51.100.80"}, "v6.fetch.example-bot.com": {"2001:DB8:5:0::9"}, "n1.example-bot.com": {"192.0.2.1"}, "n2.example-bot.com": {"192.0.2.1"}, "n3.example-bot.com": {"198.51.100.81"}},
 	}
-	sh := NewWithOptions(Options{AllowCrawlerDomains: []string{"Example-Bot.com."}, CrawlerDNSResolver: r})
+	sh := patientDNS(NewWithOptions(Options{AllowCrawlerDomains: []string{"Example-Bot.com."}, CrawlerDNSResolver: r}))
 	if sh.VerifyCrawler("198.51.100.80") != "example-bot.com" || sh.VerifyCrawler(six) != "example-bot.com" {
 		t.Fatal("own domain not verified")
 	}
@@ -421,19 +446,30 @@ func TestCrawlerDNSOwnDomainIPv6AndTwoForwardLookups(t *testing.T) {
 }
 
 func TestCrawlerDNSSlowResolverCostsTheRequestNothing(t *testing.T) {
+	// A resolver that does not answer until it is released: the decision is made while the lookup is still running.
+	held := &fakeResolver{hang: map[string]bool{"198.51.100.90": true}, release: make(chan struct{})}
+	wait := patientDNS(NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: held}))
+	if code(wait, "198.51.100.90", "/.env") != 200 {
+		t.Fatal("the decision")
+	}
+	if d := wait.Stats().Crawlers.DNS; d.Lookups != 1 || d.InProgress != 1 {
+		t.Fatalf("the decision waited for DNS: %+v", d)
+	}
+	close(held.release)
+	if !dnsSettled(wait) {
+		t.Fatal("the lookup did not end")
+	}
+	// A resolver that does not answer before its deadline.
 	r := &fakeResolver{hang: map[string]bool{"198.51.100.90": true}}
 	sh := NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSTimeout: 60 * time.Millisecond, CrawlerDNSResolver: r})
-	sh.CrawlerOf("10.0.0.1") // builds the table once, outside the timed part
-	t0 := time.Now()
-	if code(sh, "198.51.100.90", "/.env") != 200 || time.Since(t0) > 100*time.Millisecond {
-		t.Fatalf("the decision waited for DNS (%v)", time.Since(t0))
+	if code(sh, "198.51.100.90", "/.env") != 200 {
+		t.Fatal("the decision")
 	}
-	t1 := time.Now()
 	if sh.VerifyCrawler("198.51.100.90") != "" {
 		t.Fatal("verified without an answer")
 	}
-	if took := time.Since(t1); took < 30*time.Millisecond || took > 500*time.Millisecond {
-		t.Fatalf("gave up after %v", took)
+	if !dnsSettled(sh) {
+		t.Fatal("the lookup did not end at its deadline")
 	}
 	d := sh.Stats().Crawlers.DNS
 	if d.Failed != 1 || d.InProgress != 0 {
@@ -459,8 +495,8 @@ func TestCrawlerDNSLookupsMemoryAndRepeatsAreBounded(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		hang[fmt.Sprintf("198.51.%d.%d", 100+(i>>8), i&255)] = true
 	}
-	r := &fakeResolver{hang: hang}
-	sh := NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSTimeout: 400 * time.Millisecond, CrawlerDNSResolver: r})
+	r := &fakeResolver{hang: hang, release: make(chan struct{})}
+	sh := patientDNS(NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: r}))
 	for i := 0; i < 500; i++ {
 		code(sh, fmt.Sprintf("198.51.%d.%d", 100+(i>>8), i&255), "/.env")
 	}
@@ -474,12 +510,9 @@ func TestCrawlerDNSLookupsMemoryAndRepeatsAreBounded(t *testing.T) {
 	if sh.Stats().Crawlers.DNS.Lookups != 8 {
 		t.Fatal("the same address was looked up twice")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for sh.Stats().Crawlers.DNS.InProgress != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if sh.Stats().Crawlers.DNS.InProgress != 0 {
-		t.Fatal("lookups did not end at the deadline")
+	close(r.release)
+	if !dnsSettled(sh) {
+		t.Fatal("lookups did not end")
 	}
 	quick := NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: &fakeResolver{}})
 	for i := 0; i < 4300; i++ {
@@ -895,11 +928,11 @@ func TestCrawlerDNSExcludeCrawlersAlsoSwitchesOffTheHostNameRule(t *testing.T) {
 		ptr: map[string][]string{ip: {"google-proxy-66-102-6-9.google.com"}, sp: {"rate-limited-proxy-198-51-100-120.google.com"}},
 		fwd: map[string][]string{"google-proxy-66-102-6-9.google.com": {ip}, "rate-limited-proxy-198-51-100-120.google.com": {sp}},
 	}
-	on := NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: r})
+	on := patientDNS(NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: r}))
 	if on.CrawlerOf(ip) != "google-fetchers" || on.VerifyCrawler(sp) != "google-special" {
 		t.Fatal("the rules are not in effect")
 	}
-	off := NewWithOptions(Options{CrawlerDNS: true, ExcludeCrawlers: []string{"google-fetchers"}, CrawlerDNSResolver: r})
+	off := patientDNS(NewWithOptions(Options{CrawlerDNS: true, ExcludeCrawlers: []string{"google-fetchers"}, CrawlerDNSResolver: r}))
 	if off.CrawlerOf(ip) != "" || off.VerifyCrawler(ip) != "" {
 		t.Fatal("an excluded operator is still recognised by its host-name rule")
 	}

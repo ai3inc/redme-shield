@@ -1000,9 +1000,10 @@ test('the call-back reader finds nothing in 10,000 ordinary requests', () => {
 test('the call-back reader costs a bounded amount on a hostile request', () => {
   const big = `/${'${jndi:'.repeat(300)}`;
   const q = `${'.zz-oast.example'.repeat(250)};curl ${'curl '.repeat(400)}`;
-  const t0 = performance.now();
+  const cpuMs = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; }; // processor time: a busy machine does not count
+  const t0 = cpuMs();
   for (let i = 0; i < 200; i++) callbackHost(big, q, Array.from({ length: 64 }, (_, k) => `.zz${k}-oast.example`));
-  assert.ok((performance.now() - t0) / 200 < 5, 'under 5 ms a call on any machine (it is about 0.1 ms)');
+  assert.ok((cpuMs() - t0) / 200 < 5, 'under 5 ms a call on any machine (it is about 0.1 ms)');
 });
 
 test('no test in this file reached for the network', async () => {

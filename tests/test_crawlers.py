@@ -70,6 +70,30 @@ class Resolver:
         return self.fwd[host]
 
 
+def patient(shield):
+    """The time allowed for a DNS answer is taken off the clock: a resolver of these tests answers at once or hangs until
+    it is released, so how busy the machine is decides nothing. Returns the shield."""
+    shield._crw["dns"]["timeout"] = 3600.0
+    return shield
+
+
+def overdue(shield):
+    """Every lookup that is still running has now run past the time allowed (as if that time had passed)."""
+    with shield._crw_lock:
+        for job in shield._crw["dns"]["flying"].values():
+            job["t0"] -= 2 * shield._crw["dns"]["timeout"]
+
+
+def settled(shield, what=lambda d: not d["flying"]):
+    """Waits until `what` holds for the DNS state (a thread has to get its turn; nothing is measured)."""
+    d = shield._crw["dns"]
+    for _ in range(12000):
+        if what(d):
+            return True
+        time.sleep(0.005)
+    return False
+
+
 class Resp:
     def __init__(self, body, status=200):
         self.status = status
@@ -253,7 +277,7 @@ class CrawlerTests(unittest.TestCase):
         yeti = "198.51.100.60"
         events = []
         r = Resolver({yeti: ["crawl.198-51-100-60.web.naver.com."]}, {"crawl.198-51-100-60.web.naver.com": ["198.51.100.61", yeti]})
-        s = Shield(crawler_dns=True, on_event=events.append, crawler_dns_resolver=r)
+        s = patient(Shield(crawler_dns=True, on_event=events.append, crawler_dns_resolver=r))
         self.assertEqual(hit(s, yeti), 200)
         self.assertEqual(s.verify_crawler(yeti), "naver")
         self.assertNotIn(yeti, s._local_quarantine)
@@ -290,7 +314,7 @@ class CrawlerTests(unittest.TestCase):
         r = Resolver(
             {"198.51.100.80": ["a.example-bot.com"], six: ["v6.fetch.example-bot.com"], "198.51.100.81": ["n1.example-bot.com", "n2.example-bot.com", "n3.example-bot.com", "n4.example-bot.com"]},
             {"a.example-bot.com": ["198.51.100.80"], "v6.fetch.example-bot.com": ["2001:DB8:5:0::9"], "n1.example-bot.com": ["192.0.2.1"], "n2.example-bot.com": ["192.0.2.1"], "n3.example-bot.com": ["198.51.100.81"]})
-        s = Shield(allow_crawler_domains=["Example-Bot.com."], crawler_dns_resolver=r)
+        s = patient(Shield(allow_crawler_domains=["Example-Bot.com."], crawler_dns_resolver=r))
         self.assertEqual(s.verify_crawler("198.51.100.80"), "example-bot.com")
         self.assertEqual(s.verify_crawler(six), "example-bot.com")
         self.assertIn("fwd6 v6.fetch.example-bot.com", r.log)
@@ -300,19 +324,15 @@ class CrawlerTests(unittest.TestCase):
     def test_dns_slow_resolver_costs_the_request_nothing(self):
         release = threading.Event()
         s = Shield(crawler_dns=True, crawler_dns_timeout=0.06, crawler_dns_resolver=Resolver({"198.51.100.90": "hang"}, {}, hang=release))
-        s.crawler_of("10.0.0.1")  # builds the table once, outside the timed part
-        t0 = time.perf_counter()
+        # The resolver does not answer until it is released. The decision is made while the lookup is still running,
+        # and so is the answer of verify_crawler(): neither waited for the resolver.
         self.assertEqual(hit(s, "198.51.100.90"), 200)
-        self.assertLess(time.perf_counter() - t0, 0.1, "the decision does not wait for DNS")
-        t1 = time.perf_counter()
+        self.assertIn("198.51.100.90", s._crw["dns"]["flying"], "the decision does not wait for DNS")
         self.assertEqual(s.verify_crawler("198.51.100.90"), "")
-        self.assertLess(time.perf_counter() - t1, 0.5)
+        self.assertIn("198.51.100.90", s._crw["dns"]["flying"], "verify_crawler() gives up after the time allowed")
         self.assertEqual(hit(s, "198.51.100.90", "/"), 403)  # not verified = the ordinary rules, nothing stricter
         release.set()
-        for _ in range(200):
-            if not s._crw["dns"]["flying"]:
-                break
-            time.sleep(0.005)
+        self.assertTrue(settled(s))
         d = s.stats()["crawlers"]["dns"]
         self.assertEqual((d["failed"], d["in_progress"]), (1, 0))  # the late answer counts as a failure
         self.assertLessEqual(s._crw["dns"]["cache"]["198.51.100.90"][1] - time.monotonic(), 300.0)
@@ -334,13 +354,10 @@ class CrawlerTests(unittest.TestCase):
             def resolve(self, host, family):
                 return []
 
-        s = Shield(crawler_dns=True, crawler_dns_timeout=0.08, crawler_dns_resolver=Hang())
+        s = patient(Shield(crawler_dns=True, crawler_dns_resolver=Hang()))
         for i in range(500):
             hit(s, f"45.{i % 100}.{i // 100}.7")  # 500 different /24 blocks
-        for _ in range(200):
-            if len(started) >= 8:
-                break
-            time.sleep(0.005)
+        self.assertTrue(settled(s, lambda d: len(started) >= 8))
         self.assertEqual(len(started), 8)
         self.assertEqual(len(s._crw["dns"]["flying"]), 8)
         self.assertEqual(s.stats()["crawlers"]["dns"]["skipped"], 492)
@@ -348,10 +365,7 @@ class CrawlerTests(unittest.TestCase):
             hit(s, "45.0.0.7", "/")
         self.assertEqual(len(started), 8)
         release.set()
-        for _ in range(400):
-            if not s._crw["dns"]["flying"]:
-                break
-            time.sleep(0.005)
+        self.assertTrue(settled(s))
         self.assertEqual(len(s._crw["dns"]["flying"]), 0)
         quick = Shield(crawler_dns=True, crawler_dns_resolver=Resolver())
         d = quick._crw["dns"]
@@ -390,27 +404,21 @@ class CrawlerTests(unittest.TestCase):
             def resolve(self, host, family):
                 return []
 
-        s = Shield(crawler_dns=True, crawler_dns_timeout=0.08, crawler_dns_resolver=Hang())
+        s = patient(Shield(crawler_dns=True, crawler_dns_resolver=Hang()))
         for i in range(250):
             hit(s, f"45.7.7.{i + 1}")                                  # one /24
         for i in range(250):
             hit(s, f"2001:db8:1:{i:x}::7")                              # one /48
         for i in range(20):
             hit(s, f"46.{i}.7.7")                                       # twenty different blocks
-        for _ in range(200):
-            if len(started) >= 8:
-                break
-            time.sleep(0.005)
+        self.assertTrue(settled(s, lambda d: len(started) >= 8))
         self.assertEqual(len(started), 8)
         self.assertEqual(sum(1 for x in started if x.startswith("45.7.7.")), 2)
         self.assertEqual(sum(1 for x in started if x.startswith("2001:db8:1:")), 2)
         self.assertEqual(sum(1 for x in started if x.startswith("46.")), 4)
         self.assertEqual(sorted(s._crw["dns"]["blocks"].values()), [1, 1, 1, 1, 2, 2])
         release.set()
-        for _ in range(400):
-            if not s._crw["dns"]["flying"]:
-                break
-            time.sleep(0.005)
+        self.assertTrue(settled(s))
         self.assertEqual(s._crw["dns"]["blocks"], {})                    # every slot is given back
 
     def test_dns_slow_zones_in_many_blocks_do_not_stop_other_lookups(self):
@@ -431,35 +439,31 @@ class CrawlerTests(unittest.TestCase):
             def resolve(self, host, family):
                 return ["45.9.9.9"]
 
-        s = Shield(crawler_dns=True, crawler_dns_timeout=0.08, crawler_dns_resolver=Mixed(), allow_crawler_domains=["example-bot.com"])
+        # The time allowed is taken off the clock (see patient): "ran past the time allowed" is said with overdue().
+        s = patient(Shield(crawler_dns=True, crawler_dns_resolver=Mixed(), allow_crawler_domains=["example-bot.com"]))
         try:
             for i in range(8):
                 hit(s, f"46.{i}.7.7")
-            for _ in range(200):
-                if len(started) >= 8:
-                    break
-                time.sleep(0.005)
+            self.assertTrue(settled(s, lambda d: len(started) >= 8))
             self.assertEqual(len(started), 8)
             self.assertEqual(s.verify_crawler("45.9.9.9"), "")            # all eight slots are taken right now
             self.assertEqual(len(started), 8)
-            time.sleep(0.12)                                              # ... until the eight have run past the time allowed
+            overdue(s)                                                    # ... until the eight have run past the time allowed
             self.assertEqual(s.verify_crawler("45.9.9.9"), "example-bot.com")
             before = len(started)
             hit(s, "46.3.7.99")                                           # a slow block is left alone for a while
             self.assertEqual(len(started), before)
             self.assertEqual(len(s._crw["dns"]["slow"]), 8)
             for i in range(60):                                           # many more slow blocks: the waiting calls stay bounded
+                s._crw["dns"]["tokens"] = 20.0
                 hit(s, f"46.{100 + i}.7.7")
-                time.sleep(0.004)
-            time.sleep(0.1)
+                overdue(s)
+            self.assertGreater(len(s._crw["dns"]["flying"]), 8, "slots held by overdue lookups are given to others")
             self.assertLessEqual(len(s._crw["dns"]["flying"]), 8 + 24 + 8)
             self.assertLessEqual(threading.active_count(), 8 + 24 + 8 + 4)
         finally:
             release.set()
-        for _ in range(400):
-            if not s._crw["dns"]["flying"]:
-                break
-            time.sleep(0.005)
+        self.assertTrue(settled(s))
         self.assertEqual(s._crw["dns"]["blocks"], {})
 
     # ---- Range updates (opt-in) ----------------------------------------------------------------------------------
@@ -629,10 +633,10 @@ class CrawlerTests(unittest.TestCase):
         ip, sp = "66.102.6.9", "198.51.100.120"
         r = Resolver({ip: ["google-proxy-66-102-6-9.google.com"], sp: ["rate-limited-proxy-198-51-100-120.google.com"]},
                      {"google-proxy-66-102-6-9.google.com": [ip], "rate-limited-proxy-198-51-100-120.google.com": [sp]})
-        on = Shield(crawler_dns=True, crawler_dns_resolver=r)
+        on = patient(Shield(crawler_dns=True, crawler_dns_resolver=r))
         self.assertEqual(on.crawler_of(ip), "google-fetchers")
         self.assertEqual(on.verify_crawler(sp), "google-special")
-        off = Shield(crawler_dns=True, exclude_crawlers=["google-fetchers"], crawler_dns_resolver=r)
+        off = patient(Shield(crawler_dns=True, exclude_crawlers=["google-fetchers"], crawler_dns_resolver=r))
         self.assertEqual(off.crawler_of(ip), "")
         self.assertEqual(off.verify_crawler(ip), "")
         self.assertEqual(hit(off, ip), 200)
