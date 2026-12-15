@@ -2970,6 +2970,159 @@
      "want": 403
     }
    ]
+  },
+  {
+   "name": "a canary in a credential header quarantines the sender whatever page-load header the request carries; only a Basic credential can come from a page load",
+   "config": {},
+   "steps": [
+    {
+     "peer": "203.0.113.10",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "198.51.100.240",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "headers": {
+      "upgrade-insecure-requests": "1"
+     }
+    },
+    {
+     "peer": "198.51.100.240",
+     "path": "/api",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.241",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "headers": {
+      "origin": "x"
+     }
+    },
+    {
+     "peer": "198.51.100.241",
+     "path": "/api",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.242",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "headers": {
+      "sec-fetch-site": "anything"
+     }
+    },
+    {
+     "peer": "198.51.100.242",
+     "path": "/api",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.243",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "canary_in": "basic",
+     "headers": {
+      "upgrade-insecure-requests": "1"
+     }
+    },
+    {
+     "peer": "198.51.100.243",
+     "path": "/api",
+     "want": "pass"
+    },
+    {
+     "peer": "198.51.100.244",
+     "path": "/api",
+     "want": 403,
+     "canary_from": 0,
+     "headers": {
+      "sec-fetch-site": "same-origin"
+     }
+    },
+    {
+     "peer": "198.51.100.244",
+     "path": "/api",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "a decoy path: only headers in the form a browser writes them mark a request as a browser's",
+   "config": {},
+   "steps": [
+    {
+     "peer": "198.51.100.250",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "origin": "x"
+     }
+    },
+    {
+     "peer": "198.51.100.250",
+     "path": "/account",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.251",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "yes"
+     }
+    },
+    {
+     "peer": "198.51.100.251",
+     "path": "/account",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.252",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "upgrade-insecure-requests": "0"
+     }
+    },
+    {
+     "peer": "198.51.100.252",
+     "path": "/account",
+     "want": 403
+    },
+    {
+     "peer": "198.51.100.253",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "origin": "null"
+     }
+    },
+    {
+     "peer": "198.51.100.253",
+     "path": "/account",
+     "want": "pass"
+    },
+    {
+     "peer": "198.51.100.254",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "Same-Site"
+     }
+    },
+    {
+     "peer": "198.51.100.254",
+     "path": "/account",
+     "want": "pass"
+    }
+   ]
   }
  ],
  "seeded": {

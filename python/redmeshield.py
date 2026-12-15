@@ -118,13 +118,34 @@ _ETAG_RX = re.compile(r"[\x21-\x7e]{1,128}\Z")
 _CACHE_MAGIC = b"redme-shield-cache 2 "
 
 
-def _sent_by_browser(hdr: dict) -> bool:
-    """True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
-    Upgrade-Insecure-Requests). A page - another site's, or the application's own script copying a value out of a
-    link - can make a browser put a value into any header, so a canary in a browser request does not prove who took
-    it. Requests from tools carry none of them. Upgrade-Insecure-Requests is sent with a page load also to plain-http
-    sites, where Sec-Fetch-Site is left out."""
-    return bool(hdr.get("sec-fetch-site") or hdr.get("origin") or hdr.get("upgrade-insecure-requests"))
+_SEC_FETCH_SITE_VALUES = frozenset(("cross-site", "same-origin", "same-site", "none"))
+# White space as JavaScript reads it (`\s`, `trim()`), so that this engine and the Node.js one agree on every header value.
+_JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_ORIGIN_RX = re.compile(r"(?:null|[a-z][a-z0-9+.-]{0,31}://[^" + re.escape(_JS_SPACE) + r"/]{1,255})", re.I | re.A)
+
+
+def _first_value(v) -> str:
+    """The value of a header, or the first one when it was given more than once (a list)."""
+    if isinstance(v, str):
+        return v
+    return v[0] if isinstance(v, (list, tuple)) and v and isinstance(v[0], str) else ""
+
+
+def _sent_by_browser(hdr: dict, page_load: bool = True) -> bool:
+    """True when the request was assembled by a web browser: it carries Sec-Fetch-Site or Origin in the form a browser
+    writes them, or (`page_load`) Upgrade-Insecure-Requests: 1, which a browser sends with a page load, also to
+    plain-http sites, where Sec-Fetch-Site is left out. A page - another site's, or the application's own script
+    copying a value out of a link - can make a browser ask for any path and put a value into a URL, a cookie or a Basic
+    credential, so such a request does not prove who wanted it. Requests from tools carry none of these headers.
+    `page_load` is False where a page load cannot be the cause: a page cannot make a browser load a page with a
+    credential header of its own choosing (other than Basic, through the address)."""
+    sfs = _first_value(hdr.get("sec-fetch-site"))
+    if sfs and sfs.strip(_JS_SPACE).lower() in _SEC_FETCH_SITE_VALUES:
+        return True
+    origin = _first_value(hdr.get("origin"))
+    if origin and len(origin) <= 300 and _ORIGIN_RX.fullmatch(origin.strip(_JS_SPACE)):
+        return True
+    return page_load and _first_value(hdr.get("upgrade-insecure-requests")).strip(_JS_SPACE) == "1"
 
 
 _CDN_MARKER_HEADERS = ("cf-ray", "cf-connecting-ip", "cdn-loop", "x-amz-cf-id", "x-vercel-id", "fastly-client-ip", "true-client-ip", "x-azure-fdid", "x-akamai-edgescape")
@@ -1043,6 +1064,20 @@ _DLP_ALNUM = _dlp_table(_B62.encode())
 _DLP_B64 = _dlp_table(_DLP_ALPHABETS["b64"])
 # Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
 _DLP_NOT_BEFORE_CARD = bytes(1 if (c >= 128 or chr(c) in _B62 + ".-_/=+#%&") else 0 for c in range(256))
+
+
+def _dlp_run_rx(table: bytes):
+    """The longest run of bytes of a table, from where a search starts (it may be empty)."""
+    return re.compile(b"[" + re.escape(bytes(c for c in range(256) if table[c])) + b"]*")
+
+
+# Bytes a value can go on with after a piece of it was let go (see _DlpEngine.release): [a key block, a card number,
+# anything else]. A key block goes on over line ends, a card number over digits, spaces and dashes.
+_DLP_GOES_ON = (
+    _dlp_run_rx(_dlp_table(_DLP_ALPHABETS["b64"] + b"=\r\n\\")),
+    _dlp_run_rx(_dlp_table(b"0123456789 -")),
+    _dlp_run_rx(bytes(1 if 33 <= c < 127 and chr(c) not in "\"'<>\\`@,;&(){}[]" else 0 for c in range(256))),
+)
 _DLP_DIGIT_RX = re.compile(rb"[0-9]")
 _DLP_LETTER_RX = re.compile(rb"[A-Za-z]")
 _DLP_LOWER_RX = re.compile(rb"[a-z]")
@@ -1267,13 +1302,33 @@ class _DlpEnt:
         raise TypeError("not serialisable")
 
 
+_DLP_CARD_ENT = _DlpEnt(b"", "card", None)   # what is held when the candidate is a card number (it has no entry of its own)
+
+
+class _DlpCont:
+    """What a value that was let go before it was whole needs from the piece that follows (see _DlpEngine.release)."""
+
+    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left")
+
+    def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int):
+        self.rule = rule
+        self.ok = ok            # the bytes the value can go on with (a compiled run)
+        self.alpha = alpha
+        self.mask = mask
+        self.len = length       # bytes of the value that were let go, and then replaced
+        self.min = least        # the shortest value of the rule (prefix and fixed rules)
+        self.left = left        # bytes that may still be replaced
+
+
 class _DlpState:
-    __slots__ = ("ip", "clock", "carry", "tail", "scanned", "spent", "done", "changed", "found", "partial", "why", "counted", "m")
+    __slots__ = ("ip", "clock", "carry", "held", "cont", "tail", "scanned", "spent", "done", "changed", "found", "partial", "why", "counted", "m")
 
     def __init__(self, ip: str, clock):
         self.ip = ip
         self.clock = clock
         self.carry = b""
+        self.held = None              # the entry whose candidate is the carry
+        self.cont = None              # a value that went out in part: what follows of it is replaced
         self.tail = b"\x00\x00\x00\x00"   # the last four bytes passed on (context for the checks at the start of a piece)
         self.scanned = 0
         self.spent = 0.0
@@ -1662,6 +1717,26 @@ class _DlpEngine:
                 st.carry = b""
             if not buf:
                 return buf
+            st.held = None
+            # The first part of a value went out when the wait for the rest ended (see release). What follows of that
+            # value is replaced here, so that the two parts do not add up to the value.
+            cont = st.cont
+            if cont is not None:
+                lim = min(len(buf), cont.left)
+                j = cont.ok.match(buf, 0, lim).end()
+                is_open = j == len(buf)   # the end of the value is not in this piece
+                if j > 0 and (is_open or cont.len + j >= cont.min):
+                    if not isinstance(buf, bytearray):
+                        buf = bytearray(buf)
+                    fill = None if cont.mask else self._filler(cont.rule, j, cont.alpha)
+                    for k in range(j):
+                        if buf[k] > 32 and buf[k] != 92:
+                            buf[k] = _DLP_STAR if fill is None else fill[k]
+                    st.changed = True
+                cont.len += j
+                cont.left -= j
+                if not is_open or cont.left <= 0:
+                    st.cont = None
             total = len(buf)
             n = total
             as_end = final
@@ -1733,6 +1808,7 @@ class _DlpEngine:
                     continue
                 if res == _DLP_NEED:
                     hold = i
+                    st.held = ent if ent is not None else _DLP_CARD_ENT
                     break
                 rule = ent.rule if ent is not None else self._luhn
                 s, e, nxt = st.m
@@ -1779,13 +1855,40 @@ class _DlpEngine:
             return raw
 
     def release(self, st: _DlpState):
-        """What is still waiting goes out as it is (the next piece did not come in time)."""
+        """What is still waiting goes out (the next piece did not come in time). It is looked at as if the response
+        ended here, and when its rule replaces values, the rest of the value is replaced when it comes (see feed): a
+        value written in two pieces with a pause between them does not go out whole. Never raises."""
         c = st.carry
+        held = st.held
         st.carry = b""
-        if c:
-            st.partial += 1
-            st.tail = (st.tail + c[-4:])[-4:]
-        return c
+        st.held = None
+        if not c:
+            return c
+        st.partial += 1
+        try:
+            rule = (held.rule or self._luhn) if held is not None else None
+            if rule is None or not self.swap or rule["act"] == "detect" or st.done:
+                st.tail = (st.tail + c[-4:])[-4:]
+                return c
+            st.carry = c
+            out = self.feed(st, b"", True)
+            if st.carry:
+                out = (out + st.carry) if out else st.carry
+                st.carry = b""
+            st.held = None
+            if not st.done:
+                typ = held.type
+                st.cont = _DlpCont(rule, _DLP_GOES_ON[0] if typ == "pem" else _DLP_GOES_ON[1] if typ == "card" else _DLP_GOES_ON[2],
+                                   _DLP_ALPHABETS["b64"] if typ == "pem" else (held.alpha or _DLP_ALPHABETS["b62"]),
+                                   typ == "card" or rule["act"] == "mask", len(c),
+                                   (rule.get("min") or 0) if typ in ("prefix", "fixed") else 0, 16384 if typ == "pem" else 512)
+            return out
+        except Exception:
+            st.done = True
+            st.why = "error"
+            st.carry = b""
+            st.cont = None
+            return c
 
 
 def _dlp_target(eng: _DlpEngine, status: int, header) -> bool:
@@ -2672,7 +2775,9 @@ class Shield:
             env_stale = os.environ.get("REDME_SHIELD_LISTS_MAX_STALE_MS")
             lists_max_stale = (float(env_stale) / 1000.0) if env_stale else 86400.0
         self.lists_max_stale = max(0.0, float(lists_max_stale))
-        self.require_signed_lists = bool(require_signed_lists) or _env_flag("REDME_SHIELD_REQUIRE_SIGNED_LISTS")
+        # Rules documents must be signed unless the operator switches that off (`require_signed_lists=False`, or
+        # REDME_SHIELD_REQUIRE_SIGNED_LISTS set to an off word): an unsigned document is then taken as in 6.4.0.
+        self.require_signed_lists = require_signed_lists is not False and (os.environ.get("REDME_SHIELD_REQUIRE_SIGNED_LISTS") or "").strip().lower() not in _OFF_WORDS
         self.cache_path = cache_path or None  # where the last received lists are kept between restarts
         self.extra_decoys = {k.lower(): str(v) for k, v in (extra_decoys or {}).items() if k.startswith("/")}
         ap = allow_paths if allow_paths is not None else _env_list("REDME_SHIELD_ALLOW_PATHS")
@@ -2700,10 +2805,7 @@ class Shield:
         self._started = time.monotonic()
         self._cloud = {"state": "starting" if self.cloud_enabled else "off", "fails": 0, "paused_until": 0.0, "last_ok": 0.0,
                        "lists_ok": 0.0, "lists_expired": False, "next_refresh": 0.0, "signed_lists": False, "skew_s": None,
-                       "saw_signed": False, "signed_at": 0.0, "recheck_s": (45 + random.random() * 30) * 60}
-        # Once the rule server has signed a rules document, this process takes no unsigned one from it any more
-        # (REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 / require_signed_lists=False switches that off).
-        self._signed_sticky = not (require_signed_lists is False or (os.environ.get("REDME_SHIELD_REQUIRE_SIGNED_LISTS") or "").strip().lower() in _OFF_WORDS)
+                       "signed_at": 0.0, "recheck_s": (45 + random.random() * 30) * 60}
         self._ev_tokens = 20.0
         self._ev_refill = time.monotonic()
         self._ev_seen: dict[str, float] = {}
@@ -3056,7 +3158,8 @@ class Shield:
         where "credential": a header a client fills on purpose (Authorization, Proxy-Authorization, X-Api-Key and
         other headers whose name says key / token / secret / auth / password / credential). Only this quarantines
         the caller. The URL, Referer, another header, or a credential header in a request a browser assembled
-        (Sec-Fetch-Site, Origin or Upgrade-Insecure-Requests present) can be filled by a page on another site
+        (Sec-Fetch-Site or Origin in the form a browser writes them; Upgrade-Insecure-Requests: 1 too, but for a
+        Basic credential only, which a page can put into an address) can be filled by a page on another site
         through a visitor's browser (an image link is enough), so the caller may be a victim: the request is refused
         and reported (`canary_seen`), the address is not quarantined. A canary in a Cookie is reported and nothing else: a cookie can be planted
         in a visitor's browser and would then be sent with every request, so refusing it would lock that visitor
@@ -3085,7 +3188,9 @@ class Shield:
             if not hit:
                 continue
             if _CREDENTIAL_HEADER_RX.search(k) and k != "cookie" and k != "set-cookie":
-                return (hit, "browser" if _sent_by_browser(hdr) else "credential")
+                # Upgrade-Insecure-Requests counts for a Basic credential only (see _sent_by_browser).
+                basic = (k == "authorization" or k == "proxy-authorization") and _BASIC_RX.match(v) is not None
+                return (hit, "browser" if _sent_by_browser(hdr, basic) else "credential")
             if k == "cookie":
                 cookie = (hit, "cookie")
             elif weak is None:
@@ -4933,7 +5038,7 @@ class Shield:
         try:
             raw, signed = self._call2("GET", "/v1/lists", timeout=5.0, etag=self._etag, probe=time.monotonic() >= cl["paused_until"], mark_ok=False, caps=True)
             if raw is not None:
-                if not signed and (self.require_signed_lists or (self._signed_sticky and cl["saw_signed"])):
+                if not signed and self.require_signed_lists:
                     raise RuntimeError("unsigned_lists_rejected")
                 try:
                     doc = json.loads(raw)
@@ -4944,7 +5049,6 @@ class Shield:
                     raise
                 self._cloud_ok()
                 if signed:
-                    cl["saw_signed"] = True
                     cl["signed_at"] = time.monotonic()
                 # A document older than the one in use is refused as a whole. `seq` rises with every document the rule
                 # server builds; the mark is taken from signed documents only and is forgotten with the lists.
@@ -4973,8 +5077,7 @@ class Shield:
             else:
                 # Not modified. Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules
                 # in use keep their age, and after an hour without a signed answer the whole document is asked for again.
-                must_sign = self.require_signed_lists or (self._signed_sticky and cl["saw_signed"])
-                if must_sign and not signed:
+                if self.require_signed_lists and not signed:
                     if time.monotonic() - cl["signed_at"] > cl["recheck_s"]:
                         with self._lock:
                             self._etag = None
@@ -4995,7 +5098,7 @@ class Shield:
         except Exception as e:
             self._failed("lists", e)
             if "unsigned_lists_rejected" in str(e):
-                self._log("warn", "unsigned_lists", "The rule server answered without a valid signature although rules documents are signed (require_signed_lists, or an earlier signed answer); the update was not applied.")
+                self._log("warn", "unsigned_lists", "The rule server answered without a valid signature; the update was not applied and the rules in use stay in force. Rules documents must be signed unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 (require_signed_lists=False) is set.")
             if "stale_lists_rejected" in str(e):
                 self._log("info", "stale_lists", "The rule server answered with a rules document older than the one in use; it was not applied.")
         # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
@@ -5038,7 +5141,7 @@ class Shield:
     def _cache_load(self) -> None:
         """Uses the saved lists of an earlier run: only when this engine is paired, the file is a regular file that
         group and others cannot write (and that is not a link), the MAC matches, and the age (taken from inside the
-        MAC) is within `lists_max_stale`. With `require_signed_lists` on, only a copy of a signed document counts. A
+        MAC) is within `lists_max_stale`. With `require_signed_lists` on (the default), only a copy of a signed document counts. A
         file in any other form (the one older versions wrote included) is ignored. Never raises."""
         try:
             path = self.cache_path
@@ -5356,6 +5459,7 @@ class ShieldMiddleware:
                     if state["closed"] or not st or st.done:
                         return
                     c = eng.release(st)
+                    sh._dlp_after(st, path, status_holder[0])   # it was looked at as if the response ended here
                     if c:
                         sh._dlp_n["partial"] += 1
                         await send({"type": "http.response.body", "body": c, "more_body": True})

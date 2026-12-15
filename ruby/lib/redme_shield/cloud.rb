@@ -318,12 +318,9 @@ module RedmeShield
         got = signed_call('GET', '/v1/lists', '', @etag, probe: now_ms >= cl[:paused_until])
         if got
           doc, signed = got
-          raise 'UNSIGNED_LISTS_REJECTED' if !signed && (@require_signed_lists || (@signed_sticky && cl[:saw_signed]))
+          raise 'UNSIGNED_LISTS_REJECTED' if !signed && @require_signed_lists
 
-          if signed
-            cl[:saw_signed] = true
-            cl[:signed_at] = now_ms
-          end
+          cl[:signed_at] = now_ms if signed
           @lists = compile_lists(doc)
           # The version comes back in a request header: anything that is not a short printable token is not kept.
           version = doc.is_a?(Hash) ? doc['version'] : nil
@@ -333,10 +330,10 @@ module RedmeShield
             log('info', 'rules_rejected', "#{@lists[:rejected]} rule(s) from the cloud were not applied locally: #{@lists[:rejected_ranges]} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, #{@lists[:rejected] - @lists[:rejected_ranges]} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.")
           end
         else
-          # Not modified. Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules in
-          # use keep their age, and after an hour without a signed answer the whole document is asked for again.
-          must_sign = @require_signed_lists || (@signed_sticky && cl[:saw_signed])
-          if must_sign && !@last_304_signed
+          # Not modified. Where signatures are required (the default), an unsigned "not modified" confirms nothing: the
+          # rules in use keep their age, and after a jittered 45-75 minutes without a signed answer the whole document
+          # is asked for again.
+          if @require_signed_lists && !@last_304_signed
             if now_ms - cl[:signed_at] > cl[:recheck_ms]
               @etag = ''
               cl[:recheck_ms] = (45 + (rand * 30)) * 60_000
@@ -355,7 +352,7 @@ module RedmeShield
         ok = true
       rescue StandardError => e
         @last_error = e.message.to_s[0, 120]
-        log('warn', 'unsigned_lists', 'The rule server answered without a valid signature although rules documents are signed (require_signed_lists, or an earlier signed answer); the update was not applied.') if @last_error == 'UNSIGNED_LISTS_REJECTED'
+        log('warn', 'unsigned_lists', 'The rule server answered without a valid signature, and rule updates must be signed (require_signed_lists is on by default; REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches it off); the update was not applied.') if @last_error == 'UNSIGNED_LISTS_REJECTED'
       end
       # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
       backoff = cl[:fails].positive? ? [300_000, @refresh_ms * (2**[cl[:fails], 6].min)].min : @refresh_ms

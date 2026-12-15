@@ -613,8 +613,8 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
                     elif c["signed"] is False:
                         add("fail", "rule-signature", "Rule update carries an INVALID response signature.")
                     else:
-                        add("info", "rule-signature", "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing."
-                            + (" The server did send an x-shield-sig header; this release does not verify that format." if c["other_sig"] else "") + " REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates.")
+                        add("info", "rule-signature", "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); without it the engine cannot tell who wrote the rules."
+                            + (" The server did send an x-shield-sig header; this release does not verify that format." if c["other_sig"] else "") + " The engine does not apply such an update unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 is set.")
                     _plan_row(add, d, c["signed"])
                 elif c["status"] == 429:
                     ra = printable(c["retry_after"], 12)

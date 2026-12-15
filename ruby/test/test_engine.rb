@@ -179,8 +179,12 @@ class EngineTest < Minitest::Test
     Dir.mktmpdir('rms-pub') do |dir|
       File.write(File.join(dir, 'backup.sql'), 'real dump')
       lists = { 'dynamic_decoys' => { '/admin/billing' => 'env', '/secret-plans.txt' => 'env' }, 'dynamic_prefixes' => ['/rails/active_storage/'] }
-      transport = lambda do |method, url, *_rest|
-        { status: 200, headers: {}, body: method == 'GET' && url.end_with?('/v1/lists') ? JSON.generate({ 'version' => 'v1' }.merge(lists)) : '{}', error: '' }
+      transport = lambda do |method, url, headers, *_rest|
+        next({ status: 200, headers: {}, body: '{}', error: '' }) unless method == 'GET' && url.end_with?('/v1/lists')
+
+        text = JSON.generate({ 'version' => 'v1' }.merge(lists))
+        sig = OpenSSL::HMAC.hexdigest('SHA256', 'shs_test', "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest(text)}")
+        { status: 200, headers: { 'x-shield-resp-sig' => sig }, body: text, error: '' }
       end
       routes = ['/admin/billing', '/rails/active_storage/blobs/abc/a.png']
       s = shield(url: 'https://cloud.invalid', key_id: 'sk_test_000000000000', secret: 'shs_test', transport: transport, public_dir: dir, real_path: ->(p) { routes.include?(p) })
@@ -644,49 +648,76 @@ class EngineTest < Minitest::Test
     hit(s, '/', ip) == 403
   end
 
-  def test_once_an_answer_was_signed_an_unsigned_one_is_refused_and_require_signed_lists_false_keeps_the_old_behaviour
+  def test_signed_rule_updates_are_the_default_an_unsigned_document_is_refused_from_the_first_answer_on
     srv = RuleServer.new
-    s = paired(srv)
-    srv.doc = { 'version' => 'a', 'ip' => ['45.7.7.7'] }
-    assert_equal true, s.refresh_now
     srv.sign = false
-    srv.doc = { 'version' => 'b', 'ip' => ['45.8.8.8'], 'dynamic_uas' => ['sqlmap/'] }
+    srv.doc = { 'version' => 'u', 'ip' => ['45.7.7.7'], 'dynamic_uas' => ['zz-made-up-agent'] }
+    s = paired(srv)
+    assert_equal true, s.require_signed_lists
+    assert_equal false, s.refresh_now
+    assert_equal 'UNSIGNED_LISTS_REJECTED', s.last_error
+    refute refused?(s, '45.7.7.7'), 'nothing of an unsigned document is applied'
+    assert_includes s.stats[:warnings], 'unsigned_lists'
+    srv.sign = true
+    assert_equal true, s.refresh_now
+    assert refused?(s, '45.7.7.7'), 'the signed document is applied'
+    # The rules in use stay in force when an unsigned document follows.
+    srv.sign = false
+    srv.doc = { 'version' => 'b', 'ip' => ['45.8.8.8'] }
     assert_equal false, s.refresh_now
     assert_equal 'UNSIGNED_LISTS_REJECTED', s.last_error
     assert refused?(s, '45.7.7.7'), 'the signed rules stay in force'
     refute refused?(s, '45.8.8.8')
-    srv.sign = true
-    assert_equal true, s.refresh_now
-    assert refused?(s, '45.8.8.8')
-    # An unpaired-by-signature start: the first unsigned answer is taken (nothing has been signed yet).
-    srv2 = RuleServer.new
-    srv2.sign = false
-    srv2.doc = { 'version' => 'a', 'ip' => ['45.7.7.7'] }
-    u = paired(srv2)
-    assert_equal true, u.refresh_now
-    assert refused?(u, '45.7.7.7')
-    # Switched off by the operator.
+    # Asked for explicitly (or with a value that is not an off word) it is the same.
+    [{ require_signed_lists: true }, { require_signed_lists: nil }].each do |opt|
+      w = paired(srv, **opt)
+      assert_equal false, w.refresh_now, opt.inspect
+      assert_equal 'UNSIGNED_LISTS_REJECTED', w.last_error
+    end
+    %w[1 on yes true anything].each do |word|
+      ENV['REDME_SHIELD_REQUIRE_SIGNED_LISTS'] = word
+      assert_equal true, paired(srv).require_signed_lists, word
+    ensure
+      ENV.delete('REDME_SHIELD_REQUIRE_SIGNED_LISTS')
+    end
+  end
+
+  def test_require_signed_lists_false_or_an_off_word_in_the_environment_keeps_the_6_4_0_behaviour
     [{ require_signed_lists: false }, nil].each do |opt|
-      ENV['REDME_SHIELD_REQUIRE_SIGNED_LISTS'] = '0' unless opt
-      begin
-        srv3 = RuleServer.new
-        v = opt ? paired(srv3, **opt) : paired(srv3)
-        srv3.doc = { 'version' => 'a', 'ip' => ['45.7.7.7'] }
-        assert_equal true, v.refresh_now
-        srv3.sign = false
-        srv3.doc = { 'version' => 'b', 'ip' => ['45.8.8.8'] }
-        assert_equal true, v.refresh_now, opt.inspect
-        assert refused?(v, '45.8.8.8')
-      ensure
-        ENV.delete('REDME_SHIELD_REQUIRE_SIGNED_LISTS')
+      %w[0 off false no].each do |word|
+        next if opt && word != '0'
+
+        ENV['REDME_SHIELD_REQUIRE_SIGNED_LISTS'] = " #{word.upcase} " unless opt
+        begin
+          srv = RuleServer.new
+          v = opt ? paired(srv, **opt) : paired(srv)
+          assert_equal false, v.require_signed_lists
+          # An unsigned document is taken, from the first answer on and after a signed one.
+          srv.sign = false
+          srv.doc = { 'version' => 'a', 'ip' => ['45.7.7.7'] }
+          assert_equal true, v.refresh_now, [opt, word].inspect
+          assert refused?(v, '45.7.7.7')
+          srv.sign = true
+          srv.doc = { 'version' => 'b', 'ip' => ['45.7.7.7', '45.9.9.9'] }
+          assert_equal true, v.refresh_now
+          srv.sign = false
+          srv.doc = { 'version' => 'c', 'ip' => ['45.8.8.8'] }
+          assert_equal true, v.refresh_now, [opt, word].inspect
+          assert refused?(v, '45.8.8.8')
+          refute_includes v.stats[:warnings], 'unsigned_lists'
+          # An unsigned "not modified" confirms the rules in use, as before.
+          cl = v.instance_variable_get(:@cloud)
+          cl[:lists_ok] -= 50_000
+          age = cl[:lists_ok]
+          srv.not_modified = true
+          srv.sign304 = false
+          assert_equal true, v.refresh_now
+          assert_operator cl[:lists_ok], :>, age
+        ensure
+          ENV.delete('REDME_SHIELD_REQUIRE_SIGNED_LISTS')
+        end
       end
     end
-    # And switched on from the start.
-    srv4 = RuleServer.new
-    srv4.sign = false
-    w = paired(srv4, require_signed_lists: true)
-    assert_equal false, w.refresh_now
-    assert_equal 'UNSIGNED_LISTS_REJECTED', w.last_error
   end
 
   def test_not_modified_confirms_the_rules_only_when_it_answers_a_version_and_is_signed
@@ -772,6 +803,50 @@ class EngineTest < Minitest::Test
     assert_equal [true, true], [by['45.4.0.3']['browser'], by['45.4.0.3']['narrow']]
     assert_equal 1, s.stats[:decoy_browser]
     assert_equal 'env (browser)', s.stats[:recent].find { |r| r[:ip] == '45.4.0.3' && r[:type] == 'decoy_hit' }[:rule]
+  end
+
+  def test_only_headers_in_the_form_a_browser_writes_them_mark_a_browser_and_page_load_counts_for_a_basic_credential_only
+    s = shield
+    by = ->(h, page_load = true) { s.send(:sent_by_browser?, h, page_load) }
+    # Sec-Fetch-Site: one of four words (case and surrounding space do not matter); the first value of a repeated header.
+    assert_equal [true, true, true, true], %w[cross-site same-origin same-site none].map { |w| by.call('sec-fetch-site' => w) }
+    assert_equal [true, true], [by.call('sec-fetch-site' => "  Same-Site \t"), by.call('sec-fetch-site' => %w[NONE junk])]
+    assert_equal [false, false, false, false], ['yes', '', 'same-origin, none', 'cross site'].map { |w| by.call('sec-fetch-site' => w) }
+    assert_equal false, by.call('sec-fetch-site' => %w[junk none])
+    # Origin: "null", or a scheme, "://" and a host of 1 to 255 characters; 300 characters at most; nothing else.
+    ['null', 'NULL', 'https://example.com', 'http://localhost:3000', 'chrome-extension://abcdef', " https://example.com\n", 'http://' + ('a' * 255)].each do |o|
+      assert by.call('origin' => o), o
+    end
+    ['x', '', 'https://', 'https:/example.com', '://example.com', 'https://a b', 'https://example.com/path', '1https://x.y', 'http://' + ('a' * 256), 'https://' + ('a' * 300), "\xff://x".b].each do |o|
+      refute by.call('origin' => o), o[0, 40]
+    end
+    # Upgrade-Insecure-Requests: exactly 1, and only where a page load can be the cause.
+    assert_equal [true, true, true], [by.call('upgrade-insecure-requests' => '1'), by.call('upgrade-insecure-requests' => ' 1 '), by.call('upgrade-insecure-requests' => ['1'])]
+    assert_equal [false, false, false], ['0', '', '1, 1'].map { |w| by.call('upgrade-insecure-requests' => w) }
+    assert_equal false, by.call({ 'upgrade-insecure-requests' => '1' }, false)
+    assert_equal true, by.call({ 'upgrade-insecure-requests' => '1', 'origin' => 'null' }, false)
+    assert_equal false, by.call({})
+
+    # A canary in a credential header: a page-load header alone does not make it a browser's, unless the credential is Basic.
+    ask = lambda do |name, cred, extra, ip|
+      tok = s.mint_canary('198.51.100.1', 'env')
+      value = cred.call(tok)
+      d = s.decide_request(path: '/api', client_ip: ip, headers: { name => value }.merge(extra))
+      [d&.status, s.blocked(ip: ip)]
+    end
+    bearer = ->(t) { "Bearer #{t}" }
+    basic = ->(t) { "Basic #{["ci:#{t}"].pack('m0')}" }
+    upgrade = { 'upgrade-insecure-requests' => '1' }
+    assert_equal [403, true], ask.call('authorization', bearer, upgrade, '203.0.113.60'), 'Bearer + page load: a credential hit'
+    assert_equal [403, true], ask.call('x-api-key', ->(t) { t }, upgrade, '203.0.113.61')
+    assert_equal [403, true], ask.call('proxy-authorization', bearer, upgrade, '203.0.113.62')
+    assert_equal [403, true], ask.call('authorization', bearer, { 'origin' => 'x' }, '203.0.113.63'), 'an Origin that is no origin'
+    assert_equal [403, true], ask.call('authorization', bearer, { 'sec-fetch-site' => 'anything' }, '203.0.113.64')
+    assert_equal [403, false], ask.call('authorization', basic, upgrade, '203.0.113.65'), 'Basic + page load: a browser hit'
+    assert_equal [403, false], ask.call('proxy-authorization', basic, upgrade, '203.0.113.66')
+    assert_equal [403, false], ask.call('authorization', bearer, { 'sec-fetch-site' => 'same-origin' }, '203.0.113.67')
+    assert_equal [403, false], ask.call('x-api-key', ->(t) { t }, { 'origin' => 'https://evil.example' }, '203.0.113.68')
+    assert_equal [403, true], ask.call('x-api-key', ->(t) { "Basic #{t} " + ('x' * 4) }, upgrade, '203.0.113.69'), 'Basic outside Authorization does not count'
   end
 
   # ---- allow_paths and rule limits -----------------------------------------------------------------------------------

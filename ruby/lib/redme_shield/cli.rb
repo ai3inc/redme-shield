@@ -666,7 +666,7 @@ module RedmeShield
           add.call('ok', 'cloud', "Rule server reachable in #{ms} ms (HTTP 200): #{cnt.call('ip')} addresses, #{cnt.call('cidr')} ranges, #{cnt.call('dynamic_decoys') + cnt.call('dynamic_prefixes')} decoy rules, #{cnt.call('dynamic_uas')} agent signatures.")
           rsig = r[:headers]['x-shield-resp-sig'].to_s
           if rsig.empty?
-            add.call('info', 'rule-signature', 'This server does not sign rule updates; integrity rests on TLS.')
+            add.call('info', 'rule-signature', 'The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); without it the engine cannot tell who wrote the rules. The engine does not apply such an update unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 is set.')
           else
             want = OpenSSL::HMAC.hexdigest('SHA256', sec, "resp\n#{nonce}\n200\n#{OpenSSL::Digest::SHA256.hexdigest(r[:body])}")
             good = rsig.bytesize == want.bytesize && OpenSSL.fixed_length_secure_compare(rsig, want)

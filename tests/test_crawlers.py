@@ -169,7 +169,7 @@ class CrawlerTests(unittest.TestCase):
         self.assertIsNone(t.decide_request("GET", "/.env", "", "", ip2, {}, client_scope=scope2))
 
     def test_blocklist_quarantine_and_burst_do_not_apply(self):
-        s = Shield(burst="quarantine", burst_threshold=10)
+        s = Shield(burst="quarantine", burst_threshold=10, require_signed_lists=False)
         rs._OPENER = Opener(lambda url: (200, json.dumps({"version": "v1", "ip": [G, HOSTING], "cidr": [V["sample"]["bingbot"] + "/32"]})))
         s.cloud_enabled, s.key_id, s._sec = True, "sk_test_000000000000", "shs_test"
         try:

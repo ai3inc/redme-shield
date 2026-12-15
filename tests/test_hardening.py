@@ -79,13 +79,30 @@ class FakeOpener:
         return FakeResp(status, body, headers)
 
 
-def cloud_shield(handler, **kw):
+def resp_sig(req, body, secret=b"shs_test"):
+    """The signature the real rule server puts on a 200 answer (the nonce is the one of the request)."""
+    raw = body if isinstance(body, bytes) else body.encode()
+    return hmac.new(secret, f"resp\n{req.get_header('X-shield-nonce')}\n200\n{hashlib.sha256(raw).hexdigest()}".encode(), hashlib.sha256).hexdigest()
+
+
+def signing(handler):
+    """The rule server of these tests signs its rules documents, as the real one does, unless the handler signs (or
+    leaves out the signature) itself: `sign=False` in `cloud_shield`."""
+    def signed(req):
+        status, body, headers = handler(req)
+        if status == 200 and "/v1/lists" in req.full_url and not any(str(k).lower() == "x-shield-resp-sig" for k in (headers or {})):
+            headers = dict(headers or {}, **{"x-shield-resp-sig": resp_sig(req, body)})
+        return status, body, headers
+    return signed
+
+
+def cloud_shield(handler, sign=True, **kw):
     """A paired Shield without background threads, wired to a stub transport."""
     events = []
     s = Shield(on_event=events.append, **kw)
     s.cloud_enabled, s.key_id, s._sec = True, "sk_test_000000000000", "shs_test"
     s._cloud["state"] = "starting"
-    op = FakeOpener(handler)
+    op = FakeOpener(signing(handler) if sign else handler)
     rs._OPENER = op
     return s, op, events
 
@@ -93,7 +110,7 @@ def cloud_shield(handler, **kw):
 def with_lists(s, lists):
     saved = rs._OPENER
     saved_state = (s.cloud_enabled, s.key_id, s._sec)
-    rs._OPENER = FakeOpener(lambda req: (200, json.dumps(dict(version="v-test", **lists)), {}))
+    rs._OPENER = FakeOpener(signing(lambda req: (200, json.dumps(dict(version="v-test", **lists)), {})))
     s.cloud_enabled, s.key_id, s._sec = True, "sk_test_000000000000", "shs_test"
     try:
         assert s.refresh_now() is True, s.last_error
@@ -334,7 +351,7 @@ class TestCloudResilience(unittest.TestCase):
                 headers["x-shield-resp-sig"] = hmac.new(b"shs_test", f"resp\n{nonce}\n200\n{hashlib.sha256(body.encode()).hexdigest()}".encode(), hashlib.sha256).hexdigest()
             return 200, body.replace("198.51.100.9", "198.51.100.8") if flags["tamper"] else body, headers
 
-        s, op, _ = cloud_shield(handler, require_signed_lists=True)
+        s, op, _ = cloud_shield(handler, sign=False)   # signed rules documents are the default
         self.assertTrue(s.refresh_now(), s.last_error)
         self.assertTrue(s.stats()["cloud"]["signed_lists"])
         flags["tamper"] = True
@@ -547,21 +564,24 @@ class TestListsCache(unittest.TestCase):
         os.mkdir(self.path)
         self.assertFalse(self.loads(), "a folder")
 
-    def test_with_require_signed_lists_only_a_copy_of_a_signed_document_is_used(self):
+    def test_by_default_only_a_copy_of_a_signed_document_is_used(self):
         self.put(cache_blob(self.DOC, signed=False))
-        self.assertTrue(self.loads())
+        self.assertFalse(self.loads())
         self.assertFalse(self.loads(require_signed_lists=True))
+        self.assertTrue(self.loads(require_signed_lists=False), "the operator switched the requirement off")
         self.put(cache_blob(self.DOC, signed=True))
-        self.assertTrue(self.loads(require_signed_lists=True))
+        self.assertTrue(self.loads())
+        self.assertTrue(self.loads(require_signed_lists=False))
         # Whether it was signed cannot be changed by whoever can write the file: it is inside what the MAC covers.
         self.put(cache_blob(self.DOC, signed=False).replace(b'"signed":false', b'"signed":true'))
-        self.assertFalse(self.loads(require_signed_lists=True))
         self.assertFalse(self.loads())
+        self.assertFalse(self.loads(require_signed_lists=False))
 
     def test_an_unsigned_answer_is_kept_as_unsigned(self):
-        s, op, _ = cloud_shield(lambda req: (200, json.dumps(self.DOC), {}), cache_path=self.path)
+        s, op, _ = cloud_shield(lambda req: (200, json.dumps(self.DOC), {}), sign=False, require_signed_lists=False, cache_path=self.path)
         self.assertTrue(s.refresh_now(), s.last_error)
-        self.assertTrue(self.loads())
+        self.assertTrue(self.loads(require_signed_lists=False))
+        self.assertFalse(self.loads())
         self.assertFalse(self.loads(require_signed_lists=True))
 
     def test_writing_never_follows_a_link_at_the_destination_or_at_the_old_temporary_name(self):
@@ -1252,6 +1272,35 @@ class TestBoundsAndStats(unittest.TestCase):
             s.blocked(ip=f"198.51.{i & 255}.{(i >> 8) & 255}")
         us = (time.perf_counter() - t0) * 1e6 / 5000
         self.assertLess(us, 60, f"lookup took {us:.1f}us/op")
+
+
+class TestBrowserMarker(unittest.TestCase):
+    """What marks a request as a browser's: headers in the form a browser writes them, not any value."""
+
+    def test_the_forms_a_browser_writes(self):
+        sent = rs._sent_by_browser
+        for v in ("cross-site", "same-origin", "same-site", "none", "Same-Site", " NONE "):
+            self.assertTrue(sent({"sec-fetch-site": v}), v)
+        for v in ("", "anything", "yes", "1", "same-site, none", "cross_site"):
+            self.assertFalse(sent({"sec-fetch-site": v}), v)
+        self.assertTrue(sent({"sec-fetch-site": ["same-origin", "x"]}), "the first value of a repeated header")
+        self.assertFalse(sent({"sec-fetch-site": ["x", "same-origin"]}))
+        for v in ("null", "NULL", "https://app.example.com", "http://localhost:8080", "HTTP://X", "chrome-extension://abcdef", "  https://app.example.com  ", "https://[::1]:3000", "null "):
+            self.assertTrue(sent({"origin": v}), v)
+        for v in ("", "x", "https://", "://x", "1http://x", "https:/x", "https://a b", "https://a\tb", "https://a/b", "nullx", "h" * 33 + "://x"):
+            self.assertFalse(sent({"origin": v}), repr(v))
+        self.assertTrue(sent({"origin": "https://" + "a" * 255}), "a host of 255 characters")
+        self.assertFalse(sent({"origin": "https://" + "a" * 256}), "a host of 256 characters")
+        self.assertFalse(sent({"origin": "https://" + "a" * 295}), "longer than any Origin")
+        self.assertTrue(sent({"upgrade-insecure-requests": "1"}))
+        self.assertTrue(sent({"upgrade-insecure-requests": " 1 "}))
+        for v in ("", "0", "11", "true", "yes"):
+            self.assertFalse(sent({"upgrade-insecure-requests": v}), v)
+        self.assertFalse(sent({"upgrade-insecure-requests": "1"}, False), "not where a page load cannot be the cause")
+        self.assertTrue(sent({"upgrade-insecure-requests": "1", "origin": "null"}, False))
+        self.assertTrue(sent({"sec-fetch-site": "none"}, False))
+        self.assertFalse(sent({}))
+        self.assertFalse(sent({"origin": 5, "sec-fetch-site": None}))
 
 
 if __name__ == "__main__":

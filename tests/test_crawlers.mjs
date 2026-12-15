@@ -94,7 +94,7 @@ test('a forwarded claim is not an address: only the trust boundary decides', () 
 });
 
 test('paired blocklist, local quarantine and burst quarantine do not apply to a crawler address', async () => {
-  const s = new Shield({ burst: 'quarantine', burstThreshold: 10 });
+  const s = new Shield({ burst: 'quarantine', burstThreshold: 10, requireSignedLists: false });
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ version: 'v1', ip: [G, HOSTING], cidr: [`${V.sample.bingbot}/32`] }), { status: 200 });
   s.cloudEnabled = true; s.keyId = 'sk_test_000000000000'; s._sec = 'shs_test';

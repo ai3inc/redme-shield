@@ -596,6 +596,90 @@ class TestResponses(Paired):
         self.assertEqual(h.s.stats()["dlp"]["partial"], 1)
         self.assertEqual(len(log), 4, "nothing is sent after the response has ended")
 
+    def test_a_key_in_two_pieces_with_the_hold_ending_between_does_not_go_out_whole(self):
+        first = b"a=" + KEY[:30].encode()          # `zz-test-` and 22 more: short of the 40 a key has, so the wait ends with it as it is
+        second = KEY[30:].encode() + b" "
+        whole = first + second
+        # ASGI: the 100 ms timer ends the wait (the pause is long after it, however busy the machine is).
+        h = self.paired()
+        r = asgi(h.s, body=[first, second], ctype=b"text/plain", length=False, pause=0.5)
+        self.assertEqual(r["order"], ["http.response.start", "http.response.body", "http.response.body", "http.response.body"])
+        sent = [m["body"] for _, m in r["sent"] if m["type"] == "http.response.body"]
+        self.assertEqual(sent[:2], [b"a=", KEY[:30].encode()], "the first part went out when the timer ended the wait")
+        self.assertNotIn(KEY.encode(), r["body"])
+        self.assertEqual(len(r["body"]), len(whole))
+        self.assertTrue(r["body"].startswith(first))
+        self.assertNotEqual(sent[2][:21], KEY[30:].encode(), "what follows of the value is replaced when it comes")
+        self.assertEqual(sent[2][21:], b" ")
+        self.assertEqual(h.s.stats()["dlp"]["partial"], 1)
+        # WSGI: nothing is sent between two pieces, so the held part joins the next piece (no timer, no release)...
+        h = self.paired()
+        r = wsgi(h.s, body=[first, second], how="generator", ctype="text/plain")
+        self.assertEqual(r["pieces"][0], b"a=")
+        self.assertNotIn(KEY.encode(), r["body"])
+        self.assertEqual(len(r["body"]), len(whole))
+        self.assertEqual(h.s.stats()["dlp"]["swapped"], 1)
+        # ...and when the hold does end between two pieces (here the engine is made to let go before the second piece
+        # is looked at, as the timer does in ASGI) the wrapper passes on what was let go and the replaced rest.
+        real_feed = rs._DlpEngine.feed
+
+        def feed_after_the_hold_ended(eng, st, chunk, final):
+            let_go = eng.release(st) if st.carry and chunk and not final else b""
+            return let_go + real_feed(eng, st, chunk, final)
+
+        rs._DlpEngine.feed = feed_after_the_hold_ended
+        self.addCleanup(setattr, rs._DlpEngine, "feed", real_feed)
+        h = self.paired()
+        r = wsgi(h.s, body=[first, second], how="generator", ctype="text/plain")
+        self.assertEqual(r["pieces"][0], b"a=")
+        self.assertTrue(r["pieces"][1].startswith(KEY[:30].encode()))
+        self.assertNotIn(KEY.encode(), r["body"])
+        self.assertEqual(len(r["body"]), len(whole))
+        self.assertNotEqual(r["body"][len(first):len(first) + 21], KEY[30:].encode())
+        self.assertTrue(r["body"].endswith(b" "))
+
+    def test_what_follows_of_a_value_that_was_let_go_is_replaced_within_limits(self):
+        def out_of(parts):
+            r = run({"release_after": [0]}, parts)
+            self.assertEqual(r["partial"], 1)
+            return r["out"], b"".join(r["out"])
+
+        # At most 512 bytes of the rest are replaced; the value itself is longer than that.
+        rest = b"A1" * 400
+        _, got = out_of([b"a=zz-test-Ab3dEf6hIj9k", rest])
+        self.assertEqual(len(got), 22 + len(rest))
+        self.assertEqual(got[:22], b"a=zz-test-Ab3dEf6hIj9k")
+        self.assertEqual(got[22 + 512:], rest[512:])
+        self.assertGreater(sum(1 for a, b in zip(got[22:22 + 512], rest) if a != b), 400)
+        # A key block: line ends and backslashes inside the rest stay, the end line is not touched.
+        body = b"MIIEvAIBADANBgkq\r\nhkiG9w0BAQEF\\nAASCBKYwggSi\n"
+        end = b"-----END PRIVATE KEY-----\n"
+        _, got = out_of([b"-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC", body + end])
+        rest_out = got[len(b"-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC"):]
+        self.assertEqual(len(rest_out), len(body + end))
+        self.assertTrue(rest_out.endswith(end))
+        kept = [k for k, b in enumerate(body) if b in (10, 13, 92)]
+        self.assertEqual(len(kept), 4)
+        for k in kept:
+            self.assertEqual(rest_out[k], body[k], k)
+        self.assertGreater(sum(1 for k, b in enumerate(body) if k not in kept and rest_out[k] != b), 0.8 * (len(body) - len(kept)))
+        # A value that is only masked is masked in the rest too, whole.
+        _, got = out_of([b"zzm_AbCdEfGh01", b"23456789AbCdEf and on"])
+        self.assertEqual(got, b"zzm_AbCdEfGh01" + b"*" * 14 + b" and on")
+        # A rule that only counts changes nothing in the rest, and neither does a rest that ends the value short of a key.
+        _, got = out_of([b"zzd-0123456789abcdef", b"0123456789abcdef0123 "])
+        self.assertEqual(got, b"zzd-0123456789abcdef0123456789abcdef0123 ")
+        _, got = out_of([b"a=zz-test-Ab3d", b"Ef6h and the text goes on"])
+        self.assertEqual(got, b"a=zz-test-Ab3dEf6h and the text goes on")
+        # Whatever goes wrong while the wait is ended, what was held goes out as it is, the check stops, and nothing is raised.
+        eng = engine()
+        st = eng.begin(V["ip"])
+        eng.feed(st, b"a=zz-test-Ab3dEf6hIj9k", False)
+        st.held = object()
+        self.assertEqual(eng.release(st), b"zz-test-Ab3dEf6hIj9k")
+        self.assertTrue(st.done)
+        self.assertEqual((st.why, st.carry, st.cont), ("error", b"", None))
+
     def test_asgi_other_messages_and_failures_pass(self):
         h = self.paired()
         # A message kind the check does not know, and a body that is not bytes.

@@ -308,7 +308,7 @@ test('file store: the counter is updated under a lock held across the read and t
         T::eq(trim((string) file_get_contents($dir . '/state/.n')), '2');
         $fs->set('q/third', 2, 60); // not a new file
         T::eq(trim((string) file_get_contents($dir . '/state/.n')), '2');
-        // The figure is exact when several processes make files at the same time.
+        // The figure is about right when several processes make files at the same time.
         $script = $dir . '/make.php';
         file_put_contents($script, '<?php require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . '; $fs = new RedmeShield\Store\FileStore($argv[1], 100000); for ($i = 0; $i < 60; $i++) { $fs->set("w" . $argv[2] . "/" . $i, 1, 600); }');
         $procs = [];
@@ -320,11 +320,12 @@ test('file store: the counter is updated under a lock held across the read and t
                 proc_close($pr);
             }
         }
-        // A process that cannot get the lock within its short wait leaves the figure as it is (the figure only has
-        // to be about right, and a request never waits long for it), so a few of the 360 may be missing. Without
-        // the lock, most of them would be.
+        // The figure is approximate by design: a process that cannot get the lock within its short wait (about 25 ms)
+        // leaves it as it is, so some of the 360 may be missing, more on a slow or busy machine. The bound therefore
+        // does not depend on machine speed: never above 360, and far above what a read and write without the lock
+        // leave (a few dozen).
         $n = (int) trim((string) file_get_contents($dir . '/many/.n'));
-        T::ok($n >= 340 && $n <= 360, 'six processes, sixty new files each: ' . $n);
+        T::ok($n >= 300 && $n <= 360, 'six processes, sixty new files each: about 360, got ' . $n);
     } finally {
         rm_rf($dir);
     }
@@ -665,7 +666,11 @@ function paired(array $lists, array $extra = [], ?array &$calls = null): Shield
     $calls = [];
     $transport = static function ($method, $url, $headers, $body) use ($lists, &$calls) {
         $calls[] = ['method' => $method, 'url' => $url, 'body' => $body];
-        return ['status' => 200, 'headers' => [], 'body' => substr($url, -9) === '/v1/lists' ? json_encode($lists) : '{}', 'error' => ''];
+        if (substr($url, -9) === '/v1/lists') {
+            $doc = (string) json_encode($lists);
+            return ['status' => 200, 'headers' => ['x-shield-resp-sig' => resp_sig($headers, 200, $doc, 'shs_0123456789abcdef')], 'body' => $doc, 'error' => ''];
+        }
+        return ['status' => 200, 'headers' => [], 'body' => '{}', 'error' => ''];
     };
     $s = new Shield($extra + ['store' => new MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'url' => 'https://rules.example', 'keyId' => 'sk_app_0123456789ab', 'secret' => 'shs_0123456789abcdef', 'transport' => $transport]);
     T::eq($s->refreshNow(), true);

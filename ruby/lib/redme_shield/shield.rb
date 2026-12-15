@@ -69,10 +69,9 @@ module RedmeShield
       @quarantine_ttl_ms = [[(opts[:quarantine_ttl_ms] || 1_800_000).to_i, 10_000].max, MAX_QUARANTINE_MS].min
       stale = opts.key?(:lists_max_stale_ms) ? opts[:lists_max_stale_ms] : env['REDME_SHIELD_LISTS_MAX_STALE_MS']
       @lists_max_stale_ms = stale.nil? || stale.to_s.empty? ? 86_400_000 : [0, stale.to_i].max
-      @require_signed_lists = opts[:require_signed_lists] == true || RedmeShield.env_flag(env['REDME_SHIELD_REQUIRE_SIGNED_LISTS'])
-      # Once the rule server has signed a rules document, this process takes no unsigned one from it any more
-      # (require_signed_lists: false / REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches that off).
-      @signed_sticky = !(opts[:require_signed_lists] == false || OFF_WORDS.include?(env['REDME_SHIELD_REQUIRE_SIGNED_LISTS'].to_s.strip.downcase))
+      # Rule updates are signed by default: a rules document without a valid response signature is refused as a whole
+      # (require_signed_lists: false / REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches that off: the 6.4.0 behaviour).
+      @require_signed_lists = opts[:require_signed_lists] != false && !OFF_WORDS.include?(env['REDME_SHIELD_REQUIRE_SIGNED_LISTS'].to_s.strip.downcase)
       @last_304_signed = false
       @extra_decoys = {}
       (opts[:extra_decoys] || {}).each { |k, v| @extra_decoys[k.to_s.downcase] = v.to_s if k.to_s.start_with?('/') }
@@ -94,7 +93,7 @@ module RedmeShield
       @sbom_try = nil
       @started = now_ms
       @cloud = { state: @cloud_enabled ? 'starting' : 'off', fails: 0, paused_until: 0, last_ok: 0, lists_ok: 0, lists_expired: false, next_refresh: 0, signed_lists: false, skew_s: nil,
-                 saw_signed: false, signed_at: @started, recheck_ms: (45 + (rand * 30)) * 60_000 }
+                 signed_at: @started, recheck_ms: (45 + (rand * 30)) * 60_000 }
       @ev_tokens = 20.0
       @ev_refill = now_ms
       @ev_seen = {}
@@ -274,20 +273,34 @@ module RedmeShield
       !canary_in(text.to_s, [CANARY_MAX_WINDOWS]).empty?
     end
 
-    # True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
-    # Upgrade-Insecure-Requests). A page, another site's or the application's own script copying a value out of a link,
-    # can make a browser put a value into any header, so a canary in a browser request does not prove who took it.
-    # Requests from tools carry none of these headers.
-    def sent_by_browser?(headers)
-      sfs = headers['sec-fetch-site']
-      return true if sfs.is_a?(Array) || (sfs.is_a?(String) && !sfs.empty?)
+    # What a browser writes in Sec-Fetch-Site, and in Origin (a scheme, "://" and a host, or "null"). Whitespace as a
+    # header value reaches us (bytes): the ASCII ones and the no-break space, as the Node.js engine counts it.
+    SEC_FETCH_SITE_VALUES = %w[cross-site same-origin same-site none].freeze
+    ORIGIN_RX = %r{\A(?:null|[a-z][a-z0-9+.-]{0,31}://[^ \t\n\v\f\r\xA0/]{1,255})\z}in
+    HEADER_TRIM_RX = /\A[ \t\n\v\f\r\xA0]+|[ \t\n\v\f\r\xA0]+\z/n
+    private_constant :SEC_FETCH_SITE_VALUES, :ORIGIN_RX, :HEADER_TRIM_RX
 
-      origin = headers['origin']
-      return true if origin.is_a?(Array) || (origin.is_a?(String) && !origin.empty?)
+    # The first value of a header that came more than once, as bytes; '' when it is not a string.
+    def first_header_value(v)
+      v = v.first if v.is_a?(Array)
+      v.is_a?(String) ? v.b : ''
+    end
 
-      # Sent by browsers with a page load, also to plain-http sites, where Sec-Fetch-Site is left out.
-      uir = headers['upgrade-insecure-requests']
-      uir.is_a?(Array) || (uir.is_a?(String) && !uir.empty?)
+    # True when the request was assembled by a web browser: it carries Sec-Fetch-Site or Origin in the form a browser
+    # writes them, or (`page_load`) Upgrade-Insecure-Requests: 1, which a browser sends with a page load, also to
+    # plain-http sites, where Sec-Fetch-Site is left out. A page, another site's or the application's own script
+    # copying a value out of a link, can make a browser ask for any path and put a value into a URL, a cookie or a
+    # Basic credential, so such a request does not prove who wanted it. Requests from tools carry none of these
+    # headers. `page_load` is false where a page load cannot be the cause: a page cannot make a browser load a page
+    # with a credential header of its own choosing (other than Basic, through the address).
+    def sent_by_browser?(headers, page_load = true)
+      sfs = first_header_value(headers['sec-fetch-site'])
+      return true if !sfs.empty? && SEC_FETCH_SITE_VALUES.include?(sfs.gsub(HEADER_TRIM_RX, '').downcase)
+
+      origin = first_header_value(headers['origin'])
+      return true if !origin.empty? && origin.bytesize <= 300 && ORIGIN_RX.match?(origin.gsub(HEADER_TRIM_RX, ''))
+
+      page_load && first_header_value(headers['upgrade-insecure-requests']).gsub(HEADER_TRIM_RX, '') == '1'
     end
 
     # Where a replayed canary can arrive, and what it proves. Returns nil or [nonce, where]:
@@ -341,7 +354,11 @@ module RedmeShield
         end
         next if hit.empty?
 
-        return [hit, sent_by_browser?(headers) ? 'browser' : 'credential'] if CREDENTIAL_HEADER_RX.match?(k) && k != 'cookie' && k != 'set-cookie'
+        if CREDENTIAL_HEADER_RX.match?(k) && k != 'cookie' && k != 'set-cookie'
+          # Upgrade-Insecure-Requests counts for a Basic credential only (see sent_by_browser?).
+          basic = %w[authorization proxy-authorization].include?(k) && /\Abasic /i.match?(v)
+          return [hit, sent_by_browser?(headers, basic) ? 'browser' : 'credential']
+        end
 
         if k == 'cookie'
           cookie = [hit, 'cookie']

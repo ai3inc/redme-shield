@@ -36,7 +36,10 @@ function mkShield(cfg = {}, extra = {}) {
 async function withLists(s, lists) {
   // Feed a lists document through the real refresh path with a stubbed transport.
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify({ version: 'v-test', ...lists }), { status: 200 });
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.stringify({ version: 'v-test', ...lists });
+    return new Response(body, { status: 200, headers: { 'x-shield-resp-sig': crypto.createHmac('sha256', 'shs_test').update(`resp\n${init.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(body).digest('hex')}`).digest('hex') } });
+  };
   s.cloudEnabled = true; s.keyId = 'sk_test_000000000000'; s._sec = 'shs_test';
   try { assert.equal(await s.refreshNow(), true); } finally { globalThis.fetch = realFetch; s.cloudEnabled = false; }
 }
@@ -130,7 +133,18 @@ for (const sc of V.scenarios) {
 function cloudShield(handler, opts = {}) {
   const calls = [];
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init) => { calls.push({ url: String(url), init }); return handler(String(url), init, calls.length); };
+  // The rule server of these tests signs its rules documents, as the real one does, unless the handler signs (or
+  // leaves out the signature) itself: `opts.sign === false`.
+  const sign = opts.sign !== false;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    const r = await handler(String(url), init, calls.length);
+    if (!sign || !(r instanceof Response) || r.status !== 200 || !String(url).includes('/v1/lists') || r.headers.has('x-shield-resp-sig')) return r;
+    const body = await r.text();
+    const headers = Object.fromEntries(r.headers);
+    headers['x-shield-resp-sig'] = crypto.createHmac('sha256', 'shs_test').update(`resp\n${init.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(body).digest('hex')}`).digest('hex');
+    return new Response(body, { status: 200, headers });
+  };
   const events = [];
   const s = new Shield({ url: 'https://cloud.invalid', keyId: 'sk_test_000000000000', secret: 'shs_test', onEvent: (e) => events.push(e), ...opts });
   s.close();
@@ -234,7 +248,7 @@ test('response signature: verified when present, tampering rejected, requireSign
       headers['x-shield-resp-sig'] = mac;
     }
     return new Response(tamper ? body.replace('198.51.100.9', '198.51.100.8') : body, { status: 200, headers });
-  }, { requireSignedLists: true });
+  }, { sign: false });
   try {
     await tickAsync();
     assert.equal(h.s.stats().cloud.signedLists, true);

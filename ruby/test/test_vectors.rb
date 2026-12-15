@@ -77,10 +77,13 @@ def call_step(mw, step, bodies)
   { got: status, body: body.join, hdr: hdr }
 end
 
+# The rule server of these scenarios signs its rules documents with the pairing secret, as the real one does.
 def lists_transport(lists)
-  lambda do |method, url, _headers, _body, _timeout, _max|
+  lambda do |method, url, headers, _body, _timeout, _max|
     if method == 'GET' && url.end_with?('/v1/lists')
-      { status: 200, headers: {}, body: JSON.generate({ 'version' => 'v-test' }.merge(lists)), error: '' }
+      text = JSON.generate({ 'version' => 'v-test' }.merge(lists))
+      sig = OpenSSL::HMAC.hexdigest('SHA256', 'shs_test', "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest(text)}")
+      { status: 200, headers: { 'x-shield-resp-sig' => sig }, body: text, error: '' }
     else
       { status: 200, headers: {}, body: '{}', error: '' }
     end

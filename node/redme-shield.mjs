@@ -69,17 +69,22 @@ const CANARY_STUFFED = '000000000000';   // stands for the nonce when a request 
 const UNSETTLED_PATH_RX = /\/\.{1,2}(?:\/|$)|\/\/|\\|%2f|%5c|%2e/;
 const ETAG_RX = /^[\x21-\x7e]{1,128}$/;
 
-// True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or Upgrade-Insecure-Requests). A page — another
-// site's, or the application's own script copying a value out of a link — can make a browser put a value into any
-// header, so a canary in a browser request does not prove who took it. Requests from tools carry neither header.
-function sentByBrowser(headers) {
-  const sfs = headers['sec-fetch-site'];
-  if (typeof sfs === 'string' ? sfs !== '' : Array.isArray(sfs)) return true;
-  const origin = headers.origin;
-  if (typeof origin === 'string' ? origin !== '' : Array.isArray(origin)) return true;
-  // Sent by browsers with a page load, also to plain-http sites, where Sec-Fetch-Site is left out.
-  const uir = headers['upgrade-insecure-requests'];
-  return typeof uir === 'string' ? uir !== '' : Array.isArray(uir);
+// True when the request was assembled by a web browser: it carries Sec-Fetch-Site or Origin in the form a browser
+// writes them, or (`pageLoad`) Upgrade-Insecure-Requests: 1, which a browser sends with a page load, also to plain-http
+// sites, where Sec-Fetch-Site is left out. A page — another site's, or the application's own script copying a value out
+// of a link — can make a browser ask for any path and put a value into a URL, a cookie or a Basic credential, so such
+// a request does not prove who wanted it. Requests from tools carry none of these headers.
+// `pageLoad` is false where a page load cannot be the cause: a page cannot make a browser load a page with a
+// credential header of its own choosing (other than Basic, through the address).
+const SEC_FETCH_SITE_VALUES = new Set(['cross-site', 'same-origin', 'same-site', 'none']);
+const ORIGIN_RX = /^(?:null|[a-z][a-z0-9+.-]{0,31}:\/\/[^\s\/]{1,255})$/i;
+const firstValue = (v) => (typeof v === 'string' ? v : Array.isArray(v) && typeof v[0] === 'string' ? v[0] : '');
+function sentByBrowser(headers, pageLoad = true) {
+  const sfs = firstValue(headers['sec-fetch-site']);
+  if (sfs && SEC_FETCH_SITE_VALUES.has(sfs.trim().toLowerCase())) return true;
+  const origin = firstValue(headers.origin);
+  if (origin && origin.length <= 300 && ORIGIN_RX.test(origin.trim())) return true;
+  return pageLoad && firstValue(headers['upgrade-insecure-requests']).trim() === '1';
 }
 const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
 
@@ -819,6 +824,16 @@ const DLP_CLASS = (() => { const t = new Uint8Array(256).fill(8); for (let c = 9
 const DLP_URI_END = (() => { const t = new Uint8Array(256); for (let c = 0; c <= 32; c++) t[c] = 1; for (let c = 127; c < 256; c++) t[c] = 1; for (const ch of '"\'<>\\`/?#') t[ch.charCodeAt(0)] = 1; return t; })();
 // Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
 const DLP_NOT_BEFORE_CARD = (() => { const t = dlpTable(DLP_ALPHABETS.b62 + '.-_/=+#%&'); for (let c = 128; c < 256; c++) t[c] = 1; return t; })();
+// Bytes a value can go on with after a piece of it was let go (see DlpEngine.release): [a key block, a card number,
+// anything else]. A key block goes on over line ends, a card number over digits, spaces and dashes.
+const DLP_GOES_ON = (() => {
+  const pem = dlpTable(`${DLP_ALPHABETS.b64}=\r\n\\`);
+  const card = dlpTable('0123456789 -');
+  const other = new Uint8Array(256);
+  for (let c = 33; c < 127; c++) other[c] = 1;
+  for (const ch of '"\'<>\\`@,;&(){}[]') other[ch.charCodeAt(0)] = 0;
+  return [pem, card, other];
+})();
 // Bytes that mean the content is not text: control characters, and bytes that never occur in UTF-8.
 const DLP_BINARY = (() => { const t = new Uint8Array(256); for (let c = 0; c < 32; c++) if (c !== 9 && c !== 10 && c !== 12 && c !== 13 && c !== 27) t[c] = 1; t[0xc0] = 1; t[0xc1] = 1; for (let c = 0xf5; c < 256; c++) t[c] = 1; return t; })();
 
@@ -974,6 +989,7 @@ function dlpSkip(buf, i, n, first, pair, before) {
   return n;
 }
 
+const DLP_CARD_ENT = Object.freeze({ type: 'card', rule: null });
 const DLP_NO = 0;
 const DLP_NEED = 1;
 const DLP_HIT = 2;
@@ -1036,7 +1052,7 @@ class DlpEngine {
 
   // A new response. `tail` is the last four bytes passed on (context for the checks at the start of a piece).
   begin(ip, clock = nowMs) {
-    return { ip, clock, carry: null, tail: [0, 0, 0, 0], scanned: 0, spent: 0, done: false, changed: false, found: null, partial: 0, why: '' };
+    return { ip, clock, carry: null, held: null, cont: null, tail: [0, 0, 0, 0], scanned: 0, spent: 0, done: false, changed: false, found: null, partial: 0, why: '' };
   }
 
   // Bytes are deterministic for (salt, rule, length); the value being replaced is never an input.
@@ -1286,6 +1302,25 @@ class DlpEngine {
       let own = false;
       if (st.carry) { raw = buf = chunk && chunk.length ? Buffer.concat([st.carry, chunk]) : st.carry; own = true; st.carry = null; }
       if (!buf || !buf.length) return buf;
+      st.held = null;
+      // The first part of a value went out when the wait for the rest ended (see release). What follows of that
+      // value is replaced here, so that the two parts do not add up to the value.
+      if (st.cont) {
+        const ct = st.cont;
+        const lim = Math.min(buf.length, ct.left);
+        let j = 0;
+        while (j < lim && ct.ok[buf[j]]) j++;
+        const open = j === buf.length; // the end of the value is not in this piece
+        if (j > 0 && (open || ct.len + j >= ct.min)) {
+          if (!own) { buf = Buffer.from(buf); own = true; }
+          const fill = ct.mask ? null : this.#filler(ct.rule, j, ct.alpha);
+          for (let k = 0; k < j; k++) if (buf[k] > 32 && buf[k] !== 92) buf[k] = fill ? fill[k] : 42;
+          st.changed = true;
+        }
+        ct.len += j;
+        ct.left -= j;
+        if (!open || ct.left <= 0) st.cont = null;
+      }
       let n = buf.length;
       let asEnd = final;
       // Past the size limit the rest of the response is not looked at.
@@ -1330,7 +1365,7 @@ class DlpEngine {
         }
         if (res === DLP_NO && (f & 2)) { ent = null; res = this.#card(st, buf, i, n, asEnd); }
         if (res === DLP_NO) continue;
-        if (res === DLP_NEED) { hold = i; break; }
+        if (res === DLP_NEED) { hold = i; st.held = ent || DLP_CARD_ENT; break; }
         const rule = ent ? ent.rule : this.#luhn;
         const s = m.s;
         const e = m.e;
@@ -1365,15 +1400,38 @@ class DlpEngine {
     }
   }
 
-  // What is still waiting goes out as it is (the next piece did not come in time).
+  // What is still waiting goes out (the next piece did not come in time). It is looked at as if the response ended
+  // here, and when its rule replaces values, the rest of the value is replaced when it comes (see feed): a value
+  // written in two pieces with a pause between them does not go out whole.
   release(st) {
     const c = st.carry;
+    const held = st.held;
     st.carry = null;
-    if (c && c.length) {
-      st.partial++;
+    st.held = null;
+    if (!c || !c.length) return c;
+    st.partial++;
+    const rule = held ? (held.rule || this.#luhn) : null;
+    if (!rule || !this.swap || rule.act === 'detect' || st.done) {
       for (let k = Math.max(0, c.length - 4); k < c.length; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = c[k]; }
+      return c;
     }
-    return c;
+    st.carry = c;
+    let out = this.feed(st, null, true);
+    if (st.carry) { out = out && out.length ? Buffer.concat([out, st.carry]) : st.carry; st.carry = null; }
+    st.held = null;
+    if (!st.done) {
+      const type = held.type;
+      st.cont = {
+        rule,
+        ok: type === 'pem' ? DLP_GOES_ON[0] : type === 'card' ? DLP_GOES_ON[1] : DLP_GOES_ON[2],
+        alpha: type === 'pem' ? DLP_ALPHABETS.b64 : (held.alpha || DLP_ALPHABETS.b62),
+        mask: type === 'card' || rule.act === 'mask',
+        len: c.length,
+        min: type === 'prefix' || type === 'fixed' ? (rule.min || 0) : 0,
+        left: type === 'pem' ? 16384 : 512,
+      };
+    }
+    return out;
   }
 }
 
@@ -1922,7 +1980,7 @@ export class Shield {
     this.quarantineTtlMs = Math.max(10_000, Math.min(86_400_000, Number(opts.quarantineTtlMs || 1_800_000)));
     const stale = opts.listsMaxStaleMs ?? process.env.REDME_SHIELD_LISTS_MAX_STALE_MS;
     this.listsMaxStaleMs = stale === undefined || stale === null || stale === '' ? 86_400_000 : Math.max(0, Number(stale) || 0);
-    this.requireSignedLists = opts.requireSignedLists === true || envFlag(process.env.REDME_SHIELD_REQUIRE_SIGNED_LISTS);
+    this.requireSignedLists = opts.requireSignedLists !== false && !OFF_WORDS.includes(String(process.env.REDME_SHIELD_REQUIRE_SIGNED_LISTS ?? '').trim().toLowerCase());
     this.extraDecoys = new Map(Object.entries(opts.extraDecoys || {}).filter(([k]) => k.startsWith('/')).map(([k, v]) => [k.toLowerCase(), String(v)]));
     this._allowPaths = (opts.allowPaths ?? envList(process.env.REDME_SHIELD_ALLOW_PATHS)).filter((p) => typeof p === 'string' && p.startsWith('/')).map((p) => p.toLowerCase()).slice(0, 64);
     this._allowIps = buildIpSet(opts.allowIps ?? envList(process.env.REDME_SHIELD_ALLOW_IPS));
@@ -2319,7 +2377,9 @@ export class Shield {
       }
       if (!hit) continue;
       if (CREDENTIAL_HEADER_RX.test(k) && k !== 'cookie' && k !== 'set-cookie') {
-        return { nonce: hit, where: sentByBrowser(headers) ? 'browser' : 'credential' };
+        // Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser).
+        const basic = (k === 'authorization' || k === 'proxy-authorization') && /^basic /i.test(v);
+        return { nonce: hit, where: sentByBrowser(headers, basic) ? 'browser' : 'credential' };
       }
       if (k === 'cookie') cookie = { nonce: hit, where: 'cookie' };
       else if (!weak) weak = { nonce: hit, where: k === 'referer' ? k : 'header' };
@@ -4079,7 +4139,7 @@ export class Shield {
       ok = true;
     } catch (e) {
       this.lastError = String(e.message || e);
-      if (this.lastError === 'UNSIGNED_LISTS_REJECTED') this._log('warn', 'unsigned_lists', 'The rule server answered without a valid signature although rules documents are signed (requireSignedLists, or an earlier signed answer); the update was not applied.');
+      if (this.lastError === 'UNSIGNED_LISTS_REJECTED') this._log('warn', 'unsigned_lists', 'The rule server answered without a valid signature; the update was not applied and the rules in use stay in force. Rules documents must be signed unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 (requireSignedLists: false) is set.');
       if (this.lastError === 'STALE_LISTS_REJECTED') this._log('info', 'stale_lists', 'The rule server answered with a rules document older than the one in use; it was not applied.');
     }
     // Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.

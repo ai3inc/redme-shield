@@ -85,12 +85,15 @@ class HardeningTest < Minitest::Test
   def test_local_clients_are_not_reported_and_rules_not_applied_are_an_info_line
     calls = Queue.new
     events = Queue.new
-    transport = lambda do |method, url, _headers, body, _t, _m|
+    secret = 'shs_0123456789abcdef'
+    transport = lambda do |method, url, headers, body, _t, _m|
       calls << "#{method} #{URI.parse(url).path} #{body}"
-      resp = url.end_with?('/v1/lists') ? JSON.generate({ 'version' => 'v1', 'cidr' => ['198.51.0.0/16', '10.0.0.0/8', '203.0.113.0/24'], 'dynamic_uas' => ['mozilla/5.0'] }) : '{}'
-      { status: 200, headers: {}, body: resp, error: '' }
+      lists = url.end_with?('/v1/lists')
+      resp = lists ? JSON.generate({ 'version' => 'v1', 'cidr' => ['198.51.0.0/16', '10.0.0.0/8', '203.0.113.0/24'], 'dynamic_uas' => ['mozilla/5.0'] }) : '{}'
+      sig = lists ? { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', secret, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest(resp)}") } : {}
+      { status: 200, headers: sig, body: resp, error: '' }
     end
-    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: 'shs_0123456789abcdef', transport: transport, on_event: ->(e) { events << e })
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: secret, transport: transport, on_event: ->(e) { events << e })
     assert s.refresh_now
     notes = []
     notes << events.pop until events.empty?

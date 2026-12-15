@@ -7,13 +7,18 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 ### Fixed (all five engines)
 
 - **A decoy path asked for by a browser no longer gets the visitor blocked.** A request that carries `Sec-Fetch-Site`,
-  `Origin` or `Upgrade-Insecure-Requests` was assembled by a browser, and a page can make a browser ask for any path.
-  Such a request still gets the decoy and is still reported (marked `browser`), and nobody is quarantined for it. The
-  same already held for canaries. `stats()` counts these requests (`decoyBrowser`; `decoy_browser` in Python and Ruby,
-  `DecoyBrowser` in Go). A tool that sets one of these headers on its own requests is not quarantined for a decoy either; it still
-  gets the decoy, and a canary it takes from there and uses still gets it blocked.
+  `Origin` or `Upgrade-Insecure-Requests: 1`, in the form a browser writes them, was assembled by a browser, and a page
+  can make a browser ask for any path. Such a request still gets the decoy and is still reported (marked `browser`),
+  and nobody is quarantined for it. A browser request without any of these headers (an old browser, an image loaded
+  by a mail client or on a plain-http site) is handled as before. `stats()` counts these requests (`decoyBrowser`;
+  `decoy_browser` in Python and Ruby, `DecoyBrowser` in Go). A tool that sets one of these headers on its own requests
+  is not quarantined for a decoy either; it still gets the decoy, and a canary it takes from there and sends in a
+  credential header is handled as in 6.4.0.
+- **`Sec-Fetch-Site` and `Origin` count only in the form a browser writes them**, for canaries as well.
 - **`clientIpHeader` with several values.** When the header you name holds more than one value, the last one (the one
-  your proxy wrote) is used, not the first.
+  your proxy wrote) is used, not the first. If you named `X-Forwarded-For` itself as that header behind more than one
+  proxy, the address now is the one the last proxy saw: declare the proxies instead (`trustedProxies` or
+  `trustProxyHops`), which is what those settings are for.
 - **`allowPaths` and unusual paths.** A path with a `.` or `..` segment, a doubled slash, a backslash or an encoded
   slash or dot is never exempt. `allowPaths` entries are prefixes, as before: write `/health/` or the whole path if
   `/healthcheck` must not be covered.
@@ -21,10 +26,10 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   prefix hundreds of times, count as a canary. Before, a real canary behind them was not looked at. A canary in a
   credential header is also found behind any number of other headers.
 - **Rule updates** (paired installs):
-  - Once the rule server has signed a rules document, an unsigned one is refused for the rest of the process. The
-    rules in use stay in force. `requireSignedLists: false` (`REDME_SHIELD_REQUIRE_SIGNED_LISTS=0`) brings the old
-    behaviour back (in Go: `AllowUnsignedLists`); `requireSignedLists: true` refuses unsigned documents from the
-  start, as before.
+  - **A rules document is applied only when the rule server signed it** (`requireSignedLists` is now on by
+    default). An unsigned document is refused as a whole and the rules in use stay in force. The Redme rule server
+    signs every rules document. With another rule server that does not sign, set `requireSignedLists: false`
+    (`REDME_SHIELD_REQUIRE_SIGNED_LISTS=0`; in Go: `AllowUnsignedLists`) to get the behaviour of 6.4.0.
   - A "not modified" answer confirms the rules in use only when it is signed. Without a signature the rules keep
     their age, and the whole document is asked for again within about an hour.
   - The version of a rules document is sent back to the server only when it is a short printable token.
@@ -38,7 +43,8 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 ### Fixed (one engine)
 
 - **PHP: an IPv6 range in a block list could match IPv4 addresses.** IPv4 and IPv6 entries are now looked up
-  separately. PHP installs that are paired should upgrade.
+  separately. PHP installs that are paired should upgrade. The stored copy of the rules has a new layout: after the
+  upgrade the rules from the rule server are empty until the first update (usually within a minute).
 - **Ruby: the calls to the rule server have a total time limit**, and a limit on the size and number of response
   headers and interim responses.
 - **Ruby: request text that is not valid UTF-8** gets the same decision as any other request.
@@ -50,6 +56,10 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   read only by a paired engine.
 - **Node.js, Python, Go: the response check** no longer skips a response because the request carried an `Upgrade`
   header.
+- **Node.js, Python, Go: a value written in two pieces.** When your application writes a value in two pieces and the
+  wait for the second one ends (100 ms; WSGI waits for the next piece and replaces the whole value), the first piece still goes out as written, as
+  before, and what follows of the value is now replaced, so the two pieces do not add up to the value.
+- **Go: follow-up pages.** A page that was not written takes back only what was counted for it.
 - **Go: a request with a very large number of header lines** costs a fixed, small amount of work.
 - **Go: the response check** decides from the headers that are actually sent whether a response is looked at; a
   response the application compressed is never changed, also when `Content-Encoding` is set late.
@@ -63,7 +73,7 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 
 - SECURITY.md says what a private-address proxy must do for the default client-address rule to hold, that shared
   quarantine follows the same rule as local quarantine when a forwarding header is forged, and what the response
-  check does not look at once its time limit is reached.
+  check does with a value written in two pieces and when its time limit is reached.
 
 ### Packages
 

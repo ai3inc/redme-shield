@@ -233,8 +233,9 @@ final class FileStore implements StoreInterface
     /**
      * The number of files made since the last clean-up (a figure that only has to be about right), kept in `.n`.
      * $add is added to it, or with $set the figure is replaced, and the new figure is returned. The read and the write
-     * happen under one lock: without it two processes read the same figure and one of them is lost. Waiting for the lock
-     * is bounded (about 25 ms, as in update()); without the lock nothing is written and 0 is returned.
+     * happen under one lock: without it two processes read the same figure and one of them is lost. The lock is tried
+     * at once and then every 100 to 200 µs, for about 25 ms in all (the critical section is a few small file calls, so
+     * waiting this finely almost never gives up); without the lock nothing is written and 0 is returned.
      */
     private function tally(int $add, ?int $set = null): int
     {
@@ -244,12 +245,16 @@ final class FileStore implements StoreInterface
         }
         try {
             $held = false;
-            for ($i = 0; $i < 25; $i++) {
+            $until = hrtime(true) + 25000000; // nanoseconds: the wait does not follow a change of the clock
+            for ($i = 0; $i < 250; $i++) {
                 if (@flock($h, LOCK_EX | LOCK_NB)) {
                     $held = true;
                     break;
                 }
-                usleep(1000);
+                if (hrtime(true) >= $until) {
+                    break;
+                }
+                usleep(mt_rand(100, 200)); // not in step with the other processes that wait
             }
             if (!$held) {
                 return 0;

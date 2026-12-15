@@ -115,10 +115,9 @@ final class Shield
     public $timeoutMs;
     public $quarantineTtlMs;
     public $listsMaxStaleMs;
+    /** True unless the operator switched it off: a rules document without a valid response signature is refused as a whole (see refreshNow). */
     public $requireSignedLists;
     public $lastError = null;
-    /** True unless the operator switched it off: once a rules document was signed, an unsigned one is refused (see refreshNow). */
-    private $signedSticky = true;
 
     private $sec;
     private $ck = null;
@@ -208,10 +207,9 @@ final class Shield
         $this->quarantineTtlMs = max(10000, min(86400000, (int) ($opts['quarantineTtlMs'] ?? 1800000) ?: 1800000));
         $stale = $opts['listsMaxStaleMs'] ?? self::env('REDME_SHIELD_LISTS_MAX_STALE_MS');
         $this->listsMaxStaleMs = $stale === null || $stale === '' ? 86400000 : max(0, is_numeric($stale) ? (int) $stale : 0);
-        $this->requireSignedLists = ($opts['requireSignedLists'] ?? null) === true || self::flag(self::env('REDME_SHIELD_REQUIRE_SIGNED_LISTS'));
-        // Once the rule server has signed a rules document, this installation takes no unsigned one from it any more
-        // (requireSignedLists: false / REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches that off).
-        $this->signedSticky = !(($opts['requireSignedLists'] ?? null) === false || in_array(strtolower(trim((string) (self::env('REDME_SHIELD_REQUIRE_SIGNED_LISTS') ?? ''))), ['off', '0', 'false', 'no'], true));
+        // Rules documents must be signed unless the operator switched that off (requireSignedLists: false, or
+        // REDME_SHIELD_REQUIRE_SIGNED_LISTS set to off, 0, false or no).
+        $this->requireSignedLists = ($opts['requireSignedLists'] ?? null) !== false && !in_array(strtolower(trim((string) (self::env('REDME_SHIELD_REQUIRE_SIGNED_LISTS') ?? ''))), ['off', '0', 'false', 'no'], true);
         foreach ((array) ($opts['extraDecoys'] ?? []) as $k => $v) {
             $k = (string) $k;
             if ($k !== '' && $k[0] === '/') {
@@ -670,23 +668,32 @@ final class Shield
     }
 
     /**
-     * True when the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
-     * Upgrade-Insecure-Requests). A page can make a browser put a value into any header, so a canary or a decoy path in a
-     * browser request does not prove who wanted it. Requests from tools carry none of these headers.
+     * True when the request was assembled by a web browser: it carries a marker in the form a browser writes it
+     * (Sec-Fetch-Site with one of its four values, Origin as `null` or scheme://host, or Upgrade-Insecure-Requests: 1).
+     * A page can make a browser put a value into any header, so a canary or a decoy path in a browser request does not
+     * prove who wanted it. Requests from tools carry none of these headers. The first value counts when a header is
+     * repeated. `$pageLoad` is false where a page load cannot be the cause: a page cannot make a browser load a page
+     * with a credential header of its own choosing (other than Basic, through the address).
      */
-    private static function sentByBrowser(array $headers): bool
+    private static function sentByBrowser(array $headers, bool $pageLoad = true): bool
     {
-        $sfs = $headers['sec-fetch-site'] ?? null;
-        if (is_array($sfs) || (is_string($sfs) && $sfs !== '')) {
+        $ws = " \t\n\r\0\x0B\f";
+        $first = static function ($v): string {
+            if (is_array($v)) {
+                $v = reset($v);
+            }
+            return is_string($v) ? $v : '';
+        };
+        $sfs = $first($headers['sec-fetch-site'] ?? null);
+        if ($sfs !== '' && in_array(strtolower(trim($sfs, $ws)), ['cross-site', 'same-origin', 'same-site', 'none'], true)) {
             return true;
         }
-        $origin = $headers['origin'] ?? null;
-        if (is_array($origin) || (is_string($origin) && $origin !== '')) {
+        $origin = $first($headers['origin'] ?? null);
+        if ($origin !== '' && strlen($origin) <= 300 && preg_match('~^(?:null|[a-z][a-z0-9+.-]{0,31}://[^\s/]{1,255})$~Di', trim($origin, $ws)) === 1) {
             return true;
         }
         // Sent by browsers with a page load, also to plain-http sites, where Sec-Fetch-Site is left out.
-        $uir = $headers['upgrade-insecure-requests'] ?? null;
-        return is_array($uir) || (is_string($uir) && $uir !== '');
+        return $pageLoad && trim($first($headers['upgrade-insecure-requests'] ?? null), $ws) === '1';
     }
 
     // Where a replayed canary can arrive, and what it proves. Returns null or [nonce, where]:
@@ -749,7 +756,9 @@ final class Shield
                 continue;
             }
             if (preg_match(self::CREDENTIAL_HEADER_RX, $k) === 1 && $k !== 'cookie' && $k !== 'set-cookie') {
-                return [$hit, self::sentByBrowser($headers) ? 'browser' : 'credential'];
+                // Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser).
+                $basic = ($k === 'authorization' || $k === 'proxy-authorization') && strncasecmp($v, 'basic ', 6) === 0;
+                return [$hit, self::sentByBrowser($headers, $basic) ? 'browser' : 'credential'];
             }
             if ($k === 'cookie') {
                 $cookie = [$hit, 'cookie'];
@@ -2988,9 +2997,9 @@ final class Shield
                     unset($d[$numeric]);
                 }
             }
-            // `sawSigned`, `signedAt` and `recheckMs` are kept with the rest of this state: a PHP process is gone after a
-            // request, and what an earlier one saw (a signed answer) must hold for the next.
-            $this->cloudDoc = $d + ['state' => $this->cloudEnabled ? 'starting' : 'off', 'fails' => 0, 'pausedUntil' => 0, 'lastOk' => 0, 'listsOk' => 0, 'listsExpired' => false, 'nextRefresh' => 0, 'signedLists' => false, 'skewS' => null, 'sbomSentAt' => 0, 'sbomTry' => 0, 'probesAt' => 0, 'nextTick' => 0, 'lastTick' => 0, 'sawSigned' => false, 'signedAt' => 0, 'recheckMs' => 0];
+            // `signedAt` and `recheckMs` are kept with the rest of this state: a PHP process is gone after a request,
+            // and when an earlier one last had a signed answer must hold for the next.
+            $this->cloudDoc = $d + ['state' => $this->cloudEnabled ? 'starting' : 'off', 'fails' => 0, 'pausedUntil' => 0, 'lastOk' => 0, 'listsOk' => 0, 'listsExpired' => false, 'nextRefresh' => 0, 'signedLists' => false, 'skewS' => null, 'sbomSentAt' => 0, 'sbomTry' => 0, 'probesAt' => 0, 'nextTick' => 0, 'lastTick' => 0, 'signedAt' => 0, 'recheckMs' => 0];
         }
         return $this->cloudDoc;
     }
@@ -3170,20 +3179,19 @@ final class Shield
         try {
             $prev = $this->sget('lists/meta');
             $prev = is_array($prev) ? $prev : [];
-            // Lists kept in an older layout are not read (see Lists::has): the whole document is asked for.
-            $stale = $this->cloudDoc['listsExpired'] || !isset($prev['gen']) || (int) ($prev['fmt'] ?? 0) !== Lists::FMT;
+            // Lists kept in an older layout are not read (see Lists::has): the whole document is asked for. So are lists
+            // kept from an unsigned document where signatures are required: only a signed answer replaces them.
+            $stale = $this->cloudDoc['listsExpired'] || !isset($prev['gen']) || (int) ($prev['fmt'] ?? 0) !== Lists::FMT || ($this->requireSignedLists && ($prev['signed'] ?? false) !== true);
             $doc = $this->signedCall('GET', '/v1/lists', '', $stale ? '' : (string) ($prev['version'] ?? ''), $this->nowMs() >= $this->cloudDoc['pausedUntil']);
             $now = $this->nowMs();
-            // Where rules documents are signed (the operator asked for it, or the rule server has signed one before),
-            // an unsigned answer confirms and changes nothing.
-            $mustSign = $this->requireSignedLists || ($this->signedSticky && $this->cloudDoc['sawSigned'] === true);
+            // Where rules documents must be signed (the default), an unsigned answer confirms and changes nothing.
+            $mustSign = $this->requireSignedLists;
             $unconfirmed = false;
             if ($doc !== null) {
                 if (!$this->lastSigned && $mustSign) {
                     throw new \RuntimeException('UNSIGNED_LISTS_REJECTED');
                 }
                 if ($this->lastSigned) {
-                    $this->cloudDoc['sawSigned'] = true;
                     $this->cloudDoc['signedAt'] = $now;
                 }
                 $meta = Lists::compile($doc, $this->store, $prev);
@@ -3231,7 +3239,7 @@ final class Shield
         } catch (\Throwable $e) {
             $this->lastError = substr($e->getMessage(), 0, 120);
             if ($this->lastError === 'UNSIGNED_LISTS_REJECTED') {
-                $this->log('warn', 'unsigned_lists', 'The rule server answered without a valid signature although rules documents are signed (requireSignedLists, or an earlier signed answer); the update was not applied.');
+                $this->log('warn', 'unsigned_lists', 'The rule server answered without a valid signature, and rules documents must be signed (requireSignedLists is on by default; REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches it off); the update was not applied.');
             }
         }
         // Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.

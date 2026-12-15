@@ -336,8 +336,41 @@ func (s *stubRT) n() int {
 	return len(s.calls)
 }
 
-// cloudShield returns a paired Shield with no background goroutines, wired to a stub transport.
+// signedAnswer adds the response signature the real rule server puts on a rules document (HTTP 200 of /v1/lists):
+// HMAC-SHA256(secret, "resp\n<nonce>\n200\n<sha256 hex of the body>"). An answer that has a signature of its own is left as it is.
+func signedAnswer(r *http.Request, code int, body string, hdr map[string]string) map[string]string {
+	if code != http.StatusOK || !strings.HasSuffix(r.URL.Path, "/v1/lists") || hdr["X-Shield-Resp-Sig"] != "" {
+		return hdr
+	}
+	sum := sha256.Sum256([]byte(body))
+	mac := hmac.New(sha256.New, []byte("shs_test"))
+	mac.Write([]byte(fmt.Sprintf("resp\n%s\n200\n%s", r.Header.Get("X-Shield-Nonce"), hex.EncodeToString(sum[:]))))
+	out := map[string]string{"X-Shield-Resp-Sig": hex.EncodeToString(mac.Sum(nil))}
+	for k, v := range hdr {
+		out[k] = v
+	}
+	return out
+}
+
+// cloudShield returns a paired Shield with no background goroutines, wired to a stub transport. The stub rule server
+// signs its rules documents, as the real one does (see cloudShieldAs for one that does not).
 func cloudShield(o Options, handler func(r *http.Request) (int, string, map[string]string, error)) (*Shield, *stubRT, *[]Event) {
+	return cloudShieldAs(o, true, handler)
+}
+
+// cloudShieldAs is cloudShield where `sign` says whether the stub signs the rules documents the handler gives (false: the
+// handler signs them itself, or leaves the signature out).
+func cloudShieldAs(o Options, sign bool, handler func(r *http.Request) (int, string, map[string]string, error)) (*Shield, *stubRT, *[]Event) {
+	if sign {
+		inner := handler
+		handler = func(r *http.Request) (int, string, map[string]string, error) {
+			code, body, hdr, err := inner(r)
+			if err != nil {
+				return code, body, hdr, err
+			}
+			return code, body, signedAnswer(r, code, body, hdr), nil
+		}
+	}
 	var mu sync.Mutex
 	events := &[]Event{}
 	o.OnEvent = func(e Event) { mu.Lock(); *events = append(*events, e); mu.Unlock() }
@@ -478,7 +511,7 @@ func TestStaleListsExpire(t *testing.T) {
 
 func TestResponseSignature(t *testing.T) {
 	var tamper, unsigned atomic.Bool
-	sh, _, _ := cloudShield(Options{RequireSignedLists: true}, func(r *http.Request) (int, string, map[string]string, error) {
+	sh, _, _ := cloudShieldAs(Options{}, false, func(r *http.Request) (int, string, map[string]string, error) {
 		body := fmt.Sprintf(`{"version":"%d","ip":["198.51.100.9"]}`, time.Now().UnixNano())
 		hdr := map[string]string{}
 		if !unsigned.Load() {
@@ -502,7 +535,7 @@ func TestResponseSignature(t *testing.T) {
 	tamper.Store(false)
 	unsigned.Store(true)
 	if sh.RefreshNow() {
-		t.Fatal("RequireSignedLists must refuse unsigned updates")
+		t.Fatal("an unsigned update must be refused")
 	}
 }
 
@@ -1143,5 +1176,118 @@ func TestACanaryInACredentialHeaderIsFoundBehindAnyNumberOfOtherHeaders(t *testi
 				t.Fatalf("round %d, %s: the canary was not found (%d)", i, name, w.Code)
 			}
 		}
+	}
+}
+
+// ---- the browser marker ----------------------------------------------------------------------------------------------
+
+// The pattern the hand-written check of an Origin stands for. The bytes of a header value are read as Latin-1 (one
+// character each), the way the Node engine reads them; \s is HT..CR, space and the no-break space.
+var browserOriginRx = regexp.MustCompile(`(?i)^(?:null|[a-z][a-z0-9+.-]{0,31}://[^\t-\r \x{a0}/]{1,255})$`)
+
+func latin1(s string) string {
+	r := make([]rune, len(s))
+	for i := 0; i < len(s); i++ {
+		r[i] = rune(s[i])
+	}
+	return string(r)
+}
+
+// browserReference is sentByBrowser written with the pattern, the way the spec says it.
+func browserReference(h map[string][]string, pageLoad bool) bool {
+	first := func(name string) string {
+		if v := h[name]; len(v) > 0 {
+			return strings.Trim(latin1(v[0]), "\t\n\v\f\r  ")
+		}
+		return ""
+	}
+	switch strings.ToLower(first("Sec-Fetch-Site")) {
+	case "cross-site", "same-origin", "same-site", "none":
+		return true
+	}
+	if v := h["Origin"]; len(v) > 0 && len(v[0]) <= 300 && browserOriginRx.MatchString(first("Origin")) {
+		return true
+	}
+	return pageLoad && first("Upgrade-Insecure-Requests") == "1"
+}
+
+func TestSentByBrowserOnlyForTheFormABrowserWrites(t *testing.T) {
+	req := func(h map[string][]string) *http.Request {
+		r := mkReq("203.0.113.10", "/", "", nil)
+		r.Header = http.Header(h)
+		return r
+	}
+	for _, c := range []struct {
+		h        map[string][]string
+		pageLoad bool
+		want     bool
+	}{
+		{map[string][]string{"Sec-Fetch-Site": {"cross-site"}}, false, true},
+		{map[string][]string{"Sec-Fetch-Site": {" Same-Origin "}}, false, true},
+		{map[string][]string{"Sec-Fetch-Site": {"SAME-SITE"}}, false, true},
+		{map[string][]string{"Sec-Fetch-Site": {"none"}}, false, true},
+		{map[string][]string{"Sec-Fetch-Site": {"yes"}}, true, false},
+		{map[string][]string{"Sec-Fetch-Site": {"anything", "cross-site"}}, true, false}, // the first line counts
+		{map[string][]string{"Sec-Fetch-Site": {""}}, true, false},
+		{map[string][]string{"Origin": {"https://example.com"}}, false, true},
+		{map[string][]string{"Origin": {"HTTP://example.com:8080"}}, false, true},
+		{map[string][]string{"Origin": {"chrome-extension://abcdefghijklmnop"}}, false, true},
+		{map[string][]string{"Origin": {"null"}}, false, true},
+		{map[string][]string{"Origin": {" NULL "}}, false, true},
+		{map[string][]string{"Origin": {"x"}}, true, false},
+		{map[string][]string{"Origin": {"https://"}}, true, false},
+		{map[string][]string{"Origin": {"https://example.com/path"}}, true, false},
+		{map[string][]string{"Origin": {"https://exa mple.com"}}, true, false},
+		{map[string][]string{"Origin": {"1http://example.com"}}, true, false},
+		{map[string][]string{"Origin": {"https://" + strings.Repeat("a", 255)}}, false, true},
+		{map[string][]string{"Origin": {"https://" + strings.Repeat("a", 256)}}, true, false},
+		{map[string][]string{"Origin": {"a" + strings.Repeat("b", 31) + "://h"}}, false, true},
+		{map[string][]string{"Origin": {"a" + strings.Repeat("b", 32) + "://h"}}, true, false},
+		{map[string][]string{"Origin": {"https://" + strings.Repeat("a", 292)}}, true, false}, // 300 bytes, host too long
+		{map[string][]string{"Upgrade-Insecure-Requests": {"1"}}, true, true},
+		{map[string][]string{"Upgrade-Insecure-Requests": {" 1 "}}, true, true},
+		{map[string][]string{"Upgrade-Insecure-Requests": {"1"}}, false, false},
+		{map[string][]string{"Upgrade-Insecure-Requests": {"0"}}, true, false},
+		{map[string][]string{"Upgrade-Insecure-Requests": {"11"}}, true, false},
+		{map[string][]string{"Upgrade-Insecure-Requests": {"x"}}, true, false},
+		{map[string][]string{}, true, false},
+	} {
+		if got := sentByBrowser(req(c.h), c.pageLoad); got != c.want {
+			t.Errorf("%v pageLoad %v: %v, want %v", c.h, c.pageLoad, got, c.want)
+		}
+		if ref := browserReference(c.h, c.pageLoad); ref != c.want {
+			t.Errorf("%v pageLoad %v: the pattern says %v, the table %v", c.h, c.pageLoad, ref, c.want)
+		}
+	}
+	// The hand-written checks accept and refuse what the pattern does: pieces of the form put together at random, with
+	// white space, a slash, bytes above 127 and lengths at the limits.
+	rnd := mrand.New(mrand.NewSource(641))
+	pieces := []string{"http", "HTTPS", "null", "NULL", "nul", "://", ":/", "//", "/", ":", "a", "Z", "9", "+", ".", "-", "_", " ", "\t", "\v", "\f", "\r", "\n", "\x00", "\x7f", "\x80", "\xa0", "\xc2\xa0", "\xff", "é", "example.com", "[::1]", "@", "?", "#", "same-site", "none", "1", "0"}
+	long := []string{strings.Repeat("a", 31), strings.Repeat("a", 32), strings.Repeat("h", 254), strings.Repeat("h", 255), strings.Repeat("h", 256), strings.Repeat("-", 40)}
+	agree := 0
+	for i := 0; i < 200000; i++ {
+		var sb strings.Builder
+		for k := rnd.Intn(7); k >= 0; k-- {
+			if rnd.Intn(12) == 0 {
+				sb.WriteString(long[rnd.Intn(len(long))])
+			} else {
+				sb.WriteString(pieces[rnd.Intn(len(pieces))])
+			}
+		}
+		v := sb.String()
+		h := map[string][]string{"Origin": {v}, "Sec-Fetch-Site": {v}, "Upgrade-Insecure-Requests": {v}}
+		if rnd.Intn(4) == 0 {
+			h = map[string][]string{"Origin": {v, "https://example.com"}}
+		}
+		pageLoad := rnd.Intn(2) == 0
+		if got, want := sentByBrowser(req(h), pageLoad), browserReference(h, pageLoad); got != want {
+			t.Fatalf("%q pageLoad %v: %v, the pattern says %v", v, pageLoad, got, want)
+		}
+		if originForm(browserTrim(v)) {
+			agree++
+		}
+	}
+	if agree < 2000 {
+		t.Fatalf("only %d of the random Origins had the form: the test does not reach it", agree)
 	}
 }

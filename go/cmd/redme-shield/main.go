@@ -1627,11 +1627,11 @@ func cmdDoctor(e *env, o options, cwd string) int {
 }
 
 func unsignedNote(otherSig bool) string {
-	s := "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); integrity rests on TLS + request signing."
+	s := "The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); without it the engine cannot tell who wrote the rules."
 	if otherSig {
 		s += " The server did send an x-shield-sig header; this release does not verify that format."
 	}
-	return s + " REDME_SHIELD_REQUIRE_SIGNED_LISTS=1 would refuse these updates."
+	return s + " The engine does not apply such an update unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 is set."
 }
 
 func cmdCrawlers(e *env, o options) int {

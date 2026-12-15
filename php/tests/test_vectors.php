@@ -132,11 +132,13 @@ function call_step(Shield $s, array $step, array $bodies): array
     return ['got' => $dec->status, 'body' => $dec->body, 'hdr' => $hdr];
 }
 
-function lists_transport(array $lists): callable
+/** A rule server that signs its rules document, as the real one does: HMAC-SHA256 over the request nonce, the status and the body hash. */
+function lists_transport(array $lists, string $secret = 'shs_test'): callable
 {
-    return static function ($method, $url) use ($lists) {
+    return static function ($method, $url, $headers = []) use ($lists, $secret) {
         if ($method === 'GET' && substr($url, -9) === '/v1/lists') {
-            return ['status' => 200, 'headers' => [], 'body' => json_encode(['version' => 'v-test'] + $lists), 'error' => ''];
+            $body = json_encode(['version' => 'v-test'] + $lists);
+            return ['status' => 200, 'headers' => ['x-shield-resp-sig' => resp_sig($headers, 200, $body, $secret)], 'body' => $body, 'error' => ''];
         }
         return ['status' => 200, 'headers' => [], 'body' => '{}', 'error' => ''];
     };

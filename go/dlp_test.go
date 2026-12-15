@@ -825,6 +825,8 @@ func TestDLPAnUnfinishedCandidateIsLetGoAfter100ms(t *testing.T) {
 	sink := newDLPSink()
 	h.sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
+		// Twelve bytes are short of a key (the rule wants 40) and the next piece does not go on with them: both go out as
+		// they are. A value that is let go when it is long enough, or that goes on, is the next test.
 		_, _ = w.Write([]byte("The key starts with " + dlpKeyT[:12]))
 		w.(http.Flusher).Flush()
 		if string(sink.body()) != "The key starts with " {
@@ -848,6 +850,58 @@ func TestDLPAnUnfinishedCandidateIsLetGoAfter100ms(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if sink2.count() != n || string(sink2.body()) != "prefix "+dlpKeyT[:12] {
 		t.Fatalf("%q", sink2.body())
+	}
+}
+
+// A key written in two pieces, with a flush and a pause long enough to end the wait between them: the first part goes out
+// when the wait ends, and what follows of the key is replaced when it comes, so the two parts do not add up to the key.
+// The pause is the writer's own timer (the clock of the check stands still, as in the tests around this one).
+func TestDLPAKeyInTwoPiecesWithTheWaitEndingBetweenDoesNotGoOutWhole(t *testing.T) {
+	v := loadDLPVectors(t)
+	h := dlpPaired(t, v, Options{}, nil)
+	for _, c := range []struct {
+		name  string
+		first int   // how much of the key is in the first piece
+		hits  int64 // what was found, and counted, when the wait ended
+	}{
+		{"a start that is short of a key", 22, 0},
+		{"a start that is long enough to be one", 44, 1},
+	} {
+		before, partial := h.sh.Stats().DLP.Hits, h.sh.Stats().DLP.Partial
+		first, rest := "k="+dlpKeyT[:c.first], dlpKeyT[c.first:]+" and that is all"
+		sink := newDLPSink()
+		h.sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(first))
+			w.(http.Flusher).Flush()
+			if string(sink.body()) != "k=" {
+				t.Errorf("%s: sent at once: %q", c.name, sink.body())
+			}
+			// The wait ends after 100 ms: look until the server has what was held, for no longer than the tests around
+			// this one wait.
+			for end := time.Now().Add(1500 * time.Millisecond); sink.count() < 2 && time.Now().Before(end); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			got := sink.body()
+			// A start that is short of a key is let go as it is; one that is long enough is a key, and is replaced.
+			if sink.count() != 2 || len(got) != len(first) || !bytes.HasPrefix(got, []byte("k=zz-test-")) || bytes.Equal(got, []byte(first)) != (c.hits == 0) {
+				t.Errorf("%s: after the wait: %d writes, %q", c.name, sink.count(), got)
+			}
+			if n := h.sh.Stats().DLP.Hits - before; n != c.hits {
+				t.Errorf("%s: %d hits counted when the wait ended", c.name, n)
+			}
+			_, _ = w.Write([]byte(rest))
+		})).ServeHTTP(sink, mkReq("45.9.9.9", "/v1/stream", "", nil))
+		body := sink.body()
+		if len(body) != len(first)+len(rest) || !bytes.HasSuffix(body, []byte(" and that is all")) || bytes.Contains(body, []byte(dlpKeyT)) || bytes.Contains(body, []byte(dlpKeyT[c.first:])) {
+			t.Errorf("%s: the key went out whole, or the length changed: %q", c.name, body)
+		}
+		if c.hits == 0 && !bytes.HasPrefix(body, []byte(first)) {
+			t.Errorf("%s: what was short of a key did not go out as it was: %q", c.name, body)
+		}
+		if p := h.sh.Stats().DLP.Partial - partial; p != 1 {
+			t.Errorf("%s: %d responses let go early", c.name, p)
+		}
 	}
 }
 

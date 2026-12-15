@@ -54,6 +54,12 @@ function test(string $name, callable $fn): void
     T::$tests[] = [$name, $fn];
 }
 
+/** What a rule server signs its answers with: HMAC-SHA256(secret, "resp\n<nonce of the request>\n<status>\n<sha256 hex of the body>"). */
+function resp_sig(array $requestHeaders, int $status, string $body, string $secret): string
+{
+    return hash_hmac('sha256', "resp\n" . ($requestHeaders['x-shield-nonce'] ?? '') . "\n{$status}\n" . hash('sha256', $body), $secret);
+}
+
 function repo_file(string $rel): string
 {
     return dirname(__DIR__, 2) . '/' . $rel;

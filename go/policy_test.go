@@ -533,7 +533,8 @@ func TestFleetRefusedLikeALocalQuarantine(t *testing.T) {
 }
 
 func TestFleetUnsignedPlanAndPolicyAreIgnored(t *testing.T) {
-	h := newRuleServer(Options{})
+	// With AllowUnsignedLists an unsigned rules document is still taken: its lists, not its plan and policy.
+	h := newRuleServer(Options{AllowUnsignedLists: true})
 	h.sign = false
 	h.doc = fleetDoc(1, "45.1.2.3")
 	h.doc["ip"] = []any{"45.7.7.7"}
@@ -557,11 +558,11 @@ func TestFleetUnsignedPlanAndPolicyAreIgnored(t *testing.T) {
 	h.sign = false
 	h.doc = fleetDoc(3, "45.1.2.9")
 	h.doc["ip"] = []any{"45.9.9.9"}
-	if h.sh.RefreshNow() {
-		t.Fatal("after a signed answer an unsigned one is refused as a whole")
+	if !h.sh.RefreshNow() {
+		t.Fatal("AllowUnsignedLists: the lists of an unsigned document are taken")
 	}
-	if policyGet(h.sh, "45.9.9.9", nil) != 299 {
-		t.Fatal("the blocklist of an unsigned document is in force")
+	if policyGet(h.sh, "45.9.9.9", nil) != 403 {
+		t.Fatal("the blocklist of an unsigned document is not in force")
 	}
 	if policyGet(h.sh, "45.1.2.3", nil) != 403 || policyGet(h.sh, "45.1.2.9", nil) != 299 || h.sh.Stats().Cloud.Policy.Rev != 2 {
 		t.Fatal("an unsigned document changed the policy in force")
@@ -1042,49 +1043,61 @@ func TestNotPairedMakesNoCallAndCountsNothing(t *testing.T) {
 	}
 }
 
-func TestSignedRuleUpdatesOnceAnAnswerWasSignedAnUnsignedOneIsRefusedUnlessAllowed(t *testing.T) {
+func TestSignedRuleUpdatesAreTheDefaultAnUnsignedDocumentIsRefusedFromTheFirstAnswerOn(t *testing.T) {
+	// RequireSignedLists is still accepted and changes nothing: the default and the old option are the same.
+	for _, o := range []Options{{}, {RequireSignedLists: true}, {RequireSignedLists: false}} {
+		h := newRuleServer(o)
+		h.sign = false
+		h.doc = map[string]any{"version": "u", "ip": []any{"45.7.7.7"}, "dynamic_uas": []any{"zz-made-up-agent"}}
+		if h.sh.RefreshNow() {
+			t.Fatal("an unsigned document was taken as the first answer")
+		}
+		if policyGet(h.sh, "45.7.7.7", nil) != 299 {
+			t.Error("the unsigned rules are in force")
+		}
+		h.sign = true
+		if !h.sh.RefreshNow() || policyGet(h.sh, "45.7.7.7", nil) != 403 {
+			t.Fatal("a signed document is not taken after the refused one")
+		}
+		// Once a signed one is in force, an unsigned one is refused as a whole and the rules in use stay.
+		h.sign = false
+		h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}}
+		if h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 299 || policyGet(h.sh, "45.7.7.7", nil) != 403 {
+			t.Error("an unsigned document changed the rules in force")
+		}
+	}
+	// Whoever runs the engine against a server that does not sign says so, and gets the 6.4.0 behaviour: the unsigned
+	// document is taken from the first answer on and also after a signed one.
+	for name, o := range map[string]Options{"AllowUnsignedLists": {AllowUnsignedLists: true}, "REDME_SHIELD_REQUIRE_SIGNED_LISTS=off": {}, "REDME_SHIELD_REQUIRE_SIGNED_LISTS=0": {}, "REDME_SHIELD_REQUIRE_SIGNED_LISTS=false": {}, "REDME_SHIELD_REQUIRE_SIGNED_LISTS=no": {}} {
+		if i := strings.IndexByte(name, '='); i > 0 {
+			t.Setenv("REDME_SHIELD_REQUIRE_SIGNED_LISTS", name[i+1:])
+		} else {
+			t.Setenv("REDME_SHIELD_REQUIRE_SIGNED_LISTS", "")
+		}
+		h := newRuleServer(o)
+		h.sign = false
+		h.doc = map[string]any{"version": "u", "ip": []any{"45.7.7.7"}}
+		if !h.sh.RefreshNow() || policyGet(h.sh, "45.7.7.7", nil) != 403 {
+			t.Errorf("%s: an unsigned document was refused", name)
+		}
+		h.sign = true
+		h.doc = map[string]any{"version": "a", "ip": []any{"45.7.7.7"}}
+		if !h.sh.RefreshNow() {
+			t.Fatalf("%s: the signed document was refused", name)
+		}
+		h.sign = false
+		h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}}
+		if !h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 403 {
+			t.Errorf("%s: an unsigned document was refused after a signed one", name)
+		}
+	}
+	// An environment word that is not an off word leaves the default as it is.
+	t.Setenv("REDME_SHIELD_REQUIRE_SIGNED_LISTS", "1")
 	h := newRuleServer(Options{})
-	h.doc = map[string]any{"version": "a", "ip": []any{"45.7.7.7"}}
-	if !h.sh.RefreshNow() {
-		t.Fatal("the signed document was refused")
-	}
 	h.sign = false
-	h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}, "dynamic_uas": []any{"chrome/"}}
+	h.doc = map[string]any{"version": "u", "ip": []any{"45.7.7.7"}}
 	if h.sh.RefreshNow() {
-		t.Fatal("an unsigned document was taken after a signed one")
-	}
-	if policyGet(h.sh, "45.7.7.7", nil) != 403 {
-		t.Error("the signed rules did not stay in force")
-	}
-	if policyGet(h.sh, "45.8.8.8", nil) != 299 {
-		t.Error("the unsigned rules are in force")
-	}
-	h.sign = true
-	if !h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 403 {
-		t.Error("a signed document is taken again")
-	}
-	// Whoever runs the engine against a server that does not sign says so, and keeps the old behaviour.
-	h = newRuleServer(Options{AllowUnsignedLists: true})
-	h.doc = map[string]any{"version": "a", "ip": []any{"45.7.7.7"}}
-	if !h.sh.RefreshNow() {
-		t.Fatal("the signed document was refused")
-	}
-	h.sign = false
-	h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}}
-	if !h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 403 {
-		t.Error("AllowUnsignedLists: an unsigned document was refused")
-	}
-	// The same with the environment, the way the other engines read it.
-	t.Setenv("REDME_SHIELD_REQUIRE_SIGNED_LISTS", "off")
-	h = newRuleServer(Options{})
-	h.doc = map[string]any{"version": "a", "ip": []any{"45.7.7.7"}}
-	if !h.sh.RefreshNow() {
-		t.Fatal("the signed document was refused")
-	}
-	h.sign = false
-	h.doc = map[string]any{"version": "b", "ip": []any{"45.8.8.8"}}
-	if !h.sh.RefreshNow() || policyGet(h.sh, "45.8.8.8", nil) != 403 {
-		t.Error("REDME_SHIELD_REQUIRE_SIGNED_LISTS=off: an unsigned document was refused")
+		t.Error("REDME_SHIELD_REQUIRE_SIGNED_LISTS=1: an unsigned document was taken")
 	}
 }
 

@@ -1691,10 +1691,12 @@ type Options struct {
 	Logger             func(level, msg string)
 	QuarantineTTL      time.Duration // default 30 min, max 24 h
 	ListsMaxStale      time.Duration // default 24 h; negative = never expire
+	// RequireSignedLists is kept so that code that sets it still builds. It changes nothing: a rules document without a
+	// valid response signature is refused as a whole by default (see AllowUnsignedLists).
 	RequireSignedLists bool
-	// AllowUnsignedLists keeps the 6.4.0 behaviour: an unsigned rules document is still taken after a signed one was
-	// applied. Without it, this process refuses an unsigned document as a whole once the rule server has signed one
-	// (also REDME_SHIELD_REQUIRE_SIGNED_LISTS set to off, 0, false or no).
+	// AllowUnsignedLists keeps the 6.4.0 behaviour: an unsigned rules document is taken (its plan and policy are still
+	// ignored). Without it, a rules document without a valid response signature is refused as a whole, from the first
+	// answer on, and the rules in use stay in force (also REDME_SHIELD_REQUIRE_SIGNED_LISTS set to off, 0, false or no).
 	AllowUnsignedLists bool
 	Policy             string // "off" ignores the plan and policy a paired rule server sends (also REDME_SHIELD_POLICY=off)
 	Fleet              string // "off" ignores addresses quarantined by other servers of the workspace (also REDME_SHIELD_FLEET=off)
@@ -1828,7 +1830,6 @@ type cloudState struct {
 	signed      bool
 	skewS       int64
 	skewKnown   bool
-	sawSigned   bool          // a rules document with a valid response signature was applied by this process
 	signedAt    time.Time     // when the rule server last gave a signed answer (a document, or a "not modified")
 	recheck     time.Duration // without a signed answer for this long, the whole document is asked for again
 }
@@ -1869,8 +1870,7 @@ type Shield struct {
 	quiet             bool
 	quarantineTTL     time.Duration
 	listsMaxStale     time.Duration
-	requireSigned     bool
-	signedSticky      bool // once a rules document was signed, an unsigned one is refused as a whole
+	requireSigned     bool // a rules document without a valid response signature is refused as a whole
 	testDigest        []byte
 	started           time.Time
 
@@ -2013,7 +2013,6 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.ClientIPHeader = os.Getenv("REDME_SHIELD_CLIENT_IP_HEADER")
 	o.AllowPaths = envList("REDME_SHIELD_ALLOW_PATHS")
 	o.AllowIPs = envList("REDME_SHIELD_ALLOW_IPS")
-	o.RequireSignedLists = envFlag("REDME_SHIELD_REQUIRE_SIGNED_LISTS")
 	o.Policy = os.Getenv("REDME_SHIELD_POLICY")
 	o.Fleet = os.Getenv("REDME_SHIELD_FLEET")
 	o.Usage = os.Getenv("REDME_SHIELD_USAGE")
@@ -2108,7 +2107,8 @@ func NewWithOptions(o Options) *Shield {
 	}
 	sbomRaw := strings.ToLower(strings.TrimSpace(os.Getenv("REDME_SHIELD_SBOM")))
 	signedRaw := strings.ToLower(strings.TrimSpace(os.Getenv("REDME_SHIELD_REQUIRE_SIGNED_LISTS")))
-	signedSticky := !(o.AllowUnsignedLists || signedRaw == "off" || signedRaw == "0" || signedRaw == "false" || signedRaw == "no")
+	// Signed rules documents are the default; only the operator switches that off.
+	requireSigned := !(o.AllowUnsignedLists || signedRaw == "off" || signedRaw == "0" || signedRaw == "false" || signedRaw == "no")
 	disabled := o.Disabled || envFlag("REDME_SHIELD_DISABLED")
 	sh := &Shield{
 		Base:           strings.TrimRight(firstNonEmpty(o.URL, "https://redme.ai"), "/"),
@@ -2136,8 +2136,7 @@ func NewWithOptions(o Options) *Shield {
 		quiet:          envFlag("REDME_SHIELD_QUIET"),
 		quarantineTTL:  ttl,
 		listsMaxStale:  stale,
-		requireSigned:  o.RequireSignedLists,
-		signedSticky:   signedSticky,
+		requireSigned:  requireSigned,
 		started:        time.Now(),
 		warned:         make(map[string]bool),
 		proxySeen:      make(map[netip.Addr]map[netip.Addr]struct{}),
@@ -2645,8 +2644,9 @@ func (s *Shield) scannerSig(ua string) string {
 //
 // where "credential": a header a client fills on purpose (Authorization, Proxy-Authorization, X-Api-Key and other
 // headers whose name says key / token / secret / auth / password / credential). Only this quarantines the caller.
-// The URL, Referer, another header, or a credential header in a request a browser assembled (Sec-Fetch-Site, Origin
-// or Upgrade-Insecure-Requests present) can be filled by a page on another site through a visitor's browser (an
+// The URL, Referer, another header, or a credential header in a request a browser assembled (Sec-Fetch-Site or Origin
+// in the form a browser writes them, or, for a Basic credential, Upgrade-Insecure-Requests: 1; see sentByBrowser) can
+// be filled by a page on another site through a visitor's browser (an
 // image link is enough), so the caller may be a victim: the request is refused and reported (canary_seen), the address
 // is not quarantined.
 // A canary in a Cookie is reported and nothing else: a cookie can be planted in a visitor's browser and would then be
@@ -2691,7 +2691,9 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 			}
 			kl := strings.ToLower(k)
 			if kl != "cookie" && kl != "set-cookie" && credentialHeader(k) {
-				if sentByBrowser(r) {
+				// Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser).
+				basic := (k == "Authorization" || k == "Proxy-Authorization") && hasFoldPrefix(v, "basic ")
+				if sentByBrowser(r, basic) {
 					return hit, "browser"
 				}
 				return hit, "credential"
@@ -2721,18 +2723,111 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 	return "", ""
 }
 
-// sentByBrowser: the request was assembled by a web browser (it carries Sec-Fetch-Site, Origin or
-// Upgrade-Insecure-Requests). A page - another site's, or the application's own script copying a value out of a link -
-// can make a browser put a value into any header, so a canary in a browser request does not prove who took it.
-// Requests from tools carry none of the three.
-func sentByBrowser(r *http.Request) bool {
+// sentByBrowser: the request was assembled by a web browser. It carries Sec-Fetch-Site or Origin in the form a browser
+// writes them, or (pageLoad) Upgrade-Insecure-Requests: 1, which a browser sends with a page load, also to plain-http
+// sites, where Sec-Fetch-Site is left out. A page - another site's, or the application's own script copying a value out
+// of a link - can make a browser ask for any path and put a value into a URL, a cookie or a Basic credential, so such a
+// request does not prove who wanted it. Requests from tools carry none of these headers (or none in this form: a
+// header a tool adds as it likes does not make it a browser). The first line of a repeated header counts.
+//
+// pageLoad is false where a page load cannot be the cause: a page cannot make a browser load a page with a credential
+// header of its own choosing (other than Basic, through the address).
+//
+// The checks are written by hand, byte by byte, for the pattern  (?i)^(?:null|[a-z][a-z0-9+.-]{0,31}://[^\s/]{1,255})$
+// on an Origin of at most 300 bytes, trimmed; a header value is read the way the Node engine reads it (every byte is
+// one character of Latin-1, see browserSpace).
+func sentByBrowser(r *http.Request, pageLoad bool) bool {
 	h := r.Header
-	return headerGiven(h["Sec-Fetch-Site"]) || headerGiven(h["Origin"]) || headerGiven(h["Upgrade-Insecure-Requests"])
+	if v := h["Sec-Fetch-Site"]; len(v) > 0 && secFetchSiteForm(browserTrim(v[0])) {
+		return true
+	}
+	if v := h["Origin"]; len(v) > 0 && len(v[0]) <= 300 && originForm(browserTrim(v[0])) {
+		return true
+	}
+	if pageLoad {
+		if v := h["Upgrade-Insecure-Requests"]; len(v) > 0 && browserTrim(v[0]) == "1" {
+			return true
+		}
+	}
+	return false
 }
 
-// headerGiven: the header is there with a value (a second line counts as there).
-func headerGiven(vs []string) bool {
-	return len(vs) > 1 || (len(vs) == 1 && vs[0] != "")
+// browserSpace: what the pattern's \s and a trim take for white space in a header value (HT, LF, VT, FF, CR, space and
+// the no-break space byte 0xA0, as the Node engine sees the bytes).
+func browserSpace(b byte) bool { return (b >= 0x09 && b <= 0x0d) || b == ' ' || b == 0xa0 }
+
+func browserTrim(s string) string {
+	i, j := 0, len(s)
+	for i < j && browserSpace(s[i]) {
+		i++
+	}
+	for j > i && browserSpace(s[j-1]) {
+		j--
+	}
+	return s[i:j]
+}
+
+// hasFoldPrefix: s starts with the ASCII text p (given in lower case), in any case.
+func hasFoldPrefix(s, p string) bool {
+	if len(s) < len(p) {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c |= 0x20
+		}
+		if c != p[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// secFetchSiteForm: one of the four values a browser sends (any case).
+func secFetchSiteForm(v string) bool {
+	switch len(v) {
+	case 4:
+		return hasFoldPrefix(v, "none")
+	case 9:
+		return hasFoldPrefix(v, "same-site")
+	case 10:
+		return hasFoldPrefix(v, "cross-site")
+	case 11:
+		return hasFoldPrefix(v, "same-origin")
+	}
+	return false
+}
+
+// originForm: `null`, or scheme://host[:port] with nothing after the host - the form of an Origin header.
+func originForm(v string) bool {
+	if len(v) == 4 && hasFoldPrefix(v, "null") {
+		return true
+	}
+	if len(v) == 0 || !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z')) {
+		return false
+	}
+	i := 1
+	for i < len(v) {
+		c := v[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-') {
+			break
+		}
+		i++
+	}
+	if i-1 > 31 || len(v)-i < 4 || v[i] != ':' || v[i+1] != '/' || v[i+2] != '/' {
+		return false
+	}
+	host := v[i+3:]
+	if len(host) > 255 {
+		return false
+	}
+	for k := 0; k < len(host); k++ {
+		if host[k] == '/' || browserSpace(host[k]) {
+			return false
+		}
+	}
+	return true
 }
 
 // credentialHeader: the name of a header says that it holds a credential (auth, key, token, secret, passw or credential
@@ -3761,7 +3856,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				s.seen("canary_seen", ipStr, pl, where)
 				// Reported to the rule server only when it ties two addresses together and no browser assembled the
 				// request (a page can make a visitor's browser send a canary; a visitor is not part of anything).
-				if tie["orig"] != nil && where != "browser" && !sentByBrowser(r) {
+				if tie["orig"] != nil && where != "browser" && !sentByBrowser(r, true) {
 					tie["where"] = where
 					s.autoEventE("canary_seen", ipStr, ShapePath(pl, s.pathWords), "", narrow, "", tie)
 				}
@@ -3894,7 +3989,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				// A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
 				// this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
 				// the decoy and is reported, and nobody is quarantined for it.
-				viaBrowser := sentByBrowser(r)
+				viaBrowser := sentByBrowser(r, true)
 				reported := narrow
 				if viaBrowser {
 					s.seen("decoy_hit", ipStr, pl, kind+" (browser)")
@@ -4268,7 +4363,7 @@ func (s *Shield) Stats() Stats {
 // ---- signed policy ---------------------------------------------------------------------------------------------------
 // A paired rule server may add two keys to the rules document: `ent` (the plan of the workspace, for display) and
 // `policy` (settings for optional features, one section per feature). Both are read only from a response whose
-// signature was verified with the pairing secret, whatever RequireSignedLists says. A policy is data: numbers,
+// signature was verified with the pairing secret, whatever AllowUnsignedLists says. A policy is data: numbers,
 // short strings and fixed choices. Nothing in it is a pattern, a URL or code. Each section is checked in full before
 // it is used, and a section that fails any check is dropped as a whole, so the feature it configures stays off.
 // There is no option that relaxes these checks.
@@ -5885,6 +5980,7 @@ func (s *Shield) mazeGate(m *mazeState, r *http.Request, pl string, ip, scope ne
 	}
 	ok := false
 	var per *mazeWin
+	var secT, minT time.Duration
 	if observe {
 		se.n++
 	} else {
@@ -5913,6 +6009,7 @@ func (s *Shield) mazeGate(m *mazeState, r *http.Request, pl string, ip, scope ne
 			N.minute.n++
 			per.n++
 			se.n++
+			secT, minT = N.second.t, N.minute.t
 		}
 	}
 	sn, sb, secs := se.n, se.b, (now - se.t0).Seconds()
@@ -5938,11 +6035,21 @@ func (s *Shield) mazeGate(m *mazeState, r *http.Request, pl string, ip, scope ne
 			}
 		}
 		if page == nil {
+			// The page was not written: what was counted for it is taken back, from the windows it was counted in
+			// only (a window that has started anew since holds the requests of others).
 			N.mu.Lock()
-			N.second.n--
-			N.minute.n--
-			per.n--
-			se.n--
+			if N.second.t == secT && N.second.n > 0 {
+				N.second.n--
+			}
+			if N.minute.t == minT && N.minute.n > 0 {
+				N.minute.n--
+			}
+			if per.n > 0 {
+				per.n--
+			}
+			if se.n > 0 {
+				se.n--
+			}
 			N.mu.Unlock()
 		}
 	}
@@ -6139,6 +6246,19 @@ var (
 	dlpPEMBegin      = []byte("-----BEGIN ")
 	dlpPEMEnd        = []byte("-----END ")
 	dlpPEMLabel      = []byte("PRIVATE KEY")
+	// Bytes a value can go on with after a piece of it was let go (see dlpEngine.release): [a key block, a card number,
+	// anything else]. A key block goes on over line ends, a card number over digits, spaces and dashes.
+	dlpGoesOn = func() [3]*[256]uint8 {
+		const ends = "\"'<>\\`@,;&(){}[]"
+		other := &[256]uint8{}
+		for c := 33; c < 127; c++ {
+			other[c] = 1
+		}
+		for i := 0; i < len(ends); i++ {
+			other[ends[i]] = 0
+		}
+		return [3]*[256]uint8{dlpTable(dlpAlphabets["b64"] + "=\r\n\\"), dlpTable("0123456789 -"), other}
+	}()
 )
 
 func dlpWordSet(words string) map[string]struct{} {
@@ -6557,6 +6677,22 @@ type dlpEnt struct {
 	alpha  string
 }
 
+// dlpCardEnt stands for the candidate of a card number that waits for more bytes (it has no entry of its own: its rule
+// is the engine's luhn rule).
+var dlpCardEnt = &dlpEnt{typ: dlpTCard}
+
+// dlpCont is what is kept of a value whose first part went out when the wait for the rest ended (see
+// dlpEngine.release): the part of the value that comes in the next piece is replaced as well.
+type dlpCont struct {
+	rule  *dlpRule
+	ok    *[256]uint8 // the bytes the value can go on with
+	alpha string      // the filler comes from this alphabet
+	mask  bool        // `*` instead of a made-up value
+	have  int         // how much of the value has been seen
+	min   int         // the shortest value of the rule (prefix and fixed rules; 0 for the others)
+	left  int         // how many more bytes at most
+}
+
 // dlpEngine is a policy section made ready for use. It is only ever reached through a pointer.
 type dlpEngine struct {
 	mode    string
@@ -6592,6 +6728,8 @@ type dlpState struct {
 	ip      string
 	clock   func() time.Duration
 	carry   []byte
+	held    *dlpEnt  // the candidate that waits in carry
+	cont    *dlpCont // a value whose first part was let go: what follows of it is replaced
 	tail    [4]byte
 	scanned int
 	spent   time.Duration
@@ -7184,7 +7322,7 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 	raw := chunk
 	defer func() {
 		if recover() != nil {
-			st.done, st.why, st.carry = true, "error", nil
+			st.done, st.why, st.carry, st.held, st.cont = true, "error", nil, nil, nil
 			out = raw
 		}
 	}()
@@ -7202,6 +7340,45 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 	}
 	if len(buf) == 0 {
 		return buf
+	}
+	st.held = nil
+	// The first part of a value went out when the wait for the rest ended (see release). What follows of that value is
+	// replaced here, so that the two parts do not add up to the value.
+	if ct := st.cont; ct != nil {
+		lim := len(buf)
+		if ct.left < lim {
+			lim = ct.left
+		}
+		j := 0
+		for j < lim && ct.ok[buf[j]] == 1 {
+			j++
+		}
+		open := j == len(buf) // the end of the value is not in this piece
+		if j > 0 && (open || ct.have+j >= ct.min) {
+			if !own {
+				buf = append([]byte(nil), buf...)
+				own = true
+			}
+			var fill []byte
+			if !ct.mask {
+				fill = e.filler(ct.rule, j, ct.alpha)
+			}
+			for k := 0; k < j; k++ {
+				if buf[k] > 32 && buf[k] != '\\' {
+					if fill != nil {
+						buf[k] = fill[k]
+					} else {
+						buf[k] = '*'
+					}
+				}
+			}
+			st.changed = true
+		}
+		ct.have += j
+		ct.left -= j
+		if !open || ct.left <= 0 {
+			st.cont = nil
+		}
 	}
 	n := len(buf)
 	asEnd := final
@@ -7280,6 +7457,9 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 		}
 		if res == dlpNeed {
 			hold = i
+			if st.held = ent; ent == nil {
+				st.held = dlpCardEnt
+			}
 			break
 		}
 		rule := e.luhn
@@ -7341,19 +7521,60 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 	return buf[:hold]
 }
 
-// release: what is still waiting goes out as it is (the next piece did not come in time).
-func (e *dlpEngine) release(st *dlpState) []byte {
-	c := st.carry
-	st.carry = nil
-	if len(c) > 0 {
-		st.partial++
+// release: what is still waiting goes out (the next piece did not come in time). It is looked at as if the response
+// ended here, and when its rule replaces values, the rest of the value is replaced when it comes (see feed): a value
+// written in two pieces with a pause between them does not go out whole. Fails open: whatever goes wrong, what was
+// waiting goes out as it is.
+func (e *dlpEngine) release(st *dlpState) (out []byte) {
+	c, held := st.carry, st.held
+	st.carry, st.held = nil, nil
+	if len(c) == 0 {
+		return c
+	}
+	defer func() {
+		if recover() != nil {
+			st.done, st.why, st.carry, st.held, st.cont = true, "error", nil, nil, nil
+			out = c
+		}
+	}()
+	st.partial++
+	var rule *dlpRule
+	if held != nil {
+		if rule = held.rule; rule == nil {
+			rule = e.luhn
+		}
+	}
+	if rule == nil || !e.swap || rule.Act == "detect" || st.done {
 		for k := len(c) - 4; k < len(c); k++ {
 			if k >= 0 {
 				st.tail[0], st.tail[1], st.tail[2], st.tail[3] = st.tail[1], st.tail[2], st.tail[3], c[k]
 			}
 		}
+		return c
 	}
-	return c
+	st.carry = c
+	out = e.feed(st, nil, true)
+	if len(st.carry) > 0 {
+		out = append(append([]byte(nil), out...), st.carry...)
+		st.carry = nil
+	}
+	st.held = nil
+	if !st.done {
+		ct := &dlpCont{rule: rule, ok: dlpGoesOn[2], alpha: dlpB62, mask: held.typ == dlpTCard || rule.Act == "mask", have: len(c), left: 512}
+		if held.alpha != "" {
+			ct.alpha = held.alpha
+		}
+		switch held.typ {
+		case dlpTPEM:
+			ct.ok, ct.alpha, ct.left = dlpGoesOn[0], dlpAlphabets["b64"], 16384
+		case dlpTCard:
+			ct.ok = dlpGoesOn[1]
+		case dlpTPrefix, dlpTFixed:
+			ct.min = rule.Min
+		}
+		st.cont = ct
+	}
+	return out
 }
 
 // dlpTarget: whether a response is looked at, decided once from its status and headers.
@@ -7648,7 +7869,11 @@ func (w *dlpWriter) onTime() {
 		return
 	}
 	w.timer = nil
-	if c := w.eng.release(w.st); len(c) > 0 {
+	c := w.eng.release(w.st)
+	// What was found when the waiting bytes were looked at as the end of the response is counted now (the status line
+	// is out already, so the headers cannot change any more).
+	w.s.dlpAfter(w.st, w.path, w.status)
+	if len(c) > 0 {
 		w.s.dlpN.partial.Add(1)
 		_, _ = w.ResponseWriter.Write(c)
 		if w.flushed {
@@ -8746,8 +8971,7 @@ func (s *Shield) RefreshNow() bool {
 		// Where rules documents are signed, an unsigned "not modified" confirms nothing: the rules in use keep their
 		// age, and after a while without a signed answer the whole document is asked for again.
 		c.mu.Lock()
-		mustSign := s.requireSigned || (s.signedSticky && c.sawSigned)
-		if mustSign && !signed {
+		if s.requireSigned && !signed {
 			if time.Since(c.signedAt) > c.recheck {
 				s.mu.Lock()
 				s.etag = ""
@@ -8768,11 +8992,8 @@ func (s *Shield) RefreshNow() bool {
 		}
 	} else if err == nil && code == http.StatusOK && len(raw) > 0 {
 		var d listsDoc
-		c.mu.Lock()
-		refuse := !signed && (s.requireSigned || (s.signedSticky && c.sawSigned))
-		c.mu.Unlock()
-		if refuse {
-			s.logOnce("warn", "unsigned_lists", "The rule server answered without a valid signature although rules documents are signed (RequireSignedLists, or an earlier signed answer); the update was not applied.")
+		if s.requireSigned && !signed {
+			s.logOnce("warn", "unsigned_lists", "The rule server answered without a valid signature; the update was not applied and the rules in use stay in force. Rules documents must be signed unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 (AllowUnsignedLists) is set.")
 		} else if json.Unmarshal(raw, &d) != nil {
 			s.cloudFail("http", "invalid JSON in response", 0)
 		} else if s.staleSeq(d.Seq, signed) {
@@ -8783,7 +9004,7 @@ func (s *Shield) RefreshNow() bool {
 			cl := compile(d)
 			if signed {
 				c.mu.Lock()
-				c.sawSigned, c.signedAt = true, time.Now()
+				c.signedAt = time.Now()
 				c.mu.Unlock()
 			}
 			s.mu.Lock()

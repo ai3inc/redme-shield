@@ -423,9 +423,7 @@ test('a block list takes IPv6 ranges of global unicast space only, and the two a
     $old = ['gen' => 'g3', 'pages' => 1, 'first' => $l->meta['first']];
     T::eq((new Lists($old, $store))->has('8.8.8.8'), false);
     // End to end, as the first bug report had it: one such range from the rule server and ordinary IPv4 visitors.
-    $s = new Shield(['store' => new MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'url' => 'https://rules.example', 'keyId' => 'sk_app_0123456789ab', 'secret' => 'shs_0123456789abcdef', 'transport' => static function () {
-        return ['status' => 200, 'headers' => [], 'body' => json_encode(['version' => 'v1', 'cidr' => ['::2/80', '::2/48']]), 'error' => ''];
-    }]);
+    $s = new Shield(['store' => new MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'url' => 'https://rules.example', 'keyId' => 'sk_app_0123456789ab', 'secret' => 'shs_0123456789abcdef', 'transport' => lists_transport(['cidr' => ['::2/80', '::2/48']], 'shs_0123456789abcdef')]);
     T::eq($s->refreshNow(), true);
     foreach (['8.8.8.8', '203.0.113.10', '198.51.100.7'] as $ip) {
         T::eq(st($s->decideRequest(['path' => '/', 'clientIp' => $ip])), 'pass', $ip);
@@ -438,7 +436,8 @@ test('lists kept in the layout of an earlier release are fetched again, and not 
     $calls = [];
     $transport = static function ($method, $url, $headers) use (&$calls) {
         $calls[] = $headers['if-none-match'] ?? null;
-        return ['status' => 200, 'headers' => [], 'body' => json_encode(['version' => 'v1', 'ip' => ['203.0.113.200']]), 'error' => ''];
+        $doc = (string) json_encode(['version' => 'v1', 'ip' => ['203.0.113.200']]);
+        return ['status' => 200, 'headers' => ['x-shield-resp-sig' => resp_sig($headers, 200, $doc, 'shs_0123456789abcdef')], 'body' => $doc, 'error' => ''];
     };
     $mk = static function () use ($store, $transport) {
         return new Shield(['store' => $store, 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'url' => 'https://rules.example', 'keyId' => 'sk_app_0123456789ab', 'secret' => 'shs_0123456789abcdef', 'transport' => $transport]);
@@ -495,14 +494,81 @@ function rule_server(): stdClass
     return $srv;
 }
 
-test('signed rule updates: once an answer was signed, an unsigned one is refused; requireSignedLists: false keeps the old behaviour', static function () {
+test('a request counts as a browser\'s only by a marker in the form a browser writes it: first value, trimmed, any case', static function () {
+    $n = 0;
+    $decoy = static function (array $headers) use (&$n) {
+        $s = sh();
+        $ip = '203.0.113.' . (++$n);
+        T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => $ip, 'headers' => $headers])), 200);
+        return st($s->decideRequest(['path' => '/account', 'clientIp' => $ip])) === 'pass'; // true: nobody was quarantined
+    };
+    foreach ([
+        ['origin' => 'https://forum.example'], ['origin' => ' HTTPS://Forum.Example:8443 '], ['origin' => 'null'], ['origin' => 'chrome-extension://abcdef'],
+        ['origin' => ['https://a.example', 'x']], ['sec-fetch-site' => 'Same-Site'], ['sec-fetch-site' => ' none '], ['sec-fetch-site' => ['cross-site', 'x']],
+        ['sec-fetch-site' => 'same-origin'], ['upgrade-insecure-requests' => '1'], ['upgrade-insecure-requests' => ' 1 '], ['upgrade-insecure-requests' => ['1', '0']],
+    ] as $h) {
+        T::eq($decoy($h), true, json_encode($h));
+    }
+    foreach ([
+        ['origin' => 'x'], ['origin' => ''], ['origin' => 'file://'], ['origin' => 'https://a b'], ['origin' => 'https://' . str_repeat('a', 300)], ['origin' => 'ab:/c'],
+        ['origin' => ['x', 'https://a.example']], ['sec-fetch-site' => 'yes'], ['sec-fetch-site' => ''], ['sec-fetch-site' => ['x', 'same-site']],
+        ['upgrade-insecure-requests' => '0'], ['upgrade-insecure-requests' => ''], ['upgrade-insecure-requests' => 'true'], ['upgrade-insecure-requests' => '11'], ['upgrade-insecure-requests' => ['0', '1']],
+    ] as $h) {
+        T::eq($decoy($h), false, json_encode($h));
+    }
+});
+
+test('a canary in a credential header quarantines the sender whatever page-load header the request carries; only a Basic credential can come from a page load', static function () {
+    $n = 0;
+    $try = static function (string $header, bool $basic, array $extra) use (&$n) {
+        $s = sh();
+        $ip = '198.51.100.' . (++$n);
+        $canary = $s->mintCanary('203.0.113.9');
+        $value = $basic ? 'Basic ' . base64_encode('user:' . $canary) : ($header === 'authorization' ? 'Bearer ' : '') . $canary;
+        T::eq(st($s->decideRequest(['path' => '/api', 'clientIp' => $ip, 'headers' => [$header => $value] + $extra])), 403, 'the canary is refused either way');
+        return st($s->decideRequest(['path' => '/api', 'clientIp' => $ip])) === 'pass'; // true: nobody was quarantined
+    };
+    $page = ['upgrade-insecure-requests' => '1'];
+    T::eq($try('authorization', false, []), false);
+    T::eq($try('authorization', false, $page), false, 'Bearer + page load: still the sender');
+    T::eq($try('x-api-key', false, $page), false);
+    T::eq($try('authorization', false, ['origin' => 'x']), false, 'Origin that is no origin');
+    T::eq($try('authorization', false, ['sec-fetch-site' => 'anything']), false);
+    T::eq($try('authorization', true, []), false);
+    T::eq($try('authorization', true, $page), true, 'Basic + page load: a browser asked for the address');
+    T::eq($try('proxy-authorization', true, $page), true);
+    T::eq($try('authorization', false, ['sec-fetch-site' => 'same-origin']), true, 'a form the browser writes counts for any credential header');
+    T::eq($try('x-api-key', false, ['origin' => 'https://forum.example']), true);
+});
+
+test('signed rule updates are the default: an unsigned rules document is refused from the first answer on, and a signed one is then applied', static function () {
+    $srv = rule_server();
+    $srv->sign = false;
+    $srv->doc = ['version' => 'u', 'ip' => ['45.7.7.7'], 'dynamic_uas' => ['zz-made-up-agent'], 'dynamic_decoys' => ['/zz-made-up.txt' => 'env']];
+    $s = ($srv->make)();
+    T::eq($s->requireSignedLists, true);
+    T::eq($s->refreshNow(), false);
+    T::eq($s->lastError, 'UNSIGNED_LISTS_REJECTED');
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.7.7.7'])), 'pass', 'nothing of the document is in force');
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/zz-made-up.txt', 'clientIp' => '45.7.7.8'])), 'pass');
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.7.7.9', 'headers' => ['user-agent' => 'zz-made-up-agent/1']])), 'pass');
+    T::eq($s->stats()['cloud']['signedLists'], false);
+    $srv->sign = true;
+    T::eq(($srv->make)()->refreshNow(), true);
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.7.7.7'])), 403);
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/zz-made-up.txt', 'clientIp' => '45.7.7.8'])), 200);
+    T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.7.7.9', 'headers' => ['user-agent' => 'zz-made-up-agent/1']])), 403);
+    T::eq(($srv->make)()->stats()['cloud']['signedLists'], true);
+});
+
+test('signed rule updates: an unsigned document after a signed one is refused as a whole, the rules in use stay', static function () {
     $srv = rule_server();
     $s = ($srv->make)();
     $srv->doc = ['version' => 'a', 'ip' => ['45.7.7.7']];
     T::eq($s->refreshNow(), true);
     $srv->sign = false;
     $srv->doc = ['version' => 'b', 'ip' => ['45.8.8.8'], 'dynamic_uas' => ['chrome/']];
-    // The memory of the signed answer is in the state, not in the engine: the next request's engine has it too.
+    // What the engine knows is in the state, not in the engine: the next request's engine refuses it too.
     foreach ([$s, ($srv->make)()] as $e) {
         T::eq($e->refreshNow(), false);
         T::eq($e->lastError, 'UNSIGNED_LISTS_REJECTED');
@@ -512,35 +578,68 @@ test('signed rule updates: once an answer was signed, an unsigned one is refused
     $srv->sign = true;
     T::eq(($srv->make)()->refreshNow(), true);
     T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.8.8.8'])), 403);
+});
 
+test('signed rule updates: requireSignedLists: false, or REDME_SHIELD_REQUIRE_SIGNED_LISTS set to an off word, takes unsigned documents as before', static function () {
     foreach ([['requireSignedLists' => false], 'env'] as $how) {
-        $srv = rule_server();
-        $run = static function () use ($srv, $how) {
-            $s = ($srv->make)($how === 'env' ? [] : $how);
-            $srv->doc = ['version' => 'a', 'ip' => ['45.7.7.7']];
-            T::eq($s->refreshNow(), true);
-            $srv->sign = false;
-            $srv->doc = ['version' => 'b', 'ip' => ['45.8.8.8']];
-            T::eq(($srv->make)($how === 'env' ? [] : $how)->refreshNow(), true, 'switched off: an unsigned update is taken after a signed one');
-            T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.8.8.8'])), 403);
-        };
-        if ($how === 'env') {
-            with_env(['REDME_SHIELD_REQUIRE_SIGNED_LISTS' => 'off'], $run);
-        } else {
-            $run();
+        foreach ($how === 'env' ? ['0', 'off', 'false', 'no', ' OFF '] : [''] as $word) {
+            $srv = rule_server();
+            $run = static function () use ($srv, $how) {
+                $opts = $how === 'env' ? [] : $how;
+                $s = ($srv->make)($opts);
+                T::eq($s->requireSignedLists, false);
+                $srv->sign = false;
+                $srv->doc = ['version' => 'a', 'ip' => ['45.7.7.7']];
+                T::eq($s->refreshNow(), true, 'switched off: an unsigned document is taken from the first answer on');
+                T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.7.7.7'])), 403);
+                $srv->sign = true;
+                $srv->doc = ['version' => 'b', 'ip' => ['45.8.8.8']];
+                T::eq(($srv->make)($opts)->refreshNow(), true);
+                $srv->sign = false;
+                $srv->doc = ['version' => 'c', 'ip' => ['45.9.9.9']];
+                T::eq(($srv->make)($opts)->refreshNow(), true, 'and after a signed one, no "sticky" refusal');
+                T::eq(st(($srv->make)()->decideRequest(['path' => '/', 'clientIp' => '45.9.9.9'])), 403);
+            };
+            if ($how === 'env') {
+                with_env(['REDME_SHIELD_REQUIRE_SIGNED_LISTS' => $word], $run);
+            } else {
+                $run();
+            }
         }
     }
-    // An installation that never saw a signed answer takes an unsigned one (the rule server need not sign).
-    $srv = rule_server();
-    $srv->sign = false;
-    $srv->doc = ['version' => 'a', 'ip' => ['45.7.7.7']];
-    T::eq(($srv->make)()->refreshNow(), true);
-    $srv->doc = ['version' => 'b', 'ip' => ['45.8.8.8']];
-    T::eq(($srv->make)()->refreshNow(), true);
-    // ... and requireSignedLists: true refuses it from the start.
+    // Anything else (an unset or empty variable, 1, on) leaves it on; an explicit `true` does too.
+    foreach ([null, '', '1', 'on', 'true'] as $word) {
+        $srv = rule_server();
+        $srv->sign = false;
+        $run = static function () use ($srv) {
+            T::eq(($srv->make)()->requireSignedLists, true);
+            T::eq(($srv->make)()->refreshNow(), false);
+        };
+        if ($word === null) {
+            $run();
+        } else {
+            with_env(['REDME_SHIELD_REQUIRE_SIGNED_LISTS' => $word], $run);
+        }
+    }
     $srv = rule_server();
     $srv->sign = false;
     T::eq(($srv->make)(['requireSignedLists' => true])->refreshNow(), false);
+});
+
+test('signed rule updates: lists kept from an unsigned document are not confirmed by "not modified"; only a signed answer replaces them', static function () {
+    $srv = rule_server();
+    $srv->sign = false;
+    $srv->doc = ['version' => 'u1', 'ip' => ['45.7.7.7']];
+    T::eq(($srv->make)(['requireSignedLists' => false])->refreshNow(), true, 'an earlier release took the unsigned document');
+    $srv->sign = true;
+    $srv->doc = ['version' => 'u1', 'ip' => ['45.7.7.7']];
+    $e = ($srv->make)();
+    T::eq(st($e->decideRequest(['path' => '/', 'clientIp' => '45.7.7.7'])), 403, 'the rules in use stay until a signed answer comes');
+    T::eq($e->refreshNow(), true);
+    T::ok(!isset(end($srv->lists)['if-none-match']), 'asked for the whole document, not for "not modified"');
+    T::eq($srv->store->get('lists/meta')['signed'], true);
+    T::eq(($srv->make)()->refreshNow(), true);
+    T::eq(end($srv->lists)['if-none-match'], 'u1', 'now the version is sent');
 });
 
 test('not modified: an unsigned answer does not confirm signed rules, and the whole document is asked for again after a while', static function () {
@@ -597,14 +696,14 @@ test('not modified: an unsigned answer does not confirm signed rules, and the wh
     T::eq($e->refreshNow(), false);
     T::eq($e->lastError, 'UNEXPECTED_304');
     T::eq($e->stats()['cloud']['consecutiveFailures'], 1);
-    // Where nothing was ever signed, "not modified" is taken as before (the rule server need not sign).
+    // With requireSignedLists: false, "not modified" is taken as before (the rule server need not sign).
     $plain = rule_server();
     $plain->sign = false;
     $plain->doc = ['version' => 'p', 'ip' => ['45.1.2.3']];
-    T::eq(($plain->make)(['clock' => $clock])->refreshNow(), true);
+    T::eq(($plain->make)(['clock' => $clock, 'requireSignedLists' => false])->refreshNow(), true);
     $now += 50000;
     $plain->notModified = true;
-    $p = ($plain->make)(['clock' => $clock]);
+    $p = ($plain->make)(['clock' => $clock, 'requireSignedLists' => false]);
     T::eq($p->refreshNow(), true);
     T::eq($p->stats()['cloud']['listsAgeS'], 0);
 });

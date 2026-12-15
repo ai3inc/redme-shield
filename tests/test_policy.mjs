@@ -185,7 +185,8 @@ test('shared quarantine: an address another server quarantined is refused like a
 });
 
 test('shared quarantine: plan and policy in an unsigned response are ignored, the rest of the document is used', async () => {
-  const h = ruleServer();
+  // With `requireSignedLists: false` an unsigned rules document is still taken, until the server has signed one.
+  const h = ruleServer({ requireSignedLists: false });
   try {
     await settle();
     h.s._cloud.sawSigned = false; // a rule server that has never signed an answer for this process
@@ -206,9 +207,8 @@ test('shared quarantine: plan and policy in an unsigned response are ignored, th
     await h.s.refreshNow();
     h.sign = false;
     h.doc = { ...fleetDoc(3, ['45.1.2.9']), ip: ['45.9.9.9'] };
-    assert.equal(await h.s.refreshNow(), false, 'after a signed answer an unsigned one is refused as a whole');
-    assert.equal(h.s.lastError, 'UNSIGNED_LISTS_REJECTED');
-    assert.equal(get(h.s, '45.9.9.9'), null);
+    assert.equal(await h.s.refreshNow(), true, 'requireSignedLists: false: the lists of an unsigned document are taken');
+    assert.equal(get(h.s, '45.9.9.9').status, 403);
     assert.equal(get(h.s, '45.1.2.3').status, 403);
     assert.equal(get(h.s, '45.1.2.9'), null);
     assert.equal(h.s.stats().cloud.policy.rev, 2);
@@ -732,4 +732,20 @@ test('a decoy report: the path as written only for a decoy path itself; a reques
     assert.deepEqual([by['45.4.0.3'].browser, by['45.4.0.3'].narrow], [true, true]);
     assert.equal(h.s.stats().decoyBrowser, 1);
   } finally { globalThis.fetch = inner; h.restore(); }
+});
+
+test('signed rule updates are the default: an unsigned rules document is refused from the first answer on', async () => {
+  const h = ruleServer();
+  try {
+    await settle();
+    h.s._cloud.sawSigned = false;
+    h.sign = false;
+    h.doc = { version: 'u', ip: ['45.7.7.7'], dynamic_uas: ['zz-made-up-agent'], dynamic_decoys: { '/zz-made-up.txt': 'env' } };
+    assert.equal(await h.s.refreshNow(), false);
+    assert.equal(h.s.lastError, 'UNSIGNED_LISTS_REJECTED');
+    assert.equal(get(h.s, '45.7.7.7'), null);
+    h.sign = true;
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(get(h.s, '45.7.7.7').status, 403);
+  } finally { h.restore(); }
 });

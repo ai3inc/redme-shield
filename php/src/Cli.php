@@ -1120,7 +1120,7 @@ final class Cli
                 $add('ok', 'cloud', "Rule server reachable in {$ms} ms (HTTP 200): {$cnt('ip')} addresses, {$cnt('cidr')} ranges, " . ($cnt('dynamic_decoys') + $cnt('dynamic_prefixes')) . " decoy rules, {$cnt('dynamic_uas')} agent signatures.");
                 $rsig = (string) ($r['headers']['x-shield-resp-sig'] ?? '');
                 if ($rsig === '') {
-                    $add('info', 'rule-signature', 'This server does not sign rule updates; integrity rests on TLS.');
+                    $add('info', 'rule-signature', 'The rule update carried no response signature this release can check (HMAC, x-shield-resp-sig); without it the engine cannot tell who wrote the rules. The engine does not apply such an update unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 is set.');
                 } else {
                     $good = hash_equals(hash_hmac('sha256', "resp\n{$nonce}\n200\n" . hash('sha256', (string) $r['body']), $get('REDME_SHIELD_SECRET')), $rsig);
                     $add($good ? 'ok' : 'fail', 'rule-signature', $good ? 'Rule update carries a valid response signature.' : 'Rule update carries an INVALID response signature.');

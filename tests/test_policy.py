@@ -316,7 +316,8 @@ class TestSharedQuarantine(PolicyCase):
         self.assertTrue(h.s.blocked(ip="45.1.2.3"))
 
     def test_unsigned_plan_and_policy_are_ignored_the_rest_is_used(self):
-        h = self.server()
+        # With `require_signed_lists=False` an unsigned rules document is still taken (the 6.4.0 behaviour).
+        h = self.server(require_signed_lists=False)
         h.sign = False
         h.doc = dict(fleet_doc(1, ["45.1.2.3"]), ip=["45.7.7.7"])
         self.assertTrue(h.s.refresh_now())  # a rule server that has never signed an answer for this process
@@ -330,9 +331,8 @@ class TestSharedQuarantine(PolicyCase):
         h.s.refresh_now()
         h.sign = False
         h.doc = dict(fleet_doc(3, ["45.1.2.9"]), ip=["45.9.9.9"])
-        self.assertFalse(h.s.refresh_now(), "after a signed answer an unsigned one is refused as a whole")
-        self.assertIn("unsigned_lists_rejected", h.s.last_error)
-        self.assertIsNone(get(h.s, "45.9.9.9"))
+        self.assertTrue(h.s.refresh_now(), "require_signed_lists=False: the lists of an unsigned document are taken")
+        self.assertEqual(status(get(h.s, "45.9.9.9")), 403)
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
         self.assertIsNone(get(h.s, "45.1.2.9"))
         self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 2)
@@ -548,7 +548,21 @@ class TestExpiryAndRollback(PolicyCase):
 
 
 class TestSignedRuleUpdates(PolicyCase):
-    def test_once_an_answer_was_signed_an_unsigned_one_is_refused_and_require_signed_lists_false_keeps_the_old_behaviour(self):
+    def test_signed_rule_updates_are_the_default_an_unsigned_rules_document_is_refused_from_the_first_answer_on(self):
+        h = self.server()
+        h.sign = False
+        h.doc = {"version": "u", "ip": ["45.7.7.7"], "dynamic_uas": ["zz-made-up-agent"], "dynamic_decoys": {"/zz-made-up.txt": "env"}}
+        self.assertFalse(h.s.refresh_now())
+        self.assertIn("unsigned_lists_rejected", h.s.last_error)
+        self.assertTrue(any(e.get("code") == "unsigned_lists" for e in h.events))
+        self.assertIsNone(get(h.s, "45.7.7.7"))
+        self.assertIsNone(get(h.s, "45.9.9.1", headers={"user-agent": "zz-made-up-agent"}), "nothing of the refused document is in force")
+        h.sign = True
+        self.assertTrue(h.s.refresh_now(), h.s.last_error)
+        self.assertEqual(status(get(h.s, "45.7.7.7")), 403)
+        self.assertEqual(status(get(h.s, "45.9.9.1", headers={"user-agent": "zz-made-up-agent"})), 403)
+
+    def test_an_unsigned_answer_after_a_signed_one_is_refused_unless_the_operator_switched_the_requirement_off(self):
         h = self.server()
         h.doc = {"version": "a", "ip": ["45.7.7.7"]}
         self.assertTrue(h.s.refresh_now())
@@ -564,16 +578,34 @@ class TestSignedRuleUpdates(PolicyCase):
         self.assertEqual(status(get(h.s, "45.8.8.8")), 403)
         h.restore()
         # The operator switches it off: in the code, or with an "off" word in the environment.
-        for kw, env in (({"require_signed_lists": False}, {}), ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "0"}), ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "off"})):
+        for kw, env in (({"require_signed_lists": False}, {}), ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "0"}), ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "off"}),
+                        ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "False"}), ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": " no "})):
             os.environ.update(env)
             try:
                 h = self.server(**kw)
+                h.sign = False
                 h.doc = {"version": "a", "ip": ["45.7.7.7"]}
+                self.assertTrue(h.s.refresh_now(), f"{kw} {env}: an unsigned document is taken from the first answer on")
+                self.assertEqual(status(get(h.s, "45.7.7.7")), 403)
+                h.sign = True
+                h.doc = {"version": "b", "ip": ["45.7.7.7"]}
                 self.assertTrue(h.s.refresh_now())
                 h.sign = False
-                h.doc = {"version": "b", "ip": ["45.8.8.8"]}
+                h.doc = {"version": "c", "ip": ["45.8.8.8"]}
                 self.assertTrue(h.s.refresh_now(), f"{kw} {env}")
                 self.assertEqual(status(get(h.s, "45.8.8.8")), 403)
+                h.restore()
+            finally:
+                for k in env:
+                    del os.environ[k]
+        # Any other value of the variable (or none, or an empty one) leaves the requirement on.
+        for env in ({}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": ""}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "1"}, {"REDME_SHIELD_REQUIRE_SIGNED_LISTS": "maybe"}):
+            os.environ.update(env)
+            try:
+                h = self.server()
+                h.sign = False
+                h.doc = {"version": "a", "ip": ["45.7.7.7"]}
+                self.assertFalse(h.s.refresh_now(), str(env))
                 h.restore()
             finally:
                 for k in env:

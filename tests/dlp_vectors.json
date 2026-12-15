@@ -1330,7 +1330,7 @@
    }
   },
   {
-   "name": "a held tail let go before the rest arrives is not replaced",
+   "name": "a value written in two pieces with a pause between them does not go out whole",
    "pieces": [
     "a=zz-test-Ab3dEf6hIj9k",
     "LmNoPqRsTuVwXyZ0123456789_-abcd b=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd "
@@ -1349,7 +1349,99 @@
     ],
     "why": "",
     "partial": 1,
-    "out": "a=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd b=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w "
+    "out": "a=zz-test-Ab3dEf6hIj9kXMzA0AEOf5En8xEOtA3_644a_zO5IFh b=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w "
+   }
+  },
+  {
+   "name": "a value let go when it is already long enough is replaced, and so is what follows of it",
+   "pieces": [
+    "a=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ01234",
+    "56789_-abcd c=1 "
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [
+     [
+      "t1",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 1,
+    "out": "a=zz-test-BoN7z8miMH82vMx6XacRa-BsQtboaD9SaI2XgnXfQC7 c=1 "
+   }
+  },
+  {
+   "name": "a short value let go that ends short of a key is left as it is",
+   "pieces": [
+    "a=zz-test-Ab3d",
+    " and the text goes on"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "a=zz-test-Ab3d and the text goes on"
+   }
+  },
+  {
+   "name": "a password in an address written in two pieces is replaced in both",
+   "pieces": [
+    "db=zzdb://app:S3cretPa",
+    "ssw0rd!x@db.internal/x "
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "db=zzdb://app:S3cretPaL29ykWvm@db.internal/x "
+   }
+  },
+  {
+   "name": "a card number written in two pieces: the digits that follow are covered",
+   "pieces": [
+    "card 4111 1111 11",
+    "11 1111 next"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "card 4111 1111 11** **** next"
+   }
+  },
+  {
+   "name": "counting only: a value let go goes out as it is",
+   "pieces": [
+    "a=zz-test-Ab3dEf6hIj9k",
+    "LmNoPqRsTuVwXyZ0123456789_-abcd "
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "mode": "detect",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "a=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd "
    }
   }
  ],
