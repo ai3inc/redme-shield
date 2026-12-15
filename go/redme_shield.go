@@ -7814,6 +7814,7 @@ func (e *dlpEngine) pem(st *dlpState, buf []byte, i, n int, final bool, ent *dlp
 		return dlpNo
 	}
 	chars := 0
+	var first [8]byte
 	for k := body; k < end; k++ {
 		b := buf[k]
 		if b == '\\' { // an escaped line break inside a JSON string
@@ -7821,16 +7822,35 @@ func (e *dlpEngine) pem(st *dlpState, buf []byte, i, n int, final bool, ent *dlp
 			continue
 		}
 		if dlpB64[b] == 1 {
+			if chars < 8 {
+				first[chars] = b
+			}
 			chars++
 		} else if !(b == '=' || b == '\n' || b == '\r' || b == ' ') {
 			return dlpNo
 		}
 	}
-	if chars < 100 {
+	// A body of 100 characters or more is a key. A shorter one (the keys of the short curves: 64 characters) is one
+	// only when it is a whole key: see dlpKeyWhole.
+	if chars < 100 && !(chars >= dlpPEMShort && dlpKeyWhole(first, chars)) {
 		return dlpNo
 	}
 	st.ms, st.me, st.mnext = body, end, end
 	return dlpHit
+}
+
+// dlpPEMShort is the shortest body of a key block that is looked at (and then only a whole structure).
+const dlpPEMShort = 64
+
+// dlpKeyWhole reports whether a base64 body of chars characters is a whole private key in the common wrapping
+// (PKCS#8): its first eight characters say "a structure of exactly this many bytes, version 0, then the name of an
+// algorithm".
+func dlpKeyWhole(first [8]byte, chars int) bool {
+	var head [6]byte
+	if n, err := base64.StdEncoding.Decode(head[:], first[:]); err != nil || n != 6 {
+		return false
+	}
+	return head[0] == 0x30 && head[1] < 0x80 && int(head[1])+2 == chars*3/4 && head[2] == 0x02 && head[3] == 0x01 && head[4] == 0x00 && head[5] == 0x30
 }
 
 // card: a payment card number is 13 to 19 digits, alone or in groups divided by single spaces or hyphens, that

@@ -1177,6 +1177,14 @@ def _dlp_run_rx(table: bytes):
 # the characters its rule names (the rule's own set); a key block has rules of its own (_dlp_pem_go).
 _DLP_GOES_ON = _dlp_run_rx(bytes(1 if 33 <= c < 127 and chr(c) not in "\"'<>\\`@,;&(){}[]" else 0 for c in range(256)))
 _DLP_PEM_LINE = 24
+_DLP_PEM_SHORT = 64     # the shortest body of a key block that is looked at (and then only a whole structure)
+
+
+def _dlp_key_whole(body: bytes) -> bool:
+    """Whether a base64 body (its characters only) is a whole private key in the common wrapping (PKCS#8): its first
+    eight characters say "a structure of exactly this many bytes, version 0, then the name of an algorithm"."""
+    head = base64.b64decode(body[:8])
+    return head[0] == 0x30 and head[1] < 0x80 and head[1] + 2 == len(body) * 3 // 4 and head[2:] == b"\x02\x01\x00\x30"
 _DLP_PEM_OPEN = 80
 _DLP_PEM_WAIT = 120
 _DLP_DIGIT_RX = re.compile(rb"[0-9]")
@@ -1790,7 +1798,11 @@ class _DlpEngine:
             return _DLP_NO
         plain = _DLP_ESC_RX.sub(b"", bytes(buf[body:e]))   # without escaped line breaks (a key inside a JSON string)
         rest = plain.translate(None, b"=\n\r ")
-        if rest.translate(None, _DLP_ALPHABETS["b64"]) or len(rest) < 100:
+        if rest.translate(None, _DLP_ALPHABETS["b64"]):
+            return _DLP_NO
+        # A body of 100 characters or more is a key. A shorter one (the keys of the short curves: 64 characters) is
+        # one only when it is a whole key: see _dlp_key_whole.
+        if len(rest) < 100 and not (len(rest) >= _DLP_PEM_SHORT and _dlp_key_whole(rest)):
             return _DLP_NO
         st.m = (body, e, e)
         return _DLP_HIT

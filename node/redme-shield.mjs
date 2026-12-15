@@ -1122,6 +1122,16 @@ function dlpUriAt(buf, colon, j) {
 // `ranges` in pairs. Returns how many bytes of `buf` were read as key material; `ct.stop` says that the
 // continuation is over.
 const DLP_PEM_LINE = 24;
+const DLP_PEM_SHORT = 64;      // the shortest body of a key block that is looked at (and then only a whole structure)
+// Whether a base64 body of `chars` characters is a whole private key in the common wrapping (PKCS#8): its first
+// eight characters, `first`, say "a structure of exactly this many bytes, version 0, then the name of an algorithm".
+function dlpKeyWhole(first, chars) {
+  const v = (c) => (c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c === 43 ? 62 : 63);
+  const hi = (v(first[0]) << 18) | (v(first[1]) << 12) | (v(first[2]) << 6) | v(first[3]);   // bytes 0 to 2
+  const lo = (v(first[4]) << 18) | (v(first[5]) << 12) | (v(first[6]) << 6) | v(first[7]);   // bytes 3 to 5
+  const len = (hi >> 8) & 0xff;
+  return (hi >> 16) === 0x30 && len < 0x80 && len + 2 === Math.floor(chars * 3 / 4) && (hi & 0xff) === 0x02 && lo === 0x010030;
+}
 const DLP_PEM_OPEN = 80;
 const DLP_PEM_WAIT = 120;
 function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false, letGo = false) {
@@ -1201,6 +1211,7 @@ class DlpEngine {
   #salt;
   #luhn = null;
   #m = { s: 0, e: 0, next: 0 };
+  #pemFirst = new Uint8Array(8);   // the first characters of the body of a key block (see #pem)
   constructor(value, mode, { key, pfxU, canaryIn, mint, vault = null, envSwap = false, allow = [], limits = null, ctMay = DLP_CT_MAY }) {
     this.mode = mode;
     this.swap = mode === 'swap';
@@ -1374,13 +1385,16 @@ class DlpEngine {
       return DLP_NO;
     }
     let chars = 0;
+    const first = this.#pemFirst;
     for (let k = body; k < e; k++) {
       const b = buf[k];
       if (b === 92) { k++; continue; }      // an escaped line break inside a JSON string
-      if (DLP_B64[b]) chars++;
+      if (DLP_B64[b]) { if (chars < 8) first[chars] = b; chars++; }
       else if (!(b === 61 || b === 10 || b === 13 || b === 32)) return DLP_NO;
     }
-    if (chars < 100) return DLP_NO;
+    // A body of 100 characters or more is a key. A shorter one (the keys of the short curves: 64 characters) is one
+    // only when it is a whole key: see dlpKeyWhole.
+    if (chars < 100 && !(chars >= DLP_PEM_SHORT && dlpKeyWhole(first, chars))) return DLP_NO;
     const m = this.#m; m.s = body; m.e = e; m.next = e;
     return DLP_HIT;
   }

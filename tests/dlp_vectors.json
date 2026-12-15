@@ -2498,6 +2498,129 @@
    "release_after": [
     0
    ]
+  },
+  {
+   "name": "a short key block (an Ed25519 key, one line of 64 characters) is replaced",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTIz\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t3",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nM6J3g8msRIfamf2G3LqDTOxZC4oS1pK6cs4bIvUBTXOlNq1wopIE2tpkcMkKe4NG\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a short key block of another curve (X25519) is replaced",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei00NTY3\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t3",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nM6J3g8msRIfamf2G3LqDTOxZC4oS1pK6cs4bIvUBTXOlNq1wopIE2tpkcMkKe4NG\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a short key block of two lines (X448, 96 characters) is replaced",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMEYCAQAwBQYDK2VvBDoEOHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei1ub3Qt\nYS1rZXktenpURVNUenotbm90LWEta2V5\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t3",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nndpSRNpFHlZ4DYulGspfxCl0sjrPlutgbKx80lYx9jZYIzNunMPbaNBONvKPXeyt\nJPwpf1kDNBKjosueVZoNuDcuymoRiHT6\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a short key block inside a JSON string is replaced",
+   "body": "{\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nMC4CAQAwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTIz\\n-----END PRIVATE KEY-----\\n\",\"note\":\"made for the tests\"}",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t3",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "{\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nwuMBDdO4ZzWBBAeOalGoVPvww0tFHZw5EzKjRIBhtBvSQ7ILKHWLvxZ4XOFj8WvK\\n-----END PRIVATE KEY-----\\n\",\"note\":\"made for the tests\"}"
+   }
+  },
+  {
+   "name": "a block of 64 characters that is not a whole key structure (a row of x) is left as it is",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a block that holds only the first line of a longer key is left as it is",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7zzTESTzzAbCd\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7zzTESTzzAbCd\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a short key block with one character missing is left as it is",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTI\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTI\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a short key structure with four more characters after it is left as it is",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTIzAbCd\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTIzAbCd\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a block shorter than 64 characters whose length fits its first bytes is left as it is",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMCACAQAwBQYDK2VwBBQEEnp6VEVTVHp6enpURVNUenp6eg==\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nMCACAQAwBQYDK2VwBBQEEnp6VEVTVHp6enpURVNUenp6eg==\n-----END PRIVATE KEY-----\ndone"
+   }
   }
  ],
  "env_names": [
