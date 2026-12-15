@@ -10,7 +10,10 @@ mostly about where state is kept and how the engine avoids getting in the way of
   instead of failing.
 - Required extensions: `json` (always present since PHP 8.0). Optional: `curl` or `allow_url_fopen` (only for a
   paired rule server), `intl` and `mbstring` (fuller Unicode handling of e-mail addresses in `blocked()`), `posix`
-  (ownership checks of the state directory and the settings file).
+  (ownership checks of the state directory and the settings file). From 6.4.2 `doctor` says when `intl` or
+  `mbstring` is missing and what that means: without `intl` an address with characters outside ASCII is compared
+  without full Unicode normalisation, without `mbstring` capitals outside ASCII are not lower-cased. Either way
+  fewer addresses match a block list, never more.
 - Unpaired, it makes no network call. It reads no environment variable that does not start with `REDME_SHIELD_`.
 
 ## Install
@@ -202,7 +205,10 @@ The file store:
 
 - Directory: `REDME_SHIELD_STATE_DIR`. Default: a per-user directory under the system temporary directory, whose
   name is derived from the installation seed (so another user of the machine cannot work out the name and create
-  the directory first); the Laravel integration uses `storage/framework/redme-shield`. Keep it outside the web root.
+  the directory first); the Laravel integration uses `storage/framework/redme-shield`. Keep it outside the web root:
+  from 6.4.2 a state directory inside the document root is not used (the web server could serve what is kept in
+  it, the installation seed included). Quarantine is then not kept between requests, one line is logged
+  (`state_dir_in_root`), and `doctor` reports it.
 - It must be a real directory owned by the PHP user with mode `0700`, which keeps other users out of everything in it;
   the value files are `0600`. A symbolic link, another owner, or a directory other users can enter is refused.
 - The command line never creates it: the web server's first request does, as the PHP user. `doctor` and `tick` look
@@ -264,7 +270,10 @@ DNS verification of crawlers switched on, the lookups are background work too. P
 
 - Under PHP-FPM and LiteSpeed the work runs after the response has been handed to the client
   (`fastcgi_finish_request`), in a shutdown function that runs last. One worker at a time does it (a 20-second lease
-  in the store); it stops at the first network failure; each call is limited by `timeoutMs` (1.5 s). The client never
+  in the store); it stops at the first network failure; each call is limited by `timeoutMs` (1.5 s). DNS lookups
+  have places of their own (from 6.4.2): at most two run at a time for the installation and one per client network
+  (an IPv4 /24, an IPv6 /48), so a resolver that is slow for one range of addresses holds one worker and not all
+  of them. A worker that finds no free place leaves the address queued and returns at once. The client never
   waits, but that worker is busy for the duration. Before it starts, the engine closes the PHP session
   (`session_write_close()`), exactly as PHP would a moment later, so the same visitor's next request does not wait
   for the session lock. This happens in the last shutdown function, when the application is done; a shutdown
@@ -313,11 +322,19 @@ engine on every request; enable OPcache.
 
 ## Client address
 
-`REMOTE_ADDR` is the client. Under nginx with PHP-FPM that is the address that connected to nginx, so with no proxy
-in front of the web server there is nothing to set. Behind a CDN or load balancer, declare it exactly as for the
-other engines (`REDME_SHIELD_TRUSTED_PROXIES`, `REDME_SHIELD_CLIENT_IP_HEADER`, `REDME_SHIELD_TRUST_PROXY_HOPS`);
-until then a forwarded address is treated as a claim, and quarantine is scoped so that users behind a shared
-address are never locked out together. `doctor` prints the setting for common topologies.
+`REMOTE_ADDR` is the client. Under nginx with PHP-FPM that is the address that connected to nginx. Say which of
+these your site is:
+
+- **Visitors connect to the web server directly** (no proxy or CDN in front, or only a load balancer or NAT that
+  passes packets on without writing a header): set `REDME_SHIELD_TRUST_PROXY=0` (from 6.4.2). Forwarding headers
+  are then ignored. Without it, whoever changes `X-Forwarded-For` on every request is never held by quarantine.
+- **One proxy or load balancer on a private address, no CDN:** `REDME_SHIELD_TRUST_PROXY_HOPS=1`.
+- **A CDN, or several proxies:** declare them exactly as for the other engines (`REDME_SHIELD_TRUSTED_PROXIES`,
+  `REDME_SHIELD_CLIENT_IP_HEADER`).
+
+Until one of these is set, a forwarded address is treated as a claim, and quarantine is scoped so that users
+behind a shared address are never locked out together. `doctor` prints the setting for common topologies, and
+says so when `REDME_SHIELD_TRUST_PROXY=0` is set together with one of the other three (they then have no effect).
 
 ## Using the engine directly
 

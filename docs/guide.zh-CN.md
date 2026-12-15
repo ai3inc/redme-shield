@@ -189,7 +189,7 @@ npx redme-shield scan --app my-service     # 检查 lockfile 以及 Dockerfile �
 
 Redme Shield 会留意对 33 个路径的请求，这些路径都出现在常见的扫描器词表里，例如 `/.env`、`/.git/config`、`/.aws/credentials`、`/id_rsa` 和 `/backup.sql`。
 
-- **诱饵。** 对这些路径的第一次请求会得到一份诱饵：一个假文件，里面放着带签名的假值(金丝雀)。此后，来自同一地址的请求会在拦截期内被拒绝(设置和日志里把拦截叫作隔离，即 quarantine)。从 6.4.1 起有一种情况不同：由浏览器组装的请求。这种请求带有浏览器写法的 `Sec-Fetch-Site`、`Origin` 或 `Upgrade-Insecure-Requests: 1`，而其他网站上的页面可以让访客的浏览器请求任意路径(一个链接或一张图片就够了)。这样的请求会拿到诱饵并被上报(带 `browser` 标记)，但不会拦截任何人。这个例外也有边界：不带这些请求头的浏览器请求，会和工具的请求一样处理，它的地址会被拦截。旧版浏览器、部分应用内浏览器、明文 http 页面上的图片、邮件客户端加载的图片都属于这种情况。
+- **诱饵。** 对这些路径的第一次请求会得到一份诱饵：一个假文件，里面放着带签名的假值(金丝雀)。此后，来自同一地址的请求会在拦截期内被拒绝(设置和日志里把拦截叫作隔离，即 quarantine)。从 6.4.2 起，IPv6 客户端按它的 /64 一起拦截，因为一个客户端通常拥有整个 /64(同一个 /48 里同时最多 64 个)。上报里显示的仍然是地址本身。从 6.4.1 起有一种情况不同：由浏览器组装的请求。这种请求带有浏览器写法的 `Sec-Fetch-Site`、`Origin` 或 `Upgrade-Insecure-Requests: 1`，而其他网站上的页面可以让访客的浏览器请求任意路径(一个链接或一张图片就够了)。这样的请求会拿到诱饵并被上报(带 `browser` 标记)，但不会拦截任何人。这个例外也有边界：不带这些请求头的浏览器请求，会和工具的请求一样处理，它的地址会被拦截。旧版浏览器、部分应用内浏览器、明文 http 页面上的图片、邮件客户端加载的图片都属于这种情况。
 - **金丝雀回传。** 如果某个工具把金丝雀放在凭据请求头(Bearer 或 Basic 凭据、`X-Api-Key` 等)里发了回来，它的地址会被拦截。如果金丝雀出现在 URL、其他请求头或浏览器发出的请求里，只会拒绝这一次请求，并上报为 `canary_seen`，不会拦截任何人，因为其他网站上的页面可以让访客的浏览器发出这样的请求。Cookie 里的金丝雀只上报。金丝雀用由你的种子(`REDME_SHIELD_SEED`)派生的密钥签名，所以每个工作进程都能识别它们，重启之后也一样。引擎从不读取请求体，所以请求体里的金丝雀看不到。
 - **已知爬虫直接放行。** 搜索引擎、链接预览抓取器和 AI 爬虫是按它们的来源地址识别的(依据各运营方公布的地址段；反向 DNS 验证需要你主动开启)。它们永远不会被拒绝、拦截，也不会拿到诱饵。仅凭爬虫的 `User-Agent` 得不到任何优待。详情与限制见[第 4 节](#4-搜索引擎链接预览和-ai-爬虫直接放行)。
 - **设计上就很安全。** 回环地址和私有(RFC 1918)地址永远不会被拦截，任何内部错误都会直接放行到你的应用。每个请求增加的时间以微秒计([实测](#实测开销))。
@@ -234,7 +234,7 @@ REDME_SHIELD_DISABLED=1        # 紧急开关：完全透传，不执行任何�
 
 **没有任何东西写入这个请求头(只有 NAT 或四层负载均衡器)。** 有些部署前面没有任何 HTTP 代理，对端地址却是私有地址：`externalTrafficPolicy: Cluster` 的 `LoadBalancer` 类型 Kubernetes `Service`、Docker 发布的端口、NAT 网关，或者会改写源地址的纯 TCP 负载均衡器。这时你的应用看到的是私有对端，而只有一项的 `X-Forwarded-For` 完全是*客户端*自己写的。没有声明时，Shield 会把这一项当作客户端地址，于是互联网上的任何人都可以在那里写一个爬虫的地址，从而通过所有规则。只声明了客户端地址请求头、却*没有*声明代理网段的配置，也有同样的问题。请如实声明：
 
-- 如果没有任何 HTTP 代理写入这个请求头，就忽略它：在代码中设置 `trustProxy: false`(Python 为 `trust_proxy=False`，Go 为 `NoTrustProxy: true`；没有对应的环境变量)。或者保留真实的源地址(Kubernetes：`externalTrafficPolicy: Local`)。
+- 如果没有任何 HTTP 代理写入这个请求头，就忽略它：在代码中设置 `trustProxy: false`(Python 为 `trust_proxy=False`，Go 为 `NoTrustProxy: true`；PHP 引擎从 6.4.2 起可以用 `REDME_SHIELD_TRUST_PROXY=0`，其他引擎没有对应的环境变量)。或者保留真实的源地址(Kubernetes：`externalTrafficPolicy: Local`)。
 - 如果确实有代理写入它，就声明这个代理(`REDME_SHIELD_TRUST_PROXY_HOPS=1`，或 `REDME_SHIELD_TRUSTED_PROXIES=<它的地址>`)，并且只让这个代理访问应用。
 
 **锁定源站，并让你的代理写入这个请求头。** 无论你怎么声明，都只允许你的 CDN 或代理访问源站(用防火墙或安全组)。只声明客户端地址请求头而*没有*声明代理网段的配置，以及 `REDME_SHIELD_TRUST_PROXY_HOPS` 为 2 或更大的配置，都会信任任何能连上应用前面那层代理的人。能直接连上它的人，可以把任意地址冒充成客户端，让这个地址被拦截。对这两种设置，引擎都会在启动时警告一次。声明了网段之后，只会采用经由这些网段到达的请求中的请求头。应用前面的代理必须追加或覆盖 `X-Forwarded-For`(nginx：`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`)。把客户端自带的请求头原样透传的代理，会让任何人都能冒充任意地址。
@@ -251,7 +251,7 @@ REDME_SHIELD_DISABLED=1        # 紧急开关：完全透传，不执行任何�
 | Cloudflare → 负载均衡器 → 应用 | `REDME_SHIELD_TRUSTED_PROXIES=private,<Cloudflare 网段>` + `REDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip` |
 | 会传递一个客户端地址请求头的平台(请求头的名称见该平台的文档) | `REDME_SHIELD_CLIENT_IP_HEADER=<该请求头>` |
 
-代码中也有同样的选项(`trustedProxies`、`clientIpHeader`、`trustProxyHops`)。引擎发现你没有声明的代理时，会记录一次警告。
+代码中也有同样的选项(`trustedProxies`、`clientIpHeader`、`trustProxyHops`)。引擎发现你没有声明的代理时，会记录一次警告。如果你指定的请求头是你自己的代理会追加值的那种(例如 `X-Forwarded-For`)，并且你声明了代理的地址段，那么其中属于你自己代理的值不会被当作客户端(从 6.4.2 起)：客户端是最右边那个不属于你代理的值；如果没有这样的值，就当作没有这个请求头。
 
 ### 3. 不误伤正常用户
 
@@ -297,7 +297,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 - **避开这 33 个路径的扫描。** 从不请求这些路径的扫描器不会被发现。
 - **只跟随链接的爬虫，以及缓慢的猜测**，即单个地址每分钟产生的未找到(404)响应不到 120 次。
-- **默认设置下，模板类扫描器要到很晚才会被拦下。** 在碰到诱饵路径之前，它可以发出很多请求。把默认只观察的两个信号改成拦截，就能更早拦下它：`scannerUa: 'block'` 会拒绝公开工具的默认 User-Agent，`burst: 'quarantine'` 会在一个地址一分钟内产生 120 次未找到响应之后拦截它。这两项请分别决定，因为 `burst: 'quarantine'` 也会拦到客户端会产生大量 404 的真实用户。
+- **默认设置下，模板类扫描器要到很晚才会被拦下。** 在碰到诱饵路径之前，它可以发出很多请求。把默认只观察的两个信号改成拦截，就能更早拦下它：`scannerUa: 'block'` 会拒绝公开工具的默认 User-Agent，`burst: 'quarantine'` 会在一个地址一分钟内产生 120 次未找到响应之后拦截它。这两项请分别决定，因为 `burst: 'quarantine'` 也会拦到客户端会产生大量 404 的真实用户。从 6.4.2 起，由浏览器组装的请求仍会被统计和上报，但不再计入这种拦截：一个页面可以让浏览器请求任意多个不存在的路径。
 - **拦截是按进程进行的。** 有多个工作进程时，每个进程各自保存自己的列表，所以被拦截的地址只会被看到这次扫描的工作进程拒绝。种子能让每个工作进程都识别金丝雀，但不会共享拦截列表(共享需要已连接的引擎)。
 - **请求体里的金丝雀。**
 
@@ -503,12 +503,12 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 设置 `REDME_SHIELD_DLP=detect` 后，引擎会统计文本响应中看起来像 API 密钥、私钥或数据库密码的值，控制台显示种类、数量和路径的形状。它按形状统计，所以本来就要公开的值(公开密钥的 ID、网页上有意放的密钥)也会被统计。`swap` 还会把工作区指定的种类(默认是私钥块)替换成长度相同的虚构值。前一两周请先用 `detect`。响应检查只有在已连接工作区的策略下才会工作。引擎没有连接，或者工作区没有下发响应规则时，什么都不会检查。从 6.4.2 起，引擎会用一行日志(`dlp_unpaired`、`dlp_no_policy`)说明这一点，`doctor` 也会显示。
 
 - **在哪里生效。** 只检查经过中间件的响应：`middleware()`(Express、Connect、Fastify、Koa、`node:http`)、`ShieldMiddleware`(ASGI：FastAPI、Starlette)、`ShieldWSGIMiddleware`(Flask 等 WSGI 应用)、`Middleware()`(Go `net/http`、Gin、Echo)。自己调用 `decideRequest()` 的接法(Next.js `proxy.js`、Hono 示例)和 Fiber **不适用**。
-- **不检查的内容。** 应用自己压缩过的响应(见下)、`HEAD`、`206`、`304`、下载(`Content-Disposition: attachment`)、静态文件扩展名、出现二进制字节之后的内容、UTF-16/32，以及用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除的路径。
+- **不检查的内容。** 应用自己压缩过的响应(见下)、`HEAD`、`206`、`304`、下载(`Content-Disposition: attachment`)、`Content-Type` 确实是该类文件的 `.js`、`.mjs`、`.css`、`.svg` 响应(从 6.4.2 起，仅凭路径不再关闭检查；图片、字体、媒体和压缩包不是文本，本来就不检查)、出现二进制字节之后的内容、UTF-16/32，以及用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除的路径。
 - **压缩。** 如果压缩中间件在 Shield 之后运行，Shield 看到的响应已经被压缩，什么也不会检查。请把压缩放在 Shield *之前*(外层)，或者交给代理压缩。因此被跳过的响应数量显示在 `stats().dlp.skipped.encoded`。
 - **大响应只看前面一部分。** 每个响应最多使用 2 ms 的 CPU 时间、最多检查 1 MiB。在 Node.js 和 Python 上，2 ms 大约是前 100 KB 文本(Node.js 上简单的标记会更多)，其余部分不经检查直接发出。两者都可以调高(`REDME_SHIELD_DLP_BUDGET_US` 最大 10000，`REDME_SHIELD_DLP_MAX_SCAN` 最大 4194304)。
 - **开销。** 每个文本响应都会多用一些 CPU 时间。在一台测试机上测得：16 KB 约 0.07 ms(Node.js)、0.2 ms(Python)、0.03 ms(Go)，100 KB 约 0.3 ms、1.8 ms、0.2 ms。已经满负荷的进程能处理的大文本响应会变少(同一测试中的 100 KB 页面：Go 约一半，Express 约四分之一，FastAPI 和 Flask 为十分之一到六分之一)。关闭检查则没有开销。
 - **流式响应。** 字节不变，但每一段结束的位置可能改变：如果一段以某个可能是密钥的值的开头几个字符结束，这个尾部会保留到下一段，最多 100 ms(WSGI 则等到下一段到来)。Server-Sent Events 不受影响。
-- **`swap` 会改变响应。** 如果你的服务会把私钥交给用户(服务账号文件、你生成的 SSH 密钥、文档里展示的密钥)，请先用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除这些路径，否则用户拿到的是不能用的密钥。被替换过值的响应会加上 `Cache-Control: private, no-store`(`dlpNoStore: false` 保留你原来的；先发送响应头再发送正文的应用保留自己的响应头)。在 `REDME_SHIELD_MODE=observe` 下不替换，只统计。
+- **`swap` 会改变响应。** 如果你的服务会把私钥交给用户(服务账号文件、你生成的 SSH 密钥、文档里展示的密钥)，请先用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除这些路径，否则用户拿到的是不能用的密钥。被替换过值的响应会加上 `Cache-Control: private, no-store`(`dlpNoStore: false` 保留你原来的；先发送响应头再发送正文的应用保留自己的响应头)。从 6.4.2 起，这样的响应还会去掉 `ETag`、`Content-MD5`、`Digest`、`Content-Digest` 和 `Repr-Digest`，因为它们是根据应用写出的正文计算的。已经发出的响应头无法收回(流式响应、出现在后面分段里的值、直接传给 `writeHead(status, { ETag })` 的响应头)，所以不要在可能含有密钥的响应上附带根据正文计算的校验值。在 `REDME_SHIELD_MODE=observe` 下不替换，只统计。
 - **环境变量的值。** `REDME_SHIELD_DLP_ENV=STRIPE_SECRET_KEY,DATABASE_PASSWORD` 会同时查找你写出名称的变量的值。名称要逐个写出，不接受 `=1`，因为名称里带 `KEY` 的变量很多是公开密钥。名称表明它是公开值或不是机密的变量(`PUBLIC`、`PUBLISHABLE`、`SITE_KEY`、`ANON`、`CLIENT_ID`，以 `VITE_`、`REACT_APP_`、`GATSBY_` 开头的名称，名称中的一段是 `ID`、`NAME`、`REALM`、`PATH`、`URL`)，以及值以 `pk_` 开头的变量，即使写了也不会纳入。这样找到的值只统计；只有同时设置 `REDME_SHIELD_DLP_ENV_SWAP=1` 才会替换。**不要写出其值会发送到浏览器的变量**(地图、搜索、Firebase、Mapbox 的密钥等公开密钥)：引擎无法仅凭名称判断它是否公开。写出的名称如果在环境中不存在(拼写错误、大小写不同)，会被跳过且没有提示；正在查找的值的数量显示在 `stats().dlp.envValues`，这个数字包含引擎自己的密钥。
 
 ### 后续页面

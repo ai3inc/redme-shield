@@ -189,7 +189,7 @@ npx redme-shield scan --app my-service     # lockfile 과 Dockerfile 의 root �
 
 Redme Shield는 흔한 스캐너 단어 목록에 들어 있는 경로 33개로 오는 요청을 지켜봅니다. `/.env`, `/.git/config`, `/.aws/credentials`, `/id_rsa`, `/backup.sql` 같은 경로입니다.
 
-- **미끼.** 이 경로로 처음 온 요청에는 미끼를 돌려줍니다. 서명된 가짜 값(카나리)이 든 가짜 파일입니다. 그 뒤로 같은 주소의 요청은 차단 기간 동안 거절합니다(설정과 로그에서는 이 차단을 격리, quarantine이라 부릅니다). 6.4.1부터 한 가지 경우는 다릅니다. 브라우저가 만든 요청입니다. 이런 요청에는 브라우저가 쓰는 형식의 `Sec-Fetch-Site`, `Origin` 또는 `Upgrade-Insecure-Requests: 1` 헤더가 있고, 다른 사이트의 페이지는 방문자의 브라우저가 어떤 경로든 요청하게 만들 수 있습니다(링크나 이미지 하나면 됩니다). 이런 요청에는 미끼를 주고 보고하지만(`browser` 표시), 아무도 차단하지 않습니다. 이 예외가 닿지 않는 곳도 있습니다. 이 헤더가 하나도 없는 브라우저 요청은 도구의 요청과 똑같이 처리해 그 주소를 차단합니다. 오래된 브라우저, 일부 인앱 브라우저, 평문 http 페이지의 이미지, 메일 프로그램이 불러오는 이미지가 그렇습니다.
+- **미끼.** 이 경로로 처음 온 요청에는 미끼를 돌려줍니다. 서명된 가짜 값(카나리)이 든 가짜 파일입니다. 그 뒤로 같은 주소의 요청은 차단 기간 동안 거절합니다(설정과 로그에서는 이 차단을 격리, quarantine이라 부릅니다). 6.4.2부터 IPv6 클라이언트는 /64 단위로 차단합니다. 클라이언트 하나가 보통 /64 전체를 쓰기 때문입니다(/48 하나에서 동시에 최대 64개). 보고에는 전과 같이 주소 자체가 표시됩니다. 6.4.1부터 한 가지 경우는 다릅니다. 브라우저가 만든 요청입니다. 이런 요청에는 브라우저가 쓰는 형식의 `Sec-Fetch-Site`, `Origin` 또는 `Upgrade-Insecure-Requests: 1` 헤더가 있고, 다른 사이트의 페이지는 방문자의 브라우저가 어떤 경로든 요청하게 만들 수 있습니다(링크나 이미지 하나면 됩니다). 이런 요청에는 미끼를 주고 보고하지만(`browser` 표시), 아무도 차단하지 않습니다. 이 예외가 닿지 않는 곳도 있습니다. 이 헤더가 하나도 없는 브라우저 요청은 도구의 요청과 똑같이 처리해 그 주소를 차단합니다. 오래된 브라우저, 일부 인앱 브라우저, 평문 http 페이지의 이미지, 메일 프로그램이 불러오는 이미지가 그렇습니다.
 - **카나리 재사용.** 도구가 자격 증명 헤더(Bearer·Basic 인증, `X-Api-Key` 등)에 카나리를 실어 다시 보내면 그 주소를 차단합니다. 카나리가 URL, 다른 헤더, 브라우저 요청으로 돌아오면 그 요청만 거절하고 `canary_seen`으로 보고합니다. 아무도 차단하지 않습니다. 다른 사이트의 페이지가 방문자의 브라우저로 그런 요청을 보내게 할 수 있기 때문입니다. 쿠키에 든 카나리는 보고만 합니다. 카나리는 시드(`REDME_SHIELD_SEED`)에서 만든 키로 서명하므로, 모든 워커가 재시작 뒤에도 알아봅니다. 요청 본문은 읽지 않으므로 본문 안의 카나리는 보지 못합니다.
 - **알려진 크롤러는 통과.** 검색엔진, 링크 미리보기, AI 크롤러를 출발 주소로 알아봅니다(운영사가 공개한 대역, 역방향 DNS 확인은 선택). 이들은 거절·차단되거나 미끼를 받지 않습니다. 크롤러 `User-Agent` 만으로는 아무 혜택이 없습니다. 자세한 내용과 한계는 [4번](#4-검색엔진링크-미리보기ai-크롤러는-통과시킵니다)에 있습니다.
 - **안전하게 설계.** 루프백과 사설(RFC 1918) 주소는 차단하지 않고, 내부 오류는 그대로 앱으로 통과시킵니다. 요청당 추가 시간은 µs 단위입니다([실측](#실측-오버헤드)).
@@ -234,7 +234,7 @@ REDME_SHIELD_DISABLED=1        # 비상 스위치: 규칙·네트워크 없이 �
 
 **헤더를 쓰는 주체가 없는 구성(NAT이나 4계층 로드밸런서뿐인 경우).** 앞단에 HTTP 프록시가 없는데도 peer 주소가 사설 주소가 되는 구성이 있습니다. `externalTrafficPolicy: Cluster` 인 `LoadBalancer` 타입 Kubernetes `Service`, 도커 포트 게시, 출발지 주소를 바꾸는 NAT 게이트웨이나 TCP 전용 로드밸런서 등입니다. 이때 앱은 사설 peer를 보고, 항목이 하나뿐인 `X-Forwarded-For`는 *클라이언트*가 쓴 값입니다. 아무것도 선언하지 않으면 Shield가 그 항목을 클라이언트 주소로 받아들입니다. 그러면 인터넷의 누구든 크롤러 주소를 적어 넣고 모든 규칙을 통과할 수 있습니다. 프록시 대역 없이 클라이언트 IP 헤더만 선언한 구성도 같은 문제가 있습니다. 사실대로 선언하세요.
 
-- 헤더를 쓰는 HTTP 프록시가 없다면 헤더를 무시합니다. 코드에서 `trustProxy: false`(Python `trust_proxy=False`, Go `NoTrustProxy: true`. 환경 변수는 없습니다)를 쓰세요. 또는 실제 출발지 주소가 보존되게 하세요(Kubernetes는 `externalTrafficPolicy: Local`).
+- 헤더를 쓰는 HTTP 프록시가 없다면 헤더를 무시합니다. 코드에서 `trustProxy: false`(Python `trust_proxy=False`, Go `NoTrustProxy: true`. PHP 엔진은 6.4.2부터 `REDME_SHIELD_TRUST_PROXY=0`을 쓸 수 있고, 다른 엔진에는 이에 해당하는 환경 변수가 없습니다)를 쓰세요. 또는 실제 출발지 주소가 보존되게 하세요(Kubernetes는 `externalTrafficPolicy: Local`).
 - 헤더를 쓰는 프록시가 있다면 그 프록시를 선언하고(`REDME_SHIELD_TRUST_PROXY_HOPS=1`, 또는 `REDME_SHIELD_TRUSTED_PROXIES=<그 주소>`) 앱에는 그 프록시만 닿게 하세요.
 
 **원본 서버를 잠그고, 프록시가 헤더를 쓰게 하세요.** 어떤 구성이든 원본에는 CDN·프록시만 닿게 하세요(방화벽·보안 그룹). 프록시 대역 없이 클라이언트 IP 헤더만 선언한 구성과 `REDME_SHIELD_TRUST_PROXY_HOPS` 2 이상은 앱 앞 프록시에 접속할 수 있는 누구든 신뢰합니다. 그 프록시에 직접 닿는 사람은 임의의 주소를 클라이언트로 내세워 차단시킬 수 있습니다. 두 설정 모두 엔진이 시작할 때 한 번 경고합니다. 대역을 선언하면 그 대역을 거쳐 온 요청의 헤더만 받습니다. 앱 앞 프록시는 `X-Forwarded-For`를 덧붙이거나 덮어써야 합니다(nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`). 클라이언트가 보낸 헤더를 그대로 넘기는 프록시 뒤에서는 누구나 임의의 주소를 내세울 수 있습니다.
@@ -251,7 +251,7 @@ REDME_SHIELD_DISABLED=1        # 비상 스위치: 규칙·네트워크 없이 �
 | Cloudflare → 로드밸런서 → 앱 | `REDME_SHIELD_TRUSTED_PROXIES=private,<Cloudflare 대역>` + `REDME_SHIELD_CLIENT_IP_HEADER=cf-connecting-ip` |
 | 클라이언트 IP 헤더를 하나 넘겨 주는 플랫폼(헤더 이름은 플랫폼 문서 참조) | `REDME_SHIELD_CLIENT_IP_HEADER=<해당 헤더>` |
 
-코드 옵션(`trustedProxies`, `clientIpHeader`, `trustProxyHops`)으로도 같은 설정을 할 수 있습니다. 선언하지 않은 프록시가 보이면 경고를 한 번 남깁니다.
+코드 옵션(`trustedProxies`, `clientIpHeader`, `trustProxyHops`)으로도 같은 설정을 할 수 있습니다. 선언하지 않은 프록시가 보이면 경고를 한 번 남깁니다. 지정한 헤더가 프록시들이 값을 덧붙이는 헤더(`X-Forwarded-For` 등)이고 프록시 대역을 선언했다면, 그 값이 내 프록시 주소인 경우 클라이언트로 보지 않습니다(6.4.2부터). 내 프록시가 아닌 값 중 가장 오른쪽 것이 클라이언트이고, 그런 값이 없으면 헤더가 없는 것으로 봅니다.
 
 ### 3. 엉뚱한 사용자를 막지 않기
 
@@ -297,7 +297,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 - **33개 경로를 피해 가는 스캔.** 이 경로를 한 번도 요청하지 않는 스캐너는 알아보지 못합니다.
 - **링크만 따라가는 크롤러, 그리고 느린 추측.** 한 주소에서 분당 404 응답 120건 미만으로 진행하는 탐색은 보지 못합니다.
-- **템플릿 스캐너는 기본 설정에서 늦게 막힙니다.** 미끼 경로에 닿기 전까지 많은 요청을 보낼 수 있습니다. 기본값에서는 지켜보기만 하는 신호 두 가지를 차단으로 바꾸면 더 일찍 막습니다. `scannerUa: 'block'`은 공개 도구의 기본 User-Agent를 거절하고, `burst: 'quarantine'`은 1분에 404 응답 120건을 낸 주소를 차단합니다. 둘은 따로 판단하세요. `burst: 'quarantine'`은 404를 많이 내는 정상 사용자도 차단할 수 있습니다.
+- **템플릿 스캐너는 기본 설정에서 늦게 막힙니다.** 미끼 경로에 닿기 전까지 많은 요청을 보낼 수 있습니다. 기본값에서는 지켜보기만 하는 신호 두 가지를 차단으로 바꾸면 더 일찍 막습니다. `scannerUa: 'block'`은 공개 도구의 기본 User-Agent를 거절하고, `burst: 'quarantine'`은 1분에 404 응답 120건을 낸 주소를 차단합니다. 둘은 따로 판단하세요. `burst: 'quarantine'`은 404를 많이 내는 정상 사용자도 차단할 수 있습니다. 6.4.2부터 브라우저가 만든 요청은 세고 보고하지만 이 차단 쪽으로는 계산하지 않습니다. 페이지 하나가 브라우저에게 없는 경로를 얼마든지 요청하게 만들 수 있기 때문입니다.
 - **차단은 프로세스마다 따로입니다.** 워커가 여럿이면 각자 목록을 갖기 때문에, 차단된 주소는 그 스캔을 본 워커에서만 거절됩니다. 시드는 모든 워커가 카나리를 알아보게 할 뿐 차단 목록을 공유하지는 않습니다(목록 공유는 연결된 엔진에서 됩니다).
 - **요청 본문 안의 카나리.**
 
@@ -503,12 +503,12 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 `REDME_SHIELD_DLP=detect` 로 켜면 엔진이 텍스트 응답에서 API 키, 개인 키, DB 비밀번호처럼 보이는 값을 세고, 콘솔에 종류·건수·경로의 모양이 보입니다. 모양으로 세기 때문에 원래 공개하려던 값(공개 키 ID, 웹 페이지에 일부러 넣은 키)도 함께 셉니다. `swap` 은 여기에 더해 워크스페이스가 지정한 종류(기본은 개인 키 블록)를 같은 길이의 가짜 값으로 바꿉니다. 처음 1~2주는 `detect` 로 시작하세요. 응답 검사는 연결된 워크스페이스의 정책이 있어야 동작합니다. 연결되지 않은 엔진이거나 워크스페이스가 응답 규칙을 보내지 않으면 아무것도 검사하지 않습니다. 6.4.2부터는 엔진이 이 사실을 로그 한 줄(`dlp_unpaired`, `dlp_no_policy`)로 알리고 `doctor` 에도 보입니다.
 
 - **동작하는 곳.** 미들웨어를 지나는 응답만 봅니다: `middleware()`(Express, Connect, Fastify, Koa, `node:http`), `ShieldMiddleware`(ASGI: FastAPI, Starlette), `ShieldWSGIMiddleware`(Flask 등 WSGI 앱), `Middleware()`(Go `net/http`, Gin, Echo). `decideRequest()` 를 직접 부르는 연결(Next.js `proxy.js`, Hono 예시)과 Fiber 에는 **적용되지 않습니다.**
-- **보지 않는 것.** 앱이 압축한 응답(아래), `HEAD`, `206`, `304`, 내려받기(`Content-Disposition: attachment`), 정적 파일 확장자, 이진 바이트가 나온 뒤, UTF-16/32, `REDME_SHIELD_DLP_ALLOW_PATHS` 로 뺀 경로.
+- **보지 않는 것.** 앱이 압축한 응답(아래), `HEAD`, `206`, `304`, 내려받기(`Content-Disposition: attachment`), `Content-Type` 이 그 종류의 파일인 `.js`·`.mjs`·`.css`·`.svg` 응답(6.4.2부터 경로만으로는 검사를 끄지 않습니다. 이미지·글꼴·미디어·압축 파일은 텍스트가 아니어서 원래 보지 않습니다), 이진 바이트가 나온 뒤, UTF-16/32, `REDME_SHIELD_DLP_ALLOW_PATHS` 로 뺀 경로.
 - **압축.** 압축 미들웨어가 Shield 뒤에서 돌면 Shield 가 볼 때 응답은 이미 압축돼 있어서 아무것도 보지 않습니다. 압축을 Shield *앞*(바깥)에 두거나 프록시가 압축하게 하세요. 이 이유로 건너뛴 응답 수는 `stats().dlp.skipped.encoded` 에 나옵니다.
 - **큰 응답은 앞부분만.** 응답 하나에 CPU 시간 최대 2 ms, 최대 1 MiB 까지만 봅니다. Node.js 와 Python 에서 2 ms 는 텍스트 약 100 KB(Node.js 의 단순한 마크업은 더 많이)이고, 그 뒤는 검사 없이 나갑니다. 둘 다 올릴 수 있습니다(`REDME_SHIELD_DLP_BUDGET_US` 최대 10000, `REDME_SHIELD_DLP_MAX_SCAN` 최대 4194304).
 - **비용.** 텍스트 응답마다 CPU 시간이 더 듭니다. 시험 기기 한 대에서 잰 값으로 16 KB 에 약 0.07 ms(Node.js)·0.2 ms(Python)·0.03 ms(Go), 100 KB 에 약 0.3 ms·1.8 ms·0.2 ms 입니다. 이미 CPU 가 꽉 찬 프로세스는 큰 텍스트 응답을 덜 처리합니다(같은 시험의 100 KB 페이지 기준: Go 약 절반, Express 약 4분의 1, FastAPI·Flask 10분의 1~6분의 1). 검사를 끄면 비용이 없습니다.
 - **스트림.** 바이트는 같지만 조각이 끝나는 자리가 달라질 수 있습니다. 조각이 키일 수도 있는 값의 첫 글자들로 끝나면 그 꼬리를 다음 조각까지 최대 100 ms 쥡니다(WSGI 는 다음 조각이 올 때까지). SSE(server-sent events)는 영향이 없습니다.
-- **`swap` 은 응답을 바꿉니다.** 서비스가 사용자에게 개인 키를 내주는 경우(서비스 계정 파일, 발급해 주는 SSH 키, 문서에 실은 키)에는 먼저 그 경로를 `REDME_SHIELD_DLP_ALLOW_PATHS` 로 빼세요. 그러지 않으면 사용자가 못 쓰는 키를 받습니다. 값이 바뀐 응답에는 `Cache-Control: private, no-store` 가 붙습니다(`dlpNoStore: false` 면 원래 값 유지. 본문보다 헤더를 먼저 보내는 앱은 원래 헤더가 그대로 나갑니다). `REDME_SHIELD_MODE=observe` 에서는 바꾸지 않고 세기만 합니다.
+- **`swap` 은 응답을 바꿉니다.** 서비스가 사용자에게 개인 키를 내주는 경우(서비스 계정 파일, 발급해 주는 SSH 키, 문서에 실은 키)에는 먼저 그 경로를 `REDME_SHIELD_DLP_ALLOW_PATHS` 로 빼세요. 그러지 않으면 사용자가 못 쓰는 키를 받습니다. 값이 바뀐 응답에는 `Cache-Control: private, no-store` 가 붙습니다(`dlpNoStore: false` 면 원래 값 유지. 본문보다 헤더를 먼저 보내는 앱은 원래 헤더가 그대로 나갑니다). 6.4.2부터 이런 응답에서는 `ETag`, `Content-MD5`, `Digest`, `Content-Digest`, `Repr-Digest` 도 뺍니다. 앱이 쓴 본문으로 계산한 값이기 때문입니다. 이미 나간 헤더는 되돌릴 수 없습니다(스트리밍 응답, 뒤 조각에 든 값, `writeHead(status, { ETag })` 로 바로 넘긴 헤더). 비밀이 들어갈 수 있는 응답에는 본문으로 계산한 검증 값을 붙이지 마세요. `REDME_SHIELD_MODE=observe` 에서는 바꾸지 않고 세기만 합니다.
 - **환경 변수 값.** `REDME_SHIELD_DLP_ENV=STRIPE_SECRET_KEY,DATABASE_PASSWORD` 처럼 이름을 적은 변수의 값도 찾습니다. 이름을 하나씩 적어야 합니다. `=1` 은 받지 않습니다. 이름에 `KEY` 가 든 변수 중에는 공개 키가 많기 때문입니다. 이름이 공개 값이거나 비밀이 아님을 말하는 변수(`PUBLIC`, `PUBLISHABLE`, `SITE_KEY`, `ANON`, `CLIENT_ID`, `VITE_`·`REACT_APP_`·`GATSBY_` 로 시작하는 이름, 이름 마디 `ID`·`NAME`·`REALM`·`PATH`·`URL`)와 값이 `pk_` 로 시작하는 변수는 적어도 넣지 않습니다. 이렇게 찾은 값은 세기만 하고, `REDME_SHIELD_DLP_ENV_SWAP=1` 까지 설정해야 바꿉니다. **브라우저로 내려가는 값(지도·검색·Firebase·Mapbox 키 같은 공개 키)의 변수는 이름을 적지 마세요.** 엔진은 이름만으로는 그 값이 공개인지 알 수 없습니다. 적은 이름이 환경에 없으면(오타, 대소문자 차이) 알림 없이 건너뜁니다. 찾고 있는 값의 수는 `stats().dlp.envValues` 에 나오며, 이 수에는 엔진 자신의 키도 들어 있습니다.
 
 ### 후속 페이지
