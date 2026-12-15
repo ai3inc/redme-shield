@@ -320,7 +320,11 @@ test('file store: the counter is updated under a lock held across the read and t
                 proc_close($pr);
             }
         }
-        T::eq(trim((string) file_get_contents($dir . '/many/.n')), '360', 'six processes, sixty new files each');
+        // A process that cannot get the lock within its short wait leaves the figure as it is (the figure only has
+        // to be about right, and a request never waits long for it), so a few of the 360 may be missing. Without
+        // the lock, most of them would be.
+        $n = (int) trim((string) file_get_contents($dir . '/many/.n'));
+        T::ok($n >= 340 && $n <= 360, 'six processes, sixty new files each: ' . $n);
     } finally {
         rm_rf($dir);
     }

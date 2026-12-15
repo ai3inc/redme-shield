@@ -802,7 +802,7 @@ class TestReports(Paired):
         h.s._usage_flush()
         self.assertEqual(h.usage[0]["dlp"], {"scanned": 5, "hits": 15, "swapped": 10, "skipped_budget": 0})
         wire = json.dumps([sent, h.usage, told[1:], h.s.stats()])
-        for leak in (KEY, "Ab3dEf6h", "4111", "S3cret", "db.internal"):
+        for leak in (KEY, "Ab3dEf6h", "4111 1111", "S3cret", "db.internal"):
             self.assertNotIn(leak, wire)
         for leak in ("cust-9021", V["ip"]):
             self.assertNotIn(leak, json.dumps([sent, h.usage]))

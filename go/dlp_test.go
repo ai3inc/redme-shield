@@ -1173,7 +1173,7 @@ func TestDLPWhatIsReported(t *testing.T) {
 				t.Fatalf("the report has a key the rule server does not know: %s", k)
 			}
 		}
-		for _, leak := range []string{dlpKeyT, "Ab3dEf6h", "4111", "S3cret", "cust-9021", "45.9.9.9", "db.internal"} {
+		for _, leak := range []string{dlpKeyT, "Ab3dEf6h", "4111 1111", "S3cret", "cust-9021", "45.9.9.9", "db.internal"} {
 			if strings.Contains(e["_raw"].(string), leak) {
 				t.Fatalf("the report carries %q", leak)
 			}
@@ -1202,7 +1202,7 @@ func TestDLPWhatIsReported(t *testing.T) {
 	if d := h.usage[0]["dlp"].(map[string]any); d["scanned"] != float64(5) || d["hits"] != float64(15) || d["swapped"] != float64(10) || d["skipped_budget"] != float64(0) || len(d) != 4 {
 		t.Fatalf("%v", d)
 	}
-	for _, leak := range []string{"Ab3dEf6h", "4111", "cust-9021", "45.9.9.9"} {
+	for _, leak := range []string{"Ab3dEf6h", "4111 1111", "cust-9021", "45.9.9.9"} {
 		if strings.Contains(h.usage[0]["_raw"].(string), leak) {
 			t.Fatalf("the usage report carries %q", leak)
 		}

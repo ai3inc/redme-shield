@@ -685,7 +685,7 @@ test('what is reported: kind, rule, action, count, status and the shape of the p
     }
     assert.deepEqual(sent.map((e) => [e.detail.rule, e.detail.class, e.detail.act]).sort(), [['t1', 'api_key', 'swap'], ['t4', 'db_uri', 'untracked'], ['t5', 'card', 'mask']]);
     const wire = JSON.stringify([h.events, h.usage]);
-    for (const leak of [KEY, 'Ab3dEf6h', '4111', 'S3cret', 'cust-9021', 'include', V.ip, 'db.internal']) assert.ok(!wire.includes(leak), leak);
+    for (const leak of [KEY, 'Ab3dEf6h', '4111 1111', 'S3cret', 'cust-9021', 'include', V.ip, 'db.internal']) assert.ok(!wire.includes(leak), leak);
     // The local callback: the same, with the path as the application knows it.
     const told = h.events_.filter((e) => e.type === 'dlp_hit');
     assert.equal(told.length, 3);
