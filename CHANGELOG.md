@@ -61,9 +61,13 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   still goes out as written, as before, and what follows of the value is now replaced, so the two pieces do not add
   up to the value. This happens only when the first piece was the start of a value beyond doubt: the first line of
   a key block with 32 characters of the key after it, a prefix with eight characters of more than one kind after
-  it, twelve characters of a value you named, eight characters of a password in an address. Text that only begins
-  like a value (a hyphen, the first letters of a prefix, the first line of a key block named in a sentence, a port
-  number) is not touched, and neither are digits: a card number is only known by its last digit.
+  it, twelve characters of a value you named, eight characters of a password in an address (not one kind of
+  character only, not starting like a placeholder). Text that only begins like a value (a hyphen, the first letters
+  of a prefix, the first line of a key block named in a sentence, the port of an address with one host) is not
+  touched, and neither are digits: a card number is only known by its last digit. Text with the same beginning as
+  a value is changed like one when a pause falls inside it: an example key printed in documentation (the first
+  line and 32 or more characters that look like key material), and, where `swap` is chosen for addresses, a list of
+  hosts in one address or an IPv6 host with a port. SECURITY.md has the details.
 - **Go: follow-up pages.** A page that was not written takes back only what was counted for it.
 - **Go: a request with a very large number of header lines** costs a fixed, small amount of work.
 - **Go: the response check** decides from the headers that are actually sent whether a response is looked at; a
