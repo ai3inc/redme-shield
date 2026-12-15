@@ -773,7 +773,7 @@ test('one set of numbers: every limit of the Node.js engine has the same value h
     $notHere = ['MAX_AUTH', 'MANIFEST_LIMIT', 'PACKAGE_MANIFEST_LIMIT', 'LOCK_LIMIT_BLOCKING', 'LOCK_LIMIT_YIELDING'];
     // Limits of what only the Node.js, Python and Go engines do so far (signed policy, shared quarantine, request
     // totals, the response check, follow-up pages): this engine announces none of it and is sent none of it.
-    $notYet = ['CHAIN_MAX', 'DLP_HIT', 'DLP_HOLD_MS', 'DLP_MAX_RULES', 'DLP_NEED', 'DLP_NO', 'DLP_PEM_MAX', 'DLP_TOKEN_MAX', 'DLP_URI_SPAN', 'DLP_VAULT_MAX', 'DLP_VAULT_MIN_LEN', 'FLEET_MAX', 'FLEET_MAX_TTL_S', 'FLEET_PER_SUBNET', 'MAZE_CENTRAL_MAX',
+    $notYet = ['CHAIN_MAX', 'DLP_HIT', 'DLP_HOLD_MS', 'DLP_MAX_RULES', 'DLP_NEED', 'DLP_NO', 'DLP_PEM_LINE', 'DLP_PEM_MAX', 'DLP_PEM_OPEN', 'DLP_TOKEN_MAX', 'DLP_URI_SPAN', 'DLP_VAULT_MAX', 'DLP_VAULT_MIN_LEN', 'FLEET_MAX', 'FLEET_MAX_TTL_S', 'FLEET_PER_SUBNET', 'MAZE_CENTRAL_MAX',
         'MAZE_FIELDS_MAX', 'MAZE_SECTION_BYTES', 'MAZE_STARTS_PER_S', 'MAZE_TOKEN_LEN', 'MAZE_TOKEN_TTL_S', 'MAZE_TPL_MAX', 'MAZE_TRACK', 'MAZE_WORDS_MAX', 'POLICY_MAX_BYTES', 'POLICY_MAX_DEPTH', 'POLICY_MAX_NODES', 'POLICY_MAX_STRING', 'REFRESH_MAX_S', 'REFRESH_MIN_S', 'USAGE_EVERY_MS', 'USAGE_MAX_HOSTS'];
     T::eq(array_values(array_diff(array_keys($node), array_keys($map), $notHere, $notYet)), [], 'limits of the Node.js engine without a counterpart');
     T::eq(array_values(array_diff($notYet, array_keys($node))), [], 'a limit listed as not here yet is no longer a constant of the Node.js engine');
