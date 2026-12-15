@@ -29,6 +29,12 @@ func get(sh *Shield, peer, path string, hdr map[string]string) int {
 	return rec.Code
 }
 
+// spreadSlash64 is the i-th /64 of 2001:db8:<net>::/48 when eight /64s are taken from each /56 in turn: i 0-7 lie in the
+// first /56, 8-15 in the second, and so on.
+func spreadSlash64(net, i int) string {
+	return fmt.Sprintf("2001:db8:%x:%x::1", net, (i/8)<<8|i%8)
+}
+
 func TestAnIPv6QuarantineNamesTheSlash64(t *testing.T) {
 	var mu sync.Mutex
 	var told []Event
@@ -71,16 +77,24 @@ func TestAnIPv6QuarantineNamesTheSlash64(t *testing.T) {
 		t.Error("the /64 is still quarantined after one of its addresses was released")
 	}
 
-	// At most 64 quarantined /64s per /48: the 65th is not quarantined.
-	for i := 0; i < 64; i++ {
-		get(sh, fmt.Sprintf("2001:db8:5:%x::1", i), "/.env", nil)
-	}
-	if get(sh, "2001:db8:5:3f::9", "/", nil) != 403 {
-		t.Error("control: one of the 64 quarantined /64s was let through")
-	}
-	get(sh, "2001:db8:5:40::1", "/.env", nil)
-	if get(sh, "2001:db8:5:40::1", "/", nil) != 200 {
-		t.Error("a 65th /64 of one /48 was quarantined")
+	// Where the /48 is not quarantined as a whole (QuarantineWiden "56" or "off"), at most 64 quarantined /64s per /48:
+	// the 65th is not quarantined. Eight /64s in each of eight /56s, so that no /56 is quarantined as a whole either.
+	for _, widen := range []string{"56", "off"} {
+		capped := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true, QuarantineWiden: widen})
+		for i := 0; i < 64; i++ {
+			get(capped, spreadSlash64(5, i), "/.env", nil)
+		}
+		if get(capped, spreadSlash64(5, 63), "/", nil) != 403 {
+			t.Errorf("%s: control: one of the 64 quarantined /64s was let through", widen)
+		}
+		fresh := spreadSlash64(5, 64)
+		get(capped, fresh, "/.env", nil)
+		if get(capped, fresh, "/", nil) != 200 {
+			t.Errorf("%s: a 65th /64 of one /48 was quarantined", widen)
+		}
+		if n := capped.Stats().QuarantineWide; n.Slash56 != 0 || n.Slash48 != 0 {
+			t.Errorf("%s: %d /56s and %d /48s are quarantined as a whole", widen, n.Slash56, n.Slash48)
+		}
 	}
 	if get(sh, "2001:db8:6:1::1", "/.env", nil); get(sh, "2001:db8:6:1::2", "/", nil) != 403 {
 		t.Error("a /64 of another /48 was not quarantined")
@@ -141,13 +155,18 @@ func TestAnIPv6QuarantineNarrowedToAForwardedClientOrAUserAgentNamesTheSlash64(t
 // The count of a network holds the quarantines that are still running. One that has run out makes room again, also
 // when its address never comes back.
 func TestTheQuarantineCountOfANetworkHoldsLiveEntriesOnly(t *testing.T) {
-	for _, c := range []struct{ name, format, fresh, late string }{
-		{"/24", "198.51.100.%d", "198.51.100.200", "198.51.100.201"},
-		{"/48", "2001:db8:5:%x::1", "2001:db8:5:c8::1", "2001:db8:5:c9::1"},
+	for _, c := range []struct {
+		name, widen string
+		addr        func(i int) string
+		fresh, late string
+	}{
+		{"/24", "", func(i int) string { return fmt.Sprintf("198.51.100.%d", i) }, "198.51.100.200", "198.51.100.201"},
+		// Eight /64s in each of eight /56s; the 65th and the late one lie in /56s of their own.
+		{"/48", "56", func(i int) string { return spreadSlash64(5, i-1) }, spreadSlash64(5, 64), spreadSlash64(5, 72)},
 	} {
-		sh := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true})
+		sh := NewWithOptions(Options{Seed: quarantineTestSeed, NoTrustProxy: true, QuarantineWiden: c.widen})
 		for i := 1; i <= 64; i++ {
-			get(sh, fmt.Sprintf(c.format, i), "/.env", nil)
+			get(sh, c.addr(i), "/.env", nil)
 		}
 		// Control: while the 64 are live, the 65th is not quarantined.
 		get(sh, c.fresh, "/.env", nil)
@@ -167,13 +186,20 @@ func TestTheQuarantineCountOfANetworkHoldsLiveEntriesOnly(t *testing.T) {
 			t.Fatalf("%s: a new address was not quarantined although the 64 earlier quarantines had run out", c.name)
 		}
 		sh.mu.Lock()
-		entries, counted := len(sh.quarantine), 0
+		entries, counted, counted56 := len(sh.quarantine), 0, 0
 		for _, n := range sh.qSub {
 			counted += n
 		}
+		for _, n := range sh.qSub56 {
+			counted56 += n
+		}
 		sh.mu.Unlock()
-		if entries != 1 || counted != 1 {
-			t.Errorf("%s: %d entries, %d counted; want 1 and 1", c.name, entries, counted)
+		want56 := 0
+		if c.name == "/48" {
+			want56 = 1
+		}
+		if entries != 1 || counted != 1 || counted56 != want56 {
+			t.Errorf("%s: %d entries, %d counted per network, %d per /56; want 1, 1 and %d", c.name, entries, counted, counted56, want56)
 		}
 	}
 	// The sweep runs at most once a second: a second full network within the same second is refused without one.

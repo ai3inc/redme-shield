@@ -52,6 +52,8 @@ final class Shield
     public const DNS_SLOTS = 2; // crawler lookups that run at once for one installation
     public const DNS_LEASE_MS = 10000; // how long a lookup slot is held when its worker does not give it back
     public const EVENT_RESERVE = 5; // of the 20 automatic-report tokens: kept for a canary trip
+    public const QUARANTINE_WIDE_56_AFTER = 8; // quarantined /64s of one /56 after which the whole /56 is quarantined
+    public const QUARANTINE_PER_SUBNET = 64; // quarantined entries of one IPv4 /24 or IPv6 /48 after which the next is not told apart (or, with `quarantineWiden` 48, the /48 is quarantined)
     public const CANARY_MAX_PREFIXES = 256; // places per request where the canary prefix stands without a canary after it
     public const CREDENTIAL_HEADER_RX = '/auth|key|token|secret|passw|credential/';
     // Stands for the nonce when a request was filled with look-alike tokens.
@@ -100,6 +102,8 @@ final class Shield
     ];
 
     private const FORBIDDEN_HEADERS = ['Cache-Control' => 'private, no-store'];
+    /** Member of a /48 document that says some /56 or the /48 itself is held as one (its value: when the last of them ends). */
+    private const WIDE_MARK = 'wide';
 
     /** @var array<string,string>|null */
     private static $decoyPaths = null;
@@ -148,6 +152,8 @@ final class Shield
     private $burstThreshold;
     private $uaScope;
     private $escalate;
+    /** '48' (a /56 and then a /48 are quarantined once enough of their /64s are), '56' (only the /56 step) or 'off'. */
+    private $widen = '48';
     private $maskIps;
     private $sbomEnabled;
     private $realPath;
@@ -248,6 +254,8 @@ final class Shield
         $this->burstThreshold = max(10, min(100000, (int) ($opts['burstThreshold'] ?? 0) ?: 120));
         $this->uaScope = $pick($opts['quarantineScope'] ?? null, 'REDME_SHIELD_QUARANTINE_SCOPE', ['ip', 'ip+ua'], 'ip') === 'ip+ua';
         $this->escalate = ($opts['quarantineEscalate'] ?? null) === true || self::flag(self::env('REDME_SHIELD_QUARANTINE_ESCALATE'));
+        $widenRaw = strtolower(trim((string) ($opts['quarantineWiden'] ?? self::env('REDME_SHIELD_QUARANTINE_WIDEN') ?? '')));
+        $this->widen = in_array($widenRaw, ['48', '56', 'off'], true) ? $widenRaw : '48';
         $this->maskIps = ($opts['maskIps'] ?? null) === true || self::flag(self::env('REDME_SHIELD_MASK_IPS'));
 
         // Paths the application really serves (see PRESETS and isRealPath()).
@@ -269,6 +277,9 @@ final class Shield
 
         if (isset($opts['mode']) && $opts['mode'] !== 'observe' && $opts['mode'] !== 'enforce') {
             $this->log('warn', 'bad_mode', 'Unknown mode "' . substr((string) $opts['mode'], 0, 20) . '" (expected "observe" or "enforce"); running in enforce mode.');
+        }
+        if ($widenRaw !== '' && $this->widen !== $widenRaw) {
+            $this->log('warn', 'bad_quarantine_widen', 'Unknown quarantineWiden "' . substr((string) preg_replace('/[^\x20-\x7e]/', ' ', $widenRaw), 0, 20) . '" (expected "48", "56" or "off"); using "48".');
         }
         // Settings that are only safe when the origin cannot be reached except through the declared proxy.
         if ($this->clientIpHeader !== '' && !$this->tpHasRanges) {
@@ -795,6 +806,19 @@ final class Shield
 
     // ---- quarantine ---------------------------------------------------------------------------------------------------
 
+    /** The 16 packed bytes of an IPv6 address in global unicast space (2000::/3, except Teredo 2001:0::/32); null for any other address. */
+    private static function globalBin(string $ip): ?string
+    {
+        if (strpos($ip, ':') === false) {
+            return null;
+        }
+        $bin = Ip::bin($ip);
+        if ($bin === null || strlen($bin) !== 16 || (ord($bin[0]) & 0xe0) !== 0x20 || strncmp($bin, "\x20\x01\x00\x00", 4) === 0) {
+            return null;
+        }
+        return $bin;
+    }
+
     /**
      * The name an address is held under: its /64 (the network address and `/64`) for an IPv6 address in global unicast
      * space (2000::/3, except Teredo 2001:0::/32), because whoever holds one address of a /64 can use any other; the
@@ -802,20 +826,25 @@ final class Shield
      */
     private static function netKey(string $ip): string
     {
-        if (strpos($ip, ':') === false) {
-            return $ip;
-        }
-        $bin = Ip::bin($ip);
-        if ($bin === null || strlen($bin) !== 16 || (ord($bin[0]) & 0xe0) !== 0x20 || strncmp($bin, "\x20\x01\x00\x00", 4) === 0) {
-            return $ip;
-        }
-        return Ip::v6text(substr($bin, 0, 8) . str_repeat("\0", 8)) . '/64';
+        $bin = self::globalBin($ip);
+        return $bin === null ? $ip : Ip::v6text(substr($bin, 0, 8) . str_repeat("\0", 8)) . '/64';
+    }
+
+    /**
+     * The two wider names a client of global unicast IPv6 space can be held under, [its /56, its /48], written the way
+     * the /64 name is (`2001:db8:1:200::/56`, `2001:db8:1::/48`); null for any other address. They are members of the
+     * same document as the /64 names of that /48 (see qSlot), so looking for them costs no further read.
+     */
+    private static function wideNames(string $ip): ?array
+    {
+        $bin = self::globalBin($ip);
+        return $bin === null ? null : [Ip::v6text(substr($bin, 0, 7) . str_repeat("\0", 9)) . '/56', Ip::v6text(substr($bin, 0, 6) . str_repeat("\0", 10)) . '/48'];
     }
 
     /**
      * [store key of the document, name inside it] for an address: one document per IPv4 /24 (at most 64 addresses of a
-     * /24 are held) and one per /48 for the /64s of global unicast IPv6 (at most 64 /64s of a /48 are held); any other
-     * IPv6 address has a document of its own.
+     * /24 are held) and one per /48 for the /64s of global unicast IPv6 (at most 64 /64s of a /48 are held, and a
+     * /56 or the /48 itself once enough of them are; see quarantineIp); any other IPv6 address has a document of its own.
      */
     private static function qSlot(string $ip): array
     {
@@ -838,6 +867,11 @@ final class Shield
 
     // `scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
     // whenever the proxy topology was not declared, so one probe can never lock out everyone behind that address.
+    //
+    // An unscoped quarantine of an address in global unicast IPv6 space is kept under its /64. A client that holds more
+    // than a /64 can move to the next one, so once 8 /64s of one /56 are held, that /56 is held as one (a /56 entry in
+    // the document of its /48), and once 64 /64s of one /48 are held, the /48 is held as one. The /64s that were held
+    // run out by themselves; only live entries are counted, and the entries of the wider names are not counted at all.
     private function quarantineIp($rawIp, ?float $ttlMs = null, string $rawScope = ''): bool
     {
         $ip = Ip::clean($rawIp);
@@ -847,6 +881,13 @@ final class Shield
         if ($this->crw['on'] && $this->crawlerOfInternal($ip, false) !== '') {
             return false; // last line of defence: a known crawler is never quarantined
         }
+        $scope = $rawScope !== '' ? (strncmp($rawScope, 'ua~', 3) === 0 ? $rawScope : Ip::clean($rawScope)) : '';
+        if (($scope === '' || $scope === $ip) && $this->tpHasRanges && $this->trustedProxies->has($ip)) {
+            // The header that should name the visitor named only the declared proxies, so the address stands for
+            // everything that proxy forwards: quarantining it would refuse all of that in the same form.
+            $this->log('warn', 'proxy_not_quarantined', 'The client address resolved for a request is one of the proxies declared in trustedProxies, so no quarantine was set (it would refuse everything that proxy forwards). Check the header your proxy sets for the visitor address (clientIpHeader, or X-Forwarded-For with trustProxyHops).');
+            return false;
+        }
         $ttl = max(1000, min(86400000, (float) ($ttlMs ?: $this->quarantineTtlMs)));
         if ($this->escalate) {
             // Optional: first offence 2 minutes, second 10 minutes, then the full duration.
@@ -854,7 +895,6 @@ final class Shield
             $this->sset('st/' . self::netKey($ip), $n + 1, 86400);
             $ttl = min($ttl, $n === 0 ? 120000 : ($n === 1 ? 600000 : $ttl));
         }
-        $scope = $rawScope !== '' ? (strncmp($rawScope, 'ua~', 3) === 0 ? $rawScope : Ip::clean($rawScope)) : '';
         $now = $this->nowMs();
         $fresh = false;
         if ($scope !== '' && $scope !== $ip) {
@@ -870,12 +910,65 @@ final class Shield
             return $fresh;
         }
         [$key, $member] = self::qSlot($ip);
+        $names = self::wideNames($ip);
+        $widen = $names === null ? 'off' : $this->widen;
+        $prefix = $names === null ? '' : substr((string) Ip::bin($ip), 0, 7); // the /56 of the address, to count its /64s
         $capped = false;
-        $doc = $this->supd($key, static function ($cur) use ($member, $now, $ttl, &$fresh, &$capped) {
+        $held = ''; // the wider name this call stored or renewed an entry under, if any
+        $made = false; // …and whether that entry is new
+        $doc = $this->supd($key, static function ($cur) use ($member, $names, $widen, $prefix, $now, $ttl, &$fresh, &$capped, &$held, &$made) {
+            $capped = false;
+            $held = '';
+            $made = false;
             // What has expired is dropped before the count is made: the 64 are live quarantines only.
             $cur = self::prune(is_array($cur) ? $cur : [], $now, 0);
+            if ($names !== null && isset($cur[self::WIDE_MARK])) {
+                // The client is held through a wider entry already: it runs on from now, and no /64 is added under it.
+                foreach ([$names[1], $names[0]] as $wide) {
+                    if (isset($cur[$wide])) {
+                        $cur[$wide] = $now + $ttl;
+                        $cur[self::WIDE_MARK] = max((float) $cur[self::WIDE_MARK], $now + $ttl);
+                        $fresh = false;
+                        $held = $wide;
+                        return $cur;
+                    }
+                }
+            }
             $fresh = !isset($cur[$member]);
-            if ($fresh && count($cur) >= 64) {
+            if (!$fresh) {
+                $cur[$member] = $now + $ttl;
+                return $cur;
+            }
+            $n64 = 0;
+            $n56 = 0;
+            if ($names !== null) {
+                foreach ($cur as $name => $_) {
+                    if (substr((string) $name, -3) === '/64') {
+                        $n64++;
+                        $bin = Ip::v6bin(substr((string) $name, 0, -3));
+                        if ($bin !== null && strncmp($bin, $prefix, 7) === 0) {
+                            $n56++;
+                        }
+                    }
+                }
+            } else {
+                $n64 = count($cur);
+            }
+            if ($widen !== 'off' && $n56 >= self::QUARANTINE_WIDE_56_AFTER) {
+                $cur[$names[0]] = $now + $ttl;
+                $cur[self::WIDE_MARK] = max((float) ($cur[self::WIDE_MARK] ?? 0), $now + $ttl);
+                $held = $names[0];
+                $made = true;
+                return $cur;
+            }
+            if ($widen === '48' && $n64 >= self::QUARANTINE_PER_SUBNET) {
+                $cur[$names[1]] = $now + $ttl;
+                $cur[self::WIDE_MARK] = max((float) ($cur[self::WIDE_MARK] ?? 0), $now + $ttl);
+                $held = $names[1];
+                $made = true;
+                return $cur;
+            }
+            if ($n64 >= self::QUARANTINE_PER_SUBNET) {
                 $capped = true;
                 return $cur;
             }
@@ -883,7 +976,33 @@ final class Shield
             return $cur;
         }, 86400);
         $this->qMemo[$key] = is_array($doc) ? $doc : [];
+        if ($held !== '') {
+            $this->noteWide($held, $now + $ttl);
+            if ($made) {
+                $this->log('warn', 'quarantine_widened', substr($held, -3) === '/56'
+                    ? 'A whole IPv6 /56 network is now quarantined: ' . self::QUARANTINE_WIDE_56_AFTER . ' of its /64 networks were quarantined, so one client holding more than a /64 was at work. REDME_SHIELD_QUARANTINE_WIDEN=off keeps quarantine to /64 networks.'
+                    : 'A whole IPv6 /48 network is now quarantined: ' . self::QUARANTINE_PER_SUBNET . ' of its /64 networks were quarantined, so one client holding more than a /64 was at work. REDME_SHIELD_QUARANTINE_WIDEN=56 stops at /56 networks, off keeps quarantine to /64 networks.', 60000);
+            }
+        }
         return $fresh && !$capped;
+    }
+
+    /**
+     * Notes a wide entry (a /56 or a /48 held as one) in a small index that stats() reads, because the entries
+     * themselves sit inside the documents of their /48 and nothing lists those. The index only has to be about right.
+     */
+    private function noteWide(string $name, float $expires, bool $lift = false): void
+    {
+        $now = $this->nowMs();
+        $this->supd('meta/wide', static function ($cur) use ($name, $expires, $now, $lift) {
+            $cur = self::prune(is_array($cur) ? $cur : [], $now, 4096);
+            if ($lift) {
+                unset($cur[$name]);
+                return $cur ?: null;
+            }
+            $cur[$name] = $expires;
+            return $cur;
+        }, 86400);
     }
 
     /** Drops expired entries; with $cap, also the oldest quarter when the document is full. */
@@ -915,18 +1034,69 @@ final class Shield
         return is_numeric($exp) && $exp > $this->nowMs();
     }
 
-    // Lifts the quarantine of an address, which is that of its /64 where an IPv6 address is held by its /64.
+    /** True when a document of a /48 still holds a /56 or the /48 itself as one entry (the names end in /56 and /48; those of a /64 in /64). */
+    private static function holdsWide(array $doc): bool
+    {
+        foreach ($doc as $name => $_) {
+            $end = substr((string) $name, -3);
+            if ($end === '/56' || $end === '/48') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True when the /56 or the /48 of an address is held as one: a lookup in the document of its /48, which is already read. */
+    private function qWideHit(string $key, string $ip): bool
+    {
+        $doc = $this->qDoc($key);
+        if (!isset($doc[self::WIDE_MARK])) {
+            return false; // no /56 or /48 is held as one in this /48 (most requests end here, with nothing computed)
+        }
+        $names = self::wideNames($ip);
+        if ($names === null) {
+            return false;
+        }
+        $now = $this->nowMs();
+        foreach ($names as $wide) {
+            $exp = $doc[$wide] ?? null;
+            if (is_numeric($exp) && $exp > $now) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Lifts the quarantine of an address, which is that of its /64 where an IPv6 address is held by its /64, and that of
+    // the /56 and the /48 it belongs to where those are held as one.
     private function unquarantine(string $ip): void
     {
         [$key, $member] = self::qSlot($ip);
-        if (isset($this->qDoc($key)[$member])) {
-            $doc = $this->supd($key, static function ($cur) use ($member) {
+        $names = self::wideNames($ip);
+        $lift = [];
+        foreach ($names === null ? [$member] : [$member, $names[0], $names[1]] as $name) {
+            if (isset($this->qDoc($key)[$name])) {
+                $lift[] = $name;
+            }
+        }
+        if ($lift) {
+            $doc = $this->supd($key, static function ($cur) use ($lift) {
                 if (is_array($cur)) {
-                    unset($cur[$member]);
+                    foreach ($lift as $name) {
+                        unset($cur[$name]);
+                    }
+                    if (!self::holdsWide($cur)) {
+                        unset($cur[self::WIDE_MARK]);
+                    }
                 }
                 return $cur ?: null;
             }, 86400);
             $this->qMemo[$key] = is_array($doc) ? $doc : [];
+            foreach ($lift as $name) {
+                if ($name !== $member) {
+                    $this->noteWide($name, 0.0, true);
+                }
+            }
         }
         $skey = 'qs/' . self::netKey($ip);
         $this->sdel($skey);
@@ -941,7 +1111,7 @@ final class Shield
             return $lists !== null && $scope !== '' && !Ip::isProtected($scope) && $lists->has($scope) ? 'blocklist' : '';
         }
         [$qkey, $qmember] = self::qSlot($cip);
-        if ($this->qHit($qkey, $qmember)) {
+        if ($this->qHit($qkey, $qmember) || $this->qWideHit($qkey, $cip)) {
             return 'quarantine';
         }
         if ($scope !== '' && $this->qHit('qs/' . self::netKey($cip), self::scopeKey($scope))) {
@@ -1811,13 +1981,23 @@ final class Shield
             $dir = FileStore::defaultDir($secret);
         }
         // A state directory inside the document root can be read through the web server: it holds the installation seed
-        // and recent addresses under names that never change. It is refused, as a settings file there is.
+        // and recent addresses under names that never change. It is not used, as a settings file there is not; the
+        // default directory of the installation (outside the document root, in the system's temporary directory) is
+        // used instead, and the files in the directory that was asked for are neither read nor written. Where the
+        // default cannot be used either, the engine runs on memory and says that quarantine is not kept.
+        $moved = false;
         if ($this->documentRoot !== '' && self::insideRoot($dir, $this->documentRoot)) {
-            $this->store = new MemoryStore();
-            $this->storeFault = 'the state directory lies inside the document root';
-            $this->storeRetryAt = time() + self::STORE_RETRY_S;
-            $this->log('warn', 'state_dir_in_root', 'The state directory lies inside the document root, so the web server could serve what is kept in it. It was not used: quarantine is NOT kept between requests. Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user) and run `redme-shield doctor`.');
-            return;
+            $default = FileStore::defaultDir($secret);
+            if ($default !== $dir && !self::insideRoot($default, $this->documentRoot) && in_array(FileStore::inspect($default)['state'], ['ok', 'missing'], true)) {
+                $dir = $default;
+                $moved = true;
+            } else {
+                $this->store = new MemoryStore();
+                $this->storeFault = 'the state directory lies inside the document root';
+                $this->storeRetryAt = time() + self::STORE_RETRY_S;
+                $this->log('warn', 'state_dir_in_root', 'The state directory lies inside the document root, so the web server could serve what is kept in it. It was not used: quarantine is NOT kept between requests. Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user) and run `redme-shield doctor`.');
+                return;
+            }
         }
         $max = (int) ($maxOpt ?? self::env('REDME_SHIELD_STATE_MAX') ?? 0);
         $this->store = new FileStore($dir, $max > 0 ? $max : FileStore::DEFAULT_MAX, $create);
@@ -1835,6 +2015,16 @@ final class Shield
                     // temporary directory could have made it. It is followed (the store was reported down), but not silently.
                     $this->log('warn', 'store_marker_unchecked', 'The state store is switched off for a minute because a marker file says it failed. Its owner cannot be checked (ext-posix is not loaded): it may be this engine\'s own note, or a file another user of this server left. Quarantine is not kept between requests while it lasts. Install ext-posix, and run `redme-shield doctor`.');
                 }
+            }
+        }
+        if ($moved) {
+            // Said through the once-a-day notices, which are kept in the store: the first read also shows whether the
+            // default directory can be used after all (a failing store is replaced by memory, and says so).
+            $this->warnedDoc();
+            if ($this->storeFault === '') {
+                $this->log('warn', 'state_dir_moved', 'The state directory that was set lies inside the document root, so the web server could serve what is kept in it. It was not used (and nothing in it is read): the default state directory of this installation, outside the web root, is used instead. Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user) and run `redme-shield doctor`.');
+            } else {
+                $this->log('warn', 'state_dir_in_root', 'The state directory lies inside the document root, so the web server could serve what is kept in it. It was not used, and the default directory cannot be used either: quarantine is NOT kept between requests. Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user) and run `redme-shield doctor`.');
             }
         }
     }
@@ -2123,12 +2313,13 @@ final class Shield
     }
 
     // One-time notices. The other engines say each once per process; a PHP process may live for one request only, so
-    // here each is said once a day per installation. Returns true when the notice was given now.
-    private function log(string $level, string $code, string $msg): bool
+    // here each is said once a day per installation (or, with $everyMs, once in that time). Returns true when the notice
+    // was given now.
+    private function log(string $level, string $code, string $msg, int $everyMs = 86400000): bool
     {
         $now = $this->nowMs();
         $w = $this->warnedDoc();
-        if (isset($w[$code]) && is_numeric($w[$code]) && $now - $w[$code] < 86400000) {
+        if (isset($w[$code]) && is_numeric($w[$code]) && $now - $w[$code] < $everyMs) {
             return false;
         }
         $this->warned[$code] = $now;
@@ -2439,12 +2630,33 @@ final class Shield
             'testRequests' => $n($c, 'tests'),
             'realPathSkipped' => $n($c, 'realPath'),
             'quarantine' => ['ttlMs' => $this->quarantineTtlMs],
+            // Entries that hold a whole /56 or /48 (see quarantineIp), as far as the index kept for it knows.
+            'quarantineWide' => $this->wideStats(),
             'crawlers' => $this->crawlerStats($d),
             'clientIp' => ['explicit' => $this->explicitProxy, 'trustProxy' => $this->trustProxy, 'hops' => $this->trustProxyHops, 'trustedProxies' => $this->trustedProxies ? $this->trustedProxies->size() : 0, 'header' => $this->clientIpHeader !== '' ? $this->clientIpHeader : null],
             'cloud' => $this->cloudStats($n($c, 'droppedEvents')),
             // `rules_rejected` is a note, counted in cloud.rejectedRules.
             'warnings' => array_values(array_diff(array_map('strval', array_keys($this->warnedDoc())), ['rules_rejected'])),
         ];
+    }
+
+    /** The number of live entries that hold a whole /56 and a whole /48: ['56' => n, '48' => n]. */
+    private function wideStats(): array
+    {
+        $out = ['56' => 0, '48' => 0];
+        $idx = $this->sget('meta/wide');
+        $now = $this->nowMs();
+        foreach (is_array($idx) ? $idx : [] as $name => $exp) {
+            if (is_numeric($exp) && $exp > $now) {
+                $cut = substr((string) $name, -3);
+                if ($cut === '/56') {
+                    $out['56']++;
+                } elseif ($cut === '/48') {
+                    $out['48']++;
+                }
+            }
+        }
+        return $out;
     }
 
     // Advice only, never applied automatically. PHP has no memory between requests, so these two look at a sample of

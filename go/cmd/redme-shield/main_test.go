@@ -994,6 +994,47 @@ func TestDoctorShowsEnvValuesWithoutControlCharactersAndReadsExportLines(t *test
 	}
 }
 
+func TestDoctorNamesHowFarAQuarantineOfAnIPv6ClientReachesWhenItIsNotTheDefault(t *testing.T) {
+	quarantineRows := func(setting string) []row {
+		clearShieldEnv(t)
+		dir := t.TempDir()
+		if setting != "" {
+			write(t, dir, ".env", setting+"\n", 0o600)
+		}
+		_, out, _ := runCLI(t, nil, dir, "doctor", "--offline", "--json")
+		var rep struct {
+			Checks []row `json:"checks"`
+		}
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatal(err)
+		}
+		var rows []row
+		for _, r := range rep.Checks {
+			if r.Area == "quarantine" {
+				rows = append(rows, r)
+			}
+		}
+		return rows
+	}
+	// The default says nothing: no setting, and the default written out.
+	for _, c := range []string{"", "REDME_SHIELD_QUARANTINE_WIDEN=48", "REDME_SHIELD_QUARANTINE_WIDEN=\" 48 \""} {
+		if rows := quarantineRows(c); len(rows) != 0 {
+			t.Errorf("%q: %+v", c, rows)
+		}
+	}
+	for setting, want := range map[string]struct{ level, text string }{
+		"REDME_SHIELD_QUARANTINE_WIDEN=56":      {"info", "REDME_SHIELD_QUARANTINE_WIDEN=56"},
+		"REDME_SHIELD_QUARANTINE_WIDEN=OFF":     {"info", "REDME_SHIELD_QUARANTINE_WIDEN=off"},
+		"REDME_SHIELD_QUARANTINE_WIDEN=wide":    {"warn", "REDME_SHIELD_QUARANTINE_WIDEN=wide is not one of 48, 56 or off"},
+		"REDME_SHIELD_QUARANTINE_WIDEN=\x1b[2J": {"warn", "is not one of 48, 56 or off"},
+	} {
+		rows := quarantineRows(setting)
+		if len(rows) != 1 || rows[0].Level != want.level || !strings.Contains(rows[0].Msg, want.text) || regexp.MustCompile("[\x00-\x1f]").MatchString(rows[0].Msg) {
+			t.Errorf("%q: %+v", setting, rows)
+		}
+	}
+}
+
 // ---- the first words of the command line: version, help, no command, something that is not a command -------------------
 
 // checkEntry holds one vector of "entry" to what the command printed and returned.

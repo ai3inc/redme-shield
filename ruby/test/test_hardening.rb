@@ -40,7 +40,7 @@ class HardeningTest < Minitest::Test
       'CRAWLER_DNS_CACHE' => c::DNS_CACHE, 'CRAWLER_DNS_FLYING' => c::DNS_FLYING, 'CRAWLER_DNS_OK_MS' => c::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => c::DNS_NO_MS,
       'CRAWLER_DNS_ERR_MS' => c::DNS_ERR_MS, 'CRAWLER_GROW' => c::GROW, 'CRAWLER_GROW_ENTRIES' => c::GROW_ENTRIES, 'CRAWLER_GROW_V4' => c::GROW_V4,
       'CRAWLER_GROW_V6' => c::GROW_V6, 'CRAWLER_MAX_V4' => c::MAX_V4, 'CRAWLER_MAX_V6' => c::MAX_V6, 'CRAWLER_TOTAL_V4' => c::TOTAL_V4, 'CRAWLER_TOTAL_V6' => c::TOTAL_V6,
-      'EVENT_RESERVE' => RedmeShield::EVENT_RESERVE
+      'EVENT_RESERVE' => RedmeShield::EVENT_RESERVE, 'QUARANTINE_WIDE_56_AFTER' => RedmeShield::QUARANTINE_WIDE_56_AFTER, 'QUARANTINE_PER_SUBNET' => RedmeShield::MAX_PER_SUBNET
     }
     map.each do |name, mine|
       assert node.key?(name), "#{name} is no longer a constant of the Node.js engine: update this table"

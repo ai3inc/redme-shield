@@ -590,6 +590,14 @@ module RedmeShield
         add.call('info', 'mode', "mode=#{mode}, mirage=#{mirage}#{mode == 'observe' ? ' — nothing is refused; read shield.stats[:observe] before switching to enforce.' : ''}")
       end
       add.call('info', 'rollback', 'One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.')
+      widen = RedmeShield.utf8(get.call('REDME_SHIELD_QUARANTINE_WIDEN')).strip.downcase
+      if widen == '56'
+        add.call('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=56: an IPv6 client that holds more than a /64 is quarantined as a /56 once 8 of its /64s are, but never as a /48; the 65th /64 of a /48 is not quarantined.')
+      elsif widen == 'off'
+        add.call('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=off: an IPv6 client is quarantined by its /64 only, never as a /56 or a /48; the 65th /64 of a /48 is not quarantined.')
+      elsif !widen.empty? && widen != '48'
+        add.call('warn', 'quarantine', "REDME_SHIELD_QUARANTINE_WIDEN=#{widen.gsub(/[^\x20-\x7e]/, '?')[0, 20]} is not one of 48, 56 or off; the default (48) is used.", 'Set it to 48, 56 or off, or remove it.')
+      end
       dir = get.call('REDME_SHIELD_STATE_DIR')
       if dir.empty?
         add.call('info', 'workers', 'Quarantine is kept per process: with several Puma or Unicorn workers a prober is quarantined by each worker it reaches. Set REDME_SHIELD_STATE_DIR to a private directory (mode 0700) to share quarantine between the workers of this server.')

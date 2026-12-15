@@ -74,6 +74,14 @@ const (
 	canaryStuffed = "000000000000"
 	// Of the 20 reports the rule server is sent in a burst, the last ones only a returned canary may use.
 	evReserve = 5
+
+	// Live quarantines of one IPv6 /56 after which the next /64 of it is quarantined as the whole /56, and live
+	// quarantines of one IPv4 /24 or IPv6 /48 after which the next one is not told apart (for IPv6: the whole /48 is
+	// quarantined, unless Options.QuarantineWiden says otherwise).
+	quarantineWide56After = 8
+	quarantinePerSubnet   = 64
+	// Most wide quarantines (a /56 or a /48 each) held at once.
+	quarantineWideMax = 1024
 )
 
 // Decoy table. The same JSON text is embedded in the Node.js, Python and Go engines (one generated source), so the
@@ -1745,6 +1753,7 @@ type Options struct {
 	BurstThreshold     int    // 404/401 answers per address per minute that count as a burst (default 120)
 	QuarantineScope    string // "ip" (default) or "ip+ua"
 	QuarantineEscalate bool   // first offence 2 min, second 10 min, then QuarantineTTL
+	QuarantineWiden    string // an IPv6 client that holds more than a /64: "48" (default) also quarantines its /56 after 8 /64s and its /48 after 64, "56" only the /56, "off" neither (also REDME_SHIELD_QUARANTINE_WIDEN)
 	MaskIPs            bool   // mask the last part of addresses in events, Stats().Recent and the summary line
 	// Known crawlers (search engines, link previews, AI crawlers) are recognised by source address only — a
 	// User-Agent or a forwarded claim never counts. Default: a request from a published crawler range is never
@@ -1874,6 +1883,10 @@ type Shield struct {
 	quarantine   map[netip.Addr]time.Time
 	scopedQ      map[[2]netip.Addr]time.Time
 	qSub         map[netip.Prefix]int
+	qSub56       map[netip.Prefix]int       // live /64 quarantines per IPv6 /56
+	qWide        map[netip.Prefix]time.Time // a whole /56 or /48 that is quarantined (see quarantineKey)
+	qWideEnd     time.Time                  // no wide quarantine runs past this moment
+	qWideLog     time.Time
 	qSwept       time.Time
 	etag         string
 	warned       map[string]bool
@@ -1918,6 +1931,8 @@ type Shield struct {
 	uaScope     bool
 	escalate    bool
 	maskIPs     bool
+	widen56     bool // a /56 is quarantined as a whole after quarantineWide56After of its /64s (QuarantineWiden "56" or "48")
+	widen48     bool // so is a /48 after quarantinePerSubnet of its /64s (QuarantineWiden "48")
 	uaQ         map[string]time.Time
 	scannerSeen map[string]time.Time
 	uaSig       sync.Map
@@ -2037,6 +2052,7 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.Burst = os.Getenv("REDME_SHIELD_BURST")
 	o.QuarantineScope = os.Getenv("REDME_SHIELD_QUARANTINE_SCOPE")
 	o.QuarantineEscalate = envFlag("REDME_SHIELD_QUARANTINE_ESCALATE")
+	o.QuarantineWiden = os.Getenv("REDME_SHIELD_QUARANTINE_WIDEN")
 	o.MaskIPs = envFlag("REDME_SHIELD_MASK_IPS")
 	o.KnownCrawlers = os.Getenv("REDME_SHIELD_CRAWLERS")
 	o.ExcludeCrawlers = envList("REDME_SHIELD_CRAWLERS_EXCLUDE")
@@ -2119,6 +2135,8 @@ func NewWithOptions(o Options) *Shield {
 		quarantine:     make(map[netip.Addr]time.Time),
 		scopedQ:        make(map[[2]netip.Addr]time.Time),
 		qSub:           make(map[netip.Prefix]int),
+		qSub56:         make(map[netip.Prefix]int),
+		qWide:          make(map[netip.Prefix]time.Time),
 		lists:          compile(listsDoc{}),
 		events:         make(chan eventItem, 256),
 		sbomEnabled:    sbomRaw != "0" && sbomRaw != "off" && sbomRaw != "false" && sbomRaw != "no",
@@ -2244,6 +2262,16 @@ func NewWithOptions(o Options) *Shield {
 	}
 	sh.uaScope = pick(o.QuarantineScope, []string{"ip", "ip+ua"}, "ip") == "ip+ua"
 	sh.escalate, sh.maskIPs = o.QuarantineEscalate, o.MaskIPs
+	switch w := strings.ToLower(strings.TrimSpace(o.QuarantineWiden)); w {
+	case "", "48":
+		sh.widen56, sh.widen48 = true, true
+	case "56":
+		sh.widen56 = true
+	case "off":
+	default:
+		sh.widen56, sh.widen48 = true, true
+		sh.logOnce("warn", "bad_quarantine_widen", fmt.Sprintf("Unknown QuarantineWiden %q (expected \"48\", \"56\" or \"off\"); using \"48\".", printable(o.QuarantineWiden, 20)))
+	}
 	if seed != "" && !sh.seeded {
 		sh.logOnce("warn", "seed_short", "REDME_SHIELD_SEED is shorter than 16 characters and was ignored.")
 	}
@@ -2288,6 +2316,11 @@ func (s *Shield) logOnce(level, code, msg string) {
 	}
 	s.warned[code] = true
 	s.mu.Unlock()
+	s.emitLog(level, code, msg)
+}
+
+// emitLog tells a log line to OnEvent and writes it, without any rule about how often.
+func (s *Shield) emitLog(level, code, msg string) {
 	s.notify(Event{Type: "log", Level: level, Code: code, Message: msg})
 	if s.quiet {
 		return
@@ -2879,6 +2912,12 @@ func credentialHeader(name string) bool {
 	return false
 }
 
+// qGlobal: the address lies in global unicast space (2000::/3), Teredo (2001:0::/32) excepted. That is where a
+// quarantine names an IPv6 client by its /64 (see qKey).
+func qGlobal(b *[16]byte) bool {
+	return b[0]&0xe0 == 0x20 && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0)
+}
+
 // qKey is what a quarantine names for a client address. An IPv6 address in global unicast space (2000::/3, without
 // Teredo 2001:0::/32) is named by its /64, the network a provider hands to one customer: the key is the network
 // address, and every address of that /64 has the same one. Every other address is its own key.
@@ -2887,7 +2926,7 @@ func qKey(a netip.Addr) netip.Addr {
 		return a
 	}
 	b := a.As16()
-	if b[0]&0xe0 != 0x20 || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) {
+	if !qGlobal(&b) {
 		return a
 	}
 	for i := 8; i < 16; i++ {
@@ -2904,11 +2943,31 @@ func qSubnet(k netip.Addr) (netip.Prefix, bool) {
 	}
 	if k.Is6() && qKey(k) == k {
 		// a key in the space where qKey names /64s is one of them (an address there is never its own key otherwise)
-		if b := k.As16(); b[0]&0xe0 == 0x20 && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) {
+		if b := k.As16(); qGlobal(&b) {
 			return netip.PrefixFrom(k, 48).Masked(), true
 		}
 	}
 	return netip.Prefix{}, false
+}
+
+// qWideNames are the two wider networks that hold a key: its /56 and its /48. ok is false for a key that is no /64 of
+// global unicast space (IPv4, NAT64, Teredo and the rest have no wider name).
+func qWideNames(k netip.Addr) (p56, p48 netip.Prefix, ok bool) {
+	if !k.Is6() || qKey(k) != k {
+		return p56, p48, false
+	}
+	if b := k.As16(); !qGlobal(&b) {
+		return p56, p48, false
+	}
+	return netip.PrefixFrom(k, 56).Masked(), netip.PrefixFrom(k, 48).Masked(), true
+}
+
+func qDec(m map[netip.Prefix]int, p netip.Prefix) {
+	if n := m[p] - 1; n > 0 {
+		m[p] = n
+	} else {
+		delete(m, p)
+	}
 }
 
 // caller holds s.mu; k is a key (see qKey)
@@ -2918,11 +2977,10 @@ func (s *Shield) qDeleteLocked(k netip.Addr) {
 	}
 	delete(s.quarantine, k)
 	if sub, ok := qSubnet(k); ok {
-		if n := s.qSub[sub] - 1; n > 0 {
-			s.qSub[sub] = n
-		} else {
-			delete(s.qSub, sub)
-		}
+		qDec(s.qSub, sub)
+	}
+	if p56, _, ok := qWideNames(k); ok {
+		qDec(s.qSub56, p56)
 	}
 }
 
@@ -2942,15 +3000,58 @@ func (s *Shield) qSweepLocked(now time.Time) {
 			s.qDeleteLocked(k)
 		}
 	}
+	s.qWideDropLocked(now)
 }
 
-// unquarantineAddr lifts the local quarantine of an address: its own entry (for an IPv6 address the one of its /64)
-// and the entries that name it together with a forwarded client or a User-Agent.
+// qWideDropLocked drops the wide quarantines that have run out. Caller holds s.mu.
+func (s *Shield) qWideDropLocked(now time.Time) {
+	for p, exp := range s.qWide {
+		if !now.Before(exp) {
+			delete(s.qWide, p)
+		}
+	}
+	if len(s.qWide) == 0 {
+		s.qWideEnd = time.Time{}
+	}
+}
+
+// qWideSetLocked quarantines a whole /56 or /48 until exp. Caller holds s.mu.
+func (s *Shield) qWideSetLocked(p netip.Prefix, now, exp time.Time) {
+	if _, had := s.qWide[p]; !had && len(s.qWide) >= quarantineWideMax {
+		s.qWideDropLocked(now)
+		drop := 0
+		if len(s.qWide) >= quarantineWideMax {
+			drop = quarantineWideMax / 4
+		}
+		for k := range s.qWide {
+			if drop <= 0 {
+				break
+			}
+			delete(s.qWide, k)
+			drop--
+		}
+	}
+	s.qWide[p] = exp
+	if exp.After(s.qWideEnd) {
+		s.qWideEnd = exp
+	}
+}
+
+// unquarantineAddr lifts the local quarantine of an address: its own entry (for an IPv6 address the one of its /64, and
+// the one of the /56 and of the /48 that hold it, if those are quarantined as a whole) and the entries that name it
+// together with a forwarded client or a User-Agent.
 func (s *Shield) unquarantineAddr(a netip.Addr) {
 	k := qKey(a)
 	pre := k.String() + "|"
 	s.mu.Lock()
 	s.qDeleteLocked(k)
+	if p56, p48, ok := qWideNames(k); ok {
+		delete(s.qWide, p56)
+		delete(s.qWide, p48)
+		if len(s.qWide) == 0 {
+			s.qWideEnd = time.Time{}
+		}
+	}
 	for key := range s.scopedQ {
 		if key[0] == k {
 			delete(s.scopedQ, key)
@@ -2987,6 +3088,12 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 	if s.crw.on && s.crawlerOf(a, false) != "" {
 		return false // last line of defence: a known crawler is never quarantined
 	}
+	// A declared proxy stands for every client it forwards: quarantined, it would refuse all of them in the same form.
+	// The address is one of them when the header named proxies only, so the connecting proxy stands for the client.
+	if s.trustedProxies != nil && !(scope.IsValid() && scope != a) && s.trustedProxies.has(a) {
+		s.logOnce("warn", "proxy_not_quarantined", "The client address resolved for a request was one of the proxies declared in TrustedProxies, so no quarantine was set for it. Check the header that the proxy sets: it should name the client.")
+		return false
+	}
 	if ttl <= 0 {
 		ttl = s.quarantineTTL
 	}
@@ -3000,6 +3107,12 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 	if scope.IsValid() {
 		scope = qKey(scope)
 	}
+	widened := "" // the step taken when a /56 or a /48 was quarantined as a whole; told once the lock is released
+	defer func() {
+		if widened != "" {
+			s.tellWidened(widened, now)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.escalate {
@@ -3058,16 +3171,46 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 		s.scopedQ[key] = now.Add(ttl)
 		return !(had && now.Before(exp))
 	}
+	// An IPv6 client that holds more than a /64 (a provider hands out /56s and /48s) is named by that network once
+	// enough of its /64s were quarantined: 8 live ones in a /56 quarantine the whole /56, 64 in a /48 the whole /48
+	// (unless QuarantineWiden says otherwise). A wide quarantine is looked at only while one exists; the /64 entries
+	// it replaces are left to run out.
+	p56, p48, wide := qWideNames(a)
+	if wide && len(s.qWide) > 0 {
+		for _, p := range [2]netip.Prefix{p48, p56} {
+			if exp, ok := s.qWide[p]; ok {
+				if now.Before(exp) {
+					s.qWideSetLocked(p, now, now.Add(ttl))
+					return false
+				}
+				delete(s.qWide, p)
+			}
+		}
+	}
 	if _, exists := s.quarantine[a]; !exists {
 		// At most 64 quarantines per /24 (IPv4) or /48 (the /64s of IPv6), counting the live ones only.
 		if sub, ok := qSubnet(a); ok {
-			if s.qSub[sub] >= 64 {
+			up56 := func() bool { return wide && s.widen56 && s.qSub56[p56] >= quarantineWide56After }
+			if up56() || s.qSub[sub] >= quarantinePerSubnet {
 				s.qSweepLocked(now)
-				if s.qSub[sub] >= 64 {
-					return false
+			}
+			if up56() {
+				s.qWideSetLocked(p56, now, now.Add(ttl))
+				widened = "56"
+				return true
+			}
+			if s.qSub[sub] >= quarantinePerSubnet {
+				if wide && s.widen48 {
+					s.qWideSetLocked(p48, now, now.Add(ttl))
+					widened = "48"
+					return true
 				}
+				return false
 			}
 			s.qSub[sub]++
+			if wide {
+				s.qSub56[p56]++
+			}
 		}
 		if len(s.quarantine) > 4096 {
 			for k, exp := range s.quarantine {
@@ -3094,6 +3237,22 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 	return !existed
 }
 
+// tellWidened says, at most once a minute, that a whole /56 or /48 was quarantined. No address is named.
+func (s *Shield) tellWidened(step string, now time.Time) {
+	s.mu.Lock()
+	if now.Sub(s.qWideLog) < time.Minute && !now.Before(s.qWideLog) {
+		s.mu.Unlock()
+		return
+	}
+	s.qWideLog = now
+	s.mu.Unlock()
+	if step == "56" {
+		s.emitLog("warn", "quarantine_widened", fmt.Sprintf("%d networks (/64) of one IPv6 /56 were quarantined, so the whole /56 is now quarantined for the quarantine time. A client that holds a /56 is not stopped by moving to another /64. Set QuarantineWiden (REDME_SHIELD_QUARANTINE_WIDEN) to \"off\" to quarantine single /64 networks only.", quarantineWide56After))
+		return
+	}
+	s.emitLog("warn", "quarantine_widened", fmt.Sprintf("%d networks (/64) of one IPv6 /48 were quarantined, so the whole /48 is now quarantined for the quarantine time. A client that holds a /48 is not stopped by moving to another /64. Set QuarantineWiden (REDME_SHIELD_QUARANTINE_WIDEN) to \"56\" or \"off\" to keep to quarantining /64 networks (at most %d per /48) instead.", quarantinePerSubnet, quarantinePerSubnet))
+}
+
 // ipRule reports why (if at all) this address would be refused, regardless of mode: "quarantine", "blocklist" or "".
 // fleetOK is false where the shared quarantine must not apply: the address may be a shared intermediary (a forwarded
 // client is known for it), or the request carries the QA token.
@@ -3112,11 +3271,24 @@ func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists, fleetOK bool) str
 		ks = qKey(ks)
 	}
 	s.mu.RLock()
-	nq, ns := len(s.quarantine), len(s.scopedQ)
+	nq, ns, nw := len(s.quarantine), len(s.scopedQ), len(s.qWide)
 	var exp, expS, expF time.Time
 	var qok, sok, fok bool
 	if nq > 0 {
 		exp, qok = s.quarantine[k]
+	}
+	// A whole /56 or /48 that is quarantined: looked for only while one exists (see quarantineKey).
+	var w56, w48 netip.Prefix
+	var expW56, expW48 time.Time
+	var ok56, ok48, dropWide bool
+	if nw > 0 {
+		if !now.Before(s.qWideEnd) {
+			dropWide = true
+		} else if p56, p48, ok := qWideNames(k); ok {
+			w56, w48 = p56, p48
+			expW56, ok56 = s.qWide[p56]
+			expW48, ok48 = s.qWide[p48]
+		}
 	}
 	if ns > 0 && scope.IsValid() {
 		expS, sok = s.scopedQ[[2]netip.Addr{k, ks}]
@@ -3132,6 +3304,27 @@ func (s *Shield) ipRule(a, scope netip.Addr, L *compiledLists, fleetOK bool) str
 		s.mu.Lock()
 		if cur, still := s.quarantine[k]; still && !now.Before(cur) {
 			s.qDeleteLocked(k)
+		}
+		s.mu.Unlock()
+	}
+	if dropWide {
+		s.mu.Lock()
+		s.qWideDropLocked(now)
+		s.mu.Unlock()
+	}
+	if ok56 || ok48 {
+		if (ok48 && now.Before(expW48)) || (ok56 && now.Before(expW56)) {
+			return "quarantine"
+		}
+		s.mu.Lock()
+		if cur, still := s.qWide[w56]; ok56 && still && !now.Before(cur) {
+			delete(s.qWide, w56)
+		}
+		if cur, still := s.qWide[w48]; ok48 && still && !now.Before(cur) {
+			delete(s.qWide, w48)
+		}
+		if len(s.qWide) == 0 {
+			s.qWideEnd = time.Time{}
 		}
 		s.mu.Unlock()
 	}
@@ -4353,6 +4546,11 @@ type Stats struct {
 		Scoped int     `json:"scoped"`
 		TTLS   float64 `json:"ttl_s"`
 	} `json:"quarantine"`
+	// QuarantineWide: the IPv6 networks that are quarantined as a whole at this moment, a /56 each or a /48 each.
+	QuarantineWide struct {
+		Slash56 int `json:"56"`
+		Slash48 int `json:"48"`
+	} `json:"quarantine_wide"`
 	// Fleet: addresses quarantined by other servers of the same workspace, and how many requests they refused here.
 	Fleet struct {
 		Enabled   bool  `json:"enabled"`
@@ -4452,6 +4650,18 @@ func (s *Shield) Stats() Stats {
 	}
 	samples := append([]float64(nil), s.samples[:n]...)
 	st.Quarantine.IPs, st.Quarantine.Scoped = len(s.quarantine), len(s.scopedQ)+len(s.uaQ)
+	if len(s.qWide) > 0 {
+		now := time.Now()
+		for p, exp := range s.qWide {
+			if now.Before(exp) {
+				if p.Bits() == 56 {
+					st.QuarantineWide.Slash56++
+				} else {
+					st.QuarantineWide.Slash48++
+				}
+			}
+		}
+	}
 	st.Recent = append([]Detection(nil), s.recent...)
 	st.Cloud.RejectedRules = s.lists.rejected
 	for c := range s.warned {
@@ -6030,15 +6240,25 @@ func (s *Shield) mazeLink(m *mazeState, k, ip, path string) string {
 	return strings.ToUpper(m.w1) + "_" + strings.ToUpper(m.w2) + "_URL=" + href + "\n"
 }
 
-// heldLocally reports whether the address is in the local quarantine, alone.
+// heldLocally reports whether the address is in the local quarantine (its own, or that of a /56 or /48 that holds it), alone.
 func (s *Shield) heldLocally(a netip.Addr) bool {
 	if !a.IsValid() {
 		return false
 	}
+	now := time.Now()
+	k := qKey(a)
 	s.mu.RLock()
-	exp, ok := s.quarantine[qKey(a)]
+	exp, ok := s.quarantine[k]
+	wide := false
+	if len(s.qWide) > 0 {
+		if p56, p48, named := qWideNames(k); named {
+			e56, ok56 := s.qWide[p56]
+			e48, ok48 := s.qWide[p48]
+			wide = (ok56 && now.Before(e56)) || (ok48 && now.Before(e48))
+		}
+	}
 	s.mu.RUnlock()
-	return ok && time.Now().Before(exp)
+	return (ok && now.Before(exp)) || wide
 }
 
 // mazeTell: told to OnEvent and reported, at most once per address in ten seconds: which link, how far, how much so

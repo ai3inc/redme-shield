@@ -322,6 +322,23 @@ test('a decoy carries the link only for an address that is quarantined at that m
   assert.equal(s.stats().quarantine.ips, 64);
 });
 
+test('a client in a /56 that is quarantined whole gets the link in its decoy and a page, like one in a /64', () => {
+  const { s, prefix } = engine();
+  const at = (j, host = 1) => `2001:db8:7:${(0x200 + j).toString(16)}::${host}`;
+  for (let j = 0; j < 8; j++) assert.ok(get(s, '/.env', at(j)).body.includes(prefix), `/64 number ${j + 1}`);
+  // The ninth /64 makes the /56 quarantined, and its decoy carries the link all the same.
+  const ninth = get(s, '/.env', at(8));
+  assert.equal(s.stats().quarantineWide[56], 1);
+  assert.ok(ninth.body.includes(prefix));
+  // An address the table has never seen, in that /56, with a link of its own that is older than a quarantine lasts.
+  const old = (ip) => `${prefix}${token(s, 1, 0, { ip })}`;
+  assert.equal(get(s, old(at(0x50)), at(0x50)).status, 200, 'held by the /56');
+  // Control: the same kind of link from an address in another /56 gets nothing; once that address is quarantined by itself it does.
+  assert.equal(get(s, old('2001:db8:7:300::1'), '2001:db8:7:300::1'), null);
+  assert.ok(get(s, '/.env', '2001:db8:7:300::1').body.includes(prefix));
+  assert.equal(get(s, old('2001:db8:7:300::1'), '2001:db8:7:300::1').status, 200);
+});
+
 test('known crawlers, the allow-list, isProtected, private addresses and the QA token never get a page', () => {
   const page = (s, prefix, ip, more) => get(s, `${prefix}${token(s, 1, 0, { ip })}`, ip, more);
   // A known crawler, even if it were in the quarantine table.

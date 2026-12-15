@@ -941,8 +941,8 @@ class EngineTest < Minitest::Test
     s.unquarantine('2001:db8:1:2::77')
     assert_equal 'pass', hit(s, '/', '2001:db8:1:2::1')
     assert_equal false, s.blocked(ip: '2001:db8:1:2:5::')
-    # At most 64 /64s of one /48.
-    t = shield
+    # At most 64 /64s of one /48 (when the quarantine is not widened to a /56 or a /48: see the tests of that).
+    t = shield(quarantine_widen: 'off')
     (1..70).each { |i| hit(t, '/.env', "2001:db8:7:#{i.to_s(16)}::1") }
     assert_equal true, t.blocked(ip: '2001:db8:7:40::5'), 'the 64th /64'
     assert_equal false, t.blocked(ip: '2001:db8:7:41::5'), 'the 65th /64 is not quarantined'
@@ -981,7 +981,7 @@ class EngineTest < Minitest::Test
     assert_equal false, s.blocked(ip: '198.51.100.1'), 'and an old one is an ordinary client'
     assert_operator s.instance_variable_get(:@q_sub)['198.51.100.'], :<=, 64
     # The same for the /64s of an IPv6 /48.
-    t = shield(clock: -> { now })
+    t = shield(clock: -> { now }, quarantine_widen: 'off')
     (1..64).each { |i| hit(t, '/.env', "2001:db8:9:#{i.to_s(16)}::1") }
     assert_equal false, (hit(t, '/.env', '2001:db8:9:ffff::1') && t.blocked(ip: '2001:db8:9:ffff::1'))
     now += 1_900_000
@@ -1260,5 +1260,599 @@ class EngineTest < Minitest::Test
     # Control: an ordinary path is shown as it is.
     s.decide_request(path: "/#{tok}.bak", client_ip: '203.0.113.140')
     assert_equal "/#{tok}.bak", s.stats[:recent].last[:path]
+  end
+
+  # ---- a client that holds more than a /64, a declared proxy, entries that 6.4.1 wrote ------------------------------------
+
+  # An address of the /64 `fourth` (the 4th group, a number) in the /48 2001:db8:`third`::/48.
+  def v6(third, fourth, host = 1)
+    "2001:db8:#{third}:#{fourth.to_s(16)}::#{host.to_s(16)}"
+  end
+
+  # 9 decoy hits from 9 different /64s of the /56 `third`:2xx: the 9th quarantines the /56.
+  def take_a_56(s, third)
+    (0..8).each { |i| assert_equal 200, hit(s, '/.env', v6(third, 0x200 + i)), "decoy hit #{i}" }
+  end
+
+  def wide_logs(events, code = 'quarantine_widened')
+    events.select { |e| e[:type] == 'log' && e[:code] == code }
+  end
+
+  NO_WIDE = { '56' => 0, '48' => 0 }.freeze
+
+  def test_nine_64s_of_one_56_quarantine_the_whole_56_and_the_rest_of_the_48_is_left_alone
+    events = []
+    s = shield(on_event: ->(e) { events << e })
+    (0..7).each { |i| assert_equal 200, hit(s, '/.env', v6(1, 0x200 + i)) }
+    (0..7).each { |i| assert_equal 403, hit(s, '/', v6(1, 0x200 + i, 9)), "each /64 that took a decoy is refused: #{i}" }
+    assert_equal 'pass', hit(s, '/', v6(1, 0x2ff)), 'control: 8 /64s are quarantined as /64s, the rest of their /56 is not'
+    assert_equal NO_WIDE, s.stats[:quarantine_wide]
+    assert_empty wide_logs(events)
+    assert_equal 200, hit(s, '/.env', v6(1, 0x208)), 'the 9th /64 takes a decoy and is answered with it'
+    assert_equal({ '56' => 1, '48' => 0 }, s.stats[:quarantine_wide])
+    [v6(1, 0x2ff), v6(1, 0x20a, 0xabcd), v6(1, 0x280, 5), '2001:db8:1:2aa:1:2:3:4', '2001:DB8:1:2FF:ffff:ffff:ffff:ffff'].each do |ip|
+      assert_equal 403, hit(s, '/', ip), ip
+      assert_equal true, s.blocked(ip: ip), ip
+    end
+    assert_equal 'pass', hit(s, '/', v6(1, 0x300)), 'a /64 of another /56 of the same /48 passes'
+    assert_equal 'pass', hit(s, '/', v6(1, 0x1ff)), 'so does the /56 below'
+    assert_equal 'pass', hit(s, '/', v6(2, 0x200)), 'and another /48'
+    assert_equal false, s.blocked(ip: v6(1, 0x300))
+    logs = wide_logs(events)
+    assert_equal 1, logs.size, 'said once'
+    assert_equal 'warn', logs[0][:level]
+    assert_match(/\/56/, logs[0][:message])
+    refute_match(/2001|db8|\h:\h/, logs[0][:message], 'the line holds no address')
+    # The report of the quarantine names the one client, as before.
+    seen = []
+    t = shield(on_event: ->(e) { seen << e if e[:type] == 'quarantine' })
+    (0..8).each { |i| hit(t, '/.env', v6(1, 0x200 + i)) }
+    assert_equal 9, seen.size
+    assert_equal v6(1, 0x208), seen.last[:ip]
+    assert_equal %i[type ip path rule].sort, seen.last.keys.sort, 'no field was added to the event'
+  end
+
+  def test_the_65th_64_of_one_48_quarantines_the_whole_48_when_no_56_holds_more_than_8
+    events = []
+    s = shield(on_event: ->(e) { events << e })
+    (0..7).each { |j| (1..8).each { |k| assert_equal 200, hit(s, '/.env', v6(5, (j * 0x100) + k)) } }
+    assert_equal NO_WIDE, s.stats[:quarantine_wide]
+    assert_equal 64, s.instance_variable_get(:@q_sub)['2001:db8:5::/48']
+    assert_equal 'pass', hit(s, '/', v6(5, 0x1ff)), 'control: 64 /64s are quarantined, nothing wider'
+    assert_equal 'pass', hit(s, '/', v6(5, 0x900))
+    assert_equal 200, hit(s, '/.env', v6(5, 0x901)), 'the next fresh /64 takes a decoy'
+    assert_equal({ '56' => 0, '48' => 1 }, s.stats[:quarantine_wide])
+    ['2001:db8:5:ffff:1:2:3:4', v6(5, 0x1ff), v6(5, 0x900), v6(5, 0xa00), '2001:db8:5::7'].each { |ip| assert_equal 403, hit(s, '/', ip), ip }
+    assert_equal 'pass', hit(s, '/', v6(6, 0x1)), 'an address of another /48 passes'
+    assert_equal 'pass', hit(s, '/', '2001:db9:5:1::1')
+    assert_equal 1, wide_logs(events).size
+    assert_match(%r{/48}, wide_logs(events)[0][:message])
+    # One /56 adds at most 8 to the count of its /48 (it is quarantined as a whole from the 9th /64 on).
+    t = shield
+    (0..40).each { |i| hit(t, '/.env', v6(7, 0x200 + i)) }
+    assert_equal 8, t.instance_variable_get(:@q_sub)['2001:db8:7::/48']
+    assert_equal 8, t.instance_variable_get(:@q_sub)['2001:db8:7:200::/56']
+    assert_equal({ '56' => 1, '48' => 0 }, t.stats[:quarantine_wide])
+  end
+
+  def test_a_widened_quarantine_is_said_once_a_minute_at_most
+    now = 4_000_000.0
+    events = []
+    s = shield(clock: -> { now }, on_event: ->(e) { events << e })
+    take_a_56(s, 1)
+    take_a_56(s, 2)
+    now += 59_000
+    take_a_56(s, 3)
+    assert_equal 1, wide_logs(events).size, 'three /56s within a minute: said once'
+    now += 2_000
+    take_a_56(s, 4)
+    assert_equal 2, wide_logs(events).size, 'and again after a minute'
+    assert_equal 4, s.stats[:quarantine_wide]['56']
+    assert_equal 1, s.stats[:warnings].count('quarantine_widened')
+  end
+
+  def test_the_count_of_a_56_and_a_48_is_of_live_quarantines_only
+    now = 3_000_000.0
+    s = shield(clock: -> { now })
+    (0..7).each { |i| hit(s, '/.env', v6(1, 0x200 + i)) }
+    now += 1_900_000 # the 8 have run out
+    assert_equal 200, hit(s, '/.env', v6(1, 0x208))
+    assert_equal NO_WIDE, s.stats[:quarantine_wide], 'the 8 that ran out do not count: the 9th is quarantined by itself'
+    assert_equal true, s.blocked(ip: v6(1, 0x208, 2))
+    assert_equal false, s.blocked(ip: v6(1, 0x2ff)), 'and its /56 is not'
+    assert_equal 1, s.instance_variable_get(:@q_sub)['2001:db8:1:200::/56']
+    # Control: with the 8 still live the 9th widens.
+    t = shield(clock: -> { now })
+    (0..7).each { |i| hit(t, '/.env', v6(1, 0x200 + i)) }
+    now += 600_000
+    hit(t, '/.env', v6(1, 0x208))
+    assert_equal({ '56' => 1, '48' => 0 }, t.stats[:quarantine_wide])
+  end
+
+  def test_quarantine_widen_56_stops_at_the_56_and_off_never_goes_beyond_the_64
+    o = shield(quarantine_widen: '56')
+    take_a_56(o, 1)
+    assert_equal 403, hit(o, '/', v6(1, 0x2ff))
+    assert_equal({ '56' => 1, '48' => 0 }, o.stats[:quarantine_wide])
+    t = shield(quarantine_widen: '56')
+    (0..7).each { |j| (1..8).each { |k| hit(t, '/.env', v6(5, (j * 0x100) + k)) } }
+    assert_equal 200, hit(t, '/.env', v6(5, 0x901))
+    assert_equal false, t.blocked(ip: v6(5, 0x901)), 'the 65th /64 of a /48 is not quarantined'
+    assert_equal 'pass', hit(t, '/', v6(5, 0xa00))
+    assert_equal NO_WIDE, t.stats[:quarantine_wide]
+    f = shield(quarantine_widen: 'off')
+    take_a_56(f, 1)
+    assert_equal true, f.blocked(ip: v6(1, 0x208, 2)), 'the 9th /64 is quarantined as a /64'
+    assert_equal 'pass', hit(f, '/', v6(1, 0x2ff)), 'its /56 is not'
+    assert_equal NO_WIDE, f.stats[:quarantine_wide]
+    refute f.instance_variable_get(:@q_sub).key?('2001:db8:1:200::/56'), 'nothing is counted for a /56 that is never quarantined'
+    (1..70).each { |i| hit(f, '/.env', v6(7, i)) }
+    assert_equal true, f.blocked(ip: v6(7, 0x40, 5))
+    assert_equal false, f.blocked(ip: v6(7, 0x41, 5)), 'the 65th /64 of a /48 is not quarantined'
+    # The setting is read from the environment, an option wins, and a value that is none of the three is the default.
+    begin
+      ENV['REDME_SHIELD_QUARANTINE_WIDEN'] = 'OFF'
+      e = shield
+      take_a_56(e, 1)
+      assert_equal 'pass', hit(e, '/', v6(1, 0x2ff))
+      w = shield(quarantine_widen: '48')
+      take_a_56(w, 1)
+      assert_equal 403, hit(w, '/', v6(1, 0x2ff))
+      ENV['REDME_SHIELD_QUARANTINE_WIDEN'] = '56'
+      m = shield(quarantine_widen: 48)
+      take_a_56(m, 1)
+      assert_equal 403, hit(m, '/', v6(1, 0x2ff)), 'a number is read as its text'
+      ENV['REDME_SHIELD_QUARANTINE_WIDEN'] = 'sideways'
+      events = []
+      u = shield(on_event: ->(ev) { events << ev })
+      take_a_56(u, 1)
+      assert_equal 403, hit(u, '/', v6(1, 0x2ff)), 'the default'
+      assert_equal 1, wide_logs(events, 'bad_quarantine_widen').size
+      assert_includes u.stats[:warnings], 'bad_quarantine_widen'
+      ENV.delete('REDME_SHIELD_QUARANTINE_WIDEN')
+      events = []
+      shield(on_event: ->(ev) { events << ev }, quarantine_widen: 'wide')
+      assert_equal 1, wide_logs(events, 'bad_quarantine_widen').size
+      events = []
+      shield(on_event: ->(ev) { events << ev }, quarantine_widen: "\xff\xfe".dup.force_encoding('UTF-8'))
+      assert_equal 1, wide_logs(events, 'bad_quarantine_widen').size, 'a value that is no text does not stop the engine from starting'
+      events = []
+      shield(on_event: ->(ev) { events << ev })
+      shield(on_event: ->(ev) { events << ev }, quarantine_widen: '56')
+      assert_empty wide_logs(events, 'bad_quarantine_widen'), 'control: the three values and nothing at all are no mistake'
+    ensure
+      ENV.delete('REDME_SHIELD_QUARANTINE_WIDEN')
+    end
+  end
+
+  def test_a_wide_entry_runs_out_after_its_ttl_a_decoy_hit_from_inside_renews_it_and_nothing_else_does
+    now = 9_000_000.0
+    s = shield(clock: -> { now })
+    take_a_56(s, 1)
+    assert_equal 403, hit(s, '/', v6(1, 0x2f0))
+    now += 1_000_000
+    assert_equal 403, hit(s, '/', v6(1, 0x2f0)), 'a request that is refused does not extend it'
+    assert_equal 403, hit(s, '/', v6(1, 0x2f1))
+    now += 900_000 # 1.9 million ms after the quarantine began, the ttl is 1.8 million
+    assert_equal 'pass', hit(s, '/', v6(1, 0x2f0)), 'it has run out'
+    assert_equal false, s.blocked(ip: v6(1, 0x2f1))
+    assert_equal NO_WIDE, s.stats[:quarantine_wide]
+    # A decoy hit from inside a live entry renews it: it is not fresh, and its time runs from this moment.
+    take_a_56(s, 2)
+    now += 1_000_000
+    assert_equal false, s.quarantine_ip(v6(2, 0x2f0)), 'inside a live /56: not a new quarantine'
+    now += 1_000_000 # 2.0 million after it began: past the first end, inside the renewed time
+    assert_equal 403, hit(s, '/', v6(2, 0x2e0))
+    now += 900_000
+    assert_equal 'pass', hit(s, '/', v6(2, 0x2e0)), 'and it ends 1.8 million after the renewal'
+    # The same through a decoy request, where the engine does not refuse (observe mode).
+    o = shield(mode: 'observe', clock: -> { now })
+    take_a_56(o, 3)
+    now += 1_000_000
+    assert_equal 200, hit(o, '/.env', v6(3, 0x2f0)), 'inside the entry the decoy is answered'
+    now += 1_000_000
+    assert_equal true, o.blocked(ip: v6(3, 0x2e0)) || o.instance_variable_get(:@quarantine_wide).any? { |_k, exp| exp > o.now_ms }, 'the decoy hit renewed it'
+    wide = o.instance_variable_get(:@quarantine_wide)
+    assert_equal 1, wide.size
+    assert_operator wide.values.first - now, :>, 700_000
+  end
+
+  def test_an_allow_listed_address_a_known_crawler_and_a_protected_request_pass_inside_a_wide_entry
+    allowed = v6(1, 0x2f0, 0x77)
+    s = shield(allow_ips: [allowed], is_protected: ->(req) { req.is_a?(Hash) && req[:protected] == true })
+    take_a_56(s, 1)
+    assert_equal 403, hit(s, '/', v6(1, 0x2f0, 0x78)), 'control: the next address of the same /64 is refused'
+    assert_equal 'pass', hit(s, '/', allowed)
+    assert_equal false, s.blocked(ip: allowed)
+    assert_nil s.decide_request(path: '/', client_ip: v6(1, 0x2f1), req: { protected: true }), 'a protected request passes'
+    assert_equal 403, s.decide_request(path: '/', client_ip: v6(1, 0x2f1), req: {})&.status, 'control: the same address, not protected'
+    # The allow-listed address does not renew the entry either, nor start one.
+    assert_equal false, s.quarantine_ip(allowed)
+    c = shield
+    # 2001:4860:4801::/56 holds Google's crawler addresses (2001:4860:4801:2::/64 among them) and others.
+    (3..11).each { |g| assert_equal 200, hit(c, '/.env', "2001:4860:4801:#{g.to_s(16)}::1"), g.to_s }
+    assert_equal({ '56' => 1, '48' => 0 }, c.stats[:quarantine_wide])
+    assert_equal 403, hit(c, '/', '2001:4860:4801:1::1'), 'an ordinary address of that /56 is refused'
+    assert_equal 'pass', hit(c, '/', '2001:4860:4801:2::1'), 'a known crawler inside it passes'
+    assert_equal false, c.blocked(ip: '2001:4860:4801:2::1')
+    assert_equal 'pass', hit(c, '/.env', '2001:4860:4801:2::5').then { |x| x == 200 ? 'pass' : x }, 'and is not quarantined for a decoy path either'
+    assert_equal false, c.quarantine_ip('2001:4860:4801:2::1')
+  end
+
+  def test_requests_that_do_not_quarantine_never_move_the_counters_of_a_56_or_a_48
+    browser = { 'sec-fetch-site' => 'cross-site' }
+    s = shield
+    # 200 /64s of one /48, each in a /56 of its own, then 200 in one /56: a browser asked for a decoy.
+    200.times { |i| assert_equal 200, hit(s, '/.env', v6(3, (i * 0x100) + 1), browser) }
+    200.times { |i| assert_equal 200, hit(s, '/.env', v6(4, 0x100 + i), browser) }
+    assert_equal({}, s.instance_variable_get(:@q_sub))
+    assert_empty s.instance_variable_get(:@quarantine)
+    assert_equal NO_WIDE, s.stats[:quarantine_wide]
+    assert_equal 400, s.stats[:decoy_browser]
+    assert_equal 'pass', hit(s, '/', v6(3, 0x2ff))
+    assert_equal 'pass', hit(s, '/', v6(4, 0x1ff))
+    assert_equal false, s.blocked(ip: v6(4, 0x100))
+    # Control: the same decoy from a tool quarantines that /64 and nothing wider, and moves each count by one.
+    assert_equal 200, hit(s, '/.env', v6(3, 0xfff0))
+    assert_equal true, s.blocked(ip: v6(3, 0xfff0, 2))
+    assert_equal 'pass', hit(s, '/', v6(3, 0xfff1))
+    assert_equal({ '2001:db8:3:ff00::/56' => 1, '2001:db8:3::/48' => 1 }, s.instance_variable_get(:@q_sub))
+    # A burst of missing paths that a browser asked for, under `burst: quarantine`.
+    b = shield(burst: 'quarantine', burst_threshold: 10)
+    mw = RedmeShield::Middleware.new(APP404, shield: b)
+    200.times { |i| 10.times { |n| mw.call(env_for("/m#{n}", v6(8, (i * 0x100) + 1), 'HTTP_SEC_FETCH_SITE' => 'cross-site')) } }
+    assert_equal({}, b.instance_variable_get(:@q_sub))
+    assert_equal NO_WIDE, b.stats[:quarantine_wide]
+    assert_equal false, b.blocked(ip: v6(8, 1))
+    10.times { |n| mw.call(env_for("/m#{n}", v6(8, 0xfff0))) }
+    assert_equal true, b.blocked(ip: v6(8, 0xfff0, 3)), 'control: the same without browser headers'
+    assert_equal({ '2001:db8:8:ff00::/56' => 1, '2001:db8:8::/48' => 1 }, b.instance_variable_get(:@q_sub))
+    # An allow-listed address and a known crawler quarantine nobody and count for nothing.
+    a = shield(allow_ips: [v6(9, 0x200)])
+    30.times { assert_equal 'pass', hit(a, '/.env', v6(9, 0x200)) }
+    [2, 0xc, 0xf, *(0x10..0x1f)].each { |g| a.decide_request(path: '/.env', client_ip: "2001:4860:4801:#{g.to_s(16)}::1") } # Google's crawler ranges
+    assert_equal({}, a.instance_variable_get(:@q_sub))
+    assert_equal NO_WIDE, a.stats[:quarantine_wide]
+  end
+
+  def test_a_scoped_quarantine_is_never_widened
+    s = shield
+    (0..19).each { |i| assert_equal true, s.quarantine_ip(v6(1, 0x200 + i), 600_000, '198.51.100.9'), i.to_s }
+    assert_equal 20, s.stats[:quarantine][:scoped]
+    assert_equal NO_WIDE, s.stats[:quarantine_wide]
+    assert_equal({}, s.instance_variable_get(:@q_sub))
+    scoped = ->(ip, claim) { s.decide_request(path: '/', client_ip: ip, client_scope: claim)&.status || 'pass' }
+    assert_equal 403, scoped.call(v6(1, 0x205, 5), '198.51.100.9') # (the scope names the peer's /64)
+    assert_equal 'pass', scoped.call(v6(1, 0x205, 5), '198.51.100.8'), 'control: another client behind the same address'
+    assert_equal 'pass', scoped.call(v6(1, 0x2ff), '198.51.100.9'), 'control: another /64 of the /56'
+    assert_equal 'pass', hit(s, '/', v6(1, 0x205, 5)), 'the address alone is not quarantined'
+  end
+
+  def test_lifting_one_address_inside_a_wide_entry_lifts_it
+    s = shield
+    take_a_56(s, 1)
+    assert_equal 403, hit(s, '/', v6(1, 0x2f0))
+    s.unquarantine(v6(1, 0x2aa, 0x99))
+    assert_equal({ '56' => 0, '48' => 0 }, s.stats[:quarantine_wide])
+    assert_equal 'pass', hit(s, '/', v6(1, 0x2f0))
+    assert_equal 'pass', hit(s, '/', v6(1, 0x2ab))
+    assert_equal 403, hit(s, '/', v6(1, 0x200, 5)), 'the /64s that were quarantined by themselves are not lifted with it'
+    # The same for a /48.
+    t = shield
+    (0..7).each { |j| (1..8).each { |k| hit(t, '/.env', v6(5, (j * 0x100) + k)) } }
+    hit(t, '/.env', v6(5, 0x901))
+    assert_equal 403, hit(t, '/', '2001:db8:5:ffff::1')
+    t.unquarantine('2001:db8:5:ffff::1')
+    assert_equal NO_WIDE, t.stats[:quarantine_wide]
+    assert_equal 'pass', hit(t, '/', '2001:db8:5:ffff::2')
+    assert_equal 'pass', hit(t, '/', v6(5, 0xa00))
+    # Control: lifting an address of another /48 changes nothing.
+    u = shield
+    take_a_56(u, 1)
+    u.unquarantine(v6(2, 0x2f0))
+    assert_equal({ '56' => 1, '48' => 0 }, u.stats[:quarantine_wide])
+    assert_equal 403, hit(u, '/', v6(1, 0x2f0))
+  end
+
+  def test_escalation_strikes_stay_keyed_by_the_64
+    s = shield(quarantine_escalate: true)
+    s.quarantine_ip(v6(1, 0x200, 1))
+    s.quarantine_ip(v6(1, 0x200, 2))
+    s.quarantine_ip(v6(1, 0x201, 1))
+    strikes = s.instance_variable_get(:@strikes)
+    assert_equal({ '2001:db8:1:200::/64' => 2, '2001:db8:1:201::/64' => 1 }, strikes)
+    (2..9).each { |i| s.quarantine_ip(v6(1, 0x200 + i, 1)) }
+    s.quarantine_ip(v6(1, 0x2f0, 1))
+    assert_equal({ '56' => 1, '48' => 0 }, s.stats[:quarantine_wide])
+    assert strikes.keys.all? { |k| k.end_with?('/64') }, strikes.keys.inspect
+    assert_equal 1, strikes['2001:db8:1:2f0::/64'], 'the strike of an address inside a wide entry is the one of its /64'
+  end
+
+  def test_what_looks_up_a_wide_entry_is_done_only_while_there_is_one
+    calls = 0
+    orig = RedmeShield::Net.method(:quarantine_wider)
+    RedmeShield::Net.define_singleton_method(:quarantine_wider) { |key| calls += 1; orig.call(key) }
+    begin
+      s = shield
+      50.times { |i| hit(s, '/', v6(1, i + 1)) }
+      assert_equal 0, calls, 'an empty table'
+      (0..3).each { |i| hit(s, '/.env', v6(1, 0x200 + i)) }
+      calls = 0
+      50.times { |i| hit(s, '/', v6(2, i + 1)) }
+      hit(s, '/', v6(1, 0x2f0))
+      hit(s, '/', '203.0.113.5')
+      assert_equal 0, calls, 'quarantines of /64s only: nothing wider is looked for'
+      (4..8).each { |i| hit(s, '/.env', v6(1, 0x200 + i)) }
+      calls = 0
+      hit(s, '/', '203.0.113.5')
+      assert_equal 0, calls, 'an IPv4 client never costs one'
+      assert_equal 403, hit(s, '/', v6(1, 0x2f0))
+      assert_operator calls, :>, 0, 'control: while a wide entry exists it is looked for'
+      # With widening off nothing is ever looked for.
+      calls = 0
+      f = shield(quarantine_widen: 'off')
+      (0..9).each { |i| hit(f, '/.env', v6(1, 0x200 + i)) }
+      hit(f, '/', v6(1, 0x2f0))
+      assert_equal 0, calls
+    ensure
+      RedmeShield::Net.define_singleton_method(:quarantine_wider, orig)
+    end
+  end
+
+  def test_a_wide_entry_is_shared_between_workers_through_state_dir_and_lifting_it_removes_the_file
+    Dir.mktmpdir('rms-wide') do |dir|
+      q = File.join(dir, 'q')
+      a = shield(state_dir: dir)
+      early = shield(state_dir: dir)
+      assert_equal 'pass', hit(early, '/', v6(1, 0x2f0))
+      (0..7).each { |i| a.quarantine_ip(v6(1, 0x200 + i)) }
+      c = shield(state_dir: dir)
+      calls = 0
+      orig = RedmeShield::Net.method(:quarantine_wider)
+      RedmeShield::Net.define_singleton_method(:quarantine_wider) { |key| calls += 1; orig.call(key) }
+      begin
+        assert_equal 'pass', hit(c, '/', v6(1, 0x2f0)), 'control: 8 /64s are quarantined, the /56 is not'
+        assert_equal 0, calls, 'no network wider than a /64 was looked for: the folder holds none'
+        refute File.exist?(File.join(q, 'wide'))
+      ensure
+        RedmeShield::Net.define_singleton_method(:quarantine_wider, orig)
+      end
+      assert_equal 200, hit(a, '/.env', v6(1, 0x208)), 'the 9th /64 takes a decoy'
+      assert_equal 10, Dir.children(q).size, '8 /64s, the /56 and the note that one exists'
+      assert File.exist?(File.join(q, 'wide'))
+      assert_equal 0o600, File.stat(File.join(q, 'wide')).mode & 0o777
+      b = shield(state_dir: dir)
+      assert_equal 403, hit(b, '/', v6(1, 0x2f0)), 'a worker that has not seen it takes it from the folder'
+      assert_equal 403, hit(b, '/', v6(1, 0x2f1, 5))
+      assert_equal 'pass', hit(b, '/', v6(1, 0x300)), 'control: another /56'
+      assert_equal 'pass', hit(b, '/', v6(2, 0x2f0)), 'control: another /48'
+      assert_equal({ '56' => 1, '48' => 0 }, b.stats[:quarantine_wide])
+      sleep 1.1 # a worker looks at the folder for a note of a wide entry once a second
+      assert_equal 403, hit(early, '/', v6(1, 0x2f0))
+      # Lifting it removes its file; a worker that took it drops it within a second.
+      ss = RedmeShield::SharedState.new(dir)
+      assert File.exist?(ss.path('2001:db8:1:200::/56'))
+      a.unquarantine(v6(1, 0x2f0))
+      refute File.exist?(ss.path('2001:db8:1:200::/56'))
+      assert_equal 'pass', hit(shield(state_dir: dir), '/', v6(1, 0x2f0))
+      sleep 1.1
+      assert_equal 'pass', hit(b, '/', v6(1, 0x2f0))
+      # A /48 is shared the same way.
+      Dir.mktmpdir('rms-wide48') do |dir2|
+        x = shield(state_dir: dir2)
+        (0..7).each { |j| (1..8).each { |k| x.quarantine_ip(v6(5, (j * 0x100) + k)) } }
+        x.quarantine_ip(v6(5, 0x901))
+        y = shield(state_dir: dir2)
+        assert_equal 403, hit(y, '/', '2001:db8:5:ffff::1')
+        assert_equal 'pass', hit(y, '/', '2001:db8:6:ffff::1')
+      end
+    end
+  end
+
+  def test_the_note_of_a_wide_entry_ends_with_the_longest_quarantine_and_only_a_file_of_this_user_counts
+    Dir.mktmpdir('rms-mark') do |dir|
+      ss = RedmeShield::SharedState.new(dir)
+      ss.put('2001:db8:1:2::/64', 600_000)
+      refute ss.wide_marked?, 'a /64 entry says nothing about a wider network'
+      ss.put_wide('2001:db8:1:200::/56', 600_000)
+      assert ss.wide_marked?
+      assert_in_delta RedmeShield::MAX_QUARANTINE_MS / 1000.0, File.mtime(File.join(dir, 'q', 'wide')) - Time.now, 5
+      fresh = RedmeShield::SharedState.new(dir)
+      assert fresh.wide_marked?
+      File.utime(Time.now - 10, Time.now - 10, File.join(dir, 'q', 'wide'))
+      refute RedmeShield::SharedState.new(dir).wide_marked?, 'an old note says nothing'
+      ss.sweep
+      refute File.exist?(File.join(dir, 'q', 'wide')), 'it is swept like any entry that has run out'
+    end
+  end
+
+  def test_doctor_names_the_quarantine_widen_setting_only_when_it_is_not_the_default
+    Dir.mktmpdir('rms-widen') do |dir|
+      File.write(File.join(dir, 'config.ru'), "run ->(e) { [200, {}, []] }\n")
+      run = lambda do |value|
+        File.write(File.join(dir, '.env'), "REDME_SHIELD_SEED=#{'e' * 64}\n#{value ? "REDME_SHIELD_QUARANTINE_WIDEN=#{value}\n" : ''}")
+        File.chmod(0o600, File.join(dir, '.env'))
+        out = StringIO.new
+        rc = RedmeShield::CLI.new(out: out, transport: ->(*) { { status: 0, headers: {}, body: '', error: 'network' } }, sleeper: ->(_s) {}).run(%w[doctor --offline], dir)
+        [rc, out.string]
+      end
+      [nil, '48', ' 48 '].each do |v|
+        rc, text = run.call(v)
+        assert_equal 0, rc, text
+        refute_includes text, 'QUARANTINE_WIDEN', v.inspect
+      end
+      rc, text = run.call('56')
+      assert_equal 0, rc, text
+      assert_match(/REDME_SHIELD_QUARANTINE_WIDEN=56: .*never as a \/48/, text)
+      rc, text = run.call('off')
+      assert_equal 0, rc, text
+      assert_match(/REDME_SHIELD_QUARANTINE_WIDEN=off: .*\/64 only/, text)
+      rc, text = run.call('sideways')
+      assert_equal 0, rc, text
+      assert_match(/QUARANTINE_WIDEN=sideways is not one of 48, 56 or off; the default \(48\) is used/, text)
+    end
+  end
+
+  # ---- a client that resolves to one of the declared proxies ----------------------------------------------------------
+
+  def test_a_client_that_resolves_to_a_declared_proxy_is_never_quarantined
+    events = []
+    opts = { trust_proxy: true, client_ip_header: 'x-forwarded-for', trusted_proxies: ['private', '203.0.113.0/24', '2001:db8:aaaa::/48', '192.0.2.77'] }
+    s = shield(on_event: ->(e) { events << e }, **opts)
+    mw = RedmeShield::Middleware.new(APP, shield: s)
+    env = ->(path, xff) { env_for(path, '10.0.0.5', 'HTTP_X_FORWARDED_FOR' => xff) }
+    assert_equal ['203.0.113.7', ''], s.resolve_client('10.0.0.5', { 'x-forwarded-for' => '203.0.113.7, 203.0.113.8' }), 'the header names only proxies: the proxy stands for the client'
+    assert_equal 200, mw.call(env.call('/.env', '203.0.113.7, 203.0.113.8'))[0], 'the decoy is answered as before'
+    assert_equal 1, s.stats[:deceived]
+    assert_equal 200, mw.call(env.call('/', '203.0.113.7, 203.0.113.8'))[0], 'and nothing that proxy forwards is refused'
+    assert_equal false, s.blocked(ip: '203.0.113.7')
+    assert_equal 0, s.stats[:quarantine][:ips]
+    assert_equal 1, wide_logs(events, 'proxy_not_quarantined').size
+    assert_equal 'warn', wide_logs(events, 'proxy_not_quarantined')[0][:level]
+    assert_match(/declared in trusted_proxies/, wide_logs(events, 'proxy_not_quarantined')[0][:message])
+    mw.call(env.call('/.env', '203.0.113.9, 203.0.113.8'))
+    assert_equal 1, wide_logs(events, 'proxy_not_quarantined').size, 'said once'
+    # A canary replayed through such a proxy refuses the request and quarantines nobody.
+    tok = s.mint_canary('198.51.100.1', 'env')
+    assert_equal 403, mw.call(env.call('/api', '203.0.113.7, 203.0.113.8').merge('HTTP_AUTHORIZATION' => "Bearer #{tok}"))[0]
+    assert_equal false, s.blocked(ip: '203.0.113.7')
+    # A range of IPv6 and a single declared address are proxies too.
+    assert_equal false, s.quarantine_ip('2001:db8:aaaa:1::5')
+    assert_equal false, s.quarantine_ip('192.0.2.77')
+    assert_equal 0, s.stats[:quarantine][:ips]
+    # Control: a client outside the ranges is quarantined as it was, also behind the same proxy.
+    assert_equal 200, mw.call(env.call('/.env', '198.51.100.9, 203.0.113.7'))[0]
+    assert_equal 403, mw.call(env.call('/', '198.51.100.9, 203.0.113.7'))[0]
+    assert_equal true, s.quarantine_ip('2001:db8:bbbb:1::5')
+    assert_equal true, s.quarantine_ip('192.0.2.78')
+    # A scoped quarantine of a proxy address is a quarantine of one forwarded client: it stays.
+    assert_equal true, s.quarantine_ip('203.0.113.7', 600_000, '198.51.100.55')
+    assert_equal 'pass', s.decide_request(path: '/', client_ip: '203.0.113.7', client_scope: '198.51.100.56')&.status || 'pass'
+    assert_equal 403, s.decide_request(path: '/', client_ip: '203.0.113.7', client_scope: '198.51.100.55')&.status
+    assert_equal false, s.blocked(ip: '203.0.113.7')
+    # Without declared ranges nothing changes: such an address is quarantined, and so is one behind the keyword alone.
+    plain = shield(trust_proxy: true, client_ip_header: 'x-forwarded-for')
+    assert_equal true, plain.quarantine_ip('203.0.113.7')
+    kw = shield(trusted_proxies: ['private'])
+    assert_equal true, kw.quarantine_ip('203.0.113.7')
+    assert_equal false, kw.quarantine_ip('10.1.2.3'), 'what the keyword covers is protected already'
+    assert_empty wide_logs([], 'proxy_not_quarantined')
+    # Escalation counts a strike only for a quarantine that is made.
+    e = shield(quarantine_escalate: true, trusted_proxies: ['203.0.113.0/24'])
+    e.quarantine_ip('203.0.113.7')
+    assert_equal({}, e.instance_variable_get(:@strikes))
+  end
+
+  # ---- entries that 6.4.1 workers wrote while a server is updated -----------------------------------------------------
+
+  # What 6.4.1 wrote for `key` (the exact address, or the exact address and the forwarded client joined by `|`): an
+  # empty file named by the first 40 characters of the SHA-256 of the key, ending `secs` from now.
+  def old_entry(dir, key, secs = 600)
+    q = File.join(dir, 'q')
+    FileUtils.mkdir_p(q, mode: 0o700)
+    f = File.join(q, Digest::SHA256.hexdigest(key)[0, 40])
+    File.write(f, '')
+    File.chmod(0o600, f)
+    File.utime(Time.now + secs, Time.now + secs, f)
+    f
+  end
+
+  def test_an_entry_that_a_6_4_1_worker_wrote_for_an_ipv6_address_or_for_a_pair_refuses_that_client
+    Dir.mktmpdir('rms-old') do |dir|
+      old_entry(dir, '2001:db8:5:5::1')
+      old_entry(dir, '203.0.113.10|198.51.100.9')
+      old_entry(dir, '2001:db8:5:5::2|198.51.100.9')
+      s = shield(state_dir: dir)
+      pair = ->(ip, claim) { s.decide_request(path: '/', client_ip: ip, client_scope: claim)&.status || 'pass' }
+      assert_equal 403, hit(s, '/', '2001:db8:5:5::1')
+      assert_equal true, s.blocked(ip: '2001:db8:5:5::1')
+      assert_equal 'pass', hit(s, '/', '2001:db8:5:5::3'), 'control: another address (6.4.1 named the exact address)'
+      assert_equal 'pass', hit(s, '/', '2001:db8:5:6::1'), 'control: another /64'
+      assert_equal false, s.blocked(ip: '2001:db8:5:6::1')
+      assert_equal 403, pair.call('203.0.113.10', '198.51.100.9')
+      assert_equal true, s.blocked(ip: '203.0.113.10', scope: '198.51.100.9')
+      assert_equal 'pass', pair.call('203.0.113.10', '198.51.100.8'), 'control: another client behind the same address'
+      assert_equal 'pass', pair.call('203.0.113.11', '198.51.100.9'), 'control: the same client behind another address'
+      assert_equal 'pass', hit(s, '/', '203.0.113.10'), 'the address alone was not quarantined'
+      assert_equal 403, pair.call('2001:db8:5:5::2', '198.51.100.9')
+      assert_equal 'pass', pair.call('2001:db8:5:5::3', '198.51.100.9')
+      # A worker of this version takes it into its table like any entry of the folder: by the name it had.
+      assert_equal 1, s.stats[:quarantine][:ips]
+      assert_equal 2, s.stats[:quarantine][:scoped]
+      assert_equal({}, s.instance_variable_get(:@q_sub), 'it is no /64 of a /48: nothing is counted')
+    end
+  end
+
+  def test_an_entry_of_an_old_worker_is_held_while_its_file_is_there_and_dropped_when_it_is_gone
+    Dir.mktmpdir('rms-old-hold') do |dir|
+      f = old_entry(dir, '2001:db8:5:5::1')
+      g = old_entry(dir, '203.0.113.10|198.51.100.9')
+      now = 1_000_000.0
+      s = shield(state_dir: dir, clock: -> { now })
+      pair = -> { s.decide_request(path: '/', client_ip: '203.0.113.10', client_scope: '198.51.100.9')&.status || 'pass' }
+      assert_equal 403, hit(s, '/', '2001:db8:5:5::1')
+      assert_equal 403, pair.call
+      3.times do
+        now += 1_100
+        assert_equal 403, hit(s, '/', '2001:db8:5:5::1'), 'looked at again after a second: the old file is still there'
+        assert_equal 403, pair.call
+      end
+      File.delete(f)
+      File.delete(g)
+      assert_equal 403, hit(s, '/', '2001:db8:5:5::1'), 'not looked at within a second'
+      now += 1_100
+      assert_equal 'pass', hit(s, '/', '2001:db8:5:5::1'), 'the file is gone: another worker lifted it'
+      assert_equal 'pass', pair.call
+    end
+  end
+
+  def test_the_old_name_is_looked_for_only_while_the_folder_holds_an_entry_and_never_for_an_address_that_has_no_other_name
+    Dir.mktmpdir('rms-old-cost') do |dir|
+      looked = lambda do |s|
+        keys = []
+        s.instance_variable_get(:@shared).define_singleton_method(:legacy_path) { |key| keys << key; super(key) }
+        keys
+      end
+      s = shield(state_dir: dir)
+      keys = looked.call(s)
+      assert_equal 'pass', hit(s, '/', '2001:db8:5:5::1')
+      assert_equal 'pass', s.decide_request(path: '/', client_ip: '203.0.113.10', client_scope: '198.51.100.9')&.status || 'pass'
+      assert_equal [], keys, 'an empty folder: no look for an old name'
+      old_entry(dir, '203.0.113.99')
+      t = shield(state_dir: dir)
+      keys = looked.call(t)
+      assert_equal 'pass', hit(t, '/', '203.0.113.5')
+      assert_equal 'pass', hit(t, '/', '2001:db8:5:5::1'), 'an IPv6 address'
+      assert_equal 'pass', hit(t, '/', 'fd00::1')
+      assert_equal 'pass', hit(t, '/', '64:ff9b::c633:6401')
+      assert_equal ['2001:db8:5:5::1'], keys, 'the folder holds an entry: the exact address of an IPv6 client in 2000::/3 is looked for, no other address'
+      assert_equal 'pass', t.decide_request(path: '/', client_ip: '203.0.113.5', client_scope: '198.51.100.9')&.status || 'pass'
+      assert_equal ['2001:db8:5:5::1', '203.0.113.5|198.51.100.9'], keys, 'and a pair'
+    end
+  end
+
+  def test_what_a_worker_writes_is_named_the_new_way_only_and_lifting_an_address_removes_the_old_file_of_it_too
+    Dir.mktmpdir('rms-old-write') do |dir|
+      sha = ->(k) { Digest::SHA256.hexdigest(k) }
+      a = shield(state_dir: dir)
+      a.quarantine_ip('2001:db8:7:7::1')
+      a.quarantine_ip('203.0.113.20', 600_000, '198.51.100.9')
+      a.quarantine_ip('203.0.113.21')
+      names = Dir.children(File.join(dir, 'q')).sort
+      assert_equal [sha.call('2001:db8:7:7::/64')[0, 40], sha.call('203.0.113.20')[0, 20] + sha.call('203.0.113.20|198.51.100.9')[0, 20], sha.call('203.0.113.21')[0, 40]].sort, names
+      refute_includes names, sha.call('2001:db8:7:7::1')[0, 40]
+      refute_includes names, sha.call('203.0.113.20|198.51.100.9')[0, 40]
+      # Lifting an address removes the file 6.4.1 wrote for it as well; another address keeps its file.
+      f = old_entry(dir, '2001:db8:5:5::1')
+      g = old_entry(dir, '2001:db8:5:6::1')
+      s = shield(state_dir: dir)
+      assert_equal 403, hit(s, '/', '2001:db8:5:5::1')
+      s.unquarantine('2001:db8:5:5::1')
+      refute File.exist?(f)
+      assert File.exist?(g), 'control: the file of another address is left'
+      assert_equal 'pass', hit(s, '/', '2001:db8:5:5::1')
+      assert_equal 'pass', hit(shield(state_dir: dir), '/', '2001:db8:5:5::1'), 'another worker no longer finds it'
+      assert_equal 403, hit(shield(state_dir: dir), '/', '2001:db8:5:6::1'), 'control'
+    end
   end
 end

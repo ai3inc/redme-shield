@@ -86,9 +86,11 @@ module RedmeShield
       @lists = compile_lists({})
       @quarantine = {}
       @quarantine_scoped = {}
+      @quarantine_wide = {} # a whole IPv6 /56 or /48 that is quarantined (see q_store)
       @q_sub = Hash.new(0)
       @q_swept = nil
       @imported = {} # entries taken from the shared state => when their file was last looked at
+      @imported_old = {} # of them, the ones taken from a file that 6.4.1 wrote (their name is the old one)
       @pending_probes = {}
       @etag = ''
       @last_error = nil
@@ -137,6 +139,13 @@ module RedmeShield
       bt = opts[:burst_threshold].to_i
       @burst_threshold = [[bt.zero? ? 120 : bt, 10].max, 100_000].min
       @ua_scope = pick.call(opts[:quarantine_scope], 'REDME_SHIELD_QUARANTINE_SCOPE', %w[ip ip+ua], 'ip') == 'ip+ua'
+      # How far the quarantine of an IPv6 client reaches beyond its /64: '48' (a /56 once 8 of its /64s are quarantined,
+      # a /48 once 64 are), '56' (the /56 only) or 'off' (never beyond the /64).
+      widen = RedmeShield.utf8(opts.key?(:quarantine_widen) && !opts[:quarantine_widen].nil? ? opts[:quarantine_widen] : env['REDME_SHIELD_QUARANTINE_WIDEN']).strip.downcase
+      @widen = %w[48 56 off].include?(widen) ? widen : '48'
+      if !widen.empty? && !%w[48 56 off].include?(widen)
+        log('warn', 'bad_quarantine_widen', %(quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN is "#{widen.gsub(/[^\x20-\x7e]/, '?')[0, 20]}", which is none of 48, 56 and off. The default, 48, is used.))
+      end
       @escalate = opts[:quarantine_escalate] == true || RedmeShield.env_flag(env['REDME_SHIELD_QUARANTINE_ESCALATE'])
       @mask_ips = opts[:mask_ips] == true || RedmeShield.env_flag(env['REDME_SHIELD_MASK_IPS'])
       @strikes = {}
@@ -208,11 +217,13 @@ module RedmeShield
       @pfx
     end
 
-    def log(level, code, msg)
+    # Said once per process, or with `every_ms` again after that long.
+    def log(level, code, msg, every_ms = nil)
       @lock.synchronize do
-        return if @warned.key?(code)
+        prev = @warned[code]
+        return if prev && (every_ms.nil? || now_ms - prev < every_ms)
 
-        @warned[code] = true
+        @warned[code] = every_ms ? now_ms : true
       end
       notify({ type: 'log', level: level, code: code, message: msg })
       return if @quiet
@@ -425,20 +436,31 @@ module RedmeShield
       return if map.delete(key).nil?
 
       @imported.delete(key)
+      @imported_old.delete(key)
       return unless map.equal?(@quarantine)
 
-      sub = Net.quarantine_subnet(key)
-      return unless sub
-
-      n = @q_sub[sub] - 1
-      n.positive? ? @q_sub[sub] = n : @q_sub.delete(sub)
+      q_counters(key).each do |sub|
+        n = @q_sub[sub] - 1
+        n.positive? ? @q_sub[sub] = n : @q_sub.delete(sub)
+      end
     end
 
-    # Is there room for one more quarantine in the neighbourhood `sub` (at most MAX_PER_SUBNET)? When the count is at
-    # the limit, the quarantines that have run out are dropped first (they stand in the table until their address
-    # comes back or the table is full), at most once a second and over at most the 4096 entries the table holds.
-    def q_room?(sub)
-      return true if @q_sub[sub] < MAX_PER_SUBNET
+    # The neighbourhoods in which the quarantine of `name` is counted: the IPv4 /24 of an address; for a quarantined IPv6
+    # /64 its /56 (unless the quarantine is never widened) and its /48. The last one is the one that has a limit.
+    def q_counters(name)
+      if name.include?(':')
+        return [] unless name.end_with?('/64')
+        return Net.quarantine_wider(name) || [] unless @widen == 'off'
+      end
+      sub = Net.quarantine_subnet(name)
+      sub ? [sub] : []
+    end
+
+    # Are there `limit` or more live quarantines in the neighbourhood `sub`? When the count is at the limit, the
+    # quarantines that have run out are dropped first (they stand in the table until their address comes back or the
+    # table is full), at most once a second and over at most the 4096 entries the table holds.
+    def q_full?(sub, limit)
+      return false if @q_sub[sub] < limit
 
       now = now_ms
       if @q_swept.nil? || now - @q_swept >= 1000
@@ -448,8 +470,14 @@ module RedmeShield
           q_delete(@quarantine, k) if exp <= now
           break if (left -= 1) <= 0
         end
+        @quarantine_wide.each { |k, exp| q_delete(@quarantine_wide, k) if exp <= now }
       end
-      @q_sub[sub] < MAX_PER_SUBNET
+      @q_sub[sub] >= limit
+    end
+
+    # Is there room for one more quarantine in the neighbourhood `sub` (at most MAX_PER_SUBNET)?
+    def q_room?(sub)
+      !q_full?(sub, MAX_PER_SUBNET)
     end
 
     # `scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
@@ -461,9 +489,16 @@ module RedmeShield
 
       ttl = [[(ttl_ms.to_f.zero? ? @quarantine_ttl_ms : ttl_ms).to_f, 1000].max, MAX_QUARANTINE_MS].min
       scope = raw_scope.to_s.empty? ? '' : (raw_scope.start_with?('ua~') ? raw_scope : Net.clean_ip(raw_scope))
+      scoped = !scope.empty? && scope != ip
+      if !scoped && @trusted_proxies&.include?(ip)
+        # The client the headers named is one of the proxies that were declared: whatever that proxy forwards would be
+        # refused together with it. Nothing is stored; the request is answered and reported as it always was.
+        log('warn', 'proxy_not_quarantined', 'The client address resolved for a request is one of the proxies declared in trusted_proxies, so no quarantine was set for it (it would refuse everything that proxy forwards). Check the header your proxy sets for the client address (client_ip_header) and the number of hops.')
+        return false
+      end
       # The address itself was tested above; from here on it goes by the name it is quarantined under (see Net.quarantine_key).
       name = Net.quarantine_key(ip)
-      @lock.synchronize do
+      fresh, widened = @lock.synchronize do
         if @escalate
           # Optional: first offence 2 minutes, second 10 minutes, then the full duration.
           n = @strikes[name] || 0
@@ -471,29 +506,71 @@ module RedmeShield
           @strikes[name] = n + 1
           ttl = [ttl, n.zero? ? 120_000 : (n == 1 ? 600_000 : ttl)].min
         end
-        if !scope.empty? && scope != ip
+        if scoped
           key = "#{name}|#{scope_name(scope)}"
           fresh = !q_hit(@quarantine_scoped, key)
           q_evict(@quarantine_scoped, 2048)
           @quarantine_scoped[key] = now_ms + ttl
           @shared&.put(key, ttl)
-          return fresh
+          next [fresh, nil]
         end
-        fresh = !@quarantine.key?(name)
-        if fresh
-          # At most 64 quarantines in one IPv4 /24, and 64 quarantined /64s in one IPv6 /48.
-          sub = Net.quarantine_subnet(name)
-          if sub
-            return false unless q_room?(sub)
-
-            @q_sub[sub] += 1
-          end
-          q_evict(@quarantine, 4096)
-        end
-        @quarantine[name] = now_ms + ttl
-        @shared&.put(name, ttl)
-        fresh
+        q_store(name, ttl)
       end
+      log_widened(widened) if widened
+      fresh
+    end
+
+    # Stores the quarantine of an address that is quarantined by itself, under `name`. Returns [fresh, widened]: whether
+    # the client was not quarantined before (false too when nothing could be stored), and '56' or '48' when the network
+    # that now holds it is that one.
+    #
+    # An IPv6 client in global unicast space is named by its /64. The quarantine of a client that holds more than that
+    # reaches further: a client of a network that is quarantined is quarantined already (its entry runs on from the
+    # moment of this request), and once QUARANTINE_WIDE_56_AFTER /64s of one /56 are quarantined (live ones: those that
+    # ran out do not count) the next fresh one is not stored by itself but as the /56; once MAX_PER_SUBNET /64s of one
+    # /48 are quarantined, the next fresh one as the /48 (an IPv4 /24 is held to the limit and no more is quarantined).
+    # The /64s that were quarantined before are left to run out. Entries of a whole network are not counted.
+    def q_store(name, ttl)
+      wide = @widen == 'off' ? nil : Net.quarantine_wider(name)
+      if wide && (!@quarantine_wide.empty? || @shared&.wide_marked?)
+        live = (@widen == '48' && q_hit(@quarantine_wide, wide[1]) ? wide[1] : nil) || (q_hit(@quarantine_wide, wide[0]) ? wide[0] : nil)
+        if live
+          @quarantine_wide[live] = now_ms + ttl
+          @shared&.put_wide(live, ttl)
+          return [false, nil]
+        end
+      end
+      fresh = !@quarantine.key?(name)
+      if fresh
+        subs = q_counters(name)
+        unless subs.empty?
+          return q_store_wide(wide[0], ttl, '56') if wide && q_full?(subs.first, QUARANTINE_WIDE_56_AFTER)
+
+          if q_full?(subs.last, MAX_PER_SUBNET)
+            return q_store_wide(wide[1], ttl, '48') if wide && @widen == '48'
+
+            return [false, nil]
+          end
+          subs.each { |sub| @q_sub[sub] += 1 }
+        end
+        q_evict(@quarantine, 4096)
+      end
+      @quarantine[name] = now_ms + ttl
+      @shared&.put(name, ttl)
+      [fresh, nil]
+    end
+
+    def q_store_wide(key, ttl, step)
+      q_evict(@quarantine_wide, 1024)
+      @quarantine_wide[key] = now_ms + ttl
+      @shared&.put_wide(key, ttl)
+      [true, step]
+    end
+
+    # At most once a minute, in plain words and without an address.
+    def log_widened(step)
+      what = step == '56' ? "#{QUARANTINE_WIDE_56_AFTER} quarantined /64 networks lie in one IPv6 /56, so the whole /56" : "#{MAX_PER_SUBNET} quarantined /64 networks lie in one IPv6 /48, so the whole /48"
+      log('warn', 'quarantine_widened', "A client that holds more than one IPv6 /64 is being quarantined: #{what} is now quarantined (for the time of a quarantine; repeated hits from inside it renew it). Set quarantine_widen (REDME_SHIELD_QUARANTINE_WIDEN) to \"56\" or \"off\" to narrow this.", 60_000)
     end
 
     # The name a forwarded client goes by inside the name of a scoped quarantine.
@@ -501,7 +578,9 @@ module RedmeShield
       scope.start_with?('ua~') ? scope : Net.quarantine_key(scope)
     end
 
-    def q_hit(map, key)
+    # Is `key` quarantined in `map`? With `old`, `key` is the name 6.4.1 gave an entry (the exact address of an IPv6
+    # client, or that address and a forwarded client), and what is taken from a shared folder is the file 6.4.1 wrote.
+    def q_hit(map, key, old = false)
       recheck = false
       @lock.synchronize do
         exp = map[key]
@@ -515,19 +594,20 @@ module RedmeShield
 
             @imported[key] = now
             recheck = true
+            old ||= @imported_old.key?(key)
           else
             q_delete(map, key)
           end
         end
       end
       if recheck
-        return true unless @shared&.gone?(key)
+        return true unless @shared&.gone?(key, old)
 
         @lock.synchronize { q_delete(map, key) }
         return false
       end
       # Another worker of this server may have quarantined the address (only with state_dir).
-      left = @shared&.remaining_ms(key)
+      left = @shared&.remaining_ms(key, old)
       return false unless left&.finite?
 
       # Whatever the shared state says, no quarantine read from it lasts longer than the longest one this engine sets.
@@ -537,33 +617,41 @@ module RedmeShield
         unless map.key?(key)
           if map.equal?(@quarantine)
             # Taken only while there is room in its neighbourhood, so that the count never passes the limit.
-            sub = Net.quarantine_subnet(key)
-            if sub
-              return false unless q_room?(sub)
+            subs = q_counters(key)
+            unless subs.empty?
+              return false unless q_room?(subs.last)
 
-              @q_sub[sub] += 1
+              subs.each { |sub| @q_sub[sub] += 1 }
             end
           end
-          q_evict(map, map.equal?(@quarantine) ? 4096 : 2048)
+          q_evict(map, map.equal?(@quarantine) ? 4096 : (map.equal?(@quarantine_wide) ? 1024 : 2048))
         end
         map[key] = now_ms + left
         @imported[key] = now_ms
+        old ? @imported_old[key] = true : @imported_old.delete(key)
       end
       true
     end
 
-    # Lifts the quarantine of an address (of its /64 for an IPv6 address in global unicast space), the scoped ones that
-    # name it, and with `state_dir` their entries in the shared folder.
+    # Lifts the quarantine of an address (of its /64 for an IPv6 address in global unicast space, and of the /56 and the
+    # /48 that hold it), the scoped ones that name it, and with `state_dir` their entries in the shared folder.
     def unquarantine(ip)
       cip = Net.clean_ip(ip)
       return if cip.empty?
 
       name = Net.quarantine_key(cip)
+      wide = Net.quarantine_wider(name)
       @lock.synchronize do
         q_delete(@quarantine, name)
-        @quarantine_scoped.keys.each { |key| q_delete(@quarantine_scoped, key) if key.start_with?("#{name}|") }
+        q_delete(@quarantine, cip) # taken from an entry that 6.4.1 wrote for this address
+        wide&.each { |key| q_delete(@quarantine_wide, key) }
+        @quarantine_scoped.keys.each { |key| q_delete(@quarantine_scoped, key) if key.start_with?("#{name}|", "#{cip}|") }
       end
-      @shared&.drop_owner(name)
+      return unless @shared
+
+      @shared.drop_owner(name)
+      wide&.each { |key| @shared.drop(key) }
+      @shared.drop_legacy(cip) unless name == cip # the entry of the exact address, as 6.4.1 wrote it
     end
 
     # Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''.
@@ -574,11 +662,33 @@ module RedmeShield
       end
       name = Net.quarantine_key(cip)
       return 'quarantine' if (@shared || !@quarantine.empty?) && q_hit(@quarantine, name)
-      return 'quarantine' if !scope.empty? && (@shared || !@quarantine_scoped.empty?) && q_hit(@quarantine_scoped, "#{name}|#{scope_name(scope)}")
+      # A network wider than the /64 is looked for only while there is one (here, or in the folder the workers share).
+      return 'quarantine' if @widen != 'off' && name.end_with?('/64') && (!@quarantine_wide.empty? || @shared&.wide_marked?) && q_wide_hit?(name)
+      # What a 6.4.1 worker wrote for the exact address of this client (it named an IPv6 client by its address, and
+      # a forwarded client by that address and the client's) is looked for in the shared folder as well.
+      return 'quarantine' if name != cip && q_old? && q_hit(@quarantine, cip, true)
+      unless scope.empty?
+        return 'quarantine' if (@shared || !@quarantine_scoped.empty?) && q_hit(@quarantine_scoped, "#{name}|#{scope_name(scope)}")
+        return 'quarantine' if q_old? && q_hit(@quarantine_scoped, "#{cip}|#{scope}", true)
+      end
       return 'blocklist' if block.include?(cip)
       return 'blocklist' if !scope.empty? && !Net.protected_ip?(scope) && block.include?(scope)
 
       ''
+    end
+
+    # Is there a reason to look for what a 6.4.1 worker wrote: a shared folder that holds an entry (looked at once a
+    # second at most), or an entry taken from such a file that is still to be looked at again?
+    def q_old?
+      !@shared.nil? && (@shared.holds_entries? || !@imported_old.empty?)
+    end
+
+    # Is the /56 or the /48 that holds the /64 `name` quarantined?
+    def q_wide_hit?(name)
+      wide = Net.quarantine_wider(name)
+      return false if wide.nil?
+
+      q_hit(@quarantine_wide, wide[0]) || (@widen == '48' && q_hit(@quarantine_wide, wide[1]))
     end
 
     # For the application: is this address (or e-mail address) quarantined or on the paired blocklist?
@@ -1319,6 +1429,8 @@ module RedmeShield
           real_path_skipped: @c[:real_path],
           overhead: { samples: n, p50_us: pick.call(0.5), p99_us: pick.call(0.99), max_us: n.zero? ? nil : sorted[-1].round(2) },
           quarantine: { ips: @quarantine.size, scoped: @quarantine_scoped.size, ttl_ms: @quarantine_ttl_ms, shared: !@shared.nil? },
+          # Networks wider than a /64 that are quarantined now (the live ones, in this process)
+          quarantine_wide: { '56' => @quarantine_wide.count { |k, exp| exp > now && k.end_with?('/56') }, '48' => @quarantine_wide.count { |k, exp| exp > now && k.end_with?('/48') } },
           crawlers: crawler_stats,
           client_ip: { observed: { single_hop: @obs[:single], chain: @obs[:chain], distinct_clients: @obs[:distinct].size, cdn_headers: @obs[:cdn] }, explicit: @explicit_proxy, trust_proxy: @trust_proxy, hops: @trust_proxy_hops, trusted_proxies: @trusted_proxies ? @trusted_proxies.size : 0, header: @client_ip_header.empty? ? nil : @client_ip_header },
           cloud: {

@@ -763,7 +763,7 @@ test('one set of numbers: every limit of the Node.js engine has the same value h
         'CRAWLER_DNS_CACHE' => MemoryStore::LIMITS['dns'], 'CRAWLER_DNS_FLYING' => Crawlers::DNS_QUEUE, 'CRAWLER_DNS_OK_MS' => Crawlers::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => Crawlers::DNS_NO_MS,
         'CRAWLER_DNS_ERR_MS' => Crawlers::DNS_ERR_MS, 'CRAWLER_GROW' => Crawlers::GROW, 'CRAWLER_GROW_ENTRIES' => Crawlers::GROW_ENTRIES, 'CRAWLER_GROW_V4' => Crawlers::GROW_V4,
         'CRAWLER_GROW_V6' => Crawlers::GROW_V6, 'CRAWLER_MAX_V4' => Crawlers::MAX_V4, 'CRAWLER_MAX_V6' => Crawlers::MAX_V6, 'CRAWLER_TOTAL_V4' => Crawlers::TOTAL_V4, 'CRAWLER_TOTAL_V6' => Crawlers::TOTAL_V6,
-        'INVENTORY_MAX' => 600,
+        'INVENTORY_MAX' => 600, 'QUARANTINE_WIDE_56_AFTER' => Shield::QUARANTINE_WIDE_56_AFTER, 'QUARANTINE_PER_SUBNET' => Shield::QUARANTINE_PER_SUBNET,
     ];
     foreach ($map as $name => $mine) {
         T::ok(isset($node[$name]), "{$name} is no longer a constant of the Node.js engine: update this table");
@@ -1612,8 +1612,8 @@ test('quarantine holds an IPv6 /64 as one visitor: any address of it is refused,
     }
     T::eq($store->kind('q'), 1, 'one document for the /48, not one per address');
     T::eq(count($store->inner->get('q/2001:db8:9::/48') ?? []), 1, 'with one member');
-    // 70 different /64 of one /48 are held: the first 64 are, the 65th is not (a /48 document holds 64 entries).
-    $s = sh();
+    // 70 different /64 of one /48, with quarantineWiden off: the first 64 are held, the 65th is not (a /48 document holds 64 entries).
+    $s = sh(['quarantineWiden' => 'off']);
     for ($i = 1; $i <= 70; $i++) {
         $s->decideRequest(['path' => '/.env', 'clientIp' => sprintf('2001:db8:7:%x::1', $i)]);
     }
@@ -1686,6 +1686,624 @@ test('quarantine: the 64 of a /24 are live quarantines only, in memory and in fi
         rm_rf($dir);
     }
 });
+
+// ---- a client that holds more than a /64: a /56, then a /48, is held as one -----------------------------------------------
+
+/** One engine per request on a shared store, with a clock the test moves and the events it gave. */
+function wide_engines(StoreInterface $store, float &$now, array &$events, array $opts = []): callable
+{
+    return static function (array $more = []) use ($store, &$now, &$events, $opts) {
+        return sh($more + $opts + ['store' => $store, 'clock' => static function () use (&$now) {
+            return $now;
+        }, 'onEvent' => static function ($e) use (&$events) {
+            $events[] = $e;
+        }]);
+    };
+}
+
+function wide_decoy(Shield $s, string $ip, array $headers = [])
+{
+    return st($s->decideRequest(['path' => '/.env', 'clientIp' => $ip, 'headers' => $headers]));
+}
+
+/** The members of the document of a /48 (names and expiry), '' for none. */
+function wide_doc(StoreInterface $store, string $net48): array
+{
+    $d = $store->get('q/' . $net48);
+    return is_array($d) ? $d : [];
+}
+
+function wide_names(array $doc, string $suffix): array
+{
+    return array_values(array_filter(array_map('strval', array_keys($doc)), static function ($k) use ($suffix) {
+        return substr($k, -strlen($suffix)) === $suffix;
+    }));
+}
+
+function private_call(Shield $s, string $method, ...$args)
+{
+    $m = new ReflectionMethod(Shield::class, $method);
+    if (PHP_VERSION_ID < 80100) {
+        $m->setAccessible(true);
+    }
+    return $m->invoke($s, ...$args);
+}
+
+test('quarantine: the ninth /64 of one /56 holds the whole /56 and nothing wider; another /56 and another /48 pass', static function () {
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    for ($i = 0; $i < 8; $i++) {
+        $ip = sprintf('2001:db8:1:20%x::1', $i);
+        T::eq(wide_decoy($mk(), $ip), 200, $ip);
+        T::eq($mk()->blocked(['ip' => $ip]), true, "{$ip} is refused afterwards");
+    }
+    $doc = wide_doc($store, '2001:db8:1::/48');
+    T::eq([count(wide_names($doc, '/64')), wide_names($doc, '/56'), wide_names($doc, '/48')], [8, [], []], 'eight /64s are held as /64s');
+    T::eq($mk()->blocked(['ip' => '2001:db8:1:2ff::5']), false, 'a /64 of that /56 that was never seen passes while only eight are held');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 0, '48' => 0]);
+    // The ninth takes a decoy: answered with it, and the /56 is held from now on.
+    T::eq(wide_decoy($mk(), '2001:db8:1:208::1'), 200, 'the ninth /64 is answered with the decoy');
+    foreach (['2001:db8:1:208::1', '2001:db8:1:2ff::5', '2001:db8:1:200::dead:beef', '2001:db8:1:280:1:2:3:4'] as $ip) {
+        T::eq($mk()->blocked(['ip' => $ip]), true, "{$ip}: any address of the /56, also a /64 never seen");
+        T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => $ip])), 403, $ip);
+    }
+    foreach (['2001:db8:1:300::1' => 'another /56 of the same /48', '2001:db8:1:1ff::1' => 'the /56 before it', '2001:db8:2:200::1' => 'the same /56 number under another /48', '2001:db8:0:200::1' => 'and under the /48 before'] as $ip => $what) {
+        T::eq($mk()->blocked(['ip' => $ip]), false, $what);
+        T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => $ip])), 'pass', $what);
+    }
+    $doc = wide_doc($store, '2001:db8:1::/48');
+    T::eq([wide_names($doc, '/56'), wide_names($doc, '/48')], [['2001:db8:1:200::/56'], []], 'the /56 is one entry, written as the /64s are');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 1, '48' => 0]);
+    // What is reported is the client address, never a network name.
+    $quarantines = array_values(array_filter($events, static function ($e) {
+        return ($e['type'] ?? '') === 'quarantine';
+    }));
+    T::eq(count($quarantines) >= 9 && end($quarantines)['ip'] === '2001:db8:1:208::1', true, json_encode($quarantines));
+    $reported = array_values(array_filter($events, static function ($e) {
+        return ($e['type'] ?? '') !== 'log';
+    }));
+    T::eq(strpos(json_encode($reported), '/56') === false && strpos(json_encode($reported), '/64') === false, true, 'no network name in an event: ' . json_encode($reported));
+});
+
+test('quarantine: the next fresh /64 of a /48 that holds 64 (at most 8 in each /56) holds the whole /48; another /48 passes', static function () {
+    $fill = static function (callable $mk): void {
+        for ($s = 1; $s <= 8; $s++) {
+            for ($k = 0; $k < 8; $k++) {
+                T::eq(wide_decoy($mk(), sprintf('2001:db8:5:%x::1', ($s << 8) | $k)), 200);
+            }
+        }
+    };
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    $fill($mk);
+    $doc = wide_doc($store, '2001:db8:5::/48');
+    T::eq([count(wide_names($doc, '/64')), wide_names($doc, '/56'), wide_names($doc, '/48')], [64, [], []], '8 /56s of 8 /64s: 64 entries, nothing wider yet');
+    T::eq($mk()->blocked(['ip' => '2001:db8:5:900::7']), false);
+    T::eq(wide_decoy($mk(), '2001:db8:5:900::1'), 200, 'the next fresh /64 is answered with the decoy');
+    foreach (['2001:db8:5:900::1', '2001:db8:5:900::7', '2001:db8:5:a00::9', '2001:db8:5:ffff::1', '2001:db8:5::1'] as $ip) {
+        T::eq($mk()->blocked(['ip' => $ip]), true, "{$ip}: any address of the /48");
+    }
+    foreach (['2001:db8:6:100::1' => 'the next /48', '2001:db8:4:ffff::1' => 'the /48 before', '2001:db9:5:100::1' => 'another /32'] as $ip => $what) {
+        T::eq($mk()->blocked(['ip' => $ip]), false, $what);
+    }
+    $doc = wide_doc($store, '2001:db8:5::/48');
+    T::eq(wide_names($doc, '/48'), ['2001:db8:5::/48'], 'one entry for the /48');
+    T::eq(count(wide_names($doc, '/64')), 64, 'the /64s that were held are left to run out; none is added');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 0, '48' => 1]);
+    // A fresh /64 of a /56 that holds eight takes the /56 step first; one /56 adds at most 8 to the count of its /48.
+    $store = new MemoryStore();
+    $mk = wide_engines($store, $now, $events);
+    $fill($mk);
+    T::eq(wide_decoy($mk(), '2001:db8:5:108::1'), 200);
+    T::eq([wide_names(wide_doc($store, '2001:db8:5::/48'), '/56'), wide_names(wide_doc($store, '2001:db8:5::/48'), '/48')], [['2001:db8:5:100::/56'], []], 'a fresh /64 of a full /56: the /56');
+    T::eq($mk()->blocked(['ip' => '2001:db8:5:9ff::1']), false, 'and the rest of the /48 passes');
+    // With "56" the /48 step does not happen (the 65th /64 is not held, as before); with "off" neither step does.
+    $store = new MemoryStore();
+    $mk = wide_engines($store, $now, $events, ['quarantineWiden' => '56']);
+    $fill($mk);
+    T::eq(wide_decoy($mk(), '2001:db8:5:900::1'), 200);
+    T::eq([$mk()->blocked(['ip' => '2001:db8:5:900::1']), $mk()->blocked(['ip' => '2001:db8:5:a00::9']), $mk()->stats()['quarantineWide']], [false, false, ['56' => 0, '48' => 0]], '"56": the 65th /64 of a /48 is not held');
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:6:20%x::1', $i));
+    }
+    T::eq($mk()->blocked(['ip' => '2001:db8:6:2ff::1']), true, '"56" still holds a /56 once nine of its /64s took a decoy');
+    $store = new MemoryStore();
+    $mk = wide_engines($store, $now, $events, ['quarantineWiden' => 'off']);
+    for ($i = 0; $i < 9; $i++) {
+        $ip = sprintf('2001:db8:7:20%x::1', $i);
+        T::eq([wide_decoy($mk(), $ip), $mk()->blocked(['ip' => $ip])], [200, true], "off: {$ip} is held as a /64");
+    }
+    T::eq([$mk()->blocked(['ip' => '2001:db8:7:2ff::1']), $mk()->stats()['quarantineWide'], wide_names(wide_doc($store, '2001:db8:7::/48'), '/56')], [false, ['56' => 0, '48' => 0], []], '"off": no /56 after nine /64s');
+});
+
+test('quarantine: a wide entry runs out after its time; only a new decoy hit from inside it renews it, a refused request does not', static function () {
+    $ttl = 1800000;
+    $store = new MemoryStore();
+    $t0 = 1000000.0;
+    $now = $t0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    $inside = '2001:db8:1:2aa::1';
+    T::eq($mk()->blocked(['ip' => $inside]), true);
+    $now = $t0 + $ttl - 1000;
+    T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => $inside])), 403, 'still held just before it ends');
+    T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:2bb::1'])), 403, 'also by a /64 never seen');
+    $now = $t0 + $ttl + 1000;
+    T::eq(st($mk()->decideRequest(['path' => '/', 'clientIp' => $inside])), 'pass', 'refused requests did not renew it: the range passes again');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 0, '48' => 0], 'and is no longer counted');
+    // A new decoy hit from inside a live entry renews it. An enforcing engine refuses such a request first, so it is an
+    // engine that only observes, or a direct call, that gets that far.
+    $store = new MemoryStore();
+    $now = $t0;
+    $mk = wide_engines($store, $now, $events);
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    $now = $t0 + $ttl - 1000;
+    T::eq(private_call($mk(), 'quarantineIp', $inside, null, ''), false, 'inside a live entry: not fresh');
+    T::eq(wide_doc($store, '2001:db8:1::/48')['2001:db8:1:200::/56'], $now + $ttl, 'its time runs from now');
+    T::eq(count(wide_names(wide_doc($store, '2001:db8:1::/48'), '/64')), 8, 'and no /64 was added under it');
+    $now = $t0 + $ttl + 1000;
+    T::eq($mk()->blocked(['ip' => $inside]), true, 'renewed: held past the first end');
+    $now = $t0 + $ttl - 1000 + $ttl + 1000;
+    T::eq($mk()->blocked(['ip' => $inside]), false, 'and over at the end of the renewed time');
+    $store = new MemoryStore();
+    $now = $t0;
+    $mk = wide_engines($store, $now, $events);
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    $now = $t0 + $ttl - 1000;
+    T::eq(wide_decoy($mk(['mode' => 'observe']), $inside), 200, 'an observing engine lets the request through to the decoy');
+    $now = $t0 + $ttl + 1000;
+    T::eq($mk()->blocked(['ip' => $inside]), true, 'which renewed the entry');
+});
+
+test('quarantine: inside a wide entry an allow-listed address, a protected one and a known crawler pass; a neighbour does not', static function () {
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+        wide_decoy($mk(), sprintf('2001:4860:c:%x::1', $i + 1)); // a /56 that holds a known crawler address too
+    }
+    foreach (['2001:db8:1:2aa::9', '2001:4860:c::5'] as $ip) {
+        T::eq($mk()->blocked(['ip' => $ip]), $ip === '2001:4860:c::5' ? false : true, "{$ip}: the crawler passes, the other address is held");
+    }
+    $allow = $mk(['allowIps' => ['2001:db8:1:2aa::9']]);
+    T::eq([$allow->blocked(['ip' => '2001:db8:1:2aa::9']), st($allow->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:2aa::9']))], [false, 'pass'], 'an allow-listed address inside the /56');
+    T::eq([$allow->blocked(['ip' => '2001:db8:1:2aa::a']), st($allow->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:2aa::a']))], [true, 403], 'control: its neighbour in the same /64');
+    $protected = $mk(['isProtected' => static function ($req) {
+        return $req === 'staff';
+    }]);
+    T::eq(st($protected->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:2aa::9', 'req' => 'staff'])), 'pass', 'a caller the application protects');
+    T::eq(st($protected->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:2aa::9', 'req' => 'other'])), 403, 'control: one it does not');
+    // A known crawler: the /56 of 2001:4860:c::/121 is held, and its address inside the /121 passes while another address of the same /64 is refused.
+    T::eq([st($mk()->decideRequest(['path' => '/', 'clientIp' => '2001:4860:c::5'])), st($mk()->decideRequest(['path' => '/', 'clientIp' => '2001:4860:c::100']))], ['pass', 403], 'crawler inside the /56');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 2, '48' => 0]);
+});
+
+test('quarantine: lifting the quarantine of one address inside a /56 or /48 entry lifts that entry and no other', static function () {
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    foreach (['200', '400'] as $s56) {
+        for ($i = 0; $i < 9; $i++) {
+            wide_decoy($mk(), sprintf('2001:db8:1:%s::%x', dechex(hexdec($s56) + $i), 1));
+        }
+    }
+    T::eq(wide_names(wide_doc($store, '2001:db8:1::/48'), '/56'), ['2001:db8:1:200::/56', '2001:db8:1:400::/56']);
+    $u = $mk();
+    private_call($u, 'unquarantine', '2001:db8:1:2aa::5');
+    T::eq([$u->blocked(['ip' => '2001:db8:1:2aa::5']), $u->blocked(['ip' => '2001:db8:1:208::1']), $u->blocked(['ip' => '2001:db8:1:2ff::1'])], [false, false, false], 'the /56 is open again');
+    T::eq([$mk()->blocked(['ip' => '2001:db8:1:4aa::5']), $mk()->blocked(['ip' => '2001:db8:1:400::1'])], [true, true], 'control: the other /56 is still held');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 1, '48' => 0]);
+    // The /48 entry, too.
+    $store = new MemoryStore();
+    $mk = wide_engines($store, $now, $events);
+    for ($s = 1; $s <= 8; $s++) {
+        for ($k = 0; $k < 8; $k++) {
+            wide_decoy($mk(), sprintf('2001:db8:5:%x::1', ($s << 8) | $k));
+        }
+    }
+    wide_decoy($mk(), '2001:db8:5:900::1');
+    T::eq($mk()->blocked(['ip' => '2001:db8:5:a00::1']), true);
+    private_call($mk(), 'unquarantine', '2001:db8:5:b00::1');
+    T::eq([$mk()->blocked(['ip' => '2001:db8:5:a00::1']), $mk()->blocked(['ip' => '2001:db8:5:900::1']), $mk()->stats()['quarantineWide']], [false, false, ['56' => 0, '48' => 0]], 'the /48 is open again');
+    T::eq($mk()->blocked(['ip' => '2001:db8:5:101::1']), true, 'the /64s that were held on their own still run their time');
+});
+
+test('quarantine: wide entries are shared between requests through files, as the /64 entries are', static function () {
+    $dir = tmp_dir('widefiles');
+    try {
+        $now = 1000000.0;
+        $mk = static function () use ($dir, &$now) {
+            return sh(['store' => new FileStore($dir . '/state'), 'clock' => static function () use (&$now) {
+                return $now;
+            }]);
+        };
+        for ($i = 0; $i < 9; $i++) {
+            wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+        }
+        T::eq([st($mk()->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:2aa::1'])), st($mk()->decideRequest(['path' => '/', 'clientIp' => '2001:db8:1:300::1']))], [403, 'pass'], 'the next request sees the /56');
+        T::eq($mk()->stats()['quarantineWide'], ['56' => 1, '48' => 0], 'and counts it');
+        private_call($mk(), 'unquarantine', '2001:db8:1:2aa::1');
+        T::eq([$mk()->blocked(['ip' => '2001:db8:1:2bb::1']), $mk()->stats()['quarantineWide']], [false, ['56' => 0, '48' => 0]], 'lifted for the next request too');
+        // One document per /48 holds it all, so a request reads no more than before.
+        $files = [];
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir . '/state', FilesystemIterator::SKIP_DOTS)) as $f) {
+            if (strpos((string) $f, '/q/') !== false) {
+                $files[] = (string) $f;
+            }
+        }
+        T::eq(count($files), 1, 'one quarantine document for the /48');
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('quarantine: what does not quarantine today does not move the counters of a /56 or a /48', static function () {
+    $store = keyed_store();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    // 200 requests a browser assembled, from 200 /64s of one /48, each on a decoy.
+    for ($i = 1; $i <= 200; $i++) {
+        T::eq(wide_decoy($mk(), sprintf('2001:db8:9:%x::1', $i), ['sec-fetch-site' => 'cross-site']), 200);
+    }
+    T::eq($store->kind('q'), 0, 'nothing was written for the /48');
+    foreach (['2001:db8:9:100::1', '2001:db8:9:1::1', '2001:db8:9:c8::1', '2001:db8:9:ffff::1'] as $ip) {
+        T::eq($mk()->blocked(['ip' => $ip]), false, "{$ip}: the /48 and every /56 are open");
+    }
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 0, '48' => 0]);
+    // Control: the same hits without the marker of a browser take eight /64s into the count and the ninth holds the /56.
+    for ($i = 1; $i <= 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:9:%x::1', $i));
+    }
+    T::eq([$mk()->blocked(['ip' => '2001:db8:9:ff::1']), $mk()->blocked(['ip' => '2001:db8:9:100::1'])], [true, false], 'control');
+    // A 404 burst under `burst: quarantine`: a browser's requests do not count, the others do.
+    $store2 = keyed_store();
+    $mk2 = wide_engines($store2, $now, $events);
+    for ($i = 1; $i <= 12; $i++) {
+        for ($n = 0; $n < 12; $n++) {
+            $mk2(['burst' => 'quarantine', 'burstThreshold' => 10])->noteResponse(404, ['ip' => sprintf('2001:db8:a:%x::1', $i)], '/x', 'GET', '', '', '', ['sec-fetch-site' => 'cross-site']);
+        }
+    }
+    T::eq([$store2->kind('q'), $mk2()->blocked(['ip' => '2001:db8:a:5::1'])], [0, false], 'browser-assembled 404s quarantine nobody');
+    for ($i = 1; $i <= 12; $i++) {
+        for ($n = 0; $n < 12; $n++) {
+            $mk2(['burst' => 'quarantine', 'burstThreshold' => 10])->noteResponse(404, ['ip' => sprintf('2001:db8:a:%x::1', $i)], '/x');
+        }
+    }
+    T::eq([$mk2()->blocked(['ip' => '2001:db8:a:5::1']), $mk2()->blocked(['ip' => '2001:db8:a:ff::1']), $mk2()->stats()['quarantineWide']], [true, true, ['56' => 1, '48' => 0]], 'control: the same count without the marker quarantines, and the ninth /64 holds the /56');
+    // Allow-listed addresses and known crawlers: nothing is held for them, so nothing is counted.
+    $store3 = keyed_store();
+    $mk3 = wide_engines($store3, $now, $events);
+    $allowed = [];
+    for ($i = 1; $i <= 12; $i++) {
+        $allowed[] = sprintf('2001:db8:b:%x::1', $i);
+    }
+    foreach ($allowed as $ip) {
+        T::eq(wide_decoy($mk3(['allowIps' => $allowed]), $ip), 'pass', 'an allow-listed address gets no decoy');
+    }
+    for ($i = 1; $i <= 12; $i++) {
+        T::eq(wide_decoy($mk3(), sprintf('2001:67c:4e8:%x::1', $i)), 'pass', 'a known crawler gets no decoy'); // inside a published crawler range
+    }
+    T::eq($store3->kind('q'), 0, 'neither allow-listed addresses nor crawlers were held');
+    T::eq($mk3()->stats()['quarantineWide'], ['56' => 0, '48' => 0]);
+});
+
+test('quarantine: a lookup reads the one document of the /48 of the address, and nothing more, with or without a wide entry held', static function () {
+    $inner = new MemoryStore();
+    $reads = [];
+    $store = new class($inner, $reads) implements StoreInterface {
+        private $inner;
+        public $reads;
+
+        public function __construct($inner, &$reads)
+        {
+            $this->inner = $inner;
+            $this->reads = &$reads;
+        }
+
+        public function get(string $key)
+        {
+            $this->reads[] = $key;
+            return $this->inner->get($key);
+        }
+
+        public function set(string $key, $value, int $ttlS = 0): void
+        {
+            $this->inner->set($key, $value, $ttlS);
+        }
+
+        public function delete(string $key): void
+        {
+            $this->inner->delete($key);
+        }
+
+        public function update(string $key, callable $fn, int $ttlS = 0)
+        {
+            return $this->inner->update($key, $fn, $ttlS);
+        }
+
+        public function gc(): array
+        {
+            return $this->inner->gc();
+        }
+
+        public function name(): string
+        {
+            return 'memory';
+        }
+    };
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    $lookup = static function (string $ip) use ($mk, &$reads) {
+        $s = $mk();
+        $reads = [];
+        $s->blocked(['ip' => $ip]);
+        return $reads;
+    };
+    T::eq($lookup('2001:db8:1:2aa::1'), ['q/2001:db8:1::/48'], 'a /48 that holds nothing: one read');
+    for ($i = 0; $i < 3; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    T::eq($lookup('2001:db8:1:2aa::1'), ['q/2001:db8:1::/48'], 'a /48 that holds three /64s and no wide entry: one read');
+    T::eq(array_keys($inner->get('q/2001:db8:1::/48')), ['2001:db8:1:200::/64', '2001:db8:1:201::/64', '2001:db8:1:202::/64'], 'and no mark of a wide entry in its document');
+    for ($i = 3; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    T::eq($lookup('2001:db8:1:3aa::1'), ['q/2001:db8:1::/48'], 'a /48 that holds a /56, an address outside it: still one read');
+    T::eq($lookup('2001:db8:1:2aa::1'), $lookup('2001:db8:1:208::1'), 'an address inside it reads what an address held as a /64 does (the crawler table is looked at for a hit)');
+    T::eq($lookup('198.51.100.7'), ['q/198.51.100.'], 'IPv4: one read');
+    // The setting switches the steps off, not the reading of what is held: a /56 that an engine with another setting
+    // made runs out by itself.
+    T::eq($mk(['quarantineWiden' => 'off'])->blocked(['ip' => '2001:db8:1:2aa::1']), true, 'held until it ends, also by an engine that widens no more');
+});
+
+test('quarantine: the entries of a /56 or a /48 are not counted towards the 64 /64s of a /48, and the /64s that ran out are not counted either', static function () {
+    $ttl = 1800000;
+    $store = new MemoryStore();
+    $t0 = 1000000.0;
+    $now = $t0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    // The /56 is renewed late, so that the /64s it was made of have run out when the entry is still there.
+    $now = $t0 + $ttl - 1000;
+    T::eq(private_call($mk(), 'quarantineIp', '2001:db8:1:2aa::1', null, ''), false);
+    $now = $t0 + $ttl + 1000;
+    T::eq($mk()->blocked(['ip' => '2001:db8:1:2aa::1']), true, 'the /56 is still held');
+    // 63 /64s in 8 other /56s (at most 8 each) are held as /64s: the /56 entry is not the 64th.
+    $held = 0;
+    for ($s = 3; $held < 63; $s++) {
+        for ($k = 0; $k < 8 && $held < 63; $k++, $held++) {
+            T::eq(wide_decoy($mk(), sprintf('2001:db8:1:%x::1', ($s << 8) | $k)), 200);
+        }
+    }
+    $doc = wide_doc($store, '2001:db8:1::/48');
+    T::eq([count(wide_names($doc, '/64')), wide_names($doc, '/56'), wide_names($doc, '/48')], [63, ['2001:db8:1:200::/56'], []], 'no /48 entry yet: ' . json_encode(array_keys($doc)));
+    T::eq(wide_decoy($mk(), '2001:db8:1:b00::1'), 200);
+    T::eq([count(wide_names(wide_doc($store, '2001:db8:1::/48'), '/64')), wide_names(wide_doc($store, '2001:db8:1::/48'), '/48')], [64, []], 'the 64th is a /64 of its own');
+    T::eq(wide_decoy($mk(), '2001:db8:1:c00::1'), 200);
+    T::eq(wide_names(wide_doc($store, '2001:db8:1::/48'), '/48'), ['2001:db8:1::/48'], 'the 65th holds the /48');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 1, '48' => 1]);
+});
+
+test('quarantine: a scoped quarantine (peer and claimed client) is never widened', static function () {
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    for ($i = 0; $i < 12; $i++) {
+        T::eq(private_call($mk(), 'quarantineIp', sprintf('2001:db8:1:20%x::1', $i), null, 'ua~abc'), true);
+    }
+    T::eq([wide_doc($store, '2001:db8:1::/48'), $mk()->stats()['quarantineWide']], [[], ['56' => 0, '48' => 0]], 'no entry of the address itself, none wider');
+    T::eq([$mk()->blocked(['ip' => '2001:db8:1:2ff::1', 'scope' => 'ua~abc']), $mk()->blocked(['ip' => '2001:db8:1:2ff::1'])], [false, false], 'a peer /64 that was not quarantined passes, with or without the claim');
+    T::eq($mk()->blocked(['ip' => '2001:db8:1:205::2', 'scope' => 'ua~abc']), true, 'a quarantined peer /64 with the same claim is held');
+});
+
+test('quarantine: escalation counts strikes per /64, whatever a /56 or a /48 holds', static function () {
+    $store = keyed_store();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events, ['quarantineEscalate' => true]);
+    for ($i = 0; $i < 10; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    T::eq($mk()->blocked(['ip' => '2001:db8:1:2ff::1']), true, 'the /56 is held');
+    $strikes = array_values(array_filter(array_keys($store->keys), static function ($k) {
+        return strncmp($k, 'st/', 3) === 0;
+    }));
+    sort($strikes);
+    T::eq(count($strikes), 9, 'one counter for each /64 that took a decoy (the tenth was refused before it got that far): ' . json_encode($strikes));
+    foreach ($strikes as $k) {
+        T::eq(substr($k, -3), '/64', $k);
+    }
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 1, '48' => 0]);
+});
+
+test('quarantineWiden: 48 is the default, "56" and "off" come from an option or the environment, anything else is the default and is said once', static function () {
+    $run = static function (array $opts) {
+        $store = new MemoryStore();
+        $now = 1000000.0;
+        $codes = [];
+        $mk = static function () use ($store, &$now, &$codes, $opts) {
+            return sh($opts + ['store' => $store, 'clock' => static function () use (&$now) {
+                return $now;
+            }, 'onEvent' => static function ($e) use (&$codes) {
+                if (($e['type'] ?? '') === 'log') {
+                    $codes[] = $e['code'];
+                }
+            }]);
+        };
+        for ($i = 0; $i < 9; $i++) {
+            wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+        }
+        $by56 = $mk()->blocked(['ip' => '2001:db8:1:2ff::1']);
+        for ($s = 1; $s <= 8; $s++) {
+            for ($k = 0; $k < 8; $k++) {
+                wide_decoy($mk(), sprintf('2001:db8:5:%x::1', ($s << 8) | $k));
+            }
+        }
+        wide_decoy($mk(), '2001:db8:5:900::1');
+        return [$by56, $mk()->blocked(['ip' => '2001:db8:5:a00::1']), array_values(array_unique(array_filter($codes, static function ($c) {
+            return $c === 'bad_quarantine_widen';
+        })))];
+    };
+    T::eq($run([]), [true, true, []], 'default');
+    T::eq($run(['quarantineWiden' => '48']), [true, true, []], '48');
+    T::eq($run(['quarantineWiden' => '56']), [true, false, []], '56');
+    T::eq($run(['quarantineWiden' => 56]), [true, false, []], '56 as a number');
+    T::eq($run(['quarantineWiden' => 'off']), [false, false, []], 'off');
+    T::eq($run(['quarantineWiden' => ' OFF ']), [false, false, []], 'off in capitals');
+    T::eq($run(['quarantineWiden' => '64']), [true, true, ['bad_quarantine_widen']], 'an unknown value is the default, and said');
+    foreach (['56' => [true, false, []], 'off' => [false, false, []], '48' => [true, true, []], 'wide' => [true, true, ['bad_quarantine_widen']]] as $value => $want) {
+        with_env(['REDME_SHIELD_QUARANTINE_WIDEN' => $value], static function () use ($run, $value, $want) {
+            T::eq($run([]), $want, "REDME_SHIELD_QUARANTINE_WIDEN={$value}");
+        });
+    }
+    with_env(['REDME_SHIELD_QUARANTINE_WIDEN' => 'off'], static function () use ($run) {
+        T::eq($run(['quarantineWiden' => '56']), [true, false, []], 'an option wins over the environment');
+    });
+});
+
+test('quarantine: a wide entry is said in the log once a minute, in plain words and without an address', static function () {
+    // (The log lines are read from the engine's log events: the test run silences the log itself.)
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $logs = [];
+    $mk = static function () use ($store, &$now, &$logs) {
+        return sh(['store' => $store, 'clock' => static function () use (&$now) {
+            return $now;
+        }, 'onEvent' => static function ($e) use (&$logs) {
+            if (($e['type'] ?? '') === 'log') {
+                $logs[] = [$e['level'], $e['code'], $e['message']];
+            }
+        }]);
+    };
+    $widened = static function () use (&$logs) {
+        return array_values(array_filter($logs, static function ($l) {
+            return $l[1] === 'quarantine_widened';
+        }));
+    };
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:20%x::1', $i));
+    }
+    $w = $widened();
+    T::eq(count($w), 1, json_encode($logs));
+    T::eq($w[0][0], 'warn');
+    T::ok(strpos($w[0][2], '/56') !== false && strpos($w[0][2], '2001') === false && strpos($w[0][2], 'db8') === false, $w[0][2]);
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:40%x::1', $i)); // another /56 in the same minute
+    }
+    T::eq(count($widened()), 1, 'once a minute');
+    $now += 61000;
+    for ($i = 0; $i < 9; $i++) {
+        wide_decoy($mk(), sprintf('2001:db8:1:60%x::1', $i));
+    }
+    $w = $widened();
+    T::eq(count($w), 2, 'and again a minute later');
+    // The /48 step has its own words.
+    for ($s = 1; $s <= 8; $s++) {
+        for ($k = 0; $k < 8; $k++) {
+            wide_decoy($mk(), sprintf('2001:db8:5:%x::1', ($s << 8) | $k));
+        }
+    }
+    $now += 61000;
+    wide_decoy($mk(), '2001:db8:5:900::1');
+    $w = $widened();
+    T::eq(count($w), 3);
+    T::ok(strpos($w[2][2], '/48') !== false && strpos($w[2][2], '2001') === false, $w[2][2]);
+});
+
+test('quarantine: addresses that are not told apart by /64 get no wider entry, and IPv4 keeps its cap of 64', static function () {
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events);
+    // Teredo and NAT64 addresses are held by address; a dozen in one /56-looking range stay single entries.
+    for ($i = 1; $i <= 12; $i++) {
+        wide_decoy($mk(), sprintf('64:ff9b::c633:%x', 0x6400 + $i));
+    }
+    T::eq([$mk()->blocked(['ip' => '64:ff9b::c633:6401']), $mk()->blocked(['ip' => '64:ff9b::c633:6499'])], [true, false]);
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 0, '48' => 0]);
+    for ($i = 1; $i <= 80; $i++) {
+        wide_decoy($mk(), "198.51.100.{$i}");
+    }
+    T::eq([$mk()->blocked(['ip' => '198.51.100.64']), $mk()->blocked(['ip' => '198.51.100.65'])], [true, false], 'the 65th address of an IPv4 /24 is not held, as before');
+    T::eq($mk()->stats()['quarantineWide'], ['56' => 0, '48' => 0]);
+});
+
+// ---- a declared proxy is never quarantined --------------------------------------------------------------------------------
+
+test('quarantine: an address inside the ranges of trustedProxies is never quarantined, whatever it did; others and scoped quarantines are as before', static function () {
+    $store = new MemoryStore();
+    $now = 1000000.0;
+    $events = [];
+    $mk = wide_engines($store, $now, $events, ['trustedProxies' => ['203.0.113.0/24', '2001:db8:77::/48']]);
+    $codes = static function () use (&$events) {
+        return array_values(array_filter(array_map(static function ($e) {
+            return ($e['type'] ?? '') === 'log' ? $e['code'] : null;
+        }, $events)));
+    };
+    // A decoy is answered as always, and nobody is quarantined for it.
+    T::eq(wide_decoy($mk(), '203.0.113.9'), 200, 'the decoy answer is as before');
+    T::eq([$mk()->blocked(['ip' => '203.0.113.9']), st($mk()->decideRequest(['path' => '/', 'clientIp' => '203.0.113.9'])), st($mk()->decideRequest(['path' => '/', 'clientIp' => '203.0.113.10']))], [false, 'pass', 'pass'], 'a declared proxy, and its neighbour');
+    T::eq(wide_decoy($mk(), '2001:db8:77:5::1'), 200);
+    T::eq([$mk()->blocked(['ip' => '2001:db8:77:5::1']), $mk()->blocked(['ip' => '2001:db8:77:5::2'])], [false, false], 'also a range of IPv6');
+    T::eq(array_count_values($codes())['proxy_not_quarantined'] ?? 0, 1, 'said once: ' . json_encode($codes()));
+    $said = array_values(array_filter($events, static function ($e) {
+        return ($e['code'] ?? '') === 'proxy_not_quarantined';
+    }));
+    T::eq([$said[0]['level'], strpos($said[0]['message'], '203.0.113') === false], ['warn', true], 'a warning, without the address');
+    // The canary a decoy handed out, used from a declared proxy: refused as always, and nobody is quarantined.
+    $d = wide_decoy_response($mk(), '198.51.100.20');
+    preg_match(TOKEN_RX, $d->body, $m);
+    T::eq(st($mk()->decideRequest(['path' => '/api', 'clientIp' => '203.0.113.9', 'headers' => ['authorization' => "Bearer {$m[0]}"]])), 403, 'the canary is refused as before');
+    T::eq($mk()->blocked(['ip' => '203.0.113.9']), false, 'but the proxy is not quarantined for it');
+    // Controls: an address outside the ranges is quarantined as before, by a decoy, a canary and a burst of 404s.
+    T::eq([$mk()->blocked(['ip' => '198.51.100.20']), wide_decoy($mk(), '198.51.100.21'), $mk()->blocked(['ip' => '198.51.100.21'])], [true, 200, true], 'a decoy');
+    T::eq(wide_decoy($mk(), '2001:db8:78:5::1'), 200);
+    T::eq($mk()->blocked(['ip' => '2001:db8:78:5::2']), true, 'IPv6 outside the range');
+    T::eq(st($mk()->decideRequest(['path' => '/api', 'clientIp' => '198.51.100.22', 'headers' => ['authorization' => "Bearer {$m[0]}"]])), 403);
+    T::eq($mk()->blocked(['ip' => '198.51.100.22']), true, 'a canary');
+    for ($n = 0; $n < 12; $n++) {
+        $mk(['burst' => 'quarantine', 'burstThreshold' => 10])->noteResponse(404, ['ip' => '203.0.113.9'], '/x');
+        $mk(['burst' => 'quarantine', 'burstThreshold' => 10])->noteResponse(404, ['ip' => '198.51.100.23'], '/x');
+    }
+    T::eq([$mk()->blocked(['ip' => '203.0.113.9']), $mk()->blocked(['ip' => '198.51.100.23'])], [false, true], 'a burst of 404s: not for the proxy, as before for the other');
+    // A scoped quarantine (the peer is the proxy, the claimed client is named) is untouched.
+    T::eq(private_call($mk(), 'quarantineIp', '203.0.113.9', null, 'ua~abc'), true);
+    T::eq([$mk()->blocked(['ip' => '203.0.113.9', 'scope' => 'ua~abc']), $mk()->blocked(['ip' => '203.0.113.9', 'scope' => 'ua~other']), $mk()->blocked(['ip' => '203.0.113.9'])], [true, false, false], 'scoped');
+    T::eq(private_call($mk(), 'quarantineIp', '203.0.113.9', null, '198.51.100.77'), true);
+    T::eq($mk()->blocked(['ip' => '203.0.113.9', 'scope' => '198.51.100.77']), true, 'scoped by a forwarded client');
+    // Without declared ranges nothing changes: the same address is quarantined. The keywords "private" and "loopback" are
+    // not ranges (private addresses are never quarantined anyway).
+    foreach ([[], ['private'], ['loopback']] as $declared) {
+        $store = new MemoryStore();
+        $mk = wide_engines($store, $now, $events, $declared ? ['trustedProxies' => $declared] : []);
+        T::eq([wide_decoy($mk(), '203.0.113.9'), $mk()->blocked(['ip' => '203.0.113.9'])], [200, true], 'no declared range: ' . json_encode($declared));
+    }
+});
+
+function wide_decoy_response(Shield $s, string $ip)
+{
+    return $s->decideRequest(['path' => '/.env', 'clientIp' => $ip]);
+}
 
 test('allowPaths: a path too long to be looked at whole, or with a control character or a dotted parameter segment, is not exempt', static function () {
     $s = sh(['allowPaths' => ['/health']]);
@@ -2122,20 +2740,51 @@ test('CLI doctor: with no proxy declared it names REDME_SHIELD_TRUST_PROXY=0 and
     }
 });
 
-test('a state directory inside the document root is refused when the engine starts, as a settings file there is; one outside is used', static function () {
+test('CLI doctor: the quarantine widening setting is named when it is not the default, and an unknown value is flagged', static function () {
+    $dir = tmp_dir('doc-widen');
+    try {
+        $run = static function (string $env) use ($dir) {
+            file_put_contents($dir . '/.env', 'REDME_SHIELD_SEED=' . str_repeat('d', 64) . "\n" . $env);
+            chmod($dir . '/.env', 0600);
+            $out = [];
+            $cli = cli_with(static function () {
+                return ['status' => 0, 'headers' => [], 'body' => '', 'error' => 'network'];
+            }, $out);
+            $cli->run(['redme-shield', 'doctor', '--offline'], $dir);
+            return implode("\n", $out);
+        };
+        T::ok(strpos($run(''), 'REDME_SHIELD_QUARANTINE_WIDEN') === false, 'nothing is said about the default');
+        T::ok(strpos($run("REDME_SHIELD_QUARANTINE_WIDEN=48\n"), 'REDME_SHIELD_QUARANTINE_WIDEN') === false, 'nor about 48 written out');
+        $text = $run("REDME_SHIELD_QUARANTINE_WIDEN=56\n");
+        T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=56: a /56 is quarantined as one') !== false, $text);
+        $text = $run("REDME_SHIELD_QUARANTINE_WIDEN=off\n");
+        T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=off: IPv6 clients are quarantined by their /64 only') !== false, $text);
+        $text = $run("REDME_SHIELD_QUARANTINE_WIDEN=wide\n");
+        T::ok(strpos($text, 'REDME_SHIELD_QUARANTINE_WIDEN=wide is not one of 48, 56 or off') !== false, $text);
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('a state directory inside the document root is not used, as a settings file there is not: the default directory is, and the next request finds the quarantine there', static function () {
     $dir = tmp_dir('inroot');
     try {
         mkdir($dir . '/public', 0700);
         symlink($dir . '/public', $dir . '/link');
+        $seed = 'unit-test-seed-0123456789';
+        $default = FileStore::defaultDir($seed);
         $codes = [];
-        $forget = static function () { // a notice is given once a day: start each case without yesterday's note
+        $forget = static function () use ($default) { // a notice is given once a day: start each case without yesterday's note
             foreach ((array) glob(sys_get_temp_dir() . '/redme-shield-*.note') as $f) {
                 @unlink($f);
             }
+            rm_rf($default);
         };
-        $mk = static function (string $state, string $root) use (&$codes, $forget) {
-            $forget();
-            return new Shield(['stateDir' => $state, 'documentRoot' => $root, 'seed' => 'unit-test-seed-0123456789', 'background' => 'off', 'onEvent' => static function ($e) use (&$codes) {
+        $mk = static function (string $state, string $root, bool $fresh = true) use (&$codes, $forget, $seed) {
+            if ($fresh) {
+                $forget();
+            }
+            return new Shield(['stateDir' => $state, 'documentRoot' => $root, 'seed' => $seed, 'background' => 'off', 'onEvent' => static function ($e) use (&$codes) {
                 if (($e['type'] ?? '') === 'log') {
                     $codes[] = $e['code'];
                 }
@@ -2146,26 +2795,69 @@ test('a state directory inside the document root is refused when the engine star
             $s = $mk($state, $dir . '/public');
             T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.10'])), 200, $what);
             $stats = $s->stats();
-            T::eq($stats['store'], 'memory', "{$what}: quarantine is not written there");
-            T::ok(strpos((string) $stats['storeFault'], 'document root') !== false, "{$what}: " . json_encode($stats['storeFault']));
-            T::ok(in_array('state_dir_in_root', $codes, true), "{$what}: said: " . json_encode($codes));
+            T::eq([$stats['store'], $stats['storeFault']], ['file', ''], "{$what}: the default directory is used");
+            T::ok(in_array('state_dir_moved', $codes, true) && !in_array('state_dir_in_root', $codes, true), "{$what}: said: " . json_encode($codes));
             T::eq(file_exists($dir . '/public/state') || file_exists($dir . '/public/a'), false, "{$what}: nothing was made inside the root");
+            T::eq(is_dir($default), true, "{$what}: the default directory was made");
+            T::eq(fileperms($default) & 0777, 0700, "{$what}: with the mode the default directory always has");
+            // The next request (a new engine) is refused, and what it reads is in the default directory.
+            T::eq(st($mk($state, $dir . '/public', false)->decideRequest(['path' => '/', 'clientIp' => '203.0.113.10'])), 403, "{$what}: quarantine is kept between requests");
+            T::eq(is_array((new FileStore($default))->get('q/203.0.113.')), true, "{$what}: the entry is in the default directory");
         }
+        // The directory that was set is neither read nor written.
+        $forget();
+        $old = $dir . '/public/state';
+        (new Shield(['stateDir' => $old, 'seed' => $seed, 'background' => 'off']))->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.50']); // no root known: it is used
+        $listing = static function (string $d): array {
+            $out = [];
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($d, FilesystemIterator::SKIP_DOTS)) as $f) {
+                $out[(string) $f] = filemtime((string) $f) . ':' . filesize((string) $f);
+            }
+            ksort($out);
+            return $out;
+        };
+        $before = $listing($old);
+        T::ok(count($before) > 0, 'control: the engine that was not told the root wrote there');
+        $codes = [];
+        $moved = $mk($old, $dir . '/public', false);
+        T::eq($moved->blocked(['ip' => '203.0.113.50']), false, 'what the old directory holds is not read');
+        $moved->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.51']);
+        T::eq($listing($old), $before, 'and nothing is written to it');
+        T::eq($mk($old, $dir . '/public', false)->blocked(['ip' => '203.0.113.51']), true, 'the new quarantine is in the default directory');
+        // Where the default directory cannot be used either, it is as before: memory, a warning, quarantine not kept.
+        $forget();
+        file_put_contents($default, 'in the way');
+        $codes = [];
+        $s = $mk($dir . '/public/state', $dir . '/public', false);
+        T::eq(st($s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.10'])), 200);
+        $stats = $s->stats();
+        T::eq($stats['store'], 'memory');
+        T::ok(strpos((string) $stats['storeFault'], 'document root') !== false, json_encode($stats['storeFault']));
+        T::ok(in_array('state_dir_in_root', $codes, true) && !in_array('state_dir_moved', $codes, true), json_encode($codes));
+        T::eq(st($mk($dir . '/public/state', $dir . '/public', false)->decideRequest(['path' => '/', 'clientIp' => '203.0.113.10'])), 'pass', 'quarantine is not kept');
+        @unlink($default);
+        // The same where the default directory lies inside the root as well (a web root that holds the temporary directory).
+        $forget();
+        $codes = [];
+        $s = $mk(sys_get_temp_dir() . '/redme-set-state', sys_get_temp_dir(), false);
+        $s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.10']);
+        T::eq([$s->stats()['store'], in_array('state_dir_in_root', $codes, true), in_array('state_dir_moved', $codes, true), is_dir($default)], ['memory', true, false, false], 'no way out of the root: memory, as before');
         // Controls: outside the root (also one whose name starts like it), and an engine that was not told the root.
         foreach (['outside' => [$dir . '/state', $dir . '/public'], 'a sibling with the same start' => [$dir . '/public-state', $dir . '/public'], 'no root known' => [$dir . '/public/state2', '']] as $what => [$state, $root]) {
             $codes = [];
             $s = $mk($state, $root);
             $s->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.10']);
             T::eq($s->stats()['store'], 'file', $what);
-            T::ok(!in_array('state_dir_in_root', $codes, true), $what);
-            T::eq($mk($state, $root)->blocked(['ip' => '203.0.113.10']), true, "{$what}: kept for the next request");
+            T::ok(!in_array('state_dir_in_root', $codes, true) && !in_array('state_dir_moved', $codes, true), $what);
+            T::eq(is_dir($default), false, "{$what}: the default directory is not touched");
+            T::eq($mk($state, $root, false)->blocked(['ip' => '203.0.113.10']), true, "{$what}: kept for the next request");
         }
     } finally {
         rm_rf($dir);
     }
 });
 
-test('CLI doctor: a state directory inside the web root is a failure, the root is taken from the project when the command line has none, and it says when it cannot tell', static function () {
+test('CLI doctor: a state directory inside the web root is moved to the default one and says so, the root is taken from the project when the command line has none, and it says when it cannot tell', static function () {
     $dir = tmp_dir('doc-root');
     $had = $_SERVER['DOCUMENT_ROOT'] ?? null;
     try {
@@ -2182,26 +2874,35 @@ test('CLI doctor: a state directory inside the web root is a failure, the root i
             $rc = $cli->run(['redme-shield', 'doctor', '--offline'], $d);
             return [$rc, implode("\n", $out)];
         };
+        $default = FileStore::defaultDir(str_repeat('d', 64));
         // Laravel layout: public/ is the web root.
         mkdir($dir . '/app/public', 0700, true);
         touch($dir . '/app/artisan');
         [$rc, $text] = $run('app', $dir . '/app/public/state');
-        T::eq($rc, 1, $text);
-        T::ok(strpos($text, 'lies inside the web root') !== false && strpos($text, 'QUARANTINE IS OFF') !== false, $text);
+        T::eq($rc, 0, $text);
+        T::ok(strpos($text, 'lies inside the web root') !== false && strpos($text, $dir . '/app/public/state') !== false && strpos($text, $default) !== false && strpos($text, 'reads nothing from') !== false, 'both directories are named: ' . $text);
+        T::ok(strpos($text, 'REDME_SHIELD_STATE_DIR to a directory outside the web root') !== false && strpos($text, 'QUARANTINE IS OFF') === false, $text);
+        T::ok(strpos($text, "State directory {$default} does not exist yet") !== false, 'what follows looks at the directory the engine uses: ' . $text);
         [$rc, $text] = $run('app', $dir . '/app/storage/framework/redme-shield');
         T::eq($rc, 0, $text);
         T::ok(strpos($text, 'lies inside the web root') === false && strpos($text, 'Could not tell') === false, 'control: outside it, and the layout is known: ' . $text);
+        // Where the default directory cannot be used either, it is a failure, as it was.
+        file_put_contents($default, 'in the way');
+        [$rc, $text] = $run('app', $dir . '/app/public/state');
+        @unlink($default);
+        T::eq($rc, 1, $text);
+        T::ok(strpos($text, 'lies inside the web root') !== false && strpos($text, 'cannot be used either') !== false && strpos($text, 'QUARANTINE IS OFF') !== false, $text);
         // Plain PHP with a public_html folder; the old check looked for "public/" only.
         mkdir($dir . '/plain/public_html', 0700, true);
         [$rc, $text] = $run('plain', $dir . '/plain/public_html/state');
-        T::eq($rc, 1, $text);
+        T::eq($rc, 0, $text);
         T::ok(strpos($text, 'lies inside the web root') !== false, $text);
         // The web server's own DOCUMENT_ROOT, when there is one, is used (also through a link).
         mkdir($dir . '/site/www', 0700, true);
         symlink($dir . '/site/www', $dir . '/site/current');
         [$rc, $text] = $run('site', $dir . '/site/current/data/state', $dir . '/site/www');
-        T::eq($rc, 1, $text);
-        T::ok(strpos($text, 'DOCUMENT_ROOT') !== false, $text);
+        T::eq($rc, 0, $text);
+        T::ok(strpos($text, 'DOCUMENT_ROOT') !== false && strpos($text, 'lies inside the web root') !== false, $text);
         // A project that does not show where its web root is: it says it cannot tell (and is not a failure).
         [$rc, $text] = $run('mystery', $dir . '/mystery/state');
         T::eq($rc, 0, $text);
@@ -2210,7 +2911,8 @@ test('CLI doctor: a state directory inside the web root is a failure, the root i
         mkdir($dir . '/wp', 0700, true);
         touch($dir . '/wp/wp-config.php');
         [$rc, $text] = $run('wp', $dir . '/wp/wp-content/redme-state');
-        T::eq($rc, 1, $text);
+        T::eq($rc, 0, $text);
+        T::ok(strpos($text, 'lies inside the web root') !== false, $text);
         [$rc, $text] = $run('wp', $dir . '/wp-state');
         T::ok(strpos($text, 'lies inside the web root') === false, 'control: a sibling of the WordPress folder: ' . $text);
     } finally {

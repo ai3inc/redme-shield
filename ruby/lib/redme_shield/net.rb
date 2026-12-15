@@ -121,6 +121,7 @@ module RedmeShield
     end
 
     V6_NET64 = ((1 << 64) - 1) << 64
+    V6_NET56 = ((1 << 56) - 1) << 72
     V6_NET48 = ((1 << 48) - 1) << 80
 
     # The name an address is quarantined under. A client in global unicast IPv6 space (2000::/3) holds a whole /64, so
@@ -148,6 +149,15 @@ module RedmeShield
 
       big = ipv6_to_big(key[0, key.length - 3])
       big.nil? ? nil : "#{big_to_ipv6(big & V6_NET48)}/48"
+    end
+
+    # The two wider networks of a quarantined IPv6 /64, as the names they are counted and quarantined under:
+    # [`2001:db8:1:200::/56`, `2001:db8:1::/48`]. nil for a name that is not a /64.
+    def quarantine_wider(key)
+      return nil unless key.end_with?('/64') && key.include?(':')
+
+      big = ipv6_to_big(key[0, key.length - 3])
+      big.nil? ? nil : ["#{big_to_ipv6(big & V6_NET56)}/56", "#{big_to_ipv6(big & V6_NET48)}/48"]
     end
 
     # Loopback, private, link-local, carrier-grade NAT, multicast and the like: never blocked, never quarantined.

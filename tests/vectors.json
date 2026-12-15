@@ -3409,6 +3409,237 @@
      "want": "pass"
     }
    ]
+  },
+  {
+   "name": "IPv6: after eight quarantined /64s of one /56, the next one quarantines the whole /56 and nothing outside it",
+   "config": {},
+   "steps": [
+    {
+     "peer": "2001:db8:40:100::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:101::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:102::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:103::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:104::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:105::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:106::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:107::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:109::7",
+     "path": "/api/orders",
+     "want": "pass"
+    },
+    {
+     "peer": "2001:db8:40:101::99",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "2001:db8:40:108::1",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "2001:db8:40:108::2",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "2001:db8:40:109::7",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "2001:db8:40:1ff:aaaa::1",
+     "path": "/api/orders",
+     "want": 403
+    },
+    {
+     "peer": "2001:db8:40:200::1",
+     "path": "/api/orders",
+     "want": "pass"
+    },
+    {
+     "peer": "2001:db8:41:100::1",
+     "path": "/api/orders",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "IPv6: requests a browser assembled quarantine nothing, however many /64s of one /56 they come from",
+   "config": {},
+   "steps": [
+    {
+     "peer": "2001:db8:40:100::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:101::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:102::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:103::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:104::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:105::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:106::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:107::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:108::1",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     }
+    },
+    {
+     "peer": "2001:db8:40:109::7",
+     "path": "/api/orders",
+     "want": "pass"
+    },
+    {
+     "peer": "2001:db8:40:100::1",
+     "path": "/api/orders",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "a client that resolves to a declared proxy is not quarantined; one outside the declared ranges is",
+   "config": {
+    "client_ip_header": "x-client",
+    "trusted_proxies": [
+     "private",
+     "203.0.113.0/24"
+    ]
+   },
+   "steps": [
+    {
+     "peer": "10.0.0.5",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "x-client": "203.0.113.50",
+      "x-forwarded-for": "203.0.113.7"
+     }
+    },
+    {
+     "peer": "10.0.0.5",
+     "path": "/api/orders",
+     "want": "pass",
+     "headers": {
+      "x-client": "203.0.113.50",
+      "x-forwarded-for": "203.0.113.7"
+     }
+    },
+    {
+     "peer": "10.0.0.5",
+     "path": "/.env",
+     "want": 200,
+     "headers": {
+      "x-client": "198.51.100.61",
+      "x-forwarded-for": "203.0.113.7"
+     }
+    },
+    {
+     "peer": "10.0.0.5",
+     "path": "/api/orders",
+     "want": 403,
+     "headers": {
+      "x-client": "198.51.100.61",
+      "x-forwarded-for": "203.0.113.7"
+     }
+    },
+    {
+     "peer": "10.0.0.5",
+     "path": "/api/orders",
+     "want": "pass",
+     "headers": {
+      "x-client": "198.51.100.62",
+      "x-forwarded-for": "203.0.113.7"
+     }
+    }
+   ]
   }
  ],
  "seeded": {

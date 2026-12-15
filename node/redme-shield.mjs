@@ -64,6 +64,8 @@ const CANARY_MAX_WINDOWS = 32;
 const CANARY_MAX_CHECKS = 8; // candidates verified per request, over all headers, query and path together
 const CANARY_MAX_HEADERS = 64;
 const CANARY_MAX_PREFIXES = 256; // places per request where the canary prefix stands without a canary after it
+const QUARANTINE_WIDE_56_AFTER = 8;  // quarantined /64s of one /56 after which the whole /56 is quarantined
+const QUARANTINE_PER_SUBNET = 64;    // quarantines of one IPv4 /24, or of /64s in one IPv6 /48, at which the next one is not set (a /48 is quarantined whole instead)
 const CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/;
 const CANARY_STUFFED = '000000000000';   // stands for the nonce when a request was filled with look-alike tokens
 // A `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control character,
@@ -284,6 +286,23 @@ function quarantineSubnet(key) {
   if (!key.endsWith('/64')) return '';
   const big = ipv6ToBig(key.slice(0, -3));
   return big === null ? '' : `${(big >> 80n).toString(16)}/48`;
+}
+
+// The two wider names a client that holds more than one /64 can be quarantined under, written the way a /64 name is:
+// the /56 (`2001:db8:1:200::/56`) and the /48 (`2001:db8:1::/48`) around the /64 named `key`. Returns [/56, /48], or
+// null when `key` is not the name of a /64.
+function quarantineWide(key) {
+  if (!key.endsWith('::/64')) return null;
+  const g = key.slice(0, -5).split(':'); // the groups up to the last one that is not zero (at most four)
+  if (g.length > 4) return null;
+  while (g.length < 4) g.push('0');
+  const name = (groups, bits) => {
+    let n = groups.length;
+    while (n > 0 && groups[n - 1] === '0') n--;
+    return `${groups.slice(0, n).join(':')}::/${bits}`;
+  };
+  const top = parseInt(g[3], 16) & 0xff00;
+  return [name([g[0], g[1], g[2], top.toString(16)], 56), name([g[0], g[1], g[2]], 48)];
 }
 
 function ipv4ToInt(ip) {
@@ -2109,6 +2128,10 @@ export class Shield {
     this._quarantine = new Map();
     this._quarantineScoped = new Map();
     this._qSub = new Map();
+    this._qSub56 = new Map();      // live /64 entries per IPv6 /56 (what `_qSub` is for the /48 and the IPv4 /24)
+    this._qWide = new Map();       // quarantines of a whole /56 or /48 (see quarantineWide), name -> end time
+    this._qWideSwept = -Infinity;
+    this._qWideLogged = -Infinity;
     this._qSwept = -Infinity;
     this._pendingProbes = new Map();
     this._etag = '';
@@ -2238,6 +2261,13 @@ export class Shield {
     this._burstThreshold = Math.max(10, Math.min(100000, Number(opts.burstThreshold) || 120));
     this._uaScope = pick(opts.quarantineScope, 'REDME_SHIELD_QUARANTINE_SCOPE', ['ip', 'ip+ua'], 'ip') === 'ip+ua';
     this._escalate = opts.quarantineEscalate === true || envFlag(process.env.REDME_SHIELD_QUARANTINE_ESCALATE);
+    {
+      // How far a quarantine widens for a client that holds more than one IPv6 /64: '48' (to the /56, then to the /48),
+      // '56' (to the /56 only) or 'off'.
+      const raw = String(opts.quarantineWiden ?? process.env.REDME_SHIELD_QUARANTINE_WIDEN ?? '').trim().toLowerCase();
+      this._widen = ['48', '56', 'off'].includes(raw) ? raw : '48';
+      if (raw && this._widen !== raw) this._log('warn', 'bad_quarantine_widen', `quarantineWiden / REDME_SHIELD_QUARANTINE_WIDEN is "${raw.replace(/[^\x20-\x7e]/g, '?').slice(0, 20)}", which is none of 48, 56 and off. The default, 48, is used.`);
+    }
     this._maskIps = opts.maskIps === true || envFlag(process.env.REDME_SHIELD_MASK_IPS);
     this._strikes = new Map();
     this._scannerSeen = new Map();
@@ -2528,6 +2558,11 @@ export class Shield {
       if (!sub) return;
       const n = (this._qSub.get(sub) || 1) - 1;
       if (n > 0) this._qSub.set(sub, n); else this._qSub.delete(sub);
+      if (this._qSub56.size) {
+        const w = quarantineWide(key);
+        const m = w === null ? 0 : (this._qSub56.get(w[0]) || 1) - 1;
+        if (m > 0) this._qSub56.set(w[0], m); else if (w !== null) this._qSub56.delete(w[0]);
+      }
     }
   }
 
@@ -2546,10 +2581,19 @@ export class Shield {
 
   // `scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
   // whenever the proxy topology was not declared, so one probe can never lock out everyone behind that address.
+  // Returns true when the quarantine is new (the caller then reports it).
   _quarantineIp(rawIp, ttlMs = this.quarantineTtlMs, rawScope = '') {
     const ip = cleanIp(rawIp);
     if (isProtectedIp(ip) || this._allowIps.has(ip)) return false;
     if (this._crw.on && this._crawlerOf(ip, false)) return false; // last line of defence: a known crawler is never quarantined
+    const scope = rawScope ? (rawScope.charCodeAt(0) === 117 && rawScope.startsWith('ua~') ? rawScope : cleanIp(rawScope)) : '';
+    const scoped = scope !== '' && scope !== ip;
+    // A declared proxy stands for every client it forwards. If it came out as the client (the header named only
+    // proxies), quarantining it would refuse all of them in the form they arrive in.
+    if (!scoped && this._tpHasRanges && this._trustedProxies.has(ip)) {
+      this._log('warn', 'proxy_not_quarantined', 'The client address of a request was one of the proxies declared in trustedProxies, so no quarantine was set for it (it would refuse everything that proxy forwards). Check the header the proxy sets: it should carry the address of the client, and clientIpHeader should name it.');
+      return false;
+    }
     let ttl = Math.max(1000, Math.min(86_400_000, Number(ttlMs) || this.quarantineTtlMs));
     // The address itself was tested above; from here on it goes by the name it is quarantined under (see quarantineKey).
     const name = quarantineKey(ip);
@@ -2560,28 +2604,86 @@ export class Shield {
       this._strikes.set(name, n + 1);
       ttl = Math.min(ttl, n === 0 ? 120_000 : n === 1 ? 600_000 : ttl);
     }
-    const scope = rawScope ? (rawScope.charCodeAt(0) === 117 && rawScope.startsWith('ua~') ? rawScope : cleanIp(rawScope)) : '';
-    if (scope && scope !== ip) {
+    if (scoped) {
       const key = `${name}|${quarantineKey(scope)}`;
       const fresh = !this._qHit(this._quarantineScoped, key);
       this._qEvict(this._quarantineScoped, 2048);
       this._quarantineScoped.set(key, nowMs() + ttl);
       return fresh;
     }
+    // A /56 or a /48 that is already quarantined whole: the client is quarantined, and this hit renews it.
+    const wide = this._widen !== 'off' ? quarantineWide(name) : null;
+    if (wide !== null && this._qWide.size) {
+      for (let i = 1; i >= 0; i--) {
+        if (this._qHit(this._qWide, wide[i])) { this._qWide.set(wide[i], nowMs() + ttl); return false; }
+      }
+    }
     const fresh = !this._qHit(this._quarantine, name);
     if (fresh) {
-      // At most 64 quarantines in one IPv4 /24, and 64 quarantined /64s in one IPv6 /48.
+      // At most 64 quarantines in one IPv4 /24, and 64 quarantined /64s in one IPv6 /48. A client of IPv6 holds a
+      // /64 at the least: at 8 quarantined /64s of one /56 the /56 is quarantined instead, and (unless the widening
+      // stops at the /56) at 64 in one /48 the /48.
       const sub = quarantineSubnet(name);
       if (sub) {
-        if ((this._qSub.get(sub) || 0) >= 64) this._qSweep();
+        const at56 = () => (wide === null ? 0 : this._qSub56.get(wide[0]) || 0);
+        if (at56() >= QUARANTINE_WIDE_56_AFTER || (this._qSub.get(sub) || 0) >= QUARANTINE_PER_SUBNET) this._qSweep();
+        if (at56() >= QUARANTINE_WIDE_56_AFTER) return this._qStoreWide(wide[0], 56, ttl);
         const n = this._qSub.get(sub) || 0;
-        if (n >= 64) return false;
+        if (n >= QUARANTINE_PER_SUBNET) return wide !== null && this._widen === '48' ? this._qStoreWide(wide[1], 48, ttl) : false;
         this._qSub.set(sub, n + 1);
+        if (wide !== null) this._qSub56.set(wide[0], at56() + 1);
       }
       this._qEvict(this._quarantine, 4096);
     }
     this._quarantine.set(name, nowMs() + ttl);
     return fresh;
+  }
+
+  // Quarantines a whole /56 (`bits` 56) or /48 (48). The /64 entries it covers are left to run out on their own.
+  _qStoreWide(name, bits, ttl) {
+    this._qEvict(this._qWide, 1024);
+    const now = nowMs();
+    this._qWide.set(name, now + ttl);
+    if (now - this._qWideLogged >= 60_000) {
+      this._qWideLogged = now;
+      this._warned.delete('quarantine_widened');
+      this._log('warn', 'quarantine_widened', bits === 56
+        ? `${QUARANTINE_WIDE_56_AFTER} quarantined IPv6 /64 networks lie in one /56, so that whole /56 is now quarantined: one client holds many /64s. quarantineWiden: 'off' (REDME_SHIELD_QUARANTINE_WIDEN) keeps every /64 apart.`
+        : `${QUARANTINE_PER_SUBNET} quarantined IPv6 /64 networks lie in one /48, so that whole /48 is now quarantined: one client holds many /64s. quarantineWiden: '56' or 'off' (REDME_SHIELD_QUARANTINE_WIDEN) keeps it from going this far.`);
+    }
+    return true;
+  }
+
+  // Whether the /64 named `name` lies in a /56 or /48 that is quarantined whole. Entries that have run out are dropped
+  // here (all of them, at most once a second, and the one that is asked for at once).
+  _qWideHit(name) {
+    const now = nowMs();
+    if (now - this._qWideSwept >= 1000) {
+      this._qWideSwept = now;
+      for (const [k, exp] of this._qWide) if (exp <= now) this._qWide.delete(k);
+    }
+    if (!this._qWide.size) return false;
+    const wide = quarantineWide(name);
+    return wide !== null && (this._qHit(this._qWide, wide[1]) || this._qHit(this._qWide, wide[0]));
+  }
+
+  // The number of /56 and /48 quarantines in force.
+  _quarantineWideStats(now) {
+    const live = { 56: 0, 48: 0 };
+    for (const [k, exp] of this._qWide) if (exp > now) live[k.endsWith('/56') ? 56 : 48]++;
+    return live;
+  }
+
+  // Lifts the local quarantine of an address: its own entry (for an IPv6 address the one of its /64, and the /56 and
+  // /48 it lies in when those are quarantined whole) and the entries that name it together with a forwarded client.
+  _unquarantine(ip) {
+    const name = quarantineKey(ip);
+    if (this._quarantine.has(name)) this._qDelete(this._quarantine, name);
+    if (this._qWide.size) {
+      const wide = quarantineWide(name);
+      if (wide !== null) { this._qWide.delete(wide[0]); this._qWide.delete(wide[1]); }
+    }
+    if (this._quarantineScoped.size) for (const key of [...this._quarantineScoped.keys()]) if (key.startsWith(`${name}|`)) this._quarantineScoped.delete(key);
   }
 
   _qHit(map, key) {
@@ -2592,6 +2694,11 @@ export class Shield {
     return false;
   }
 
+  // Whether the client named `name` (see quarantineKey) is quarantined: by its own name, or as part of a /56 or /48.
+  _qHeld(name) {
+    return (this._quarantine.size !== 0 && this._qHit(this._quarantine, name)) || (this._qWide.size !== 0 && this._qWideHit(name));
+  }
+
   // Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''.
   // `fleet` is false where the shared quarantine must not apply: the address may be a shared intermediary (a
   // forwarded client is known for it), or the request carries the QA token.
@@ -2599,9 +2706,9 @@ export class Shield {
     if (!cip || isProtectedIp(cip)) {
       return scope && !isProtectedIp(scope) && this._lists.block.has(scope) ? 'blocklist' : '';
     }
-    if (this._quarantine.size || (scope && this._quarantineScoped.size)) {
+    if (this._quarantine.size || this._qWide.size || (scope && this._quarantineScoped.size)) {
       const name = quarantineKey(cip);
-      if (this._quarantine.size && this._qHit(this._quarantine, name)) return 'quarantine';
+      if (this._qHeld(name)) return 'quarantine';
       if (scope && this._quarantineScoped.size && this._qHit(this._quarantineScoped, `${name}|${quarantineKey(scope)}`)) return 'quarantine';
     }
     if (fleet && this._fleet.size && this._fleetHit(cip)) return 'fleet';
@@ -2674,7 +2781,7 @@ export class Shield {
       if (body.indexOf('{N}') >= 0) body = body.split('{N}').join(this._decoyNotice && NOTICE_PREFIX[k] ? `${NOTICE_PREFIX[k]}${this._decoyNotice}\n` : '');
     }
     // The link goes only to an address that is in the quarantine at this moment.
-    if (link && this._maze !== null && hasOwn(MAZE_DECOY_LINK, k) && this._qHit(this._quarantine, quarantineKey(ip))) body += this._mazeLink(this._maze, k, ip, path);
+    if (link && this._maze !== null && hasOwn(MAZE_DECOY_LINK, k) && this._qHeld(quarantineKey(ip))) body += this._mazeLink(this._maze, k, ip, path);
     // Served the way a static file is: a stable validator and modification date (the same on every request and
     // on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
     const lm = new Date((1_700_000_000 + (parseInt(this._h(`lm|${path}`).slice(0, 6), 16) % 34_560_000)) * 1000).toUTCString();
@@ -3028,9 +3135,7 @@ export class Shield {
       if (r.id) {
         d.n.verified++;
         // Whatever the ordinary rules did to this address while the lookup ran is undone.
-        const name = quarantineKey(ip);
-        if (this._quarantine.has(name)) this._qDelete(this._quarantine, name);
-        if (this._quarantineScoped.size) for (const key of [...this._quarantineScoped.keys()]) if (key.startsWith(`${name}|`)) this._quarantineScoped.delete(key);
+        this._unquarantine(ip);
         this._seen('crawler_verified', ip, '', String(r.host || '').slice(0, 120), r.id);
       } else if (r.sure) d.n.unverified++;
       else d.n.failed++;
@@ -3590,7 +3695,7 @@ export class Shield {
     if (narrow) return null;
     const own = tok.orig === this._orig(ip);
     // Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
-    const held = this._qHit(this._quarantine, quarantineKey(ip)) || (own && wall - tok.t < (this._escalate ? 120 : this.quarantineTtlMs / 1000));
+    const held = this._qHeld(quarantineKey(ip)) || (own && wall - tok.t < (this._escalate ? 120 : this.quarantineTtlMs / 1000));
     if (!held) {
       // Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
       if (!own) { N.rotated++; this._mazeTell('maze_rotate', ip, tok, tok.layer, N.sess.get(tok.sid), now, false); }
@@ -3936,6 +4041,7 @@ export class Shield {
       testRequests: this._c.tests,
       overhead: { samples: n, p50Us: pick(0.5), p99Us: pick(0.99), maxUs: n ? Number(sorted[n - 1].toFixed(2)) : null },
       quarantine: { ips: this._quarantine.size, scoped: this._quarantineScoped.size, ttlMs: this.quarantineTtlMs },
+      quarantineWide: this._quarantineWideStats(now),
       fleet: { enabled: this._fleetOn, addresses: this._fleet.size, refused: this._fleetN.refused },
       dlp: {
         enabled: this._dlpOn, local: this._dlpCap, mode: this._dlp ? this._dlp.mode : 'off', rules: this._dlp ? this._dlp.rules : 0,

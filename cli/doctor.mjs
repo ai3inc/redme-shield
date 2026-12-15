@@ -17,7 +17,7 @@ const ENV_KEYS = [
   'REDME_SHIELD_URL', 'REDME_SHIELD_KEY_ID', 'REDME_SHIELD_SECRET', 'REDME_SHIELD_SEED', 'REDME_SHIELD_MODE', 'REDME_SHIELD_MIRAGE', 'REDME_SHIELD_DISABLED',
   'REDME_SHIELD_TRUSTED_PROXIES', 'REDME_SHIELD_CLIENT_IP_HEADER', 'REDME_SHIELD_TRUST_PROXY_HOPS', 'REDME_SHIELD_ALLOW_PATHS',
   'REDME_SHIELD_ALLOW_IPS', 'REDME_SHIELD_SBOM', 'REDME_SHIELD_TEST_TOKEN', 'REDME_SHIELD_LISTS_MAX_STALE_MS', 'REDME_SHIELD_REQUIRE_SIGNED_LISTS',
-  'REDME_SHIELD_CRAWLERS', 'REDME_SHIELD_CRAWLERS_FILE', 'REDME_SHIELD_CRAWLER_DOMAINS',
+  'REDME_SHIELD_CRAWLERS', 'REDME_SHIELD_CRAWLERS_FILE', 'REDME_SHIELD_CRAWLER_DOMAINS', 'REDME_SHIELD_QUARANTINE_WIDEN',
 ];
 
 // Text from a file or a server is shown without control characters.
@@ -235,6 +235,11 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
     add('info', 'mode', `mode=${clean(mode, 20)}, mirage=${clean(mirage, 20)}` + (mode === 'observe' ? ' — nothing is refused; read shield.stats().observe before switching to enforce.' : ''));
   }
   add('info', 'rollback', 'One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.');
+  // How far a quarantine of an IPv6 client widens beyond its /64 (named only when it is not the default).
+  const widen = get('REDME_SHIELD_QUARANTINE_WIDEN').trim().toLowerCase();
+  if (widen === '56') add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=56: a client that holds many IPv6 /64s is quarantined by its /56 at the most; the 65th /64 of a /48 is not quarantined. The default (48) quarantines the whole /48 at that point.');
+  else if (widen === 'off') add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=off: every IPv6 /64 is quarantined on its own, at most 64 in one /48. The default (48) quarantines the whole /56 once 8 of its /64s are quarantined, and the whole /48 once 64 are.');
+  else if (widen && widen !== '48') add('warn', 'quarantine', `REDME_SHIELD_QUARANTINE_WIDEN=${clean(widen, 20)} is none of 48, 56 and off: the engine uses the default, 48.`, 'Set it to 48, 56 or off.');
 
   // 4. Client address trust
   const hops = get('REDME_SHIELD_TRUST_PROXY_HOPS');

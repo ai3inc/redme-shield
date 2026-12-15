@@ -790,9 +790,18 @@ final class Cli
         $get = static function (string $k) use ($known): string {
             return $known[$k][0] ?? '';
         };
-        $secretBase = strlen($get('REDME_SHIELD_SEED')) >= 16 ? $get('REDME_SHIELD_SEED') : $get('REDME_SHIELD_SECRET');
         $laravel = self::detectProject($cwd)['framework'] === 'laravel' && is_dir($cwd . '/storage/framework');
-        return $get('REDME_SHIELD_STATE_DIR') ?: ($laravel ? $cwd . '/storage/framework/redme-shield' : FileStore::defaultDir($secretBase));
+        return $get('REDME_SHIELD_STATE_DIR') ?: ($laravel ? $cwd . '/storage/framework/redme-shield' : self::defaultStateDir($cwd, $o));
+    }
+
+    /** The state directory of the installation when none is set (the one the engine moves to when the set one lies inside the web root). */
+    private static function defaultStateDir(string $cwd, array $o): string
+    {
+        [$known] = self::readSettings($cwd, $o);
+        $get = static function (string $k) use ($known): string {
+            return $known[$k][0] ?? '';
+        };
+        return FileStore::defaultDir(strlen($get('REDME_SHIELD_SEED')) >= 16 ? $get('REDME_SHIELD_SEED') : $get('REDME_SHIELD_SECRET'));
     }
 
     /** The account this command runs as, for a message: 'uid 1000 (deploy)'. */
@@ -1032,6 +1041,7 @@ final class Cli
             }
             // Inside the web root the web server could serve what is kept there, so the engine does not use such a directory.
             [$roots, $rootFrom] = self::webRoots($cwd, $p);
+            $moved = false;
             $insideRoot = '';
             foreach ($roots as $r) {
                 if (Shield::insideRoot($dir, $r)) {
@@ -1040,14 +1050,27 @@ final class Cli
                 }
             }
             if ($insideRoot !== '') {
-                $add('fail', 'store', "State directory {$dir} lies inside the web root ({$insideRoot}, {$rootFrom}): the web server could serve what is kept in it. The engine does not use it where it knows the web root (the WordPress plugin, prepend.php and the Laravel service provider pass it; pass the documentRoot option from other adapters): QUARANTINE IS OFF.", 'Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user).');
+                // Where the engine knows the web root it does not use such a directory: it keeps its state in the default
+                // one of the installation instead (and reads nothing from the one that was set).
+                $default = self::defaultStateDir($cwd, $o);
+                $defaultInside = false;
+                foreach ($roots as $r) {
+                    $defaultInside = $defaultInside || Shield::insideRoot($default, $r);
+                }
+                if ($default !== $dir && !$defaultInside && in_array(FileStore::inspect($default)['state'], ['ok', 'missing'], true)) {
+                    $add('warn', 'store', "State directory {$dir} lies inside the web root ({$insideRoot}, {$rootFrom}): the web server could serve what is kept in it. The engine does not use it where it knows the web root (the WordPress plugin, prepend.php and the Laravel service provider pass it; pass the documentRoot option from other adapters): it keeps its state in {$default} instead, and reads nothing from {$dir}.", 'Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user).');
+                    $dir = $default; // what follows looks at the directory the engine really uses
+                    $moved = true;
+                } else {
+                    $add('fail', 'store', "State directory {$dir} lies inside the web root ({$insideRoot}, {$rootFrom}): the web server could serve what is kept in it. The engine does not use it where it knows the web root (the WordPress plugin, prepend.php and the Laravel service provider pass it; pass the documentRoot option from other adapters), and the default directory {$default} cannot be used either: QUARANTINE IS OFF.", 'Set REDME_SHIELD_STATE_DIR to a directory outside the web root (mode 0700, owned by the PHP user).');
+                }
             } elseif (!$roots) {
                 $add('info', 'store', 'Could not tell whether the state directory lies inside the web root: this command line run has no DOCUMENT_ROOT and the project layout does not show where the web root is.', "Check that {$dir} is not under the folder the web server serves; if it is, set REDME_SHIELD_STATE_DIR to a directory outside it.");
             }
             // Looked at, never made: the directory is made by the web server's first request, as the user PHP runs as.
             $in = FileStore::inspect($dir);
             $me = self::whoAmI();
-            $add('info', 'store', "This check ran as {$me}. What the web server sees is what the user PHP runs as sees: run it as that user (for example sudo -u www-data vendor/bin/redme-shield doctor) to check exactly that." . ($get('REDME_SHIELD_STATE_DIR') === '' && strpos($dir, 'storage/framework') === false ? ' The default directory name contains the user id, so another user checks another directory.' : ''));
+            $add('info', 'store', "This check ran as {$me}. What the web server sees is what the user PHP runs as sees: run it as that user (for example sudo -u www-data vendor/bin/redme-shield doctor) to check exactly that." . (($moved || $get('REDME_SHIELD_STATE_DIR') === '') && strpos($dir, 'storage/framework') === false ? ' The default directory name contains the user id, so another user checks another directory.' : ''));
             if ($in['state'] === 'missing') {
                 $add('info', 'store', "State directory {$dir} does not exist yet: the web server makes it with its first request, as the user PHP runs as (mode 0700). This command does not make it.", 'Nothing to do. Run this check again after the first request, as the PHP user.');
             } elseif ($in['state'] === 'notdir') {
@@ -1126,6 +1149,17 @@ final class Cli
             $add('warn', 'mode', 'REDME_SHIELD_DISABLED is set: every request passes through.', 'Unset it to re-enable protection.');
         } else {
             $add('info', 'mode', "mode={$mode}, mirage={$mirage}" . ($mode === 'observe' ? ' — nothing is refused; read stats()[\'observe\'] before switching to enforce.' : ''));
+        }
+        // Quarantine of IPv6 networks wider than a /64 (see quarantineWiden): said when it is not the default.
+        $widen = strtolower($get('REDME_SHIELD_QUARANTINE_WIDEN'));
+        if ($widen !== '' && $widen !== '48') {
+            if ($widen === '56') {
+                $add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=56: a /56 is quarantined as one once 8 of its /64s are, but a /48 is not (the 65th /64 of a /48 is not quarantined). The default (48) also quarantines the /48.');
+            } elseif ($widen === 'off') {
+                $add('info', 'quarantine', 'REDME_SHIELD_QUARANTINE_WIDEN=off: IPv6 clients are quarantined by their /64 only (at most 64 /64s of a /48). The default (48) quarantines a whole /56 or /48 once enough of its /64s are.');
+            } else {
+                $add('warn', 'quarantine', "REDME_SHIELD_QUARANTINE_WIDEN={$widen} is not one of 48, 56 or off: the engine uses the default (48).", 'Set it to 48, 56 or off, or remove it.');
+            }
         }
         $add('info', 'rollback', 'One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through). PHP reads settings on every request: no restart needed (with a cached Laravel config: php artisan config:cache).');
         $add('info', 'real-paths', 'A path the application serves itself is never a decoy: an existing file under the document root, the running script' . ($p['framework'] === 'wordpress' ? ', and WordPress\'s own paths (wp-login.php, wp-admin, wp-json, xmlrpc.php, wp-cron.php, wp-content, wp-includes). A decoy rule from a paired rule server on any other URL is applied only after WordPress has answered 404 for it.' : ($p['framework'] === 'laravel' ? ', and every path with a Laravel route.' : '. Frameworks: REDME_SHIELD_PRESET=wordpress|laravel, or the realPath option.')));

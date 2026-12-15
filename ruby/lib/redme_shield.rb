@@ -59,6 +59,7 @@ module RedmeShield
   CANARY_STUFFED = '000000000000' # stands for the nonce when a request was filled with look-alike tokens
   EVENT_RESERVE = 5 # of the 20 automatic reports in a burst, kept for a replayed canary
   MAX_PER_SUBNET = 64 # quarantined addresses in one IPv4 /24, quarantined /64s in one IPv6 /48
+  QUARANTINE_WIDE_56_AFTER = 8 # quarantined /64s of one IPv6 /56 after which the whole /56 is quarantined
   MAX_QUARANTINE_MS = 86_400_000 # the longest any quarantine lasts, here and in a shared state directory
   OFF_WORDS = %w[off 0 false no].freeze
   # A path with a `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control

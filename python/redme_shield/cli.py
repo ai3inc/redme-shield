@@ -37,7 +37,7 @@ ENV_KEYS = (
     "REDME_SHIELD_URL", "REDME_SHIELD_KEY_ID", "REDME_SHIELD_SECRET", "REDME_SHIELD_SEED", "REDME_SHIELD_MODE", "REDME_SHIELD_MIRAGE", "REDME_SHIELD_DISABLED",
     "REDME_SHIELD_TRUSTED_PROXIES", "REDME_SHIELD_CLIENT_IP_HEADER", "REDME_SHIELD_TRUST_PROXY_HOPS", "REDME_SHIELD_ALLOW_PATHS",
     "REDME_SHIELD_ALLOW_IPS", "REDME_SHIELD_SBOM", "REDME_SHIELD_TEST_TOKEN", "REDME_SHIELD_LISTS_MAX_STALE_MS", "REDME_SHIELD_REQUIRE_SIGNED_LISTS",
-    "REDME_SHIELD_CRAWLERS", "REDME_SHIELD_CRAWLERS_FILE", "REDME_SHIELD_CRAWLER_DOMAINS",
+    "REDME_SHIELD_CRAWLERS", "REDME_SHIELD_CRAWLERS_FILE", "REDME_SHIELD_CRAWLER_DOMAINS", "REDME_SHIELD_QUARANTINE_WIDEN",
 )
 
 PROXY_GUIDE = (
@@ -552,6 +552,13 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
     else:
         add("info", "mode", f"mode={printable(mode, 20)}, mirage={printable(mirage, 20)}" + (" — nothing is refused; read shield.stats().observe before switching to enforce." if mode == "observe" else ""))
     add("info", "rollback", "One-line rollback: REDME_SHIELD_MODE=observe (stop refusing) or REDME_SHIELD_DISABLED=1 (pass-through), then restart.")
+    widen = get("REDME_SHIELD_QUARANTINE_WIDEN").strip().lower()
+    if widen == "56":
+        add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=56: an IPv6 client that holds many /64 networks is quarantined as a whole /56, but never as a whole /48; once 64 /64 networks of one /48 are quarantined, the next ones are not.", "Unset it to quarantine a whole /48 as well (the default).")
+    elif widen == "off":
+        add("info", "quarantine", "REDME_SHIELD_QUARANTINE_WIDEN=off: an IPv6 client is quarantined by its /64 only, whatever number of /64 networks it uses; at most 64 /64 networks per /48 are quarantined.", "Unset it to quarantine a whole /56 or /48 once a client is seen to hold many /64 networks (the default).")
+    elif widen and widen != "48":
+        add("warn", "quarantine", f"REDME_SHIELD_QUARANTINE_WIDEN={printable(widen, 20)} is not 48, 56 or off; the engine uses the default (48).", "Set it to 48, 56 or off.")
 
     # 4. Client address trust
     hops, proxies, hdr = get("REDME_SHIELD_TRUST_PROXY_HOPS"), get("REDME_SHIELD_TRUSTED_PROXIES"), get("REDME_SHIELD_CLIENT_IP_HEADER")

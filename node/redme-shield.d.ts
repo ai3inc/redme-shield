@@ -87,6 +87,13 @@ export interface ShieldOptions {
   quarantineScope?: 'ip' | 'ip+ua';
   /** First offence 2 minutes, second 10 minutes, then `quarantineTtlMs` (default off). */
   quarantineEscalate?: boolean;
+  /**
+   * A client in global unicast IPv6 space is quarantined under its /64. A client that holds more than one /64 gets
+   * the next ones too: `"48"` (default) quarantines the whole /56 once 8 of its /64s are quarantined and the whole /48
+   * once 64 are; `"56"` does the first step only (the 65th /64 of a /48 is then not quarantined); `"off"` neither
+   * (also `REDME_SHIELD_QUARANTINE_WIDEN`). An unknown value means the default.
+   */
+  quarantineWiden?: '48' | '56' | 'off';
   /** Mask the last part of addresses in `onEvent`, `stats().recent` and the summary log line. */
   maskIps?: boolean;
   /** Emergency switch (also `REDME_SHIELD_DISABLED=1`): pass every request through untouched. */
@@ -257,6 +264,8 @@ export interface ShieldStats {
   /** Self-measured decision time, sampled 1 in 32 requests, in microseconds. */
   overhead: { samples: number; p50Us: number | null; p99Us: number | null; maxUs: number | null };
   quarantine: { ips: number; scoped: number; ttlMs: number };
+  /** /56 and /48 networks that are quarantined whole at this moment (see `quarantineWiden`). */
+  quarantineWide: { 56: number; 48: number };
   /** Addresses quarantined by other servers of the same workspace, and how many requests they refused here. */
   fleet: { enabled: boolean; addresses: number; refused: number };
   /** Response check: what is in force and what it found. Values are never part of this. */

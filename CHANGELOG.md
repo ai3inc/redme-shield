@@ -8,10 +8,23 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 
 - **An IPv6 client is quarantined together with its /64.** A client on IPv6 usually holds a whole /64 and can use
   any address in it. A quarantine therefore names the /64 of an address in global unicast space (`2000::/3`); before,
-  it named one address, and the next request came from another one. At most 64 such networks of one /48 are
-  quarantined at a time, as at most 64 addresses of an IPv4 /24 are. Teredo and NAT64 addresses, which stand for one
-  IPv4 client each, are quarantined one by one as before. Reports, `stats()` and events show the client address
-  itself, as before. Block lists from the rule server are matched as sent.
+  it named one address, and the next request came from another one. Teredo and NAT64 addresses, which stand for one
+  IPv4 client each, and addresses outside `2000::/3` are quarantined one by one as before, with no limit per
+  neighbourhood. Reports, `stats()` and events show the client address itself, as before. Block lists from the rule
+  server, and the addresses an installation shares with others through the rule server, are single addresses and
+  are matched as sent.
+- **A client that holds more than a /64.** Many providers hand a customer a /56 or a /48. When 8 quarantined /64s
+  lie in one /56, the next one quarantines that /56 as a whole; when 64 quarantined /64s lie in one /48, the next
+  one quarantines that /48 (one /56 counts for at most 8 of the 64). Such an entry runs out like any quarantine and
+  is renewed only by a new hit from inside it. Only what quarantines a /64 counts: a request a browser assembled, an
+  allow-listed address and a known crawler never count, and they pass inside such an entry as they pass inside a
+  /64. **What this can cost:** where a provider gives each customer one /64 out of a shared /56 or /48, the
+  customers next to several probing ones are refused for the time of the quarantine as well. `quarantineWiden`
+  (`REDME_SHIELD_QUARANTINE_WIDEN`) sets how far this goes: `48` (default), `56` (a /56 at the most; in a /48 that
+  already holds 64 quarantined /64s a further /64 is then not quarantined) or `off` (a /64 at the most, 64 of them
+  in a /48). `stats()` shows the number of /56 and /48 entries, one line is logged when one is made (at most once
+  a minute), and `doctor` names the setting when it is not the default. The limit of 64 addresses in an IPv4 /24 is
+  unchanged: a 65th address of a /24 is not quarantined.
 - **The limit of 64 quarantines in one /24 counts the ones that are still running.** Before (Node.js, Python, Go),
   quarantines that had run out kept their place until their address came back, so a network that had once reached
   the limit got no new quarantine until the process was restarted. Ruby: an entry read from the shared state folder
@@ -27,7 +40,9 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 - **`clientIpHeader` naming a header your proxies append to.** With proxy ranges declared (`trustedProxies`), a
   value of that header that is one of your own proxies is never taken as the client: the client is the right-most
   value that is not one of them, and when there is none the header counts as absent. One line is logged. Without
-  declared ranges nothing changes.
+  declared ranges nothing changes. When the header counts as absent and nothing else names a client, the proxy that
+  connected stands for the client; an address inside your declared proxy ranges is then answered as before and is
+  never put into quarantine, so one such request cannot refuse what that proxy forwards. One line is logged.
 - **Rule updates** (paired installs): an answer whose body is not a rules document (`null`, a number, a list)
   confirms nothing, and whether a "not modified" answer was signed is judged from that answer alone. When unsigned
   lists are allowed, an unsigned answer no longer stops a later "not modified" answer from confirming the policy
@@ -61,12 +76,17 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   state folder, and a worker that had taken an entry from the folder drops it within about a second. The calls to
   the rule server count every byte they read against their size limit, and connecting is inside their time limit.
   The command line sets mode and owner of `.env` on the open file and reads it without following a link. A mount
-  point and a path in different encodings are joined as bytes.
+  point and a path in different encodings are joined as bytes. During a rolling upgrade with a shared state folder,
+  a 6.4.2 worker also honours the entries 6.4.1 workers wrote (for an IPv6 client: that one address); a 6.4.1 worker
+  does not see the IPv6 entries and the entries naming a forwarded client that 6.4.2 workers write, until it is
+  upgraded.
 - **PHP: DNS verification of crawlers** (when switched on) runs at most two lookups at a time for the installation
   and one per client network; a worker that finds no free place leaves the address queued and returns at once.
 - **PHP:** `REDME_SHIELD_TRUST_PROXY=0` makes the engine ignore forwarding headers (for a web server that clients
-  reach directly), and `doctor` names it. A state folder inside the document root is not used, and `doctor` reports
-  it. When the store is full, quarantines that are still running are the last to go. `doctor` says when `ext-intl`
+  reach directly), and `doctor` names it. A state folder inside the document root is not used: the engine keeps its state in the default folder (under
+  the system's temporary folder) instead, logs one line, and `doctor` names both folders; what the old folder holds
+  is not read. Set a folder outside the document root. If the default folder cannot be used either, quarantines do
+  not last between requests, and `doctor` reports that as a failure. When the store is full, quarantines that are still running are the last to go. `doctor` says when `ext-intl`
   or `ext-mbstring` is missing and what that means for the comparison of e-mail addresses, and one line is logged
   when the shared store is not used because its owner could not be checked (no `ext-posix`).
 - **Python (ASGI, WSGI):** a request the engine decided to answer itself is never passed on to the application,

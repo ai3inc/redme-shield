@@ -290,6 +290,28 @@ class CliDoctor(unittest.TestCase):
                 self.assertEqual(row["level"], "warn")
                 self.assertTrue(row["fix"].startswith("chmod 600 .env (or chmod 640 and the application's group"))
 
+    def test_doctor_names_the_quarantine_widening_when_it_is_not_the_default(self):
+        d = _tmp_project({"requirements.txt": "flask\n"})
+        env_path = os.path.join(d, ".env")
+
+        def rows(value):
+            with open(env_path, "w") as f:
+                f.write("" if value is None else f"REDME_SHIELD_QUARANTINE_WIDEN={value}\n")
+            os.chmod(env_path, 0o600)
+            code, out = run(["doctor", "--json", "--offline"], d)
+            self.assertEqual(code, 0, out)
+            return [c for c in json.loads(out)["checks"] if c["area"] == "quarantine"]
+        self.assertEqual(rows(None), [], "nothing is said about the default")
+        self.assertEqual(rows("48"), [])
+        for value in ("56", "off", " OFF "):
+            r = rows(value)
+            self.assertEqual([c["level"] for c in r], ["info"], value)
+            self.assertIn(f"REDME_SHIELD_QUARANTINE_WIDEN={value.strip().lower()}", r[0]["msg"])
+        r = rows("narrow\x1b[2J")
+        self.assertEqual([c["level"] for c in r], ["warn"])
+        self.assertNotIn("\x1b", r[0]["msg"])
+        self.assertIn("default", r[0]["msg"])
+
     def test_selftest_and_crawlers(self):
         code, out = run(["selftest"], tempfile.gettempdir())
         self.assertEqual(code, 0, out)

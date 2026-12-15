@@ -1325,6 +1325,11 @@ def _decoy(s, ip, path="/.env", headers=None):
     return d[0] if d else "pass"
 
 
+def _spread(i, host=5):
+    """The i-th of 64 /64 networks of 2001:db8:7::/48 that lie eight in each of eight /56s."""
+    return f"2001:db8:7:{(i // 8) * 0x100 + i % 8:x}::{host}"
+
+
 class TestQuarantineNames(unittest.TestCase):
     """An IPv6 client in global unicast space is quarantined by its /64, and the count per /24 or /48 holds live
     quarantines only."""
@@ -1348,8 +1353,9 @@ class TestQuarantineNames(unittest.TestCase):
         self.assertEqual([e["ip"] for e in q], ["2001:db8:1:2::1"], "one quarantine, named by the address that caused it")
         self.assertEqual(s.stats()["recent"][0]["ip"], "2001:db8:1:2::1")
 
-    def test_at_most_64_networks_of_one_48(self):
-        s = Shield(seed="unit-test-seed-0123456789")
+    def test_at_most_64_networks_of_one_48_where_nothing_is_widened(self):
+        # `off`: a /48 holds 64 quarantined /64s, however they lie, and the 65th is not quarantined.
+        s = Shield(seed="unit-test-seed-0123456789", quarantine_widen="off")
         for i in range(64):
             self.assertEqual(_decoy(s, f"2001:db8:7:{i:x}::5"), 200)
             self.assertTrue(s.blocked(ip=f"2001:db8:7:{i:x}::9"))
@@ -1358,8 +1364,23 @@ class TestQuarantineNames(unittest.TestCase):
         self.assertEqual(_decoy(s, "2001:db8:7:ffff::5", "/login"), "pass")
         self.assertEqual(len(s._local_quarantine), 64)
         self.assertEqual(s._q_sub, {"2001:db8:7::/48": 64})
+        self.assertEqual(s._wide_quarantine, {})
         _decoy(s, "2001:db8:8::5")
         self.assertTrue(s.blocked(ip="2001:db8:8::5"), "another /48")
+
+    def test_at_most_64_networks_of_one_48_when_only_the_56_step_is_taken(self):
+        # `56`: the /56 step is taken (see TestQuarantineWiden), the /48 step is not: the 65th /64 of a /48 whose
+        # /56s hold 8 each is not quarantined.
+        s = Shield(seed="unit-test-seed-0123456789", quarantine_widen="56")
+        for i in range(64):
+            self.assertEqual(_decoy(s, _spread(i)), 200)
+            self.assertTrue(s.blocked(ip=_spread(i, 9)))
+        self.assertEqual(_decoy(s, "2001:db8:7:ffff::5"), 200)
+        self.assertFalse(s.blocked(ip="2001:db8:7:ffff::5"), "the 65th /64 of one /48 is not quarantined")
+        self.assertEqual(_decoy(s, "2001:db8:7:ffff::5", "/login"), "pass")
+        self.assertEqual(len(s._local_quarantine), 64)
+        self.assertEqual(s._q_sub["2001:db8:7::/48"], 64)
+        self.assertEqual(s._wide_quarantine, {})
 
     def test_lifting_the_quarantine_of_one_address_lifts_its_64(self):
         s = Shield(seed="unit-test-seed-0123456789")
@@ -1454,16 +1475,18 @@ class TestQuarantineNames(unittest.TestCase):
             self.assertTrue(s.blocked(ip="203.0.113.202"))
 
     def test_the_count_of_a_48_holds_live_quarantines_only(self):
-        with _Later() as clock:
-            s = Shield(seed="unit-test-seed-0123456789")
-            for i in range(64):
-                _decoy(s, f"2001:db8:7:{i:x}::5")
-            _decoy(s, "2001:db8:7:100::5")
-            self.assertFalse(s.blocked(ip="2001:db8:7:100::5"))
-            clock.by = s.quarantine_ttl + 5
-            _decoy(s, "2001:db8:7:101::5")
-            self.assertTrue(s.blocked(ip="2001:db8:7:101::9"))
-            self.assertEqual(s._q_sub, {"2001:db8:7::/48": 1})
+        for widen in ("off", "56"):
+            with _Later() as clock:
+                s = Shield(seed="unit-test-seed-0123456789", quarantine_widen=widen)
+                for i in range(64):
+                    _decoy(s, f"2001:db8:7:{i:x}::5" if widen == "off" else _spread(i))
+                _decoy(s, "2001:db8:7:100::5" if widen == "off" else "2001:db8:7:ffff::5")
+                self.assertFalse(s.blocked(ip="2001:db8:7:100::5" if widen == "off" else "2001:db8:7:ffff::5"))
+                clock.by = s.quarantine_ttl + 5
+                _decoy(s, "2001:db8:7:101::5" if widen == "off" else "2001:db8:7:1ff::5")
+                self.assertTrue(s.blocked(ip="2001:db8:7:101::9" if widen == "off" else "2001:db8:7:1ff::9"), widen)
+                self.assertEqual(s._q_sub["2001:db8:7::/48"], 1, widen)
+                self.assertEqual(s._q_sub, {"2001:db8:7::/48": 1} if widen == "off" else {"2001:db8:7::/48": 1, "2001:db8:7:100::/56": 1})
 
     def test_the_table_is_looked_through_at_most_once_a_second(self):
         with _Later() as clock:
@@ -1485,6 +1508,496 @@ class TestQuarantineNames(unittest.TestCase):
             s._note_status(404, a, None, "/nope")
         self.assertTrue(s.blocked(ip="2001:db8:9:9::ffff"))
         self.assertFalse(s.blocked(ip="2001:db8:9:a::1"))
+
+
+def _in56(r, j, host=1):
+    """An address in the j-th /64 of the r-th /56 of 2001:db8:1::/48."""
+    return f"2001:db8:1:{r * 0x100 + j:x}::{host:x}"
+
+
+def _widened(ev, code="quarantine_widened"):
+    return [e for e in ev if e["type"] == "log" and e["code"] == code]
+
+
+class TestQuarantineWiden(unittest.TestCase):
+    """A client that holds more than a /64 is quarantined as a whole: its /56 once 8 of that /56's /64s are
+    quarantined, its /48 once 64 of that /48's /64s are."""
+
+    SEED = "unit-test-seed-0123456789"
+
+    def test_nine_64_networks_of_one_56_quarantine_the_56(self):
+        ev, sent = [], []
+        s = Shield(seed=self.SEED, on_event=ev.append)
+        s._auto_event = lambda kind, ip, detail: sent.append((kind, ip, detail))
+        for j in range(8):
+            self.assertEqual(_decoy(s, _in56(2, j)), 200)
+            self.assertEqual(_decoy(s, _in56(2, j, 9), "/login"), 403, "each of the 8 is refused afterwards")
+        self.assertEqual(s._wide_quarantine, {})
+        self.assertEqual(_decoy(s, _in56(2, 8)), 200, "the 9th takes a decoy: it is answered with the decoy")
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:1:200::/56"])
+        self.assertEqual(len(s._local_quarantine), 8, "the 9th /64 is named by the /56, not by itself")
+        for j in (9, 100, 255):                     # /64s never seen, and addresses of the /64 that took the 9th decoy
+            for host in (1, 0xabcd):
+                ip = _in56(2, j, host)
+                self.assertEqual(_decoy(s, ip, "/login"), 403, ip)
+                self.assertTrue(s.blocked(ip=ip), ip)
+        self.assertEqual(_decoy(s, _in56(2, 8, 77), "/login"), 403)
+        # a /56 beside it, the same /56 of another /48, the /56 before it, and the same network in another /48
+        for ip in (_in56(3, 0), _in56(1, 255), _in56(0, 0), "2001:db8:2:200::1", "2001:db8::1:200:0:0:1"):
+            self.assertEqual(_decoy(s, ip, "/login"), "pass", ip)
+            self.assertFalse(s.blocked(ip=ip), ip)
+        # reports: the address that caused it, as always; no network name anywhere
+        q = [e for e in ev if e["type"] == "quarantine"]
+        self.assertEqual([e["ip"] for e in q][-1], _in56(2, 8))
+        self.assertEqual(len(q), 9)
+        self.assertTrue(all(set(e) == set(q[0]) for e in q), "the quarantine event has the fields it had")
+        self.assertEqual([x[1] for x in sent if x[0] == "decoy_hit"][-1], _in56(2, 8))
+        self.assertNotIn("/56", json.dumps(sent, default=str))
+        self.assertNotIn("/56", json.dumps([e for e in ev if e["type"] != "log"], default=str))
+        self.assertEqual(s.stats()["quarantine_wide"], {"56": 1, "48": 0})
+        self.assertEqual(s.stats()["quarantine"]["ips"], 8)
+
+    def test_a_56_of_eight_and_a_48_of_sixty_four_are_counted_without_the_wide_entries(self):
+        s = Shield(seed=self.SEED)
+        for r in range(8):
+            for j in range(20):
+                self.assertEqual(_decoy(s, _in56(r, j, 5)), 200 if j <= 8 else 403, (r, j))
+        # a /56 that was widened adds 8 to the count of its /48 and no more
+        self.assertEqual(len(s._wide_quarantine), 8)
+        self.assertEqual(s._q_sub["2001:db8:1::/48"], 64)
+        self.assertEqual(s.stats()["quarantine_wide"], {"56": 8, "48": 0})
+        self.assertEqual(_decoy(s, _in56(8, 0, 5)), 200)
+        self.assertEqual(set(s._wide_quarantine), {"2001:db8:1::/56", "2001:db8:1::/48"} | {f"2001:db8:1:{r}00::/56" for r in range(1, 8)})
+        self.assertEqual(s.stats()["quarantine_wide"], {"56": 8, "48": 1})
+        for ip in (_in56(8, 1), _in56(200, 3), "2001:db8:1:ffff:ffff:ffff:ffff:ffff", "2001:db8:1::"):
+            self.assertEqual(_decoy(s, ip, "/login"), 403, ip)
+        self.assertEqual(s._q_sub["2001:db8:1::/48"], 64, "wide entries are not counted")
+        self.assertEqual(_decoy(s, "2001:db8:2::1", "/login"), "pass", "another /48")
+        self.assertEqual(_decoy(s, "2001:db9:1::1", "/login"), "pass", "another /32")
+
+    def test_a_client_that_holds_a_whole_48_is_quarantined_as_a_whole(self):
+        s = Shield(seed=self.SEED)
+        for i in range(64):
+            self.assertEqual(_decoy(s, _spread(i)), 200)
+        self.assertEqual(s._wide_quarantine, {}, "no /56 holds more than 8")
+        self.assertEqual(s._q_sub["2001:db8:7::/48"], 64)
+        self.assertEqual(_decoy(s, "2001:db8:7:ffff::5"), 200, "the 65th /64 takes a decoy")
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:7::/48"])
+        for ip in ("2001:db8:7:ffff::1", "2001:db8:7:abcd::77", "2001:db8:7::1", "2001:db8:7:8000:1:2:3:4", "2001:db8:7:1ff::9"):
+            self.assertEqual(_decoy(s, ip, "/login"), 403, ip)
+            self.assertTrue(s.blocked(ip=ip), ip)
+        for ip in ("2001:db8:8::5", "2001:db8:6:ffff::5", "2001:db8::1", "2001:db9:7::1"):
+            self.assertEqual(_decoy(s, ip, "/login"), "pass", ip)
+        self.assertEqual(s.stats()["quarantine_wide"], {"56": 0, "48": 1})
+        self.assertEqual(s._q_sub["2001:db8:7::/48"], 64)
+        self.assertEqual(len(s._local_quarantine), 64)
+
+    def test_the_56_step_alone(self):
+        s = Shield(seed=self.SEED, quarantine_widen="56")
+        for j in range(9):
+            self.assertEqual(_decoy(s, _in56(2, j)), 200)
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:1:200::/56"])
+        self.assertEqual(_decoy(s, _in56(2, 99), "/login"), 403)
+        self.assertEqual(_decoy(s, _in56(3, 99), "/login"), "pass")
+        # the /48 step is not taken: the 65th /64 of a /48 is not quarantined, as before
+        t = Shield(seed=self.SEED, quarantine_widen="56")
+        for i in range(64):
+            _decoy(t, _spread(i))
+        self.assertEqual(_decoy(t, "2001:db8:7:ffff::5"), 200)
+        self.assertEqual(_decoy(t, "2001:db8:7:ffff::5", "/login"), "pass")
+        self.assertEqual(_decoy(t, "2001:db8:7:abcd::5", "/login"), "pass")
+        self.assertEqual(t._wide_quarantine, {})
+
+    def test_nothing_is_widened_when_it_is_off(self):
+        s = Shield(seed=self.SEED, quarantine_widen="off")
+        for j in range(12):
+            self.assertEqual(_decoy(s, _in56(2, j)), 200)
+        self.assertEqual(_decoy(s, _in56(2, 12, 7), "/login"), "pass", "a /64 that never took a decoy")
+        self.assertEqual(_decoy(s, _in56(2, 3, 7), "/login"), 403, "the /64 of an address that did")
+        self.assertEqual(s._wide_quarantine, {})
+        self.assertEqual(s._q_sub, {"2001:db8:1::/48": 12}, "counted per /48 only, as before")
+        self.assertEqual(s.stats()["quarantine_wide"], {"56": 0, "48": 0})
+
+    def test_the_option_and_the_environment_variable(self):
+        def widen(**kw):
+            return Shield(seed=self.SEED, **kw)._widen
+        self.assertEqual(widen(), "48")
+        for v in ("48", "56", "off"):
+            self.assertEqual(widen(quarantine_widen=v), v)
+        self.assertEqual(widen(quarantine_widen=" OFF "), "off")
+        self.assertEqual(widen(quarantine_widen=56), "56")
+        for v in ("56", "off"):
+            with mock.patch.dict(os.environ, {"REDME_SHIELD_QUARANTINE_WIDEN": v}):
+                self.assertEqual(widen(), v)
+                self.assertEqual(widen(quarantine_widen="48"), "48", "the option comes before the environment")
+        with mock.patch.dict(os.environ, {"REDME_SHIELD_QUARANTINE_WIDEN": "off"}):
+            s = Shield(seed=self.SEED)
+            for j in range(12):
+                _decoy(s, _in56(2, j))
+            self.assertEqual(s._wide_quarantine, {})
+        # a value that is none of the three is the default, said once
+        ev = []
+        with mock.patch.dict(os.environ, {"REDME_SHIELD_QUARANTINE_WIDEN": "wide\x1b[2J"}):
+            s = Shield(seed=self.SEED, on_event=ev.append)
+        self.assertEqual(s._widen, "48")
+        w = _widened(ev, "bad_quarantine_widen")
+        self.assertEqual([(e["level"]) for e in w], ["warn"])
+        self.assertNotIn("\x1b", w[0]["message"])
+        ev = []
+        Shield(seed=self.SEED, quarantine_widen="narrow", on_event=ev.append)
+        Shield(seed=self.SEED, on_event=ev.append)
+        Shield(seed=self.SEED, quarantine_widen="", on_event=ev.append)
+        self.assertEqual(len(_widened(ev, "bad_quarantine_widen")), 1, "unset and empty are the default without a word")
+
+    def test_a_wide_quarantine_runs_out_and_a_new_hit_from_inside_renews_it(self):
+        with _Later() as clock:
+            s = Shield(seed=self.SEED)
+            ttl = s.quarantine_ttl
+            for j in range(9):
+                _decoy(s, _in56(2, j))
+            inside = _in56(2, 77)
+            self.assertEqual(_decoy(s, inside, "/login"), 403)
+            clock.by = ttl - 100
+            self.assertEqual(_decoy(s, inside, "/login"), 403, "still there")
+            self.assertTrue(s.blocked(ip=inside))
+            self.assertEqual(s.stats()["quarantine_wide"], {"56": 1, "48": 0})
+            clock.by = ttl + 5                       # asking again, being refused, does not extend it
+            self.assertEqual(_decoy(s, inside, "/login"), "pass", "the range passes again")
+            self.assertFalse(s.blocked(ip=_in56(2, 200)))
+            self.assertEqual(s._wide_quarantine, {})
+        with _Later() as clock:
+            s = Shield(seed=self.SEED)
+            ttl = s.quarantine_ttl
+            for j in range(9):
+                _decoy(s, _in56(2, j))
+            clock.by = ttl - 100
+            self.assertFalse(s._quarantine_ip(_in56(2, 33)), "a new hit from inside: nothing new, and the quarantine runs on")
+            self.assertEqual(len(s._local_quarantine), 8)
+            clock.by = 2 * ttl - 110
+            self.assertEqual(_decoy(s, _in56(2, 99), "/login"), 403)
+            clock.by = 2 * ttl - 90
+            self.assertEqual(_decoy(s, _in56(2, 99), "/login"), "pass")
+        with _Later() as clock:
+            # a replayed canary is such a hit as well, and it counts twice as long
+            s = Shield(seed=self.SEED)
+            ttl = s.quarantine_ttl
+            tok = s.mint_canary("198.51.100.9")
+            for j in range(9):
+                _decoy(s, _in56(2, j))
+            clock.by = ttl - 100
+            self.assertEqual(_decoy(s, _in56(2, 40), "/api", {"authorization": "Bearer " + tok}), 403)
+            clock.by = 3 * ttl - 110
+            self.assertEqual(_decoy(s, _in56(2, 99), "/login"), 403)
+            clock.by = 3 * ttl - 90
+            self.assertEqual(_decoy(s, _in56(2, 99), "/login"), "pass")
+
+    def test_a_wide_48_runs_out_and_is_renewed_the_same_way(self):
+        with _Later() as clock:
+            s = Shield(seed=self.SEED)
+            ttl = s.quarantine_ttl
+            for i in range(64):
+                _decoy(s, _spread(i))
+            _decoy(s, "2001:db8:7:ffff::5")
+            clock.by = ttl - 100
+            self.assertFalse(s._quarantine_ip("2001:db8:7:aaaa::1"))
+            clock.by = 2 * ttl - 110
+            self.assertEqual(_decoy(s, "2001:db8:7:cccc::1", "/login"), 403)
+            clock.by = 2 * ttl - 90
+            self.assertEqual(_decoy(s, "2001:db8:7:cccc::1", "/login"), "pass")
+            self.assertEqual(s.stats()["quarantine_wide"], {"56": 0, "48": 0})
+
+    def test_allow_listed_crawler_and_protected_callers_pass_inside_a_wide_quarantine(self):
+        s = Shield(seed=self.SEED, allow_ips=[_in56(2, 50, 7)], allow_crawler_cidrs=["2001:db8:1:260::/64"],
+                   is_protected=lambda req: req == "vip")
+        for j in range(9):
+            _decoy(s, _in56(2, j))
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:1:200::/56"])
+        before = (dict(s._q_sub), dict(s._wide_quarantine))
+        self.assertEqual(_decoy(s, _in56(2, 50, 8), "/login"), 403, "control: the same /64, another address")
+        self.assertEqual(_decoy(s, _in56(2, 50, 7), "/login"), "pass", "allow-listed")
+        self.assertFalse(s.blocked(ip=_in56(2, 50, 7)))
+        self.assertEqual(_decoy(s, _in56(2, 0x60, 5), "/login"), "pass", "a known crawler")
+        self.assertEqual(_decoy(s, _in56(2, 0x60, 5), "/.env"), "pass")
+        self.assertFalse(s.blocked(ip=_in56(2, 0x60, 5)))
+        self.assertIsNone(s.decide_request("GET", "/login", "", "h", _in56(2, 70), {}, req="vip"), "is_protected")
+        self.assertEqual(s.decide_request("GET", "/login", "", "h", _in56(2, 70), {}, req="other")[0], 403)
+        self.assertEqual(s.stats()["protected_hits"], 1)
+        self.assertEqual((dict(s._q_sub), dict(s._wide_quarantine)), before, "none of that moved a count or an entry")
+        # the same inside a wide /48
+        t = Shield(seed=self.SEED, allow_ips=["2001:db8:7:4242::7"], allow_crawler_cidrs=["2001:db8:7:4343::/64"])
+        for i in range(64):
+            _decoy(t, _spread(i))
+        _decoy(t, "2001:db8:7:ffff::5")
+        self.assertEqual(list(t._wide_quarantine), ["2001:db8:7::/48"])
+        self.assertEqual(_decoy(t, "2001:db8:7:4242::7", "/login"), "pass")
+        self.assertEqual(_decoy(t, "2001:db8:7:4343::9", "/login"), "pass")
+        self.assertEqual(_decoy(t, "2001:db8:7:4242::8", "/login"), 403)
+
+    def test_lifting_one_address_lifts_the_wide_quarantine_it_is_in(self):
+        s = Shield(seed=self.SEED)
+        for r in (2, 3):
+            for j in range(9):
+                _decoy(s, _in56(r, j))
+        self.assertEqual(sorted(s._wide_quarantine), ["2001:db8:1:200::/56", "2001:db8:1:300::/56"])
+        a = rs._parse_ip(_in56(2, 150, 0xabc))
+        s._unquarantine(a, str(a))
+        self.assertFalse(s.blocked(ip=_in56(2, 151)))
+        self.assertEqual(_decoy(s, _in56(2, 152), "/login"), "pass")
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:1:300::/56"], "the one beside it stays")
+        self.assertTrue(s.blocked(ip=_in56(3, 151)))
+        self.assertTrue(s.blocked(ip=_in56(2, 1)), "the /64s that were quarantined on their own run out by themselves")
+        # a /48
+        t = Shield(seed=self.SEED)
+        for i in range(64):
+            _decoy(t, _spread(i))
+        _decoy(t, "2001:db8:7:ffff::5")
+        self.assertEqual(list(t._wide_quarantine), ["2001:db8:7::/48"])
+        b = rs._parse_ip("2001:db8:7:4444::1")
+        t._unquarantine(b, str(b))
+        self.assertEqual(t._wide_quarantine, {})
+        self.assertEqual(_decoy(t, "2001:db8:7:5555::1", "/login"), "pass")
+        self.assertEqual(t.stats()["quarantine_wide"], {"56": 0, "48": 0})
+
+    def test_only_what_quarantines_today_feeds_the_counts(self):
+        def untouched(s):
+            self.assertEqual((s._local_quarantine, s._q_sub, s._wide_quarantine), ({}, {}, {}))
+        # decoy hits a browser assembled: 200 /64s of one /48, 40 /56s
+        s = Shield(seed=self.SEED)
+        browser = {"sec-fetch-site": "cross-site"}
+        for i in range(200):
+            self.assertEqual(_decoy(s, f"2001:db8:3:{(i % 40) * 0x100 + i // 40:x}::5", headers=browser), 200)
+        untouched(s)
+        self.assertEqual(s.stats()["decoy_browser"], 200)
+        for k in range(40):
+            self.assertEqual(_decoy(s, f"2001:db8:3:{k * 0x100 + 0xee:x}::9", "/login"), "pass")
+        self.assertEqual(_decoy(s, "2001:db8:3:ffff::9", "/login"), "pass")
+        # control: the same without the browser marks does quarantine
+        for j in range(9):
+            _decoy(s, f"2001:db8:3:{j:x}::5")
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:3::/56"])
+        # a burst of 404s a browser assembled, under burst: quarantine
+        b = Shield(seed=self.SEED, burst="quarantine", burst_threshold=10)
+        for j in range(40):
+            for _ in range(20):
+                b._note_status(404, rs._parse_ip(f"2001:db8:4:{j:x}::1"), None, "/nope", browser=True)
+        untouched(b)
+        c = Shield(seed=self.SEED, burst="quarantine", burst_threshold=10)
+        for j in range(12):
+            for _ in range(10):
+                c._note_status(404, rs._parse_ip(f"2001:db8:4:{j:x}::1"), None, "/nope")
+        self.assertEqual(list(c._wide_quarantine), ["2001:db8:4::/56"], "control: the same from tools")
+        # observe mode: a burst is only reported
+        o = Shield(seed=self.SEED, burst="quarantine", burst_threshold=10, mode="observe")
+        for j in range(12):
+            for _ in range(10):
+                o._note_status(404, rs._parse_ip(f"2001:db8:4:{j:x}::1"), None, "/nope")
+        untouched(o)
+        # allow-listed addresses and known crawlers
+        for kw in ({"allow_ips": ["2001:db8:5::/48"]}, {"allow_crawler_cidrs": ["2001:db8:5::/48"]}):
+            t = Shield(seed=self.SEED, **kw)
+            for i in range(200):
+                self.assertEqual(_decoy(t, f"2001:db8:5:{(i % 40) * 0x100 + i // 40:x}::5"), "pass")
+                self.assertFalse(t._quarantine_ip(f"2001:db8:5:{i:x}::5"))
+            untouched(t)
+        # a quarantine that names a forwarded client or a User-Agent as well is not widened
+        u = Shield(seed=self.SEED)
+        for j in range(1, 41):
+            self.assertTrue(u._quarantine_ip("198.51.100.7", scope=f"2001:db8:1:{j:x}::1"))
+            self.assertTrue(u._quarantine_ip(f"2001:db8:1:{j:x}::1", scope="ua~0123456789"))
+        self.assertEqual((len(u._scoped_quarantine), u._local_quarantine, u._q_sub, u._wide_quarantine), (80, {}, {}, {}))
+        self.assertTrue(u.blocked(ip="198.51.100.7", scope="2001:db8:1:5::99"))
+        self.assertFalse(u.blocked(ip="2001:db8:1:9::7"))
+
+    def test_strikes_stay_keyed_by_the_64(self):
+        s = Shield(seed=self.SEED, quarantine_escalate=True)
+        for j in range(9):
+            _decoy(s, _in56(2, j))
+        self.assertEqual(len(s._strikes), 9)
+        self.assertTrue(all(k.endswith("::/64") for k in s._strikes), list(s._strikes))
+        self.assertEqual(s._strikes["2001:db8:1:208::/64"], 1)
+        left = s._wide_quarantine["2001:db8:1:200::/56"] - time.monotonic()
+        self.assertTrue(100 < left <= 120, left)
+
+    def test_a_wide_quarantine_is_said_once_a_minute_without_an_address(self):
+        for mask in (False, True):
+            with _Later() as clock:
+                ev = []
+                s = Shield(seed=self.SEED, on_event=ev.append, mask_ips=mask)
+                for j in range(9):
+                    _decoy(s, _in56(2, j))
+                w = _widened(ev)
+                self.assertEqual([e["level"] for e in w], ["warn"])
+                self.assertIn("/56", w[0]["message"])
+                for j in range(9):
+                    _decoy(s, _in56(3, j))
+                self.assertEqual(len(_widened(ev)), 1, "a second one within the minute is not said again")
+                clock.by = 61
+                for i in range(64):
+                    _decoy(s, _spread(i))
+                _decoy(s, "2001:db8:7:ffff::5")
+                w = _widened(ev)
+                self.assertEqual(len(w), 2, "a minute later, the /48 step is said")
+                self.assertIn("/48", w[-1]["message"])
+                clock.by = 130
+                for j in range(9):
+                    _decoy(s, _in56(4, j))
+                w = _widened(ev)
+                self.assertEqual(len(w), 3)
+                for e in w:
+                    self.assertNotRegex(e["message"], r"2001|db8|[0-9a-f]+:[0-9a-f]*:")
+
+    def test_the_lookups_cost_nothing_extra_while_no_network_is_quarantined(self):
+        s = Shield(seed=self.SEED)
+        calls = []
+        real = rs._q_wide_names
+        with mock.patch.object(rs, "_q_wide_names", lambda a: (calls.append(1), real(a))[1]):
+            _decoy(s, _in56(2, 0))
+            del calls[:]
+            for i in range(50):
+                self.assertEqual(_decoy(s, _in56(2, 0, 9), "/login"), 403)
+                self.assertEqual(_decoy(s, _in56(2, 1 + i), "/login"), "pass")
+                self.assertEqual(_decoy(s, f"203.0.113.{i}", "/login"), "pass")
+            self.assertEqual(calls, [])
+            for j in range(1, 9):
+                _decoy(s, _in56(2, j))
+            self.assertEqual(len(s._wide_quarantine), 1)
+            del calls[:]
+            self.assertEqual(_decoy(s, _in56(2, 200), "/login"), 403)
+            self.assertTrue(calls)
+
+    def test_the_names_of_the_wider_networks_are_canonical(self):
+        import ipaddress
+        import random
+        rnd = random.Random(643)
+        for i in range(4000):
+            hi = (1 << 61) | rnd.getrandbits(61)
+            if i % 3 == 0:
+                hi &= ~(0xFFFF << (16 * rnd.randrange(3)))
+            if i % 7 == 0:
+                hi &= ~0xFFFFFFFF
+            a = ipaddress.IPv6Address((hi << 64) | rnd.getrandbits(64))
+            if (hi >> 32) == 0x20010000:
+                self.assertEqual(rs._q_wide_names(a), ())
+                continue
+            want = tuple(str(ipaddress.ip_network(((hi >> (64 - n)) << (128 - n), n))) for n in (56, 48))
+            self.assertEqual(rs._q_wide_names(a), want, str(a))
+            self.assertEqual((rs._q_net(rs._q_key(a, str(a))), rs._q_net(rs._q_key(a, str(a)), 56)), (want[1], want[0]))
+        for ip, want in (("2001:db8:1:2ab:3::4", ("2001:db8:1:200::/56", "2001:db8:1::/48")), ("2001:db8:0:1::1", ("2001:db8::/56", "2001:db8::/48")),
+                         ("2a00:0:0:ffff::1", ("2a00:0:0:ff00::/56", "2a00::/48"))):
+            self.assertEqual(rs._q_wide_names(rs._parse_ip(ip)), want, ip)
+        for ip in ("203.0.113.5", "2001:0:1:2::5", "4000::5", "64:ff9b::c000:201", "fd00::1", "::ffff:198.51.100.5"):
+            self.assertEqual(rs._q_wide_names(rs._parse_ip(ip)), (), ip)
+
+    def test_in_observe_mode_a_wide_quarantine_refuses_nobody(self):
+        s = Shield(seed=self.SEED, mode="observe")
+        for j in range(9):
+            self.assertEqual(_decoy(s, _in56(2, j)), 200)
+        self.assertEqual(list(s._wide_quarantine), ["2001:db8:1:200::/56"], "kept, as the /64 entries are, to tell what would have been refused")
+        self.assertEqual(_decoy(s, _in56(2, 99), "/login"), "pass")
+        self.assertFalse(s.blocked(ip=_in56(2, 99)))
+        st = s.stats()
+        self.assertEqual((st["blocked"], st["observe"]["by_rule"]["quarantine"]), (0, 1))
+
+    def test_the_count_of_a_56_holds_live_quarantines_only(self):
+        with _Later() as clock:
+            s = Shield(seed=self.SEED)
+            for j in range(8):
+                _decoy(s, _in56(2, j))
+            self.assertEqual(s._q_sub["2001:db8:1:200::/56"], 8)
+            clock.by = s.quarantine_ttl + 5
+            self.assertEqual(_decoy(s, _in56(2, 8)), 200, "the 8 are over: the 9th /64 is one of its own")
+            self.assertEqual(s._wide_quarantine, {})
+            self.assertEqual(s._q_sub, {"2001:db8:1::/48": 1, "2001:db8:1:200::/56": 1})
+            self.assertTrue(s.blocked(ip=_in56(2, 8, 5)))
+            self.assertFalse(s.blocked(ip=_in56(2, 9)))
+            for j in range(9, 16):
+                _decoy(s, _in56(2, j))
+            self.assertEqual(s._q_sub["2001:db8:1:200::/56"], 8)
+            self.assertEqual(s._wide_quarantine, {})
+            _decoy(s, _in56(2, 16))
+            self.assertEqual(list(s._wide_quarantine), ["2001:db8:1:200::/56"], "8 live ones, and one more")
+            self.assertEqual(len(s._local_quarantine), 8)
+
+    def test_the_maze_link_is_given_to_a_client_inside_a_wide_quarantine(self):
+        s = Shield(seed=self.SEED)
+        for j in range(9):
+            _decoy(s, _in56(2, j))
+        self.assertTrue(s._q_held(_in56(2, 99)))
+        self.assertFalse(s._q_held(_in56(3, 99)))
+        self.assertFalse(s._q_held("203.0.113.5"))
+
+
+class TestADeclaredProxyIsNotQuarantined(unittest.TestCase):
+    """With proxy ranges declared, a client that resolves to an address inside them is a proxy standing for the client
+    (the header named only proxies). Quarantining it would refuse everything that proxy forwards."""
+
+    SEED = "unit-test-seed-0123456789"
+    PROXIES = ["203.0.113.0/24", "2001:db8:aa::/48"]
+
+    def test_an_address_inside_a_declared_range_is_not_quarantined(self):
+        ev = []
+        s = Shield(seed=self.SEED, trusted_proxies=self.PROXIES, on_event=ev.append, quarantine_escalate=True)
+        self.assertFalse(s._quarantine_ip("203.0.113.9"))
+        self.assertFalse(s._quarantine_ip("203.0.113.200", 60))
+        self.assertFalse(s._quarantine_ip("2001:db8:aa:1::5"))
+        self.assertEqual((s._local_quarantine, s._q_sub, s._wide_quarantine, s._scoped_quarantine, s._strikes), ({}, {}, {}, {}, {}))
+        w = _widened(ev, "proxy_not_quarantined")
+        self.assertEqual([e["level"] for e in w], ["warn"], "said once")
+        self.assertIn("trusted_proxies", w[0]["message"])
+        self.assertNotRegex(w[0]["message"], r"203\.0\.113|2001:db8")
+        # control: addresses outside the ranges are quarantined as before
+        for ip in ("198.51.100.9", "203.0.114.9", "2001:db8:ab::1", "2001:db8:a:1::1"):
+            self.assertTrue(s._quarantine_ip(ip), ip)
+        self.assertEqual(len(s._local_quarantine), 4)
+
+    def test_without_declared_ranges_nothing_changes(self):
+        for kw in ({}, {"trusted_proxies": ["private"]}, {"trusted_proxies": ["loopback"]}, {"trust_proxy_hops": 1}, {"client_ip_header": "cf-connecting-ip"}):
+            s = Shield(seed=self.SEED, **kw)
+            self.assertTrue(s._quarantine_ip("203.0.113.9"), kw)
+            self.assertTrue(s._quarantine_ip("2001:db8:aa:1::5"), kw)
+
+    def test_what_a_proxy_forwards_is_not_refused_after_a_decoy_hit(self):
+        ev, sent = [], []
+        s = Shield(seed=self.SEED, trusted_proxies=self.PROXIES, on_event=ev.append)
+        s._auto_event = lambda kind, ip, detail: sent.append((kind, ip))
+        ip, scope = s.resolve_client("203.0.113.10", {})
+        self.assertEqual((ip, scope), ("203.0.113.10", ""), "the header named no client: the connecting proxy stands for it")
+        d = s.decide_request("GET", "/.env", "", "app.example.com", ip, {})
+        self.assertEqual(d[0], 200, "the decoy is given as before")
+        tok = re.search(rb"[a-z][a-z0-9]{3}_[0-9a-f]{32}", d[2]).group(0).decode()
+        self.assertIn(("decoy_hit", "203.0.113.10"), sent, "and reported as before")
+        self.assertIsNone(s.decide_request("GET", "/", "", "app.example.com", ip, {}), "the next request is not refused")
+        self.assertIsNone(s.decide_request("GET", "/", "", "app.example.com", "203.0.113.11", {}))
+        self.assertEqual([e for e in ev if e["type"] == "quarantine"], [])
+        # a replayed canary is refused and reported as before, and still quarantines nobody
+        d = s.decide_request("GET", "/api", "", "app.example.com", ip, {"authorization": "Bearer " + tok})
+        self.assertEqual(d[0], 403)
+        self.assertIn(("canary_trip", "203.0.113.10"), sent)
+        self.assertEqual([e["type"] for e in ev if e["type"] in ("canary_trip", "quarantine")], ["canary_trip"])
+        self.assertIsNone(s.decide_request("GET", "/", "", "app.example.com", ip, {}))
+        self.assertEqual(s._local_quarantine, {})
+        # control: the same from a client outside the ranges, and with no ranges declared
+        for t, who in ((s, "198.51.100.10"), (Shield(seed=self.SEED), "203.0.113.10")):
+            self.assertEqual(t.decide_request("GET", "/.env", "", "app.example.com", who, {})[0], 200)
+            self.assertEqual(t.decide_request("GET", "/", "", "app.example.com", who, {})[0], 403, who)
+
+    def test_a_burst_from_a_declared_proxy_is_not_quarantined_either(self):
+        s = Shield(seed=self.SEED, trusted_proxies=self.PROXIES, burst="quarantine", burst_threshold=10)
+        for ip in ("203.0.113.10", "198.51.100.10"):
+            for _ in range(20):
+                s._note_status(404, rs._parse_ip(ip), None, "/nope")
+        self.assertFalse(s.blocked(ip="203.0.113.10"))
+        self.assertTrue(s.blocked(ip="198.51.100.10"))
+
+    def test_a_quarantine_that_names_a_forwarded_client_is_untouched(self):
+        s = Shield(seed=self.SEED, trusted_proxies=self.PROXIES)
+        self.assertTrue(s._quarantine_ip("203.0.113.10", scope="198.51.100.77"))
+        self.assertTrue(s.blocked(ip="203.0.113.10", scope="198.51.100.77"))
+        self.assertFalse(s.blocked(ip="203.0.113.10"))
+        self.assertTrue(s._quarantine_ip("203.0.113.11", scope="ua~0123456789"))
+        self.assertTrue(s._quarantine_ip("2001:db8:aa:1::5", scope="ua~0123456789"))
+        self.assertEqual(len(s._scoped_quarantine), 3)
+        self.assertEqual(s._local_quarantine, {})
 
 
 class TestExemptPaths(unittest.TestCase):

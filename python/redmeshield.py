@@ -118,6 +118,8 @@ _CANARY_STUFFED = "000000000000"  # stands for the nonce when a request was fill
 _UNSETTLED_PATH_RX = re.compile(r"/\.{1,2}(?:[/;]|\Z)|//|\\|%2f|%5c|%2e|[\x00-\x1f\x7f]|%[01][0-9a-f]|%7f")
 _CTL_RX = re.compile(r"[\x00-\x1f\x7f]")
 _Q_SUB_MAX = 64    # quarantined addresses per IPv4 /24, and quarantined IPv6 /64s per /48
+_Q_WIDE_56_AFTER = 8  # quarantined /64s of one /56 after which the whole /56 is quarantined
+_Q_WIDE_MAX = 1024    # wide quarantines held at once
 _EV_RESERVE = 5.0  # of the 20 reports to the rule server a process may have ready, these are kept for a canary replay
 _ETAG_RX = re.compile(r"[\x21-\x7e]{1,128}\Z")
 _CACHE_MAGIC = b"redme-shield-cache 2 "
@@ -372,6 +374,16 @@ def _is_protected_ip(a) -> bool:
     return any(a in n for n in _RFC1918_NETS if n.version == 6)
 
 
+def _q_name(n: int, plen: int) -> str:
+    """The canonical text of the network of `plen` bits (at most 64) that holds the IPv6 /64 whose first 64 bits are
+    `n`: lower case, trailing zero groups compressed. The first group is never zero (global unicast space)."""
+    n = (n >> (64 - plen)) << (64 - plen)
+    g = [n >> 48, (n >> 32) & 0xFFFF, (n >> 16) & 0xFFFF, n & 0xFFFF]
+    while not g[-1]:
+        g.pop()
+    return ":".join(["%x" % x for x in g]) + "::/%d" % plen
+
+
 def _q_key(a, sa: str) -> str:
     """The name an address has in the quarantine tables. An IPv6 address in global unicast space (2000::/3, Teredo
     2001::/32 left out) is named by its /64, because whoever holds one such address holds the whole /64. Every
@@ -381,22 +393,33 @@ def _q_key(a, sa: str) -> str:
     n = int(a) >> 64
     if (n >> 61) != 1 or (n >> 32) == 0x20010000:
         return sa
-    # The network address in its canonical text (lower case, zeros compressed), written out here because this runs
-    # for every IPv6 request while an address is quarantined: the first group is never zero, the last four always are.
+    # The network address in its canonical text (see _q_name), written out here because this runs for every IPv6
+    # request while an address is quarantined: the first group is never zero, the last often is.
     g = [n >> 48, (n >> 32) & 0xFFFF, (n >> 16) & 0xFFFF, n & 0xFFFF]
     while not g[-1]:
         g.pop()
     return ":".join(["%x" % x for x in g]) + "::/64"
 
 
-def _q_net(key: str) -> str:
-    """The wider network a quarantine name is counted under: the /24 of an IPv4 address, the /48 of an IPv6 /64.
-    '' for a name that is not counted."""
+def _q_wide_names(a) -> tuple:
+    """The two wider names a client that is named by its /64 can be quarantined under, (its /56, its /48). An empty
+    tuple for every other address."""
+    if a.version == 4:
+        return ()
+    n = int(a) >> 64
+    if (n >> 61) != 1 or (n >> 32) == 0x20010000:
+        return ()
+    return (_q_name(n, 56), _q_name(n, 48))
+
+
+def _q_net(key: str, plen: int = 48) -> str:
+    """The wider network a quarantine name is counted under: the /24 of an IPv4 address, the /48 (or, with `plen` 56,
+    the /56) of an IPv6 /64. '' for a name that is not counted."""
     if ":" not in key:
         return key[:key.rfind(".") + 1]
     if key.endswith("/64"):
         try:
-            return str(ipaddress.IPv6Address((int(ipaddress.IPv6Address(key[:-3])) >> 80) << 80)) + "/48"
+            return _q_name(int(ipaddress.IPv6Address(key[:-3])) >> 64, plen)
         except ValueError:
             return ""
     return ""
@@ -2826,6 +2849,7 @@ class Shield:
         burst_threshold: int = 120,
         quarantine_scope: str | None = None,
         quarantine_escalate: bool = False,
+        quarantine_widen: str | None = None,
         mask_ips: bool = False,
         known_crawlers=None,
         exclude_crawlers: list[str] | None = None,
@@ -2873,6 +2897,11 @@ class Shield:
         self._burst_threshold = max(10, min(100000, int(burst_threshold or 120)))
         self._ua_scope = _pick(quarantine_scope, "REDME_SHIELD_QUARANTINE_SCOPE", ("ip", "ip+ua"), "ip") == "ip+ua"
         self._escalate = bool(quarantine_escalate) or _env_flag("REDME_SHIELD_QUARANTINE_ESCALATE")
+        # How far a quarantine of an IPv6 client grows when it holds more than one /64: "48" (default) to its /56 and
+        # then its /48, "56" to its /56 only, "off" not at all. Any other value is the default, and is said once.
+        widen_raw = str(quarantine_widen if quarantine_widen is not None else (os.environ.get("REDME_SHIELD_QUARANTINE_WIDEN") or "")).strip().lower()
+        self._widen = widen_raw if widen_raw in ("48", "56", "off") else "48"
+        self._bad_widen = widen_raw if widen_raw and widen_raw not in ("48", "56", "off") else None
         self._mask_ips = bool(mask_ips) or _env_flag("REDME_SHIELD_MASK_IPS")
         self._strikes: dict[str, int] = {}
         self._scanner_seen: dict[str, float] = {}
@@ -2932,8 +2961,11 @@ class Shield:
         self._disposable = set()  # host names of throw-away mailbox providers, from the paired lists
         self._local_quarantine: dict[str, float] = {}
         self._scoped_quarantine: dict[str, float] = {}
+        # Quarantines of a whole /56 or /48 (see _quarantine_ip). Not counted anywhere; looked at only while not empty.
+        self._wide_quarantine: dict[str, float] = {}
         self._q_sub: dict[str, int] = {}
         self._q_swept = float("-inf")
+        self._logged_at: dict[str, float] = {}
         self._etag: str | None = None
         self._q: queue.Queue = queue.Queue(maxsize=256)
         self._pending_probes: dict[str, dict] = {}
@@ -3121,6 +3153,8 @@ class Shield:
 
         if self._bad_mode is not None:
             self._log("warn", "bad_mode", f'Unknown mode "{str(self._bad_mode)[:20]}" (expected "observe" or "enforce"); running in enforce mode.')
+        if self._bad_widen is not None:
+            self._log("warn", "bad_quarantine_widen", f'Unknown quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN "{_cli_printable(self._bad_widen, 20)}" (expected "48", "56" or "off"); using "48".')
         # Settings that are only safe when the origin cannot be reached except through the declared proxy: say so
         # once at start, also when they were given in code (doctor only sees environment variables).
         if self.client_ip_header and not self._tp_has_ranges:
@@ -3159,10 +3193,18 @@ class Shield:
 
     # ---- local notifications -------------------------------------------------------------------------------------
 
-    def _log(self, level: str, code: str, msg: str) -> None:
-        if code in self._warned:
+    def _log(self, level: str, code: str, msg: str, every: float = 0.0) -> None:
+        """One line per code for the life of the process, or with `every`, at most one in that many seconds."""
+        if every:
+            now = time.monotonic()
+            last = self._logged_at.get(code)
+            if last is not None and now - last < every:
+                return
+            self._logged_at[code] = now
+        elif code in self._warned:
             return
-        self._warned.add(code)
+        else:
+            self._warned.add(code)
         self._notify({"type": "log", "level": level, "code": code, "message": msg})
         if self._quiet:
             return
@@ -3345,6 +3387,15 @@ class Shield:
                 return (hit, "url")
         return cookie
 
+    def _q_dec(self, name: str) -> None:
+        n = self._q_sub.get(name)
+        if n is None:
+            return
+        if n > 1:
+            self._q_sub[name] = n - 1
+        else:
+            self._q_sub.pop(name, None)
+
     def _q_delete(self, store: dict, key: str) -> None:
         if store.pop(key, None) is None:
             return
@@ -3352,29 +3403,32 @@ class Shield:
             sub = _q_net(key)
             if not sub:
                 return
-            n = self._q_sub.get(sub, 1) - 1
-            if n > 0:
-                self._q_sub[sub] = n
-            else:
-                self._q_sub.pop(sub, None)
+            self._q_dec(sub)
+            if key.endswith("/64"):
+                self._q_dec(_q_net(key, 56))
 
     def _q_sweep(self, now_m: float) -> None:
-        """Drops the quarantines that are over, so that the count per /24 (or /48) holds live ones only. Called with
-        the lock held, when a count stands at its limit, and at most once a second; the table has at most 4096 entries."""
+        """Drops the quarantines that are over, so that the counts per /24, /56 and /48 hold live ones only. Called
+        with the lock held, when a count stands at its limit, and at most once a second; the tables have at most
+        4096 and 1024 entries."""
         if now_m - self._q_swept < 1.0:
             return
         self._q_swept = now_m
-        store = self._local_quarantine
-        for k in [k for k, exp in store.items() if exp <= now_m]:
-            self._q_delete(store, k)
+        for store in (self._local_quarantine, self._wide_quarantine):
+            for k in [k for k, exp in store.items() if exp <= now_m]:
+                self._q_delete(store, k)
 
     def _unquarantine(self, a, sa: str) -> None:
-        """Lifts the quarantine an address is under (for an IPv6 address: the one of its /64), scoped ones included."""
+        """Lifts the quarantine an address is under (for an IPv6 address: the one of its /64, and the ones of its /56
+        and its /48 if it has been quarantined as a whole network), scoped ones included."""
         key = _q_key(a, sa)
         with self._lock:
             self._q_delete(self._local_quarantine, key)
             for k in [x for x in self._scoped_quarantine if x.startswith(key + "|")]:
                 self._scoped_quarantine.pop(k, None)
+            if self._wide_quarantine:
+                for name in _q_wide_names(a):
+                    self._q_delete(self._wide_quarantine, name)
 
     def _q_evict(self, store: dict, cap: int) -> None:
         if len(store) <= cap:
@@ -3407,6 +3461,14 @@ class Shield:
             ssc = _q_key(sc, str(sc)) if sc is not None else ""
         # The tables name an IPv6 client by its /64 (see _q_key); reports keep naming the address itself.
         qa = _q_key(a, sa)
+        narrowed = bool(ssc) and ssc != qa
+        if not narrowed and self._tp_has_ranges and self._trusted_proxies.has(a, sa):
+            # The address the client resolved to lies inside the ranges declared as proxies: the header that was to
+            # name the client named only proxies, so the connecting proxy stands for the client. Quarantining it would
+            # refuse everything that proxy forwards.
+            self._log("warn", "proxy_not_quarantined", "The client of a request that was to be quarantined resolved to an address inside the ranges declared in trusted_proxies, so the proxy stood for the client. No quarantine was set, because it would refuse everything that proxy forwards. Check the header your proxy sets (client_ip_header, X-Forwarded-For).")
+            return False
+        step = ""
         with self._lock:
             if self._escalate:
                 # Optional: first offence 2 minutes, second 10 minutes, then the full duration.
@@ -3416,33 +3478,93 @@ class Shield:
                 self._strikes[qa] = n + 1
                 ttl = min(ttl, 120.0 if n == 0 else 600.0 if n == 1 else ttl)
             now_m = time.monotonic()
-            if ssc and ssc != qa:
+            if narrowed:
                 key = f"{qa}|{ssc}"
                 fresh = not (self._scoped_quarantine.get(key, 0.0) > now_m)
                 self._q_evict(self._scoped_quarantine, 2048)
                 self._scoped_quarantine[key] = now_m + ttl
                 return fresh
-            fresh = qa not in self._local_quarantine
-            if fresh:
-                sub = _q_net(qa)
-                if sub:
-                    # At most 64 quarantined addresses per IPv4 /24 and 64 quarantined /64s per IPv6 /48. The count
-                    # holds live quarantines only: at the limit, those that are over are dropped before it decides.
-                    n = self._q_sub.get(sub, 0)
-                    if n >= _Q_SUB_MAX:
-                        self._q_sweep(now_m)
-                        n = self._q_sub.get(sub, 0)
-                        if n >= _Q_SUB_MAX:
-                            return False
-                    self._q_sub[sub] = n + 1
-                self._q_evict(self._local_quarantine, 4096)
+            fresh, step = self._q_store(qa, a, now_m, ttl)
+        if step == "56":
+            self._log("warn", "quarantine_widened", f"A whole IPv6 /56 network is quarantined now: {_Q_WIDE_56_AFTER} of its /64 networks were already quarantined, so one client seems to hold the whole /56. Set quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN to \"off\" to keep quarantines to single /64 networks.", 60.0)
+        elif step == "48":
+            self._log("warn", "quarantine_widened", f"A whole IPv6 /48 network is quarantined now: {_Q_SUB_MAX} of its /64 networks were already quarantined, so one client seems to hold the whole /48. Set quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN to \"56\" or \"off\" to quarantine less.", 60.0)
+        return fresh
+
+    def _q_store(self, qa: str, a, now_m: float, ttl: float) -> tuple:
+        """Records an unscoped quarantine, with the lock held. Returns (new, step): `new` is False when the client was
+        quarantined already or cannot be; `step` is "56" or "48" when a whole network was quarantined in place of the
+        /64 (see quarantine_widen).
+
+        Per IPv4 /24 at most 64 addresses are quarantined (the 65th is not). An IPv6 client is named by its /64, and
+        one that holds more than that is quarantined as a whole: when a /56 already holds 8 live /64 quarantines,
+        the next fresh /64 of it quarantines the /56; when a /48 already holds 64, the next fresh /64 of it
+        quarantines the /48. The /64 quarantines under a wider one run out by themselves."""
+        v6 = qa.endswith("/64")
+        wide = self._wide_quarantine
+        names = _q_wide_names(a) if v6 and self._widen != "off" else ()
+        if wide and names:
+            for name in (names[1], names[0]):
+                exp = wide.get(name)
+                if exp is not None:
+                    if exp > now_m:
+                        wide[name] = now_m + ttl  # a client that is quarantined already keeps its quarantine running
+                        return False, ""
+                    self._q_delete(wide, name)
+        if qa in self._local_quarantine:
             self._local_quarantine[qa] = now_m + ttl
-            return fresh
+            return False, ""
+        sub = _q_net(qa)
+        sub56 = ""
+        if sub:
+            # At most 64 quarantined addresses per IPv4 /24 and 64 quarantined /64s per IPv6 /48. The counts hold live
+            # quarantines only: at a limit, those that are over are dropped before it decides.
+            if names:
+                sub56 = names[0]
+                n56 = self._q_sub.get(sub56, 0)
+                if n56 >= _Q_WIDE_56_AFTER:
+                    self._q_sweep(now_m)
+                    if self._q_sub.get(sub56, 0) >= _Q_WIDE_56_AFTER:
+                        self._q_put_wide(sub56, now_m + ttl)
+                        return True, "56"
+            n = self._q_sub.get(sub, 0)
+            if n >= _Q_SUB_MAX:
+                self._q_sweep(now_m)
+                n = self._q_sub.get(sub, 0)
+                if n >= _Q_SUB_MAX:
+                    if names and self._widen == "48":
+                        self._q_put_wide(names[1], now_m + ttl)
+                        return True, "48"
+                    return False, ""
+            self._q_sub[sub] = n + 1
+            if sub56:
+                self._q_sub[sub56] = self._q_sub.get(sub56, 0) + 1
+        self._q_evict(self._local_quarantine, 4096)
+        self._local_quarantine[qa] = now_m + ttl
+        return True, ""
+
+    def _q_put_wide(self, name: str, until: float) -> None:
+        self._q_evict(self._wide_quarantine, _Q_WIDE_MAX)
+        self._wide_quarantine[name] = until
+
+    def _q_wide_hit(self, a) -> bool:
+        """Whether the /56 or the /48 of this client is quarantined as a whole at this moment. Called only while a
+        whole network is quarantined at all."""
+        for name in _q_wide_names(a):
+            if self._q_hit(self._wide_quarantine, name):
+                return True
+        return False
+
+    def _q_live(self, a, sa: str) -> bool:
+        """Whether this client is in the local quarantine at this moment: under its own name, or under the name of its
+        /56 or its /48."""
+        return bool((self._local_quarantine and self._q_hit(self._local_quarantine, _q_key(a, sa)))
+                    or (self._wide_quarantine and self._q_wide_hit(a)))
 
     def _q_held(self, ip: str) -> bool:
         """Whether this address (text) is in the local quarantine at this moment."""
         a = _parse_ip(ip)
-        return a is not None and self._q_hit(self._local_quarantine, _q_key(a, str(a)))
+        return a is not None and self._q_live(a, str(a))
 
     def _q_hit(self, store: dict, key: str) -> bool:
         exp = store.get(key)
@@ -3464,6 +3586,8 @@ class Shield:
         if a is None or _is_protected_ip(a):
             return "blocklist" if scope_ok and block.has(sc, ssc) else ""
         if self._local_quarantine and self._q_hit(self._local_quarantine, _q_key(a, sa)):
+            return "quarantine"
+        if self._wide_quarantine and self._q_wide_hit(a):
             return "quarantine"
         if sc is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{_q_key(a, sa)}|{_q_key(sc, ssc)}"):
             return "quarantine"
@@ -4410,6 +4534,12 @@ class Shield:
             self._usage_host(host)
         return None
 
+    def _q_wide_stats(self, now_m: float) -> dict:
+        """How many whole networks are quarantined at this moment, by size."""
+        live = [k for k, exp in list(self._wide_quarantine.items()) if exp > now_m]
+        n56 = sum(1 for k in live if k.endswith("/56"))
+        return {"56": n56, "48": len(live) - n56}
+
     def stats(self) -> dict:
         """A snapshot for dashboards, `npx redme-shield doctor`, and the observe -> enforce decision."""
         c = self._c
@@ -4452,6 +4582,7 @@ class Shield:
             "test_requests": c["tests"],
             "overhead": {"samples": n, "p50_us": pick(0.5), "p99_us": pick(0.99), "max_us": round(srt[-1], 2) if n else None},
             "quarantine": {"ips": len(self._local_quarantine), "scoped": len(self._scoped_quarantine), "ttl_s": self.quarantine_ttl},
+            "quarantine_wide": self._q_wide_stats(now),
             "fleet": {"enabled": self._fleet_on, "addresses": len(self._fleet), "refused": self._fleet_n["refused"]},
             "dlp": {"enabled": self._dlp_on, "local": self._dlp_cap, "mode": self._dlp.mode if self._dlp is not None else "off",
                     "rules": self._dlp.rules if self._dlp is not None else 0, "env_values": self._dlp_vault.size if self._dlp_vault is not None else 0,
@@ -4701,7 +4832,7 @@ class Shield:
             return None
         own = tok["orig"] == self._orig(sa)
         # Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
-        held = self._q_hit(self._local_quarantine, _q_key(a, sa)) or (own and wall - tok["t"] < (120.0 if self._escalate else self.quarantine_ttl))
+        held = self._q_live(a, sa) or (own and wall - tok["t"] < (120.0 if self._escalate else self.quarantine_ttl))
         if not held:
             # Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
             if not own:
