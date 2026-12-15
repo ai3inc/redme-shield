@@ -1483,3 +1483,77 @@ func TestDLPWhatIsLookedAtIsDecidedFromTheHeadersThatAreSent(t *testing.T) {
 		}
 	}
 }
+
+// Text without any value in it, cut at random places with the wait ending after every piece, must come out as it went in.
+// The words below are the ones that begin like a value. The generator and the seed are fixed (and those of the Node test:
+// the same texts are checked), so every run checks the same texts.
+func TestDLPTextWithoutAValueComesOutUnchangedHoweverItIsCutAndWhereverTheWaitEnds(t *testing.T) {
+	v := loadDLPVectors(t)
+	seed := uint32(0x2f6e2b1)
+	rnd := func(n int) int { seed = seed*1103515245 + 12345; return int((seed >> 8) % uint32(n)) }
+	words := []string{"The", "file", "starts", "with", "-----BEGIN PRIVATE KEY-----", "and", "then", "base64", "lines", "follow.", "state-of-the-art",
+		`{"delta":-12345}`, "- milk", "$ ls -la", "zz-test-plan", "zz-", "zz-testing", "ZZKY", "ZZKYoto", "zzm_", "zzdb://localhost:5432/app",
+		"zzcache://cache-1:6379", "zzdb://app:${DB_PASSWORD}@db/x", "zzdb://app:password@db/x", "order 5500 0000 0000 0004 1234", "2024 1215 0930 1122",
+		"4111", "1111 1111", "data: {\"t\":\"-\"}\n\n", "-----BEGIN", "-----BEGIN PRIVATE KEY-----\nis the first line", "PRIVATE KEY-----", "-----END PRIVATE KEY-----",
+		"Qw3rTy", "Qw3rTy-zz", "Qw3rTy-zz-violin", "eyJhbGciOi", `\n`, `"`, ",", ".", "\n", "키 머리 줄", "sk-learn", "token", "s", "z"}
+	// Words are divided as in text: glued together, the ones above would add up to something that is a value in all but length.
+	seps := []string{" ", " ", " ", "\n", ", ", `": "`, ". ", "/", "\t", "="}
+	// Every rule that only counts replaces, cards are masked, and the values of the environment are looked for as well.
+	policy := map[string]any{}
+	for k, val := range v.Policy {
+		policy[k] = val
+	}
+	var rules []any
+	for _, r := range v.Policy["rules"].([]any) {
+		rule := map[string]any{}
+		for k, val := range r.(map[string]any) {
+			rule[k] = val
+		}
+		if rule["act"] == "detect" {
+			rule["act"] = "swap"
+			if rule["kind"] == "luhn_card" {
+				rule["act"] = "mask"
+			}
+		}
+		rules = append(rules, rule)
+	}
+	policy["rules"] = rules
+	sh := dlpLocalShield(v.Seed)
+	const texts = 4000
+	checked := 0
+	for n := 0; n < texts; n++ {
+		var sb strings.Builder
+		for w := 3 + rnd(10); w > 0; w-- {
+			sb.WriteString(words[rnd(len(words))])
+			sb.WriteString(seps[rnd(len(seps))])
+		}
+		whole := []byte(sb.String())
+		if r := dlpTry(sh, policy, [][]byte{whole}, "swap", v.IP, v.Env, 0, nil); !bytes.Equal(r.out, whole) {
+			continue // the words happened to add up to a value
+		}
+		var parts [][]byte
+		var every []int
+		for at := 0; at < len(whole); {
+			end := at + 1 + rnd(24)
+			if end > len(whole) {
+				end = len(whole)
+			}
+			parts = append(parts, append([]byte(nil), whole[at:end]...))
+			every = append(every, len(every))
+			at = end
+		}
+		r := dlpTry(sh, policy, parts, "swap", v.IP, v.Env, 0, every)
+		if !bytes.Equal(r.out, whole) {
+			q := make([]string, len(parts))
+			for i, p := range parts {
+				q[i] = string(p)
+			}
+			t.Fatalf("changed: %q\n got %q", q, r.out)
+		}
+		checked++
+	}
+	if checked < texts*3/4 {
+		t.Fatalf("only %d texts were checked", checked)
+	}
+	t.Logf("%d of %d texts checked", checked, texts)
+}

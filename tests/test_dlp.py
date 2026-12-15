@@ -680,6 +680,22 @@ class TestResponses(Paired):
         for k in kept:
             self.assertEqual(rest_out[k], body[k], k)
         self.assertGreater(sum(1 for k, b in enumerate(body) if k not in kept and rest_out[k] != b), 0.8 * (len(body) - len(kept)))
+        # In a JSON string a line end is a backslash and a letter: both stay, also where the cut is between them (the
+        # rest then starts with the letter) - but not after a backslash that is itself escaped.
+        head = b'{"k":"-----BEGIN PRIVATE KEY-----\\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSi'
+        rest = b'nAgEAAoIBAQC7zzTEST\\nzzMIIEvAIBADA\\nQkLm-----END PRIVATE KEY-----\\n"}'
+        _, got = out_of([head + b"\\", rest])
+        part = rest[:rest.index(b"-")]
+        rest_out = got[len(head) + 1:]
+        self.assertEqual(len(rest_out), len(rest))
+        self.assertEqual(rest_out[len(part):], rest[len(part):])
+        kept = {k for k, b in enumerate(part) if b == 92 or k == 0 or part[k - 1] == 92}
+        self.assertEqual(len(kept), 5)
+        for k in kept:
+            self.assertEqual(rest_out[k], part[k], k)
+        self.assertGreater(sum(1 for k in range(len(part)) if k not in kept and rest_out[k] != part[k]), 0.8 * (len(part) - len(kept)))
+        _, got = out_of([head + b"\\\\", rest])
+        self.assertNotEqual(got[len(head) + 2], rest[0], "after an escaped backslash the next character is not part of an escape")
         # A value that is only masked is masked in the rest too, whole.
         _, got = out_of([b"zzm_AbCdEfGh01", b"23456789AbCdEf and on"])
         self.assertEqual(got, b"zzm_AbCdEfGh01" + b"*" * 14 + b" and on")
@@ -696,6 +712,48 @@ class TestResponses(Paired):
         self.assertEqual(eng.release(st), b"zz-test-Ab3dEf6hIj9k")
         self.assertTrue(st.done)
         self.assertEqual((st.why, st.carry, st.cont), ("error", b"", None))
+
+    def test_text_without_a_value_comes_out_unchanged_however_it_is_cut_and_wherever_the_wait_ends(self):
+        # Text without any value in it, cut at random places with the wait ending after every piece, must come out as
+        # it went in. The words below are the ones that begin like a value. The seed is fixed: every run checks the same
+        # texts (the generator is the one of the Node.js test, so the texts are the same there).
+        seed = [0x2f6e2b1]
+
+        def rnd(n):
+            seed[0] = (seed[0] * 1103515245 + 12345) & 0xFFFFFFFF
+            return (seed[0] >> 8) % n
+
+        words = ["The", "file", "starts", "with", "-----BEGIN PRIVATE KEY-----", "and", "then", "base64", "lines", "follow.", "state-of-the-art",
+                 '{"delta":-12345}', "- milk", "$ ls -la", "zz-test-plan", "zz-", "zz-testing", "ZZKY", "ZZKYoto", "zzm_", "zzdb://localhost:5432/app",
+                 "zzcache://cache-1:6379", "zzdb://app:${DB_PASSWORD}@db/x", "zzdb://app:password@db/x", "order 5500 0000 0000 0004 1234", "2024 1215 0930 1122",
+                 "4111", "1111 1111", 'data: {"t":"-"}\n\n', "-----BEGIN", "-----BEGIN PRIVATE KEY-----\nis the first line", "PRIVATE KEY-----", "-----END PRIVATE KEY-----",
+                 "Qw3rTy", "Qw3rTy-zz", "Qw3rTy-zz-violin", "eyJhbGciOi", "\\n", '"', ",", ".", "\n", "키 머리 줄", "sk-learn", "token", "s", "z"]
+        # Words are divided as in text: glued together, the ones above would add up to something that is a value in all but length.
+        seps = [" ", " ", " ", "\n", ", ", '": "', ". ", "/", "\t", "="]
+        policy = dict(V["policy"], budget_us=50000, rules=[dict(r, act="mask" if r["kind"] == "luhn_card" else "swap") if r["act"] == "detect" else r for r in V["policy"]["rules"]])
+
+        def scan(parts, release_after):
+            return LOCAL._dlp_try(policy, parts, mode="swap", ip=V["ip"], env=V["env"], clock=lambda: 0.0, release_after=release_after)
+
+        texts = 4000
+        checked = 0
+        for _ in range(texts):
+            text = ""
+            for _w in range(3 + rnd(10)):
+                text += words[rnd(len(words))] + seps[rnd(len(seps))]
+            whole = text.encode()
+            if b"".join(scan([whole], ())["out"]) != whole:
+                continue   # the words happened to add up to a value
+            parts = []
+            at = 0
+            while at < len(whole):
+                n = 1 + rnd(24)
+                parts.append(whole[at:at + n])
+                at += n
+            res = scan(parts, tuple(range(len(parts))))
+            self.assertEqual(b"".join(res["out"]).decode("latin1"), whole.decode("latin1"), f"changed: {[p.decode('utf-8', 'replace') for p in parts]}")
+            checked += 1
+        self.assertGreater(checked, texts * 0.75, f"only {checked} texts were checked")
 
     def test_asgi_other_messages_and_failures_pass(self):
         h = self.paired()

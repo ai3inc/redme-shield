@@ -59,10 +59,11 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 - **Node.js, Python, Go: a value written in two pieces.** When your application writes a value in two pieces and the
   wait for the second one ends (100 ms; WSGI waits for the next piece and replaces the whole value), the first piece
   still goes out as written, as before, and what follows of the value is now replaced, so the two pieces do not add
-  up to the value. This happens only when the first piece was the start of a value beyond doubt (the whole first
-  line of a key block, a prefix with eight characters after it, eight characters of a value you named, the start of
-  a password in an address, twelve digits of a card number). Text that only ends like the start of a value (a
-  hyphen, the first letters of a prefix) is not touched.
+  up to the value. This happens only when the first piece was the start of a value beyond doubt: the first line of
+  a key block with 32 characters of the key after it, a prefix with eight characters of more than one kind after
+  it, twelve characters of a value you named, eight characters of a password in an address. Text that only begins
+  like a value (a hyphen, the first letters of a prefix, the first line of a key block named in a sentence, a port
+  number) is not touched, and neither are digits: a card number is only known by its last digit.
 - **Go: follow-up pages.** A page that was not written takes back only what was counted for it.
 - **Go: a request with a very large number of header lines** costs a fixed, small amount of work.
 - **Go: the response check** decides from the headers that are actually sent whether a response is looked at; a

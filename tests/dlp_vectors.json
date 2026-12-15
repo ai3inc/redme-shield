@@ -1410,7 +1410,7 @@
    }
   },
   {
-   "name": "a card number written in two pieces: the digits that follow are covered",
+   "name": "a card number written in two pieces is not taken as begun: its check digit comes last",
    "pieces": [
     "card 4111 1111 1111",
     " 1111 next"
@@ -1423,7 +1423,115 @@
     "hits": [],
     "why": "",
     "partial": 1,
-    "out": "card 4111 1111 1111 **** next"
+    "out": "card 4111 1111 1111 1111 next"
+   }
+  },
+  {
+   "name": "a list of numbers in groups of four with a pause",
+   "pieces": [
+    "order 5500 0000 0000",
+    " 0004 1234 and 2024 1215 0930",
+    " 1122 3344"
+   ],
+   "release_after": [
+    0,
+    1
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 2,
+    "out": "order 5500 0000 0000 0004 1234 and 2024 1215 0930 1122 3344"
+   }
+  },
+  {
+   "name": "text that names the first line of a key block, with a pause inside the next word",
+   "pieces": [
+    "The file starts with -----BEGIN PRIVATE KEY----- and th",
+    "en base64 lines follow."
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "The file starts with -----BEGIN PRIVATE KEY----- and then base64 lines follow."
+   }
+  },
+  {
+   "name": "the first line of a key block, a line end and a pause: too little to tell",
+   "pieces": [
+    "-----BEGIN PRIVATE KEY-----\n",
+    "and then the lines of the key, MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "-----BEGIN PRIVATE KEY-----\nand then the lines of the key, MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+   }
+  },
+  {
+   "name": "a key block inside a JSON string in two pieces",
+   "pieces": [
+    "{\"key\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+    "ggSjAgEAAoIBAQC7\\n-----END RSA PRIVATE KEY-----\\n\"}"
+   ],
+   "release_after": [
+    0
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 1,
+    "out": "{\"key\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwwCqydv3ZAoaaTnms\\n-----END RSA PRIVATE KEY-----\\n\"}"
+   }
+  },
+  {
+   "name": "an address with a port and no password, with a pause inside the port",
+   "pieces": [
+    "zzdb://localhost:5",
+    "432/app and zzcache://cache-1:63",
+    "79"
+   ],
+   "release_after": [
+    0,
+    1
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 2,
+    "out": "zzdb://localhost:5432/app and zzcache://cache-1:6379"
+   }
+  },
+  {
+   "name": "an address whose password is a placeholder or a plain word, with a pause",
+   "pieces": [
+    "zzdb://app:${DB_PASS",
+    "WORD}@db/x zzdb://app:password",
+    "s@db/x"
+   ],
+   "release_after": [
+    0,
+    1
+   ],
+   "split": "none",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 2,
+    "out": "zzdb://app:${DB_PASSWORD}@db/x zzdb://app:passwords@db/x"
    }
   },
   {
@@ -1513,10 +1621,10 @@
    }
   },
   {
-   "name": "a key block: only after its whole first line went out is what follows replaced",
+   "name": "a key block in two pieces: what follows its first line and 32 characters is replaced",
    "pieces": [
-    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg",
-    "kqhkiG9w0BAQEFAASCBKcwggSj\nAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n"
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+    "ggSjAgEAAoIBAQC7ab\nAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n"
    ],
    "release_after": [
     0
@@ -1526,7 +1634,7 @@
     "hits": [],
     "why": "",
     "partial": 1,
-    "out": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgozUE5abRsl2VHG0lXjzJx+gXZ6\n4JNMpacDD4Is\n-----END PRIVATE KEY-----\n"
+    "out": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwcUdOMHRglGlBuuzTSi\nFCi02byDn7nN\n-----END PRIVATE KEY-----\n"
    }
   },
   {

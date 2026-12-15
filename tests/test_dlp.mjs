@@ -767,3 +767,33 @@ test('a rules document with the same sequence number is accepted, a lower one re
     assert.equal(h.s.blocked({ ip: '45.1.1.3' }), false);
   } finally { h.restore(); }
 });
+
+// Text without any value in it, cut at random places with the wait ending after every piece, must come out as it
+// went in. The words below are the ones that begin like a value. The seed is fixed: every run checks the same texts.
+test('text without a value comes out unchanged however it is cut and wherever the wait ends', () => {
+  let seed = Number(process.env.REDME_SHIELD_TEST_SEED) || 0x2f6e2b1;
+  const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+  const words = ['The', 'file', 'starts', 'with', '-----BEGIN PRIVATE KEY-----', 'and', 'then', 'base64', 'lines', 'follow.', 'state-of-the-art',
+    '{"delta":-12345}', '- milk', '$ ls -la', 'zz-test-plan', 'zz-', 'zz-testing', 'ZZKY', 'ZZKYoto', 'zzm_', 'zzdb://localhost:5432/app',
+    'zzcache://cache-1:6379', 'zzdb://app:${DB_PASSWORD}@db/x', 'zzdb://app:password@db/x', 'order 5500 0000 0000 0004 1234', '2024 1215 0930 1122',
+    '4111', '1111 1111', 'data: {"t":"-"}\n\n', '-----BEGIN', '-----BEGIN PRIVATE KEY-----\nis the first line', 'PRIVATE KEY-----', '-----END PRIVATE KEY-----',
+    'Qw3rTy', 'Qw3rTy-zz', 'Qw3rTy-zz-violin', 'eyJhbGciOi', '\\n', '"', ',', '.', '\n', '키 머리 줄', 'sk-learn', 'token', 's', 'z'];
+  // Words are divided as in text: glued together, the ones above would add up to something that is a value in all but length.
+  const seps = [' ', ' ', ' ', '\n', ', ', '": "', '. ', '/', '\t', '='];
+  const policy = { ...V.policy, budget_us: 50000, rules: V.policy.rules.map((r) => (r.act === 'detect' ? { ...r, act: r.kind === 'luhn_card' ? 'mask' : 'swap' } : r)) };
+  const scan = (parts, releaseAfter) => local._dlpTry(policy, parts, { mode: 'swap', ip: V.ip, env: V.env, clock: () => 0, releaseAfter });
+  let checked = 0;
+  const texts = Number(process.env.REDME_SHIELD_TEST_TEXTS) || 4000;
+  for (let t = 0; t < texts; t++) {
+    let text = '';
+    for (let w = 3 + rnd(10); w > 0; w--) text += words[rnd(words.length)] + seps[rnd(seps.length)];
+    const whole = Buffer.from(text);
+    if (!Buffer.concat(scan([whole], []).out).equals(whole)) continue; // the words happened to add up to a value
+    const parts = [];
+    for (let at = 0; at < whole.length;) { const n = 1 + rnd(24); parts.push(whole.subarray(at, at + n)); at += n; }
+    const res = scan(parts.map((p) => Buffer.from(p)), parts.map((_, i) => i));
+    assert.equal(Buffer.concat(res.out).toString('latin1'), whole.toString('latin1'), `changed: ${JSON.stringify(parts.map((p) => p.toString()))}`);
+    checked++;
+  }
+  assert.ok(checked > texts * 0.75, `only ${checked} texts were checked`);
+});

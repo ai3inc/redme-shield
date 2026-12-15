@@ -1071,11 +1071,10 @@ def _dlp_run_rx(table: bytes):
     return re.compile(b"[" + re.escape(bytes(c for c in range(256) if table[c])) + b"]*")
 
 
-# Bytes a value can go on with after a piece of it was let go (see _DlpEngine.release): [a key block, a card number,
-# anything else]. A key block goes on over line ends, a card number over digits, spaces and dashes.
+# Bytes a value can go on with after a piece of it was let go (see _DlpEngine.release): [a key block, an address].
+# A key block goes on over line ends; a prefixed value goes on in the characters its rule names (the rule's own set).
 _DLP_GOES_ON = (
     _dlp_run_rx(_dlp_table(_DLP_ALPHABETS["b64"] + b"=\r\n\\")),
-    _dlp_run_rx(_dlp_table(b"0123456789 -")),
     _dlp_run_rx(bytes(1 if 33 <= c < 127 and chr(c) not in "\"'<>\\`@,;&(){}[]" else 0 for c in range(256))),
 )
 _DLP_DIGIT_RX = re.compile(rb"[0-9]")
@@ -1308,9 +1307,9 @@ _DLP_CARD_ENT = _DlpEnt(b"", "card", None)   # what is held when the candidate i
 class _DlpCont:
     """What a value that was let go before it was whole needs from the piece that follows (see _DlpEngine.release)."""
 
-    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at")
+    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at", "esc")
 
-    def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int, rest=None):
+    def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int, rest=None, esc: bool = False):
         self.rule = rule
         self.ok = ok            # the bytes the value can go on with (a compiled run)
         self.alpha = alpha
@@ -1320,6 +1319,7 @@ class _DlpCont:
         self.left = left        # bytes that may still be replaced
         self.rest = rest        # a value the operator named is known: the value itself, of which `at` bytes have gone out
         self.at = length
+        self.esc = esc          # the last byte that went out was a backslash: the byte after it stays
 
 
 class _DlpState:
@@ -1740,9 +1740,16 @@ class _DlpEngine:
                     if not isinstance(buf, bytearray):
                         buf = bytearray(buf)
                     fill = None if cont.mask else self._filler(cont.rule, j, cont.alpha)
+                    # White space stays, and so does a backslash with the character after it (a line end inside a JSON string).
+                    esc = cont.esc
                     for k in range(j):
-                        if buf[k] > 32 and buf[k] != 92:
+                        if esc:
+                            esc = False
+                        elif buf[k] == 92:
+                            esc = True
+                        elif buf[k] > 32:
                             buf[k] = _DLP_STAR if fill is None else fill[k]
+                    cont.esc = esc
                     st.changed = True
                 cont.len += j
                 cont.left -= j
@@ -1867,20 +1874,55 @@ class _DlpEngine:
 
     @staticmethod
     def _started(held, c: bytes) -> bool:
-        """Whether what waited (`c`) is the start of a value beyond doubt, by the kind of entry that held it."""
+        """Whether what waited (`c`) is the start of a value beyond doubt, not text that mentions one or begins like one:
+        a key block with its first line, a line end and 32 characters of key material; a prefixed value with its prefix
+        and eight characters of more than one kind; a value the operator named with twelve characters; an address with
+        eight characters of a password that is no plain word, port number or placeholder. A card number is never taken
+        as begun: its check digit comes last."""
         typ = held.type
         if typ == "pem":
-            return c.find(b"PRIVATE KEY-----") >= 11             # the whole first line went out
+            j = c.find(b"PRIVATE KEY-----")
+            if j < 11:
+                return False
+            j += 16
+            body = j
+            n = len(c)
+            # the line end: CR, LF, or the two characters \r, \n of a key inside a JSON string
+            while j < n:
+                if c[j] == 13 or c[j] == 10:
+                    j += 1
+                elif c[j] == 92 and j + 1 < n and (c[j + 1] == 110 or c[j + 1] == 114):
+                    j += 2
+                else:
+                    break
+            if j == body:
+                return False
+            k = j
+            while k < n and k - j < 32 and _DLP_B64[c[k]]:
+                k += 1
+            return k - j >= 32
         if typ == "vault":
-            return 8 <= len(c) < len(held.a)
+            return 12 <= len(c) < len(held.a)
         if typ == "prefix" or typ == "fixed":
-            return len(c) >= len(held.a) + 8
+            a = len(held.a)
+            if len(c) < a + 8:
+                return False
+            # a word or a name in one kind of letter is not a value: two of lower case, upper case and digits are needed
+            return ((1 if _DLP_LOWER_RX.search(c, a) else 0) + (1 if _DLP_UPPER_RX.search(c, a) else 0) + (1 if _DLP_DIGIT_RX.search(c, a) else 0)) >= 2
         if typ == "uri":
             at = c.find(b"://")
             colon = -1 if at < 0 else c.find(b":", at + 3)
-            return 0 <= colon < len(c) - 1
-        if typ == "card":
-            return sum(1 for b in c if 48 <= b <= 57) >= 12
+            # with the @ in what waited, the password was whole and has been looked at
+            if colon < 0 or c.find(b"@", colon) >= 0:
+                return False
+            ln = len(c) - colon - 1
+            if ln < 8 or c[colon + 1] in (36, 123, 37, 91, 42, 40):   # a placeholder: $VAR {x} %s [x] *** (x)
+                return False
+            if ln < 16:
+                classes = ((1 if _DLP_LOWER_RX.search(c, colon + 1) else 0) | (2 if _DLP_UPPER_RX.search(c, colon + 1) else 0)
+                           | (4 if _DLP_DIGIT_RX.search(c, colon + 1) else 0) | (8 if _DLP_OTHER_RX.search(c, colon + 1) else 0))
+                return classes not in (1, 2, 4, 8)
+            return True
         return False
 
     def release(self, st: _DlpState):
@@ -1896,12 +1938,13 @@ class _DlpEngine:
         st.partial += 1
         try:
             rule = (held.rule or self._luhn) if held is not None else None
-            if rule is None or not self.swap or rule["act"] == "detect" or st.done:
+            # Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
+            if rule is None or not self.swap or rule["act"] == "detect" or st.done or held.type == "card":
                 st.tail = (st.tail + c[-4:])[-4:]
                 return c
             st.carry = c
             out = self.feed(st, b"", True)
-            waited = out   # what waited, as the last look left it (the Node.js engine looks at the same bytes: a card number it masked has fewer digits)
+            waited = out   # what waited, as the last look left it (the Node.js engine looks at the same bytes: a value it replaced is read as replaced)
             if st.carry:
                 out = (out + st.carry) if out else st.carry
                 st.carry = b""
@@ -1910,12 +1953,14 @@ class _DlpEngine:
             # ends with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
             if not st.done and self._started(held, waited):
                 typ = held.type
-                st.cont = _DlpCont(rule, _DLP_GOES_ON[0] if typ == "pem" else _DLP_GOES_ON[1] if typ == "card" else _DLP_GOES_ON[2],
+                # a prefixed value goes on in the characters its rule names, nothing else
+                st.cont = _DlpCont(rule, _DLP_GOES_ON[0] if typ == "pem" else held.run if (typ == "prefix" or typ == "fixed") and held.run is not None else _DLP_GOES_ON[1],
                                    _DLP_ALPHABETS["b64"] if typ == "pem" else (held.alpha or _DLP_ALPHABETS["b62"]),
-                                   typ == "card" or rule["act"] == "mask", len(c),
+                                   rule["act"] == "mask", len(c),
                                    (rule.get("min") or 0) if typ in ("prefix", "fixed") else 0,
                                    16384 if typ == "pem" else len(held.a) - len(c) if typ == "vault" else 512,
-                                   held.a if typ == "vault" else None)
+                                   held.a if typ == "vault" else None,
+                                   len(waited) > 0 and waited[-1] == 92 and not (len(waited) > 1 and waited[-2] == 92))
             return out
         except Exception:
             st.done = True

@@ -1318,7 +1318,12 @@ class DlpEngine {
         if (j > 0 && (ct.rest ? open || ct.at === ct.rest.length : open || ct.len + j >= ct.min)) {
           if (!own) { buf = Buffer.from(buf); own = true; }
           const fill = ct.mask ? null : this.#filler(ct.rule, j, ct.alpha);
-          for (let k = 0; k < j; k++) if (buf[k] > 32 && buf[k] !== 92) buf[k] = fill ? fill[k] : 42;
+          // White space stays, and so does a backslash with the character after it (a line end inside a JSON string).
+          for (let k = 0; k < j; k++) {
+            if (ct.esc) { ct.esc = false; continue; }
+            if (buf[k] === 92) ct.esc = true;
+            else if (buf[k] > 32) buf[k] = fill ? fill[k] : 42;
+          }
           st.changed = true;
         }
         ct.len += j;
@@ -1415,7 +1420,8 @@ class DlpEngine {
     if (!c || !c.length) return c;
     st.partial++;
     const rule = held ? (held.rule || this.#luhn) : null;
-    if (!rule || !this.swap || rule.act === 'detect' || st.done) {
+    // Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
+    if (!rule || !this.swap || rule.act === 'detect' || st.done || held.type === 'card') {
       for (let k = Math.max(0, c.length - 4); k < c.length; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = c[k]; }
       return c;
     }
@@ -1429,33 +1435,65 @@ class DlpEngine {
       const type = held.type;
       st.cont = {
         rule,
-        ok: type === 'pem' ? DLP_GOES_ON[0] : type === 'card' ? DLP_GOES_ON[1] : DLP_GOES_ON[2],
+        // a prefixed value goes on in the characters its rule names, nothing else
+        ok: type === 'pem' ? DLP_GOES_ON[0] : (type === 'prefix' || type === 'fixed') && held.set ? held.set : DLP_GOES_ON[2],
         alpha: type === 'pem' ? DLP_ALPHABETS.b64 : (held.alpha || DLP_ALPHABETS.b62),
         mask: type === 'card' || rule.act === 'mask',
         len: c.length,
         min: type === 'prefix' || type === 'fixed' ? (rule.min || 0) : 0,
         left: type === 'pem' ? 16384 : type === 'vault' ? held.a.length - c.length : 512,
         rest: type === 'vault' ? held.a : null,
+        esc: c.length > 0 && c[c.length - 1] === 92 && !(c.length > 1 && c[c.length - 2] === 92),
         at: c.length,
       };
     }
     return out;
   }
 
-  // True when the bytes that waited are the start of a value of this kind, not only the start of its first word:
-  // a key block with its whole first line, a prefixed value with its prefix and eight characters, a value the
-  // operator named with eight characters, an address with the start of a password, a card number with 12 digits.
+  // True when the bytes that waited are the start of a value of this kind beyond doubt, not text that mentions
+  // one or begins like one: a key block with its first line, a line end and 32 characters of key material; a
+  // prefixed value with its prefix and eight characters of more than one kind; a value the operator named with twelve characters; an
+  // address with eight characters of a password that is no plain word, port number or placeholder. A card number
+  // is never taken as begun: its check digit comes last.
   static #started(held, c) {
     const type = held.type;
-    if (type === 'pem') return c.indexOf(DLP_PEM_HEAD_END) >= 11;
-    if (type === 'vault') return c.length >= 8 && c.length < held.a.length;
-    if (type === 'prefix' || type === 'fixed') return c.length >= held.a.length + 8;
+    if (type === 'pem') {
+      let j = c.indexOf(DLP_PEM_HEAD_END);
+      if (j < 11) return false;
+      j += 16;
+      const body = j;
+      // the line end: CR, LF, or the two characters \r, \n of a key inside a JSON string
+      for (;;) {
+        if (c[j] === 13 || c[j] === 10) j++;
+        else if (c[j] === 92 && (c[j + 1] === 110 || c[j + 1] === 114)) j += 2;
+        else break;
+      }
+      if (j === body) return false;
+      let k = j;
+      while (k < c.length && k - j < 32 && DLP_B64[c[k]]) k++;
+      return k - j >= 32;
+    }
+    if (type === 'vault') return c.length >= 12 && c.length < held.a.length;
+    if (type === 'prefix' || type === 'fixed') {
+      if (c.length < held.a.length + 8) return false;
+      // a word or a name in one kind of letter is not a value: two of lower case, upper case and digits are needed
+      let classes = 0;
+      for (let k = held.a.length; k < c.length; k++) classes |= DLP_CLASS[c[k]] & 7;
+      return classes !== 0 && (classes & (classes - 1)) !== 0;
+    }
     if (type === 'uri') {
       const at = c.indexOf('://');
       const colon = at < 0 ? -1 : c.indexOf(58, at + 3);
-      return colon >= 0 && colon < c.length - 1;
+      // with the @ in what waited, the password was whole and has been looked at
+      if (colon < 0 || c.indexOf(64, colon) >= 0) return false;
+      const len = c.length - colon - 1;
+      if (len < 8) return false;
+      const f = c[colon + 1];
+      if (f === 36 || f === 123 || f === 37 || f === 91 || f === 42 || f === 40) return false;
+      let classes = 0;
+      for (let k = colon + 1; k < c.length; k++) classes |= DLP_CLASS[c[k]];
+      return !(len < 16 && (classes === 1 || classes === 2 || classes === 4 || classes === 8));
     }
-    if (type === 'card') { let d = 0; for (let k = 0; k < c.length; k++) if (c[k] >= 48 && c[k] <= 57) d++; return d >= 12; }
     return false;
   }
 }

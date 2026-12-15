@@ -6247,9 +6247,10 @@ var (
 	dlpPEMEnd        = []byte("-----END ")
 	dlpPEMLabel      = []byte("PRIVATE KEY")
 	dlpPEMHeadEnd    = []byte("PRIVATE KEY-----")
-	// Bytes a value can go on with after a piece of it was let go (see dlpEngine.release): [a key block, a card number,
-	// anything else]. A key block goes on over line ends, a card number over digits, spaces and dashes.
-	dlpGoesOn = func() [3]*[256]uint8 {
+	// Bytes a value can go on with after a piece of it was let go (see dlpEngine.release): [a key block, an address].
+	// A key block goes on over line ends. (A prefixed value goes on in the characters its rule names, a card number
+	// never goes on, a value from the environment is known.)
+	dlpGoesOn = func() [2]*[256]uint8 {
 		const ends = "\"'<>\\`@,;&(){}[]"
 		other := &[256]uint8{}
 		for c := 33; c < 127; c++ {
@@ -6258,7 +6259,7 @@ var (
 		for i := 0; i < len(ends); i++ {
 			other[ends[i]] = 0
 		}
-		return [3]*[256]uint8{dlpTable(dlpAlphabets["b64"] + "=\r\n\\"), dlpTable("0123456789 -"), other}
+		return [2]*[256]uint8{dlpTable(dlpAlphabets["b64"] + "=\r\n\\"), other}
 	}()
 )
 
@@ -6694,6 +6695,7 @@ type dlpCont struct {
 	left  int         // how many more bytes at most
 	rest  []byte      // a value from the environment is known: only its own remaining bytes are replaced (nil for the others)
 	at    int         // where in rest the next byte is
+	esc   bool        // the byte before is a backslash: the next byte stays (a line end inside a JSON string)
 }
 
 // dlpEngine is a policy section made ready for use. It is only ever reached through a pointer.
@@ -7374,8 +7376,15 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 			if !ct.mask {
 				fill = e.filler(ct.rule, j, ct.alpha)
 			}
+			// White space stays, and so does a backslash with the byte after it (a line end inside a JSON string).
 			for k := 0; k < j; k++ {
-				if buf[k] > 32 && buf[k] != '\\' {
+				if ct.esc {
+					ct.esc = false
+					continue
+				}
+				if buf[k] == '\\' {
+					ct.esc = true
+				} else if buf[k] > 32 {
 					if fill != nil {
 						buf[k] = fill[k]
 					} else {
@@ -7555,7 +7564,8 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 			rule = e.luhn
 		}
 	}
-	if rule == nil || !e.swap || rule.Act == "detect" || st.done {
+	// Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
+	if rule == nil || !e.swap || rule.Act == "detect" || st.done || held.typ == dlpTCard {
 		for k := len(c) - 4; k < len(c); k++ {
 			if k >= 0 {
 				st.tail[0], st.tail[1], st.tail[2], st.tail[3] = st.tail[1], st.tail[2], st.tail[3], c[k]
@@ -7573,16 +7583,19 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 	// What follows is replaced only when what waited is the start of a value beyond doubt: a piece that merely ends
 	// with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
 	if !st.done && dlpStarted(held, c) {
-		ct := &dlpCont{rule: rule, ok: dlpGoesOn[2], alpha: dlpB62, mask: held.typ == dlpTCard || rule.Act == "mask", have: len(c), left: 512}
+		ct := &dlpCont{rule: rule, ok: dlpGoesOn[1], alpha: dlpB62, mask: rule.Act == "mask", have: len(c), left: 512,
+			esc: len(c) > 0 && c[len(c)-1] == '\\' && !(len(c) > 1 && c[len(c)-2] == '\\')}
 		if held.alpha != "" {
 			ct.alpha = held.alpha
 		}
 		switch held.typ {
 		case dlpTPEM:
 			ct.ok, ct.alpha, ct.left = dlpGoesOn[0], dlpAlphabets["b64"], 16384
-		case dlpTCard:
-			ct.ok = dlpGoesOn[1]
 		case dlpTPrefix, dlpTFixed:
+			// a prefixed value goes on in the characters its rule names, nothing else
+			if held.set != nil {
+				ct.ok = held.set
+			}
 			ct.min = rule.Min
 		case dlpTVault:
 			ct.rest, ct.at, ct.left = held.a, len(c), len(held.a)-len(c)
@@ -7592,32 +7605,77 @@ func (e *dlpEngine) release(st *dlpState) (out []byte) {
 	return out
 }
 
-// dlpStarted: the bytes that waited are the start of a value of this kind, not only the start of its first word: a key
-// block with its whole first line, a prefixed value with its prefix and eight characters, a value the operator named
-// with eight characters (and not all of it), an address with the start of a password, a card number with 12 digits.
+// dlpStarted: the bytes that waited are the start of a value of this kind beyond doubt, not text that mentions one or
+// begins like one: a key block with its first line, a line end and 32 characters of key material; a prefixed value with
+// its prefix and eight characters of more than one kind; a value the operator named with twelve characters (and not all
+// of it); an address with eight characters of a password that is no plain word, port number or placeholder. A card
+// number is never taken as begun: its check digit comes last.
 func dlpStarted(held *dlpEnt, c []byte) bool {
 	switch held.typ {
 	case dlpTPEM:
-		return bytes.Index(c, dlpPEMHeadEnd) >= 11
+		j := bytes.Index(c, dlpPEMHeadEnd)
+		if j < 11 {
+			return false
+		}
+		j += len(dlpPEMHeadEnd)
+		body := j
+		// the line end: CR, LF, or the two characters \r, \n of a key inside a JSON string
+		for j < len(c) {
+			if c[j] == '\r' || c[j] == '\n' {
+				j++
+			} else if c[j] == '\\' && j+1 < len(c) && (c[j+1] == 'n' || c[j+1] == 'r') {
+				j += 2
+			} else {
+				break
+			}
+		}
+		if j == body {
+			return false
+		}
+		k := j
+		for k < len(c) && k-j < 32 && dlpB64[c[k]] == 1 {
+			k++
+		}
+		return k-j >= 32
 	case dlpTVault:
-		return len(c) >= 8 && len(c) < len(held.a)
+		return len(c) >= 12 && len(c) < len(held.a)
 	case dlpTPrefix, dlpTFixed:
-		return len(c) >= len(held.a)+8
+		if len(c) < len(held.a)+8 {
+			return false
+		}
+		// a word or a name in one kind of letter is not a value: two of lower case, upper case and digits are needed
+		classes := uint8(0)
+		for _, b := range c[len(held.a):] {
+			classes |= dlpClass[b] & 7
+		}
+		return classes != 0 && classes&(classes-1) != 0
 	case dlpTURI:
 		at := bytes.Index(c, []byte("://"))
 		if at < 0 {
 			return false
 		}
 		colon := bytes.IndexByte(c[at+3:], ':')
-		return colon >= 0 && at+3+colon < len(c)-1
-	case dlpTCard:
-		digits := 0
-		for _, b := range c {
-			if b >= '0' && b <= '9' {
-				digits++
-			}
+		if colon < 0 {
+			return false
 		}
-		return digits >= 12
+		colon += at + 3
+		// with the @ in what waited, the password was whole and has been looked at
+		if bytes.IndexByte(c[colon:], '@') >= 0 {
+			return false
+		}
+		n := len(c) - colon - 1
+		if n < 8 {
+			return false
+		}
+		switch c[colon+1] {
+		case '$', '{', '%', '[', '*', '(':
+			return false
+		}
+		classes := uint8(0)
+		for _, b := range c[colon+1:] {
+			classes |= dlpClass[b]
+		}
+		return !(n < 16 && (classes == 1 || classes == 2 || classes == 4 || classes == 8))
 	}
 	return false
 }
