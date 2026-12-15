@@ -139,8 +139,14 @@ export interface ShieldOptions {
   dlp?: 'off' | 'detect' | 'swap';
   /** Path prefixes whose responses are never looked at (also `REDME_SHIELD_DLP_ALLOW_PATHS`, comma-separated). */
   dlpAllowPaths?: string[];
-  /** Also look for the secrets found in this process's environment (default false; also `REDME_SHIELD_DLP_ENV=1`). */
-  dlpEnv?: boolean;
+  /**
+   * Names of environment variables whose values are looked for as well (also `REDME_SHIELD_DLP_ENV=NAME1,NAME2`).
+   * They are named one by one: `true` / `=1` ("all of them") is not taken and looks for nothing. A variable whose name
+   * says the value is public or not a secret (a publishable or site key, an id, a name, an address) is left out.
+   */
+  dlpEnv?: string[] | string | boolean;
+  /** Also replace a value found that way when `dlp` is `'swap'` (also `REDME_SHIELD_DLP_ENV_SWAP=1`). Without it such a value is only counted. */
+  dlpEnvSwap?: boolean;
   /** `false`: do not add `Cache-Control: private, no-store` to a response in which a value was replaced. */
   dlpNoStore?: boolean;
   /**
@@ -255,9 +261,9 @@ export interface ShieldStats {
   fleet: { enabled: boolean; addresses: number; refused: number };
   /** Response check: what is in force and what it found. Values are never part of this. */
   dlp: {
-    enabled: boolean; local: 'off' | 'detect' | 'swap'; mode: 'off' | 'detect' | 'swap'; rules: number; envValues: number;
+    enabled: boolean; local: 'off' | 'detect' | 'swap'; mode: 'off' | 'detect' | 'swap'; rules: number; envValues: number; envNamesRefused: number; envNeedsNames: boolean; envSwap: boolean;
     responses: number; hits: number; swapped: number; swappedUntracked: number; masked: number; partial: number;
-    skipped: { budget: number; binary: number; size: number; error: number }; byClass: Record<string, number>;
+    skipped: { budget: number; binary: number; size: number; error: number; encoded: number }; byClass: Record<string, number>;
   };
   /** Follow-up pages: what is in force and how much was served. */
   maze: {

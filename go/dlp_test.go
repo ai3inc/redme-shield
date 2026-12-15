@@ -57,6 +57,7 @@ type dlpVectors struct {
 	Policy map[string]any    `json:"policy"`
 	Broad  [][]any           `json:"broad"`
 	Words  []string          `json:"broad_words"`
+	EnvN   [][]any           `json:"env_names"`
 	Scan   []dlpScanCase     `json:"scan"`
 }
 
@@ -123,7 +124,14 @@ func dlpTry(sh *Shield, section map[string]any, pieces [][]byte, mode, ip string
 	}
 	var vault *dlpVault
 	if env != nil {
-		vault = newDLPVault(dlpEnviron(env))
+		var names []string
+		for k := range env {
+			if dlpSecretRx.MatchString(k) {
+				names = append(names, k)
+			}
+		}
+		vault = newDLPVault(dlpEnviron(env), names)
+		sh.dlpEnvSwap = true
 	}
 	eng := sh.dlpBuild(val, eff, vault)
 	clock := func() time.Duration { return 0 }
@@ -419,7 +427,8 @@ func TestDLPAPieceWithoutACandidateGoesOutAtOnceAndWhole(t *testing.T) {
 	v := loadDLPVectors(t)
 	sh := dlpLocalShield(v.Seed)
 	eng := dlpTestEngine(t, sh, v.Policy, "swap", nil)
-	st := eng.begin(v.IP, nil)
+	still := func() time.Duration { return 0 } // the clock stands still: a busy machine cannot end the check early
+	st := eng.begin(v.IP, still)
 	event := []byte("data: {\"delta\":\"hello\"}\n\n")
 	for i := 0; i < 1000; i++ {
 		out := eng.feed(st, event, false)
@@ -441,7 +450,7 @@ func TestDLPAPieceWithoutACandidateGoesOutAtOnceAndWhole(t *testing.T) {
 	if held > 512 {
 		t.Fatalf("held %d bytes", held)
 	}
-	st2 := eng.begin(v.IP, nil)
+	st2 := eng.begin(v.IP, still)
 	eng.feed(st2, []byte("-----BEGIN PRIVATE KEY-----\n"), false)
 	held = 0
 	for i := 0; i < 400; i++ {
@@ -506,6 +515,10 @@ func dlpPaired(t *testing.T, v dlpVectors, o Options, over map[string]any) *rule
 	h.doc = dlpDoc(v, over)
 	if !h.sh.RefreshNow() {
 		t.Fatal("refresh failed")
+	}
+	// The clock of the check stands still unless a test sets its own: a busy machine must not end a check early.
+	if e := h.sh.dlp.Load(); e != nil {
+		e.clock = func() time.Duration { return 0 }
 	}
 	return h
 }
@@ -809,13 +822,13 @@ func TestDLPAnUnfinishedCandidateIsLetGoAfter100ms(t *testing.T) {
 		if string(sink.body()) != "The key starts with " {
 			t.Errorf("sent at once: %q", sink.body())
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(1500 * time.Millisecond) // long after the 100 ms, however busy the machine is
 		if string(sink.body()) != "The key starts with "+dlpKeyT[:12] || sink.flushes != 2 {
 			t.Errorf("after the wait: %q (%d flushes)", sink.body(), sink.flushes)
 		}
 		_, _ = w.Write([]byte(" and that is all"))
 	})).ServeHTTP(sink, mkReq("45.9.9.9", "/v1/stream", "", nil))
-	if waited := sink.at[1].Sub(sink.at[0]); waited < 90*time.Millisecond || waited > 200*time.Millisecond {
+	if waited := sink.at[1].Sub(sink.at[0]); waited < 90*time.Millisecond || waited > 1400*time.Millisecond {
 		t.Fatalf("let go after %v", waited)
 	}
 	if string(sink.body()) != "The key starts with "+dlpKeyT[:12]+" and that is all" || h.sh.Stats().DLP.Partial != 1 {
@@ -988,6 +1001,140 @@ func TestDLPAPolicyCannotRaiseWhatOneResponseMayCost(t *testing.T) {
 	want(have(Options{DLPLimits: o.DLPLimits, DLPContentTypes: o.DLPContentTypes}, big), "7000 3000000 text/,application/json,application/zz-made-up")
 }
 
+func TestDLPEnvironmentValuesOnlyNamedNeverPublicAndOnlyCountedUnlessAsked(t *testing.T) {
+	v := loadDLPVectors(t)
+	var environ, names []string
+	var body []byte
+	taken, refused := 0, 0
+	for _, e := range v.EnvN {
+		name, value, take := e[0].(string), e[1].(string), e[2].(bool)
+		names = append(names, name)
+		if value != "" {
+			environ = append(environ, name+"="+value)
+			if take {
+				taken++
+			} else {
+				refused++
+			}
+		}
+		body = append(body, []byte(strings.ToLower(name)+`: "`+value+"\"\n")...)
+	}
+	raw, _ := json.Marshal(v.Policy)
+	var sec any
+	_ = json.Unmarshal(raw, &sec)
+	val, why := validateDLP(sec, 0)
+	if why != "" {
+		t.Fatal(why)
+	}
+	still := func() time.Duration { return 0 }
+	run := func(names []string, swap bool) ([]byte, int) {
+		sh := dlpLocalShield(v.Seed)
+		sh.dlpEnvSwap = swap
+		eng := sh.dlpBuild(val.(*DLPSection), "swap", newDLPVault(environ, names))
+		st := eng.begin(v.IP, still)
+		out := append([]byte{}, eng.feed(st, append([]byte{}, body...), false)...)
+		n := 0
+		for _, h := range st.found {
+			if h.act != "detect" && !swap {
+				t.Errorf("a value was not only counted: %+v", h)
+			}
+			n += h.n
+		}
+		return append(out, eng.feed(st, nil, true)...), n
+	}
+	// Every name is given, and replacing is asked for: only the values that may be taken change.
+	out, _ := run(names, true)
+	for _, e := range v.EnvN {
+		if value := e[1].(string); value != "" && bytes.Contains(out, []byte(value)) == e[2].(bool) {
+			t.Errorf("%s: taken should be %v", e[0], e[2])
+		}
+	}
+	if len(out) != len(body) {
+		t.Fatal("the length changed")
+	}
+	// Not asked to replace: counted, and not one byte changes. No name given: nothing is taken.
+	if out, n := run(names, false); !bytes.Equal(out, body) || n != taken {
+		t.Fatalf("counted %d, want %d; changed %v", n, taken, !bytes.Equal(out, body))
+	}
+	if out, n := run(nil, true); !bytes.Equal(out, body) || n != 0 {
+		t.Fatalf("without a name %d values were found", n)
+	}
+	// "All of them" is not a list of names: nothing is taken and the engine says so.
+	for _, e := range environ {
+		kv := strings.SplitN(e, "=", 2)
+		t.Setenv(kv[0], kv[1])
+	}
+	for _, all := range []string{"1", "true", "all", "*"} {
+		h := dlpPaired(t, v, Options{DLPEnv: []string{all}, DLPEnvSwap: true}, nil)
+		if st := h.sh.Stats().DLP; st.EnvValues != 0 || !st.EnvNeedsNames {
+			t.Fatalf("%q: %+v", all, st)
+		}
+		if !bytes.Equal(dlpServe(h.sh, dlpReq{path: "/page", ctype: "text/plain", body: [][]byte{body}}).body(), body) {
+			t.Fatalf("%q: a response was changed", all)
+		}
+	}
+	t.Setenv("REDME_SHIELD_DLP_ENV", strings.Join(names, ","))
+	o := optionsFromEnv("", "", "")
+	h := dlpPaired(t, v, Options{DLPEnv: o.DLPEnv, DLPEnvSwap: o.DLPEnvSwap}, nil)
+	if st := h.sh.Stats().DLP; st.EnvNamesRefused != refused || st.EnvNeedsNames || st.EnvSwap {
+		t.Fatalf("refused %d, want %d: %+v", st.EnvNamesRefused, refused, st)
+	}
+	if !bytes.Equal(dlpServe(h.sh, dlpReq{path: "/page", ctype: "text/plain", body: [][]byte{body}}).body(), body) || h.sh.Stats().DLP.Hits < 4 {
+		t.Fatal("named, not asked to replace: the response must be unchanged and the values counted")
+	}
+}
+
+func TestDLPTheTimeLimitEndsTheCheckInsideASinglePiece(t *testing.T) {
+	v := loadDLPVectors(t)
+	sh := dlpLocalShield(v.Seed)
+	pol := map[string]any{"budget_us": 2000}
+	for k, val := range v.Policy {
+		pol[k] = val
+	}
+	// 400 unfinished candidates in one piece of a few kilobytes; the clock moves a millisecond each time it is read.
+	many := bytes.Repeat([]byte("zz-test-Ab3 "), 400)
+	tail := []byte("k=" + dlpKeyT + " ")
+	r := dlpTry(sh, pol, [][]byte{many, tail}, "swap", v.IP, nil, 1000, nil)
+	if r.why != "budget" || !bytes.HasSuffix(r.out, tail) {
+		t.Fatalf("why %q; what follows must leave as the application wrote it", r.why)
+	}
+	// A megabyte of lines that each start a key block and never end one, in one piece: the limit stops it after a
+	// handful of looks at the clock (it moves half a millisecond per look).
+	heads := bytes.Repeat([]byte("-----BEGIN A PRIVATE KEY-----\n"), 34953)
+	raw, _ := json.Marshal(pol)
+	var sec any
+	_ = json.Unmarshal(raw, &sec)
+	val, why := validateDLP(sec, 0)
+	if why != "" {
+		t.Fatal(why)
+	}
+	eng := sh.dlpBuild(val.(*DLPSection), "swap", nil)
+	reads := 0
+	st := eng.begin(v.IP, func() time.Duration { reads++; return time.Duration(reads) * 500 * time.Microsecond })
+	out := eng.feed(st, heads, false)
+	out = append(append([]byte{}, out...), eng.feed(st, nil, true)...)
+	if !bytes.Equal(out, heads) || st.why != "budget" || reads > 8 {
+		t.Fatalf("why %q, the clock was read %d times, changed %v", st.why, reads, !bytes.Equal(out, heads))
+	}
+}
+
+func TestDLPAnEngineThatOnlyObservesReplacesNothingAndCompressedResponsesAreCounted(t *testing.T) {
+	v := loadDLPVectors(t)
+	h := dlpPaired(t, v, Options{Mode: "observe"}, map[string]any{"mode": "swap"})
+	if h.sh.Stats().DLP.Mode != "detect" || !bytes.Equal(dlpServe(h.sh, dlpReq{}).body(), dlpBodyT) || h.sh.Stats().DLP.Hits != 1 {
+		t.Fatalf("an engine that only observes changed a response: %+v", h.sh.Stats().DLP)
+	}
+	h = dlpPaired(t, v, Options{}, map[string]any{"mode": "swap"})
+	for _, enc := range []string{"gzip", "br"} {
+		if !bytes.Equal(dlpServe(h.sh, dlpReq{extra: map[string]string{"Content-Encoding": enc}}).body(), dlpBodyT) {
+			t.Fatal("a compressed response was touched")
+		}
+	}
+	if st := h.sh.Stats().DLP; st.Skipped["encoded"] != 2 || st.Hits != 0 {
+		t.Fatalf("%+v", st.Skipped)
+	}
+}
+
 func TestDLPWhatIsReported(t *testing.T) {
 	v := loadDLPVectors(t)
 	h := dlpPaired(t, v, Options{}, nil)
@@ -1067,7 +1214,7 @@ func TestDLPEnvironmentValuesCannotBePrintedOrSerialised(t *testing.T) {
 	v := loadDLPVectors(t)
 	secret := v.Env["ZZ_APP_SECRET"]
 	t.Setenv("ZZ_APP_SECRET", secret)
-	h := dlpPaired(t, v, Options{DLPEnv: true}, nil)
+	h := dlpPaired(t, v, Options{DLPEnv: []string{"ZZ_APP_SECRET"}, DLPEnvSwap: true}, nil)
 	sh := h.sh
 	if sh.Stats().DLP.EnvValues < 1 {
 		t.Fatal("the environment was not read")

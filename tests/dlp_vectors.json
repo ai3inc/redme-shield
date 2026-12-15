@@ -1,5 +1,5 @@
 {
- "note": "Shared vectors for the response check, read by the Node.js, Python and Go tests. Every prefix, scheme, key and number here is made up for the tests. \"split\": \"all\" means the body is also fed in two pieces at every position and must give the same bytes. \"broad_words\" is the whole table of words no rule may be anchored on, sorted: every engine holds exactly these.",
+ "note": "Shared vectors for the response check, read by the Node.js, Python and Go tests. Every prefix, scheme, key and number here is made up for the tests. \"split\": \"all\" means the body is also fed in two pieces at every position and must give the same bytes. \"broad_words\" is the whole table of words no rule may be anchored on, sorted: every engine holds exactly these. \"env_names\": [name, value, taken] \u2014 whether the value of an environment variable the operator named is looked for; a name that says the value is public or not a secret is left out even when named.",
  "seed": "zz-test-seed-0123456789abcdef",
  "ip": "45.9.9.9",
  "env": {
@@ -1352,5 +1352,102 @@
     "out": "a=zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd b=zz-test-cf08_09685c952781dce40ae99dfc85f71cf3OB994w "
    }
   }
+ ],
+ "env_names": [
+  [
+   "STRIPE_PUBLISHABLE_KEY",
+   "zzMadeUp-pub1-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "NEXT_PUBLIC_FIREBASE_API_KEY",
+   "zzMadeUp-pub2-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "RECAPTCHA_SITE_KEY",
+   "zzMadeUp-pub3-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "VAPID_PUBLIC_KEY",
+   "zzMadeUp-pub4-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+   "zzMadeUp-pub5-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "TURNSTILE_SITEKEY",
+   "zzMadeUp-pub6-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "NEXT_PUBLIC_POSTHOG_KEY",
+   "zzMadeUp-pub7-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "VITE_MAPS_KEY",
+   "zzMadeUp-pub8-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "REACT_APP_SEARCH_KEY",
+   "zzMadeUp-pub9-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "KEYCLOAK_REALM",
+   "zzMadeUp-name1-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "SESSION_COOKIE_NAME_TOKEN",
+   "zzMadeUp-name2-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "OAUTH_CLIENT_ID",
+   "zzMadeUp-name3-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "ZZ_KEY_PATH",
+   "zzMadeUp-name4-0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "ZZ_PAY_KEY",
+   "pk_test_zzMadeUp0123456789abcdefGHIJKLMNOPQRSTUV",
+   false
+  ],
+  [
+   "GOOGLE_MAPS_API_KEY",
+   "zzMadeUp-named1-0123456789abcdefGHIJKLMNOPQRSTUV",
+   true
+  ],
+  [
+   "ALGOLIA_SEARCH_API_KEY",
+   "zzMadeUp-named2-0123456789abcdefGHIJKLMNOPQRSTUV",
+   true
+  ],
+  [
+   "STRIPE_SECRET_KEY",
+   "zzMadeUp-secret1-0123456789abcdefGHIJKLMNOPQRSTUV",
+   true
+  ],
+  [
+   "DATABASE_PASSWORD",
+   "zzMadeUp-secret2-0123456789abcdefGHIJKLMNOPQRSTUV",
+   true
+  ],
+  [
+   "ZZ_NOT_SET",
+   "",
+   false
+  ]
  ]
 }

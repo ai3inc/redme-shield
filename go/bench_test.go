@@ -190,8 +190,9 @@ func benchDLPShield(b *testing.B, o Options) *Shield {
 		map[string]any{"id": "u1", "kind": "uri_password", "class": "db_uri", "schemes": []any{"zzdb", "zzcache", "zzqueue"}, "act": "swap"},
 		map[string]any{"id": "c1", "kind": "luhn_card", "class": "card", "act": "mask"},
 		map[string]any{"id": "v1", "kind": "vault", "class": "env_secret", "act": "swap"})
-	if o.DLPEnv {
+	if o.DLPEnvSwap {
 		for i := 0; i < 64; i++ {
+			o.DLPEnv = append(o.DLPEnv, fmt.Sprintf("ZZ_BENCH_SECRET_%d", i))
 			b.Setenv(fmt.Sprintf("ZZ_BENCH_SECRET_%d", i), string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[i%62])+"zZ-Bench_0123456789-"+fmt.Sprintf("%020x", uint64(i)*0x9e3779b97f4a7c15))
 		}
 	}
@@ -201,7 +202,7 @@ func benchDLPShield(b *testing.B, o Options) *Shield {
 	if o.DLP != "" {
 		want = o.DLP
 	}
-	if !h.sh.RefreshNow() || h.sh.Stats().DLP.Mode != want || (o.DLPEnv && h.sh.Stats().DLP.EnvValues < 64) {
+	if !h.sh.RefreshNow() || h.sh.Stats().DLP.Mode != want || (o.DLPEnvSwap && h.sh.Stats().DLP.EnvValues < 64) {
 		b.Fatalf("the benchmark policy was not applied: %+v", h.sh.Stats().DLP)
 	}
 	return h.sh
@@ -273,7 +274,7 @@ func BenchmarkDLPOn10kJSON(b *testing.B) {
 }
 func BenchmarkDLPOnVault6410kJSON(b *testing.B) {
 	j, _, _, _ := benchDLPBodies()
-	benchDLP(b, benchDLPShield(b, Options{DLP: "swap", DLPEnv: true}), "application/json", j, 0)
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap", DLPEnvSwap: true}), "application/json", j, 0)
 }
 func BenchmarkDLPOff1mHTML(b *testing.B) {
 	_, h, _, _ := benchDLPBodies()
@@ -282,6 +283,26 @@ func BenchmarkDLPOff1mHTML(b *testing.B) {
 func BenchmarkDLPOn1mHTML(b *testing.B) {
 	_, h, _, _ := benchDLPBodies()
 	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "text/html; charset=utf-8", h, 0)
+}
+
+// The costliest text there is for the check: a megabyte of lines that each start a key block and never end one.
+func benchWorst1m() []byte {
+	return bytes.Repeat([]byte("-----BEGIN A PRIVATE KEY-----\n"), 1048576/30+1)[:1048576]
+}
+func BenchmarkDLPOffWorst1m(b *testing.B) {
+	benchDLP(b, benchDLPShield(b, Options{}), "text/plain; charset=utf-8", benchWorst1m(), 0)
+}
+func BenchmarkDLPOnWorst1m(b *testing.B) {
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "text/plain; charset=utf-8", benchWorst1m(), 0)
+}
+
+// The same lines, sixteen megabytes written as one piece: the end of a key block is looked for within the length of
+// a block, so the time limit still ends the check close to the limit.
+func BenchmarkDLPOffWorst16m(b *testing.B) {
+	benchDLP(b, benchDLPShield(b, Options{}), "text/plain; charset=utf-8", bytes.Repeat(benchWorst1m(), 16), 0)
+}
+func BenchmarkDLPOnWorst16m(b *testing.B) {
+	benchDLP(b, benchDLPShield(b, Options{DLP: "swap"}), "text/plain; charset=utf-8", bytes.Repeat(benchWorst1m(), 16), 0)
 }
 func BenchmarkDLPOffSSEPiece(b *testing.B) {
 	_, _, p, _ := benchDLPBodies()

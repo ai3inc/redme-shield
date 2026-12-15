@@ -872,8 +872,20 @@ function validateDlp(sec) {
 // Values taken from the process environment for the `vault` rule. They are kept in this module only: nothing
 // that prints, serialises or reports an engine can reach them.
 const DLP_VAULTS = new WeakMap();
+// A named variable is still left out when its name says the value is public or is not a secret at all (a
+// publishable or site key, a client id, a name, a path, an address), or when the value starts like a publishable key.
+const DLP_ENV_NOT_RX = /PUBLIC|PUBLISHABLE|SITE_?KEY|ANON|CLIENT_?ID|^(?:VITE|REACT_APP|GATSBY)_|(?:^|_)(?:ID|NAME|REALM|PATH|URL)(?:_|$)/i;
+const DLP_ENV_NAME_RX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+// `dlpEnv` / REDME_SHIELD_DLP_ENV: the names of the variables, never "all of them". Returns { names, all }.
+function dlpEnvNames(v) {
+  const list = Array.isArray(v) ? v : typeof v === 'string' ? envList(v) : [];
+  const all = v === true || (list.length === 1 && ['1', 'true', 'on', 'yes', 'all', '*'].includes(String(list[0]).toLowerCase()));
+  return { all, names: all ? [] : [...new Set(list.filter((x) => typeof x === 'string' && DLP_ENV_NAME_RX.test(x)))].slice(0, DLP_VAULT_MAX) };
+}
 class DlpVault {
-  constructor(env, extra) {
+  // `names`: the variables the operator named. `extra`: the engine's own secrets.
+  constructor(env, extra, names = []) {
+    this.refused = 0;
     const found = [];
     const seen = new Set();
     const take = (v) => {
@@ -884,8 +896,11 @@ class DlpVault {
       found.push(Buffer.from(s, 'latin1'));
     };
     for (const v of extra) take(v);
-    for (const name of Object.keys(env).sort()) {
-      if (/KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL/i.test(name)) take(env[name]);
+    for (const name of [...names].sort()) {
+      const value = env[name];
+      if (value === undefined || value === '') continue;
+      if (DLP_ENV_NOT_RX.test(name) || /^pk_/.test(String(value))) { this.refused++; continue; }
+      take(value);
     }
     DLP_VAULTS.set(this, found);
     this.size = found.length;
@@ -938,7 +953,7 @@ class DlpEngine {
   #salt;
   #luhn = null;
   #m = { s: 0, e: 0, next: 0 };
-  constructor(value, mode, { key, pfxU, canaryIn, mint, vault = null, allow = [], limits = null, ctMay = DLP_CT_MAY }) {
+  constructor(value, mode, { key, pfxU, canaryIn, mint, vault = null, envSwap = false, allow = [], limits = null, ctMay = DLP_CT_MAY }) {
     this.mode = mode;
     this.swap = mode === 'swap';
     // The lower of what the policy says and what is allowed here; a kind of content outside the allowed ones is left out.
@@ -962,7 +977,8 @@ class DlpEngine {
     };
     const anchored = [];
     for (const r of value.rules) {
-      if (r.kind === 'vault') { if (vault) for (const v of DLP_VAULTS.get(vault) || []) add(v, 'vault', r); }
+      // An environment value is counted; it is replaced only where the operator asked for that as well.
+      if (r.kind === 'vault') { if (vault) { const vr = envSwap ? r : { ...r, act: 'detect' }; for (const v of DLP_VAULTS.get(vault) || []) add(v, 'vault', vr); } }
       else if (r.kind === 'prefix_token' || r.kind === 'fixed_token') anchored.push([Buffer.from(r.anchor), r.kind === 'fixed_token' ? 'fixed' : 'prefix', r, { set: DLP_SETS[r.charset], mixed: !['hex', 'b32upper'].includes(r.charset), canary: r.charset === 'b64url' || r.charset === 'alnum_dash_us', alpha: DLP_ALPHABETS[r.charset] }]);
       else if (r.kind === 'uri_password') for (const sc of r.schemes) anchored.push([Buffer.from(`${sc}://`), 'uri', r, {}]);
       else if (r.kind === 'pem_block') anchored.push([DLP_PEM_BEGIN, 'pem', r, {}]);
@@ -1076,7 +1092,9 @@ class DlpEngine {
     }
     const body = j + 5;
     const cap = i + DLP_PEM_MAX;
-    let e = buf.indexOf(DLP_PEM_END, body);
+    // The end is looked for within the longest block that is looked at, never to the end of the piece.
+    let e = buf.subarray(body, Math.min(n, cap + 9)).indexOf(DLP_PEM_END);
+    if (e >= 0) e += body;
     if (e >= 0 && e + 9 > n) e = -1;
     if (e < 0 || e + 9 > cap) {
       if (e < 0 && n < cap && !final) {
@@ -1239,6 +1257,7 @@ class DlpEngine {
       const act = { act: 'detect' };
       let hold = -1;
       let check = 16384;
+      let looked = 0;
       for (let i = dlpSkip(buf, 0, n, first, pair, st.tail[3]); i < n; i = dlpSkip(buf, i + 1, n, first, pair, st.tail[3])) {
         const b = buf[i];
         let f = first[b];
@@ -1250,7 +1269,9 @@ class DlpEngine {
           else if (i + 3 < n && !(first[buf[i + 1]] & first[buf[i + 2]] & first[buf[i + 3]] & 2)) f &= 1;
         }
         if (f === 0) continue;
-        if (i >= check) {
+        // The time spent on this response is looked at every 16 KiB and every 32 candidates, inside a piece too.
+        if (i >= check || ++looked >= 32) {
+          looked = 0;
           check = i + 16384;
           if (st.spent + (st.clock() - t0) > this.budgetMs) { st.done = true; st.why = 'budget'; break; }
         }
@@ -1925,10 +1946,17 @@ export class Shield {
         this._dlpLocal[k] = policyInt(v, lo, POLICY_MAX_INT) ? Math.min(v, hi) : dflt;
       }
       this._dlpCtMay = DLP_CT_MAY.concat((opts.dlpContentTypes ?? envList(process.env.REDME_SHIELD_DLP_CONTENT_TYPES)).filter((x) => typeof x === 'string' && DLP_CT_RX.test(x)).slice(0, 16));
-      const useEnv = opts.dlpEnv === undefined ? envFlag(process.env.REDME_SHIELD_DLP_ENV) : opts.dlpEnv === true;
-      this._dlpVault = this._dlpOn && useEnv ? new DlpVault(process.env, [this._sec, seed]) : null;
+      // `dlpEnv`: the names of environment variables whose values are looked for as well. They are named one by
+      // one; "all of them" is not taken (a public key in the environment would be treated as a secret). A value
+      // found this way is counted; it is replaced only with `dlpEnvSwap` on top of `dlp: 'swap'`.
+      const envGiven = dlpEnvNames(opts.dlpEnv === undefined ? String(process.env.REDME_SHIELD_DLP_ENV || '') : opts.dlpEnv === false ? '' : opts.dlpEnv);
+      this._dlpEnvAll = envGiven.all;
+      this._dlpEnvSwap = opts.dlpEnvSwap === undefined ? envFlag(process.env.REDME_SHIELD_DLP_ENV_SWAP) : opts.dlpEnvSwap === true;
+      this._dlpVault = this._dlpOn && envGiven.names.length ? new DlpVault(process.env, [this._sec, seed], envGiven.names) : null;
+      if (this._dlpOn && envGiven.all) this._log('warn', 'dlp_env_names', 'REDME_SHIELD_DLP_ENV / dlpEnv must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). "All of them" is not taken, so no environment value is looked for.');
+      if (this._dlpVault && this._dlpVault.refused) this._log('warn', 'dlp_env_public', `${this._dlpVault.refused} of the variables named in REDME_SHIELD_DLP_ENV / dlpEnv look public or are not secrets (a publishable or site key, an id, a name, an address) and are not looked for.`);
       this._dlp = null;
-      this._dlpN = { scanned: 0, hits: 0, swapped: 0, untracked: 0, masked: 0, partial: 0, skipped: { budget: 0, binary: 0, size: 0, error: 0 }, byClass: Object.create(null), win: { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 } };
+      this._dlpN = { scanned: 0, hits: 0, swapped: 0, untracked: 0, masked: 0, partial: 0, skipped: { budget: 0, binary: 0, size: 0, error: 0, encoded: 0 }, byClass: Object.create(null), win: { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 } };
       this._dlpSeen = new Map();
     }
     // Follow-up pages (see mazeRender): off unless switched on here. `maze: 'observe'` only counts the requests
@@ -3330,20 +3358,20 @@ export class Shield {
     return cb;
   }
 
-  _dlpBuild(value, mode, vault) {
+  _dlpBuild(value, mode, vault, envSwap = this._dlpEnvSwap) {
     if (!this._dlpKey) Object.defineProperty(this, '_dlpKey', { value: crypto.createHmac('sha256', this._ck).update('redme-shield/v1/dlp-fill').digest(), enumerable: false });
-    return new DlpEngine(value, mode, { key: this._dlpKey, pfxU: this._pfxU, canaryIn: (t) => this._canaryIn(t), mint: (ip) => this.mintCanary(ip, 'dlp'), vault, allow: this._dlpAllow, limits: this._dlpLocal, ctMay: this._dlpCtMay });
+    return new DlpEngine(value, mode, { key: this._dlpKey, pfxU: this._pfxU, canaryIn: (t) => this._canaryIn(t), mint: (ip) => this.mintCanary(ip, 'dlp'), vault, envSwap, allow: this._dlpAllow, limits: this._dlpLocal, ctMay: this._dlpCtMay });
   }
 
   // Runs the response check over `pieces` (strings or Buffers) the way the middleware does, without a server: for
   // tests. `section` is a `dlp` policy section as the rule server sends it, `mode` the local setting. Returns
   // { reason } when the section is refused, else { out: Buffer[], hits, why, partial }.
-  _dlpTry(section, pieces, { mode = 'swap', ip = '', env = null, clock, releaseAfter = [] } = {}) {
+  _dlpTry(section, pieces, { mode = 'swap', ip = '', env = null, envNames = null, envSwap = true, clock, releaseAfter = [] } = {}) {
     const v = validateDlp(section);
     if (v.reason) return { reason: v.reason };
     const eff = DLP_MODES[Math.min(DLP_MODES.indexOf(mode), DLP_MODES.indexOf(v.value.mode))];
     if (eff === 'off') return { out: pieces.map((p) => Buffer.from(p)), hits: [], why: 'off', partial: 0 };
-    const eng = this._dlpBuild(v.value, eff, env ? new DlpVault(env, []) : null);
+    const eng = this._dlpBuild(v.value, eff, env ? new DlpVault(env, [], envNames || Object.keys(env).filter((k) => /KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL/i.test(k))) : null, envSwap);
     const st = eng.begin(ip, clock);
     const out = [];
     const hits = [];
@@ -3361,7 +3389,9 @@ export class Shield {
 
   // A validated `dlp` section comes into force at the lower of the local setting and the mode it names.
   _dlpApply(value) {
-    const mode = DLP_MODES[Math.min(DLP_MODES.indexOf(this._dlpCap), DLP_MODES.indexOf(value.mode))];
+    let mode = DLP_MODES[Math.min(DLP_MODES.indexOf(this._dlpCap), DLP_MODES.indexOf(value.mode))];
+    // An engine that only observes changes no response: values are counted, never replaced.
+    if (mode === 'swap' && this.mode !== 'enforce') mode = 'detect';
     this._dlp = mode === 'off' ? null : this._dlpBuild(value, mode, this._dlpVault);
   }
 
@@ -3427,7 +3457,9 @@ export class Shield {
       const ct = header('content-type');
       if (!ct || !eng.ct.some((p) => ct.startsWith(p)) || /charset=["']?(?:utf-?16|utf-?32|ucs)/.test(ct)) return;
       const ce = header('content-encoding');
-      if ((ce && ce !== 'identity') || header('content-range') || header('content-disposition').startsWith('attachment')) return;
+      // Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
+      if (ce && ce !== 'identity') { N.skipped.encoded++; return; }
+      if (header('content-range') || header('content-disposition').startsWith('attachment')) return;
       st = eng.begin(ip);
       N.scanned++; N.win.scanned++;
     };
@@ -3552,7 +3584,7 @@ export class Shield {
       fleet: { enabled: this._fleetOn, addresses: this._fleet.size, refused: this._fleetN.refused },
       dlp: {
         enabled: this._dlpOn, local: this._dlpCap, mode: this._dlp ? this._dlp.mode : 'off', rules: this._dlp ? this._dlp.rules : 0,
-        envValues: this._dlpVault ? this._dlpVault.size : 0, responses: this._dlpN.scanned, hits: this._dlpN.hits, swapped: this._dlpN.swapped,
+        envValues: this._dlpVault ? this._dlpVault.size : 0, envNamesRefused: this._dlpVault ? this._dlpVault.refused : 0, envNeedsNames: this._dlpEnvAll, envSwap: this._dlpEnvSwap, responses: this._dlpN.scanned, hits: this._dlpN.hits, swapped: this._dlpN.swapped,
         swappedUntracked: this._dlpN.untracked, masked: this._dlpN.masked, partial: this._dlpN.partial, skipped: { ...this._dlpN.skipped }, byClass: { ...this._dlpN.byClass },
       },
       maze: {

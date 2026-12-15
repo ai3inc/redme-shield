@@ -1135,13 +1135,30 @@ def _validate_dlp(sec, now: int = 0) -> dict:
     return {"value": out}
 
 
+# A named variable is still left out when its name says the value is public or is not a secret at all (a publishable
+# or site key, a client id, a name, a path, an address), or when the value starts like a publishable key.
+_DLP_ENV_NOT_RX = re.compile(r"PUBLIC|PUBLISHABLE|SITE_?KEY|ANON|CLIENT_?ID|^(?:VITE|REACT_APP|GATSBY)_|(?:^|_)(?:ID|NAME|REALM|PATH|URL)(?:_|$)", re.I)
+_DLP_ENV_NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_DLP_ENV_SECRETISH_RX = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL", re.I)
+
+
+def _dlp_env_names(v) -> tuple:
+    """`dlp_env` / REDME_SHIELD_DLP_ENV: the names of the variables, never "all of them". Returns (names, all)."""
+    items = list(v) if isinstance(v, (list, tuple)) else [x.strip() for x in v.split(",") if x.strip()] if isinstance(v, str) else []
+    everything = v is True or (len(items) == 1 and str(items[0]).lower() in ("1", "true", "on", "yes", "all", "*"))
+    if everything:
+        return (), True
+    return tuple(dict.fromkeys(x for x in items if isinstance(x, str) and _DLP_ENV_NAME_RX.fullmatch(x)))[:_DLP_VAULT_MAX], False
+
+
 class _DlpVault:
     """Values taken from the process environment for the `vault` rule. Nothing that prints, serialises or reports an
-    engine shows them."""
+    engine shows them. `names`: the variables the operator named. `extra`: the engine's own secrets."""
 
-    __slots__ = ("_v", "size")
+    __slots__ = ("_v", "size", "refused")
 
-    def __init__(self, env, extra=()):
+    def __init__(self, env, extra=(), names=()):
+        self.refused = 0
         found: list = []
         seen: set = set()
 
@@ -1156,9 +1173,14 @@ class _DlpVault:
 
         for v in extra:
             take(v)
-        for name in sorted(env.keys()):
-            if re.search(r"KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL", str(name), re.I):
-                take(env[name])
+        for name in sorted(names):
+            value = env.get(name)
+            if value is None or value == "":
+                continue
+            if _DLP_ENV_NOT_RX.search(name) or str(value).startswith("pk_"):
+                self.refused += 1
+                continue
+            take(value)
         self._v = tuple(found)
         self.size = len(found)
 
@@ -1217,11 +1239,12 @@ class _DlpEngine:
     """A policy section made ready for use."""
 
     __slots__ = ("mode", "swap", "ct", "max_scan", "budget_s", "skip", "rules", "_salt", "_key", "_pfx_u", "_canary_in", "_mint", "_by_first",
-                 "_pairs", "_luhn", "_literals", "_first_rx", "_maxlen", "_fill")
+                 "_pairs", "_luhn", "_literals", "_first_rx", "_maxlen", "_fill", "skipped")
 
-    def __init__(self, value: dict, mode: str, key: bytes, pfx_u: str, canary_in, mint, vault=None, allow=(), limits=None, ct_may=_DLP_CT_MAY):
+    def __init__(self, value: dict, mode: str, key: bytes, pfx_u: str, canary_in, mint, vault=None, allow=(), limits=None, ct_may=_DLP_CT_MAY, env_swap=False):
         self.mode = mode
         self.swap = mode == "swap"
+        self.skipped = None
         # The lower of what the policy says and what is allowed here; a kind of content outside the allowed ones is left out.
         lim = limits or {k: v[2] for k, v in _DLP_LIMITS.items()}
         self.ct = tuple(x for x in value["ct"] if x.startswith(tuple(ct_may)))
@@ -1242,7 +1265,9 @@ class _DlpEngine:
             k = r["kind"]
             if k == "vault":
                 if vault is not None:
-                    exact.extend(_DlpEnt(v, "vault", r) for v in vault._v)
+                    # An environment value is counted; it is replaced only where the operator asked for that as well.
+                    vr = r if env_swap else dict(r, act="detect")
+                    exact.extend(_DlpEnt(v, "vault", vr) for v in vault._v)
             elif k in ("prefix_token", "fixed_token"):
                 anchored.append(_DlpEnt(r["anchor"].encode(), "fixed" if k == "fixed_token" else "prefix", r, r["charset"]))
             elif k == "uri_password":
@@ -1384,7 +1409,8 @@ class _DlpEngine:
                 return _DLP_NO
         body = j + 5
         cap = i + _DLP_PEM_MAX
-        e = buf.find(b"-----END ", body, n)
+        # The end is looked for within the longest block that is looked at, never to the end of the piece.
+        e = buf.find(b"-----END ", body, min(n, cap + 9))
         if e < 0 or e + 9 > cap:
             if e < 0 and n < cap and not final:
                 # Not complete yet. Give up early when what has arrived cannot be the body of a key.
@@ -1594,6 +1620,7 @@ class _DlpEngine:
             hold = -1
             pos = 0
             check = 16384
+            looked = 0
             maxlen = self._maxlen
             tail_start = max(0, n - (maxlen - 1))
             tail_it = None
@@ -1637,7 +1664,10 @@ class _DlpEngine:
                     st.done = True
                     st.why = "binary"
                     break
-                if i >= check:
+                # The time spent on this response is looked at every 16 KiB and every 32 candidates, inside a piece too.
+                looked += 1
+                if i >= check or looked >= 32:
+                    looked = 0
                     check = i + 16384
                     if st.spent + (st.clock() - t0) > self.budget_s:
                         st.done = True
@@ -1712,7 +1742,12 @@ def _dlp_target(eng: _DlpEngine, status: int, header) -> bool:
     if not ct or not ct.startswith(eng.ct) or _DLP_UTF16_RX.search(ct):
         return False
     ce = header("content-encoding")
-    if (ce and ce != "identity") or header("content-range") or header("content-disposition").startswith("attachment"):
+    if ce and ce != "identity":
+        # Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
+        if eng.skipped is not None:
+            eng.skipped["encoded"] = eng.skipped.get("encoded", 0) + 1
+        return False
+    if header("content-range") or header("content-disposition").startswith("attachment"):
         return False
     return True
 
@@ -2482,6 +2517,7 @@ class Shield:
         dlp_allow_paths: list[str] | None = None,
         dlp_env: bool | None = None,
         dlp_no_store: bool = True,
+        dlp_env_swap: bool | None = None,
         dlp_limits: dict | None = None,
         dlp_content_types: list[str] | None = None,
         maze: str | None = None,
@@ -2659,12 +2695,20 @@ class Shield:
             self._dlp_local[_k] = min(_v, _hi) if _v is not None else _dflt
         _more = dlp_content_types if dlp_content_types is not None else _env_list("REDME_SHIELD_DLP_CONTENT_TYPES")
         self._dlp_ct_may = _DLP_CT_MAY + tuple([x for x in _more if isinstance(x, str) and _DLP_CT_RX.fullmatch(x)][:16])
-        use_env = _env_flag("REDME_SHIELD_DLP_ENV") if dlp_env is None else dlp_env is True
-        self._dlp_vault = _DlpVault(os.environ, (self._sec, seed_v)) if (self._dlp_on and use_env) else None
+        # `dlp_env`: the names of environment variables whose values are looked for as well. They are named one by
+        # one; "all of them" is not taken (a public key in the environment would be treated as a secret). A value found
+        # this way is counted; it is replaced only with `dlp_env_swap` on top of dlp="swap".
+        _env_names, self._dlp_env_all = _dlp_env_names((os.environ.get("REDME_SHIELD_DLP_ENV") or "") if dlp_env is None else ("" if dlp_env is False else dlp_env))
+        self._dlp_env_swap = _env_flag("REDME_SHIELD_DLP_ENV_SWAP") if dlp_env_swap is None else dlp_env_swap is True
+        self._dlp_vault = _DlpVault(os.environ, (self._sec, seed_v), _env_names) if (self._dlp_on and _env_names) else None
+        if self._dlp_on and self._dlp_env_all:
+            self._log("warn", "dlp_env_names", "REDME_SHIELD_DLP_ENV / dlp_env must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). \"All of them\" is not taken, so no environment value is looked for.")
+        if self._dlp_vault is not None and self._dlp_vault.refused:
+            self._log("warn", "dlp_env_public", f"{self._dlp_vault.refused} of the variables named in REDME_SHIELD_DLP_ENV / dlp_env look public or are not secrets (a publishable or site key, an id, a name, an address) and are not looked for.")
         self._dlp: _DlpEngine | None = None
         self._dlp_key: bytes | None = None
         self._dlp_n: dict = {"scanned": 0, "hits": 0, "swapped": 0, "untracked": 0, "masked": 0, "partial": 0,
-                             "skipped": {"budget": 0, "binary": 0, "size": 0, "error": 0}, "by_class": {}, "win": {"scanned": 0, "hits": 0, "swapped": 0, "skipped_budget": 0}}
+                             "skipped": {"budget": 0, "binary": 0, "size": 0, "error": 0, "encoded": 0}, "by_class": {}, "win": {"scanned": 0, "hits": 0, "swapped": 0, "skipped_budget": 0}}
         self._dlp_seen: dict = {}
         # Follow-up pages (see _maze_render): off unless switched on here. maze="observe" only counts the requests
         # that would have been answered, maze="on" answers them; a policy can lower this, never raise it.
@@ -4011,6 +4055,7 @@ class Shield:
             "fleet": {"enabled": self._fleet_on, "addresses": len(self._fleet), "refused": self._fleet_n["refused"]},
             "dlp": {"enabled": self._dlp_on, "local": self._dlp_cap, "mode": self._dlp.mode if self._dlp is not None else "off",
                     "rules": self._dlp.rules if self._dlp is not None else 0, "env_values": self._dlp_vault.size if self._dlp_vault is not None else 0,
+                    "env_names_refused": self._dlp_vault.refused if self._dlp_vault is not None else 0, "env_needs_names": self._dlp_env_all, "env_swap": self._dlp_env_swap,
                     "responses": self._dlp_n["scanned"], "hits": self._dlp_n["hits"], "swapped": self._dlp_n["swapped"],
                     "swapped_untracked": self._dlp_n["untracked"], "masked": self._dlp_n["masked"], "partial": self._dlp_n["partial"],
                     "skipped": dict(self._dlp_n["skipped"]), "by_class": dict(self._dlp_n["by_class"])},
@@ -4344,17 +4389,22 @@ class Shield:
             self._chain_n["callbacks"] += 1
         return cb
 
-    def _dlp_build(self, value: dict, mode: str, vault) -> _DlpEngine:
+    def _dlp_build(self, value: dict, mode: str, vault, env_swap=None) -> _DlpEngine:
         if self._dlp_key is None:
             self._dlp_key = hmac.new(self._ck, b"redme-shield/v1/dlp-fill", hashlib.sha256).digest()
-        return _DlpEngine(value, mode, self._dlp_key, self._pfx_u, self._canary_in, lambda ip: self.mint_canary(ip, "dlp"), vault, self._dlp_allow, self._dlp_local, self._dlp_ct_may)
+        eng = _DlpEngine(value, mode, self._dlp_key, self._pfx_u, self._canary_in, lambda ip: self.mint_canary(ip, "dlp"), vault, self._dlp_allow, self._dlp_local, self._dlp_ct_may,
+                          self._dlp_env_swap if env_swap is None else env_swap)
+        eng.skipped = self._dlp_n["skipped"]
+        return eng
 
     def _dlp_apply(self, value: dict) -> None:
         """A validated `dlp` section comes into force at the lower of the local setting and the mode it names."""
         mode = _DLP_MODES[min(_DLP_MODES.index(self._dlp_cap), _DLP_MODES.index(value["mode"]))]
+        if mode == "swap" and self.mode != "enforce":
+            mode = "detect"   # an engine that only observes changes no response: values are counted, never replaced
         self._dlp = None if mode == "off" else self._dlp_build(value, mode, self._dlp_vault)
 
-    def _dlp_try(self, section, pieces, mode: str = "swap", ip: str = "", env=None, clock=None, release_after=()) -> dict:
+    def _dlp_try(self, section, pieces, mode: str = "swap", ip: str = "", env=None, clock=None, release_after=(), env_names=None, env_swap=True) -> dict:
         """Runs the response check over `pieces` (bytes) the way the middleware does, without a server: for tests.
         `section` is a `dlp` policy section as the rule server sends it, `mode` the local setting."""
         v = _validate_dlp(section)
@@ -4363,7 +4413,9 @@ class Shield:
         eff = _DLP_MODES[min(_DLP_MODES.index(mode), _DLP_MODES.index(v["value"]["mode"]))]
         if eff == "off":
             return {"out": list(pieces), "hits": [], "why": "off", "partial": 0}
-        eng = self._dlp_build(v["value"], eff, _DlpVault(env) if env else None)
+        if env and env_names is None:
+            env_names = [k for k in env if _DLP_ENV_SECRETISH_RX.search(str(k))]
+        eng = self._dlp_build(v["value"], eff, _DlpVault(env, (), env_names) if env else None, env_swap)
         st = eng.begin(ip, clock) if clock else eng.begin(ip)
         out: list = []
         hits: list = []

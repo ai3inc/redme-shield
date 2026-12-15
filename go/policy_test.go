@@ -693,6 +693,14 @@ func TestRulesDocumentWithAFieldInAnotherFormIsStillApplied(t *testing.T) {
 	if got := get("45.7.7.12", "/zz-other.txt"); got != 200 {
 		t.Fatalf("a value that is not text should give the usual kind of decoy: %d", got)
 	}
+	// The same prefixes sent as a list are in force.
+	h.doc = map[string]any{"version": "forms-2", "seq": 701, "dynamic_prefixes": []any{"/zz-made-up/"}}
+	if !h.sh.RefreshNow() {
+		t.Fatal("the second document was refused")
+	}
+	if got := get("45.7.7.13", "/zz-made-up/x"); got != 200 {
+		t.Fatalf("a prefix list sent as a list was not read: %d", got)
+	}
 }
 
 func TestRulesDocumentOlderThanTheOneInUseIsRefusedAsAWhole(t *testing.T) {

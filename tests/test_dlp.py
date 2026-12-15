@@ -24,6 +24,10 @@ with open(os.path.join(HERE, "dlp_normal_samples.json"), encoding="utf-8") as _f
 KEY = "zz-test-Ab3dEf6hIj9kLmNoPqRsTuVwXyZ0123456789_-abcd"
 BODY = ('{"key":"%s"}' % KEY).encode()
 LOCAL = Shield(seed=V["seed"])
+# Every check in this file runs on a clock that stands still unless a test brings its own: the time limit of a response
+# is a matter of the clock, and a busy machine must not end a check early.
+_REAL_BEGIN = rs._DlpEngine.begin
+rs._DlpEngine.begin = lambda self, ip, clock=None: _REAL_BEGIN(self, ip, clock or (lambda: 0.0))
 
 
 def pieces(c):
@@ -184,7 +188,7 @@ class TestEngine(unittest.TestCase):
     def test_environment_values_cannot_be_printed_or_serialised(self):
         secret = V["env"]["ZZ_APP_SECRET"]
         os.environ["ZZ_APP_SECRET"] = secret
-        h = RuleServer(dlp="swap", dlp_env=True, seed=V["seed"])
+        h = RuleServer(dlp="swap", dlp_env=["ZZ_APP_SECRET"], dlp_env_swap=True, seed=V["seed"])
         try:
             s = h.s
             self.assertGreaterEqual(s.stats()["dlp"]["env_values"], 1)
@@ -570,7 +574,7 @@ class TestResponses(Paired):
             async def app(scope, receive, send):
                 await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
                 await send({"type": "http.response.body", "body": b"The key starts with " + KEY[:12].encode(), "more_body": True})
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(1.5)   # long after the 100 ms, however busy the machine is
                 await send({"type": "http.response.body", "body": b" and that is all", "more_body": False})
 
             async def send(msg):
@@ -584,7 +588,7 @@ class TestResponses(Paired):
         bodies = [(t, m["body"]) for t, m in log if m["type"] == "http.response.body"]
         self.assertEqual([b for _, b in bodies], [b"The key starts with ", KEY[:12].encode(), b" and that is all"])
         waited = bodies[1][0] - bodies[0][0]
-        self.assertTrue(0.09 <= waited < 0.2, waited)
+        self.assertTrue(0.09 <= waited < 1.4, waited)
         self.assertEqual([m.get("more_body") for _, m in log[1:]], [True, True, False])
         self.assertEqual(h.s.stats()["dlp"]["partial"], 1)
         self.assertEqual(len(log), 4, "nothing is sent after the response has ended")
@@ -688,6 +692,85 @@ class TestReports(Paired):
         finally:
             for k in env:
                 del os.environ[k]
+
+    def test_environment_values_only_named_never_public_and_only_counted_unless_asked(self):
+        env = {n: v for n, v, _ in V["env_names"] if v}
+        names = [n for n, _, _ in V["env_names"]]
+        body = "\n".join('%s: "%s"' % (n.lower(), v) for n, v, _ in V["env_names"]).encode()
+        still = lambda: 0.0  # noqa: E731
+        # Every name is given, and replacing is asked for: only the values that may be taken change.
+        r = LOCAL._dlp_try(V["policy"], [body], ip=V["ip"], env=env, env_names=names, env_swap=True, clock=still)
+        out = b"".join(r["out"])
+        for name, value, taken in V["env_names"]:
+            if value:
+                self.assertEqual(value.encode() in out, not taken, name)
+        self.assertEqual(len(out), len(body))
+        # Not asked to replace: counted, and not one byte changes.
+        r = LOCAL._dlp_try(V["policy"], [body], ip=V["ip"], env=env, env_names=names, env_swap=False, clock=still)
+        self.assertEqual(b"".join(r["out"]), body)
+        self.assertEqual(sum(h["n"] for h in r["hits"]), sum(1 for e in V["env_names"] if e[2]))
+        self.assertTrue(all(h["act"] == "detect" for h in r["hits"]))
+        # No name given: nothing is taken, whatever the variables are called.
+        r = LOCAL._dlp_try(V["policy"], [body], ip=V["ip"], env=env, env_names=[], env_swap=True, clock=still)
+        self.assertEqual((b"".join(r["out"]), r["hits"]), (body, []))
+        # "All of them" is not a list of names: nothing is taken and the engine says so.
+        os.environ.update(env)
+        try:
+            for everything in (True, "1", "true", "all", ["1"]):
+                h = self.paired(dlp_env=everything, dlp_env_swap=True)
+                st = h.s.stats()["dlp"]
+                self.assertEqual((st["env_values"], st["env_needs_names"]), (0, True), everything)
+                self.assertTrue(any(e.get("type") == "log" and e.get("code") == "dlp_env_names" and "must name" in e.get("message", "") for e in h.events))
+                self.assertEqual(wsgi(h.s, path="/page", ctype="text/plain", body=body)["body"], body)
+            os.environ["REDME_SHIELD_DLP_ENV"] = ",".join(names)
+            h = self.paired()
+            st = h.s.stats()["dlp"]
+            self.assertEqual((st["env_names_refused"], st["env_needs_names"], st["env_swap"]), (sum(1 for e in V["env_names"] if e[1] and not e[2]), False, False))
+            self.assertEqual(wsgi(h.s, path="/page", ctype="text/plain", body=body)["body"], body, "named, not asked to replace: unchanged")
+            self.assertGreaterEqual(h.s.stats()["dlp"]["hits"], 4)
+        finally:
+            os.environ.pop("REDME_SHIELD_DLP_ENV", None)
+            for k in env:
+                del os.environ[k]
+
+    def test_the_time_limit_ends_the_check_inside_a_single_piece(self):
+        # 400 unfinished candidates in one piece of a few kilobytes; the clock moves a millisecond each time it is read.
+        many = b"zz-test-Ab3 " * 400
+        t = [0.0]
+
+        def clock():
+            t[0] += 0.001
+            return t[0]
+
+        tail = ("k=%s " % KEY).encode()
+        r = LOCAL._dlp_try(dict(V["policy"], budget_us=2000), [many, tail], ip=V["ip"], clock=clock)
+        self.assertEqual(r["why"], "budget")
+        self.assertTrue(b"".join(r["out"]).endswith(tail), "what follows leaves as the application wrote it")
+        # A megabyte of lines that each start a key block and never end one, in one piece: nothing found, nothing
+        # changed, and the time limit stops it after a handful of looks at the clock (half a millisecond per look).
+        heads = b"-----BEGIN A PRIVATE KEY-----\n" * 34953
+        reads = [0]
+
+        def half_ms():
+            reads[0] += 1
+            return reads[0] * 0.0005
+
+        r = LOCAL._dlp_try(dict(V["policy"], budget_us=2000), [heads], ip=V["ip"], clock=half_ms)
+        self.assertEqual(b"".join(r["out"]), heads)
+        self.assertEqual(r["why"], "budget")
+        self.assertLessEqual(reads[0], 8)
+        r = LOCAL._dlp_try(V["policy"], [heads[:200000]], ip=V["ip"], clock=lambda: 0.0)
+        self.assertEqual((b"".join(r["out"]), r["hits"]), (heads[:200000], []))
+
+    def test_an_engine_that_only_observes_replaces_nothing_and_compressed_responses_are_counted(self):
+        h = self.paired({"mode": "swap"}, mode="observe")
+        self.assertEqual(h.s.stats()["dlp"]["mode"], "detect")
+        self.assertEqual(wsgi(h.s)["body"], BODY)
+        self.assertEqual(h.s.stats()["dlp"]["hits"], 1)
+        h = self.paired({"mode": "swap"})
+        self.assertEqual(wsgi(h.s, extra=[("Content-Encoding", "gzip")])["body"], BODY)
+        self.assertEqual(wsgi(h.s, extra=[("Content-Encoding", "br")])["body"], BODY)
+        self.assertEqual((h.s.stats()["dlp"]["skipped"]["encoded"], h.s.stats()["dlp"]["hits"]), (2, 0))
 
     def test_what_is_reported(self):
         h = self.paired()

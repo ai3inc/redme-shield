@@ -410,6 +410,10 @@ class TestExpiryAndRollback(PolicyCase):
         self.assertIsNone(get(h.s, "45.7.7.10", path="/zz-made-up/x"), "a prefix list sent as an object is not read")
         self.assertEqual(status(get(h.s, "45.7.7.11", path="/zz-made-up.txt")), 200, "the decoy with a text value is in force")
         self.assertEqual(status(get(h.s, "45.7.7.12", path="/zz-other.txt")), 200, "a value that is not text: the usual kind of decoy")
+        # The same prefixes sent as a list are in force.
+        h.doc = {"version": "forms-2", "seq": 701, "dynamic_prefixes": ["/zz-made-up/"]}
+        self.assertTrue(h.s.refresh_now())
+        self.assertEqual(status(get(h.s, "45.7.7.13", path="/zz-made-up/x")), 200, "a prefix list sent as a list is read")
 
     def test_a_rules_document_older_than_the_one_in_use_is_refused_as_a_whole(self):
         h = self.server()

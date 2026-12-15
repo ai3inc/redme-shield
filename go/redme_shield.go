@@ -1604,8 +1604,13 @@ type Options struct {
 	DLP string
 	// DLPAllowPaths are path prefixes whose responses are never looked at (also REDME_SHIELD_DLP_ALLOW_PATHS).
 	DLPAllowPaths []string
-	// DLPEnv also looks for the secrets found in this process's environment (also REDME_SHIELD_DLP_ENV=1).
-	DLPEnv bool
+	// DLPEnv names the environment variables whose values are looked for as well (also REDME_SHIELD_DLP_ENV, a
+	// comma-separated list of names). They are named one by one: "all of them" is not taken. A variable whose name
+	// says the value is public or not a secret (a publishable or site key, an id, a name, an address) is left out.
+	DLPEnv []string
+	// DLPEnvSwap also replaces a value found that way when DLP is "swap" (also REDME_SHIELD_DLP_ENV_SWAP=1).
+	// Without it such a value is only counted.
+	DLPEnvSwap bool
 	// DLPLimits lowers or raises what looking at one response may cost, each cut to a fixed maximum: "budget_us" 10000
 	// (processor time, microseconds), "max_scan" 4194304 (bytes looked at). Defaults: 2000, 1048576 (also
 	// REDME_SHIELD_DLP_BUDGET_US and REDME_SHIELD_DLP_MAX_SCAN). The rule server can lower these, never raise them;
@@ -1822,6 +1827,8 @@ type Shield struct {
 	dlpOn          bool
 	dlpLocal       string // the local setting: "off", "detect" or "swap"
 	dlpAllow       []string
+	dlpEnvAll      bool
+	dlpEnvSwap     bool
 	dlpLimitsLocal map[string]int64
 	dlpCTMay       []string
 	dlpKeepCaching bool
@@ -1898,7 +1905,8 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.Usage = os.Getenv("REDME_SHIELD_USAGE")
 	o.DLP = os.Getenv("REDME_SHIELD_DLP")
 	o.DLPAllowPaths = envList("REDME_SHIELD_DLP_ALLOW_PATHS")
-	o.DLPEnv = envFlag("REDME_SHIELD_DLP_ENV")
+	o.DLPEnv = envList("REDME_SHIELD_DLP_ENV")
+	o.DLPEnvSwap = envFlag("REDME_SHIELD_DLP_ENV_SWAP")
 	for name, env := range map[string]string{"budget_us": "REDME_SHIELD_DLP_BUDGET_US", "max_scan": "REDME_SHIELD_DLP_MAX_SCAN"} {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" && len(v) <= 12 {
 			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
@@ -3768,6 +3776,9 @@ type Stats struct {
 		Mode             string           `json:"mode"`
 		Rules            int              `json:"rules"`
 		EnvValues        int              `json:"env_values"`
+		EnvNamesRefused  int              `json:"env_names_refused"`
+		EnvNeedsNames    bool             `json:"env_needs_names"`
+		EnvSwap          bool             `json:"env_swap"`
 		Responses        int64            `json:"responses"`
 		Hits             int64            `json:"hits"`
 		Swapped          int64            `json:"swapped"`
@@ -3882,9 +3893,11 @@ func (s *Shield) Stats() Stats {
 		}
 		if s.dlpVault != nil {
 			d.EnvValues = len(s.dlpVault.values)
+			d.EnvNamesRefused = s.dlpVault.refused
 		}
+		d.EnvNeedsNames, d.EnvSwap = s.dlpEnvAll, s.dlpEnvSwap
 		d.Responses, d.Hits, d.Swapped, d.SwappedUntracked, d.Masked, d.Partial = c.scanned.Load(), c.hits.Load(), c.swapped.Load(), c.untracked.Load(), c.masked.Load(), c.partial.Load()
-		d.Skipped = map[string]int64{"budget": c.skipBudget.Load(), "binary": c.skipBinary.Load(), "size": c.skipSize.Load(), "error": c.skipError.Load()}
+		d.Skipped = map[string]int64{"budget": c.skipBudget.Load(), "binary": c.skipBinary.Load(), "size": c.skipSize.Load(), "error": c.skipError.Load(), "encoded": c.skipEncoded.Load()}
 		d.ByClass = map[string]int64{}
 		c.mu.Lock()
 		for k, v := range c.byClass {
@@ -6095,14 +6108,43 @@ func validateDLP(sec any, _ int64) (any, string) {
 
 // dlpVault holds values taken from the process environment for the `vault` rule. It is only ever reached through a
 // pointer, so nothing that prints or serialises an engine shows them.
-type dlpVault struct{ values [][]byte }
+type dlpVault struct {
+	values  [][]byte
+	refused int
+}
+
+// A named variable is still left out when its name says the value is public or is not a secret at all (a publishable
+// or site key, a client id, a name, a path, an address), or when the value starts like a publishable key.
+var (
+	dlpEnvNotRx  = regexp.MustCompile(`(?i)PUBLIC|PUBLISHABLE|SITE_?KEY|ANON|CLIENT_?ID|^(?:VITE|REACT_APP|GATSBY)_|(?:^|_)(?:ID|NAME|REALM|PATH|URL)(?:_|$)`)
+	dlpEnvNameRx = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+)
+
+// dlpEnvNames reads Options.DLPEnv: the names of the variables, never "all of them".
+func dlpEnvNames(given []string) (names []string, all bool) {
+	if len(given) == 1 {
+		switch strings.ToLower(strings.TrimSpace(given[0])) {
+		case "1", "true", "on", "yes", "all", "*":
+			return nil, true
+		}
+	}
+	seen := map[string]bool{}
+	for _, x := range given {
+		x = strings.TrimSpace(x)
+		if dlpEnvNameRx.MatchString(x) && !seen[x] && len(names) < dlpVaultMax {
+			seen[x] = true
+			names = append(names, x)
+		}
+	}
+	return names, false
+}
 
 func (*dlpVault) String() string               { return "[vault]" }
 func (*dlpVault) GoString() string             { return "[vault]" }
 func (*dlpVault) MarshalJSON() ([]byte, error) { return []byte(`"[vault]"`), nil }
 
-// newDLPVault picks the secrets out of `NAME=value` lines (os.Environ), `extra` values first.
-func newDLPVault(environ []string, extra ...string) *dlpVault {
+// newDLPVault takes the values of the named variables out of `NAME=value` lines (os.Environ), `extra` values first.
+func newDLPVault(environ []string, names []string, extra ...string) *dlpVault {
 	v := &dlpVault{}
 	seen := map[string]bool{}
 	take := func(s string) {
@@ -6137,10 +6179,19 @@ func newDLPVault(environ []string, extra ...string) *dlpVault {
 		}
 	}
 	sort.SliceStable(vars, func(i, j int) bool { return vars[i].k < vars[j].k })
+	named := map[string]bool{}
+	for _, n := range names {
+		named[n] = true
+	}
 	for _, e := range vars {
-		if dlpSecretRx.MatchString(e.k) {
-			take(e.v)
+		if !named[e.k] || e.v == "" {
+			continue
 		}
+		if dlpEnvNotRx.MatchString(e.k) || strings.HasPrefix(e.v, "pk_") {
+			v.refused++
+			continue
+		}
+		take(e.v)
 	}
 	return v
 }
@@ -6264,8 +6315,15 @@ func (s *Shield) dlpBuild(v *DLPSection, mode string, vault *dlpVault) *dlpEngin
 		switch r.Kind {
 		case "vault":
 			if vault != nil {
+				// An environment value is counted; it is replaced only where the operator asked for that as well.
+				vr := r
+				if !s.dlpEnvSwap {
+					c := *r
+					c.Act = "detect"
+					vr = &c
+				}
 				for _, val := range vault.values {
-					add(&dlpEnt{a: val, typ: dlpTVault, rule: r})
+					add(&dlpEnt{a: val, typ: dlpTVault, rule: vr})
 				}
 			}
 		case "prefix_token", "fixed_token":
@@ -6490,7 +6548,12 @@ func (e *dlpEngine) pem(st *dlpState, buf []byte, i, n int, final bool, ent *dlp
 	}
 	body := j + 5
 	limit := i + dlpPEMMax
-	end := bytes.Index(buf[body:n], dlpPEMEnd)
+	// The end is looked for within the longest block that is looked at, never to the end of the piece.
+	stop := limit + 9
+	if stop > n {
+		stop = n
+	}
+	end := bytes.Index(buf[body:stop], dlpPEMEnd)
 	if end >= 0 {
 		end += body
 	}
@@ -6815,7 +6878,7 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 		asEnd, st.done, st.why = true, true, "size"
 	}
 	hold := -1
-	check := 16384
+	check, looked := 16384, 0
 	for i := dlpSkip(buf, 0, n, &e.first, &e.pair, st.tail[3]); i < n; i = dlpSkip(buf, i+1, n, &e.first, &e.pair, st.tail[3]) {
 		b := buf[i]
 		f := e.first[b]
@@ -6841,7 +6904,9 @@ func (e *dlpEngine) feed(st *dlpState, chunk []byte, final bool) (out []byte) {
 		if f == 0 {
 			continue
 		}
-		if i >= check {
+		// The time spent on this response is looked at every 16 KiB and every 32 candidates, inside a piece too.
+		if looked++; i >= check || looked >= 32 {
+			looked = 0
 			check = i + 16384
 			if st.spent+(st.clock()-t0) > e.budget {
 				st.done, st.why = true, "budget"
@@ -6975,7 +7040,14 @@ func dlpTarget(e *dlpEngine, status int, h http.Header) bool {
 		return false
 	}
 	ce := strings.ToLower(h.Get("Content-Encoding"))
-	if (ce != "" && ce != "identity") || h.Get("Content-Range") != "" || strings.HasPrefix(strings.ToLower(h.Get("Content-Disposition")), "attachment") {
+	if ce != "" && ce != "identity" {
+		// Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
+		if e.sh != nil {
+			e.sh.dlpN.skipEncoded.Add(1)
+		}
+		return false
+	}
+	if h.Get("Content-Range") != "" || strings.HasPrefix(strings.ToLower(h.Get("Content-Disposition")), "attachment") {
 		return false
 	}
 	return true
@@ -6984,6 +7056,7 @@ func dlpTarget(e *dlpEngine, status int, h http.Header) bool {
 type dlpCounters struct {
 	scanned, hits, swapped, untracked, masked, partial atomic.Int64
 	skipBudget, skipBinary, skipSize, skipError        atomic.Int64
+	skipEncoded                                        atomic.Int64
 	winScanned, winHits, winSwapped, winBudget         atomic.Int64
 	mu                                                 sync.Mutex
 	byClass                                            map[string]int64
@@ -6997,7 +7070,8 @@ type dlpSeen struct {
 
 func (s *Shield) dlpApply(v *DLPSection) {
 	mode := v.Mode
-	if s.dlpLocal == "detect" && mode == "swap" {
+	// The lower of the two; and an engine that only observes changes no response (values are counted, never replaced).
+	if (s.dlpLocal == "detect" || s.Mode != "enforce") && mode == "swap" {
 		mode = "detect"
 	}
 	if mode == "off" || s.dlpLocal == "off" {
@@ -7567,8 +7641,16 @@ func (s *Shield) policyInit(o Options) {
 	}
 	s.dlpKeepCaching = o.DLPKeepCaching
 	s.dlpVault = nil
-	if s.dlpOn && o.DLPEnv {
-		s.dlpVault = newDLPVault(os.Environ(), s.secret, strings.TrimSpace(o.Seed))
+	envNames, envAll := dlpEnvNames(o.DLPEnv)
+	s.dlpEnvAll, s.dlpEnvSwap = envAll, o.DLPEnvSwap
+	if s.dlpOn && len(envNames) > 0 {
+		s.dlpVault = newDLPVault(os.Environ(), envNames, s.secret, strings.TrimSpace(o.Seed))
+	}
+	if s.dlpOn && envAll {
+		s.logOnce("warn", "dlp_env_names", `REDME_SHIELD_DLP_ENV / Options.DLPEnv must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). "All of them" is not taken, so no environment value is looked for.`)
+	}
+	if s.dlpVault != nil && s.dlpVault.refused > 0 {
+		s.logOnce("warn", "dlp_env_public", fmt.Sprintf("%d of the variables named in REDME_SHIELD_DLP_ENV / Options.DLPEnv look public or are not secrets (a publishable or site key, an id, a name, an address) and are not looked for.", s.dlpVault.refused))
 	}
 	s.dlp.Store(nil)
 	s.dlpN.mu.Lock()

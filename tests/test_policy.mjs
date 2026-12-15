@@ -320,6 +320,10 @@ test('a rules document with a field in a form this engine does not use is still 
     assert.equal(get(h.s, '45.7.7.10', { path: '/zz-made-up/x' }), null, 'a prefix list sent as an object is not read');
     assert.equal(get(h.s, '45.7.7.11', { path: '/zz-made-up.txt' }).status, 200, 'the decoy with a text value is in force');
     assert.equal(get(h.s, '45.7.7.12', { path: '/zz-other.txt' }).status, 200, 'a value that is not text: the usual kind of decoy');
+    // The same prefixes sent as a list are in force.
+    h.doc = { version: 'forms-2', seq: 701, dynamic_prefixes: ['/zz-made-up/'] };
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(get(h.s, '45.7.7.13', { path: '/zz-made-up/x' }).status, 200, 'a prefix list sent as a list is read');
   } finally { h.restore(); }
 });
 
@@ -543,7 +547,11 @@ test('a rule server without plan or policy: decisions, reports and counters are 
   assert.deepEqual(dflt.out, plain.out);
   assert.deepEqual([dflt.byRule, dflt.would, dflt.blocked, dflt.deceived, dflt.passed], [plain.byRule, plain.would, plain.blocked, plain.deceived, plain.passed]);
   assert.deepEqual(Object.keys(dflt.byRule), ['canary', 'quarantine', 'blocklist', 'ua', 'decoy'], 'no new rule key without a policy');
-  assert.deepEqual(dflt.others, plain.others, 'the same calls to the rule server');
+  // The reports of these requests are the same. (The dependency inventory leaves on its own schedule, so whether it
+  // has left yet says nothing here; no other kind of call may appear.)
+  const reports = (r) => r.others.filter((p) => p === '/v1/events');
+  assert.deepEqual(reports(dflt), reports(plain), 'the same reports to the rule server');
+  assert.deepEqual([...new Set([...dflt.others, ...plain.others])].filter((p) => !['/v1/events', '/v1/sbom', '/v1/probes'].includes(p)), [], 'no new kind of call');
   assert.equal(dflt.usage, 0);
   assert.deepEqual(plain.listHeaderNames, ['content-type', 'user-agent', 'x-shield-key', 'x-shield-nonce', 'x-shield-sig', 'x-shield-ts'], 'switched off: the request is the 6.2 one');
   assert.deepEqual(dflt.listHeaderNames.filter((k) => !plain.listHeaderNames.includes(k)), ['x-shield-caps'], 'the capability header is the only addition');

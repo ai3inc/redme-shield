@@ -220,7 +220,7 @@ if (typeof engine.dlpAnchorIsTooBroad === 'function') {
   const off = mk({});
   const on = mk({ dlp: 'swap' });
   for (let i = 0; i < 64; i++) process.env[`ZZ_BENCH_SECRET_${i}`] = `${'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[i % 62]}zZ-Bench_0123456789-${hex(20)}`;
-  const vault = mk({ dlp: 'swap', dlpEnv: true });
+  const vault = mk({ dlp: 'swap', dlpEnv: Array.from({ length: 64 }, (_, i) => `ZZ_BENCH_SECRET_${i}`), dlpEnvSwap: true });
   for (let i = 0; i < 64; i++) delete process.env[`ZZ_BENCH_SECRET_${i}`];
   await Promise.all([off.refreshNow(), on.refreshNow(), vault.refreshNow()]);
   if (off.stats().dlp.mode !== 'off' || on.stats().dlp.mode !== 'swap' || vault.stats().dlp.envValues < 64) throw new Error(`the benchmark policy was not applied: ${JSON.stringify([off.stats().dlp, on.stats().dlp, vault.stats().dlp, on.stats().cloud.policy])}`);
@@ -230,6 +230,15 @@ if (typeof engine.dlpAnchorIsTooBroad === 'function') {
   out.push(respond('dlp_on_vault64_10k_json', vault, 'application/json', json10k, M));
   out.push(respond('dlp_off_1m_html', off, 'text/html; charset=utf-8', html1m, 300));
   out.push(respond('dlp_on_1m_html', on, 'text/html; charset=utf-8', html1m, 300));
+  // The costliest text there is for the check: a megabyte of lines that each start a key block and never end one.
+  const worst1m = '-----BEGIN A PRIVATE KEY-----\n'.repeat(Math.ceil(1048576 / 30)).slice(0, 1048576);
+  out.push(respond('dlp_off_worst_1m', off, 'text/plain; charset=utf-8', worst1m, 100));
+  out.push(respond('dlp_on_worst_1m', on, 'text/plain; charset=utf-8', worst1m, 100));
+  // The same lines, sixteen megabytes written as one piece: the end of a key block is looked for within the length
+  // of a block, so the time limit still ends the check close to the limit.
+  const worst16m = Buffer.from(worst1m.repeat(16));   // bytes, so that turning text into bytes is not part of what is measured
+  out.push(respond('dlp_off_worst_16m', off, 'text/plain; charset=utf-8', worst16m, 20));
+  out.push(respond('dlp_on_worst_16m', on, 'text/plain; charset=utf-8', worst16m, 20));
   out.push(respond('dlp_off_sse_piece', off, 'text/event-stream', piece, 300, 1000));
   out.push(respond('dlp_on_sse_piece', on, 'text/event-stream', piece, 300, 1000));
   out.push(respond('dlp_off_not_target', off, 'image/png', png, M));

@@ -36,14 +36,18 @@ FLEET_SLACK = {"node": 3, "python": 10, "go": 2}
 # request). With it on and nothing to find, the extra cost of a response over the same response with the check off
 # is at most this many microseconds: a 10 KB JSON document, a 1 MiB HTML page (the check gives up when its time
 # budget for one response is used up), one piece of a 1,000-piece event stream, a 10 KB document with 64
-# environment values looked for, and a response that is not text (decided from its headers alone).
+# environment values looked for, and a response that is not text (decided from its headers alone). `worst_1m` is the
+# costliest megabyte of text there is for the check (every line starts a key block and none ends one): the time
+# budget of one response must end the check there too, inside a single piece. `worst_16m` is the same text, sixteen
+# megabytes in one piece: it stays near the limit only while the end of a key block is looked for within the length of
+# a block and not to the end of the piece.
 DLP_EXTRA_US = {
-    "node": {"10k_json": 60, "1m_html": 5000, "sse_piece": 5, "vault64_10k_json": 150, "not_target": 2},
-    "go": {"10k_json": 60, "1m_html": 5000, "sse_piece": 5, "vault64_10k_json": 150, "not_target": 2},
-    "python": {"10k_json": 400, "1m_html": 25000, "sse_piece": 30, "vault64_10k_json": 1000, "not_target": 10},
+    "node": {"10k_json": 60, "1m_html": 5000, "worst_1m": 8000, "worst_16m": 8000, "sse_piece": 5, "vault64_10k_json": 150, "not_target": 2},
+    "go": {"10k_json": 60, "1m_html": 5000, "worst_1m": 8000, "worst_16m": 8000, "sse_piece": 5, "vault64_10k_json": 150, "not_target": 2},
+    "python": {"10k_json": 400, "1m_html": 25000, "worst_1m": 25000, "worst_16m": 8000, "sse_piece": 30, "vault64_10k_json": 1000, "not_target": 10},
 }
 DLP_OFF_US = {"node": 15, "python": 60, "go": 20}  # a request and its response with the check off (the response writer does nothing)
-GO_DLP = {"10k_json": "10kJSON", "1m_html": "1mHTML", "sse_piece": "SSEPiece", "vault64_10k_json": "Vault6410kJSON", "not_target": "NotTarget"}
+GO_DLP = {"10k_json": "10kJSON", "1m_html": "1mHTML", "worst_1m": "Worst1m", "worst_16m": "Worst16m", "sse_piece": "SSEPiece", "vault64_10k_json": "Vault6410kJSON", "not_target": "NotTarget"}
 # Follow-up pages. With the section in force an ordinary request may cost at most 1.5 times the plain request plus
 # the same slack as above (one more string comparison). Writing one page, and refusing a request for one once a limit
 # is reached, each have a limit in microseconds. And while requests for pages arrive all the time (twenty between
@@ -127,7 +131,8 @@ def _once(last=False):
         txt = subprocess.check_output(["go", "test", "-run", "^$", "-bench", ".", "-skip", "DLP|MazeFlood", "-benchtime", "50000x"], cwd=godir, env=env, text=True)
         # The response-check benchmarks write up to 1 MiB per operation: fewer rounds.
         txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*(10kJSON|SSEPiece|NotTarget)", "-benchtime", "20000x"], cwd=godir, env=env, text=True)
-        txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*1mHTML", "-benchtime", "300x"], cwd=godir, env=env, text=True)
+        txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*(1mHTML|Worst1m)$", "-benchtime", "300x"], cwd=godir, env=env, text=True)
+        txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "DLP.*Worst16m", "-benchtime", "20x"], cwd=godir, env=env, text=True)
         # Stopping and starting the timer around the requests that are not measured is slow: fewer rounds.
         txt += subprocess.check_output(["go", "test", "-run", "^$", "-bench", "MazeFlood", "-benchtime", "5000x"], cwd=godir, env=env, text=True)
         for m in re.finditer(r"^Benchmark(\w+?)(?:-\d+)?\s+\d+\s+([\d.]+) ns/op(?:\s+(\d+) B/op\s+(\d+) allocs/op)?", txt, re.M):

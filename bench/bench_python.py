@@ -266,7 +266,7 @@ def main():
         off, on = mk(), mk(dlp="swap")
         for i in range(64):
             os.environ[f"ZZ_BENCH_SECRET_{i}"] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[i % 62] + "zZ-Bench_0123456789-" + hx(20)
-        vault = mk(dlp="swap", dlp_env=True)
+        vault = mk(dlp="swap", dlp_env=[f"ZZ_BENCH_SECRET_{i}" for i in range(64)], dlp_env_swap=True)
         for i in range(64):
             del os.environ[f"ZZ_BENCH_SECRET_{i}"]
         if off.stats()["dlp"]["mode"] != "off" or on.stats()["dlp"]["mode"] != "swap" or vault.stats()["dlp"]["env_values"] < 64:
@@ -304,6 +304,15 @@ def main():
         out.append(respond("dlp_on_vault64_10k_json", vault, "application/json", json10k, m))
         out.append(respond("dlp_off_1m_html", off, "text/html; charset=utf-8", html1m, 60))
         out.append(respond("dlp_on_1m_html", on, "text/html; charset=utf-8", html1m, 60))
+        # The costliest text there is for the check: a megabyte of lines that each start a key block and never end one.
+        worst1m = (b"-----BEGIN A PRIVATE KEY-----\n" * (1048576 // 30 + 1))[:1048576]
+        out.append(respond("dlp_off_worst_1m", off, "text/plain; charset=utf-8", worst1m, 40))
+        out.append(respond("dlp_on_worst_1m", on, "text/plain; charset=utf-8", worst1m, 40))
+        # The same lines, sixteen megabytes written as one piece: the end of a key block is looked for within the
+        # length of a block, so the time limit still ends the check close to the limit.
+        worst16m = worst1m * 16
+        out.append(respond("dlp_off_worst_16m", off, "text/plain; charset=utf-8", worst16m, 20))
+        out.append(respond("dlp_on_worst_16m", on, "text/plain; charset=utf-8", worst16m, 20))
         out.append(respond("dlp_off_sse_piece", off, "text/event-stream", piece, 60, 1000))
         out.append(respond("dlp_on_sse_piece", on, "text/event-stream", piece, 60, 1000))
         out.append(respond("dlp_off_not_target", off, "image/png", png, m))
