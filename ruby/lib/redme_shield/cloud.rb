@@ -399,7 +399,8 @@ module RedmeShield
     # One background thread per process, started on first need and again in a forked worker (threads do not survive
     # a fork). It refreshes the lists, sends queued reports and the dependency inventory. Daemon: it never keeps the
     # process alive. A close lets it hand what is queued to the transport once more (see Shield#close): it makes one
-    # more round, starts another only within CLOSE_DRAIN_S, and a close waits for it twice that long at the most.
+    # more round with what was queued when the close began, starts no new send once CLOSE_DRAIN_S is over, and ends.
+    # What requests queue after that is not waited for. A close waits twice CLOSE_DRAIN_S at the most.
     CLOSE_DRAIN_S = 2.0
 
     def close_drain?
@@ -411,7 +412,7 @@ module RedmeShield
       return if @bg_pid == Process.pid && @bg&.alive?
 
       @lock.synchronize do
-        return if @bg_pid == Process.pid && @bg&.alive?
+        return if @closed || (@bg_pid == Process.pid && @bg&.alive?)   # (a close may have come while this waited)
 
         @bg_pid = Process.pid
         @sending = false   # a new thread: nothing is on its way (a forked process may have copied the parent's mark)
@@ -446,22 +447,23 @@ module RedmeShield
         break if @closed
 
         begin
-          jobs.each(&:call)
+          jobs.each do |job|
+            break if closing && !close_drain?   # a close is waiting, and the time to start a send is over
+
+            job.call
+          end
           t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          if probes
+          if probes && (!closing || close_drain?)
             last_probes = t
             flush_probes
           end
         ensure
           @lock.synchronize { @sending = false }
         end
-        if closing
-          # A close is waiting: once everything queued has been handed to the transport, or the time to start
-          # sending is over, this thread ends, and the close returns.
-          break if !close_drain? || @lock.synchronize { @jobs.to_a.empty? }
+        # A close is waiting: what was queued when it began has been handed to the transport (or the time to start
+        # sending is over), so this thread ends and the close returns. What a request queued meanwhile is not sent.
+        break if closing
 
-          next
-        end
         next if t - last_tick < step
 
         last_tick = t

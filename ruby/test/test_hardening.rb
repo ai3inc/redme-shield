@@ -214,6 +214,33 @@ class HardeningTest < Minitest::Test
     assert_empty drained(calls)
   end
 
+  def test_close_does_not_wait_for_what_requests_queue_after_it_began
+    s, calls, running, release = closing_shield(hold: ['/v1/events'], background: false)
+    assert s.refresh_now
+    s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
+    s.instance_variable_set(:@background, true)
+    closer = Thread.new { s.close }
+    assert_equal '/v1/events', take(running), 'the report queued before the close is on its way'
+    s.event('canary_trip', ip: '8.8.6.6', detail: { path: '/.env' })   # a request that is still running queues another
+    release << true
+    closer.join
+    sent = drained(calls)
+    assert_equal 1, sent.count { |x| x.include?('8.8.4.4') }, sent
+    assert_equal 0, sent.count { |x| x.include?('8.8.6.6') }, 'what was queued after the close began is not sent'
+    assert_nil s.instance_variable_get(:@bg)
+    # Once the time to start a send is over, the rest of what was queued is left.
+    s, calls, running, release = closing_shield(hold: ['/v1/events'], background: false)
+    assert s.refresh_now
+    3.times { |i| s.event('canary_trip', ip: "8.8.4.#{i + 1}", detail: { path: '/.env' }) }
+    s.instance_variable_set(:@background, true)
+    closer = Thread.new { s.close }
+    take(running)
+    s.instance_variable_set(:@closing_deadline, 0.0)   # the time is over while the first report is on its way
+    release << true
+    closer.join
+    assert_equal 1, drained(calls).count { |x| x.include?('/v1/events') }, 'no further send is started'
+  end
+
   def test_close_twice_and_in_a_forked_process
     s, calls, = closing_shield(background: false)
     assert s.refresh_now

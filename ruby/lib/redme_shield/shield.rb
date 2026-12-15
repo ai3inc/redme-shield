@@ -195,9 +195,12 @@ module RedmeShield
 
     # Ends the background work of this process.
     #  - Nothing waits to be sent: returns at once.
-    #  - Reports are queued, or one is on its way: the background thread hands what is queued to the transport once
-    #    and ends by itself; close returns as soon as it has.
-    #  - The other side does not answer: close gives up after twice CLOSE_DRAIN_S (4 s) and stops the thread.
+    #  - Reports are queued, or one is on its way: the background thread hands what is queued at that moment to the
+    #    transport once and ends by itself; close returns as soon as it has. What requests that are still running
+    #    queue after that is not waited for.
+    #  - The other side does not answer, or the process is busy: no new send is started after CLOSE_DRAIN_S (2 s),
+    #    and close gives up after twice that (4 s) and stops the thread. (Where other threads keep the interpreter
+    #    busy, the caller waits for its turn after that: close can then take about 5 s.)
     # No rule update and no inventory is started for a close, nothing is sent after it, and a second close does
     # nothing. In a process that was forked from one that had a background thread and has not started its own,
     # nothing is waited for: what the parent queued is the parent's to send.
