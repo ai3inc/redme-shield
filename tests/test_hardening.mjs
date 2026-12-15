@@ -534,15 +534,23 @@ test('SBOM: the non-blocking collector never stalls the event loop on a 4 MB loc
   fs.symlinkSync('/etc/hosts', path.join(d, 'node_modules', 'pkg-0', 'package.json.lnk'));
   try {
     assert.ok(fs.statSync(path.join(d, 'package-lock.json')).size > 3_000_000);
-    let maxStall = 0; let last = performance.now();
-    const timer = setInterval(() => { const n = performance.now(); maxStall = Math.max(maxStall, n - last - 1); last = n; }, 1);
-    await new Promise((r) => setTimeout(r, 15));
-    maxStall = 0; last = performance.now();
-    const out = await collectRuntimeSbomAsync(d);
-    await new Promise((r) => setTimeout(r, 3));
-    clearInterval(timer);
+    // What would stall the event loop is work done in one go: reading a large file as JSON, or many files between
+    // two turns of the loop. Both are counted here, turn by turn, without asking a clock, so the result is the same
+    // on a busy machine. A turn is counted by a setImmediate callback that keeps itself going while the inventory
+    // is read; JSON.parse is watched for the size of what it is given and for how often it runs within one turn.
+    let turns = 0; let inTurn = 0; let mostInTurn = 0; let largest = 0; let reading = true;
+    const spin = () => { turns++; inTurn = 0; if (reading) setImmediate(spin); };
+    const parse = JSON.parse;
+    JSON.parse = function counted(text, ...rest) { largest = Math.max(largest, String(text).length); mostInTurn = Math.max(mostInTurn, ++inTurn); return parse.call(this, text, ...rest); };
+    let out;
+    try {
+      setImmediate(spin);
+      out = await collectRuntimeSbomAsync(d);
+    } finally { JSON.parse = parse; reading = false; }
     assert.ok(out.packages.length >= 300 && out.packages.length <= 600);
-    assert.ok(maxStall < 8, `event loop stalled for ${maxStall.toFixed(1)} ms`);
+    assert.ok(largest > 0 && largest <= 1024 * 1024, `a file of ${largest} characters was read as JSON in one go`);
+    assert.ok(turns >= 400, `the event loop turned only ${turns} time(s) while 400 package folders were read`);
+    assert.ok(mostInTurn <= 4, `${mostInTurn} files were read as JSON within one turn of the event loop`);
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
   for (const bad of ['/nonexistent/dir/x', os.tmpdir()]) {
     const o = await collectRuntimeSbomAsync(bad);
