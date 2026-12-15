@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { Shield, redmeShield, canonicalEmail, emailHash, collectRuntimeSbom, collectRuntimeSbomAsync } from '../node/redme-shield.mjs';
 import { detectProjectStack, sanitizeSlug, upsertEnvFile, envIgnored, installBundledSdk, scanProjectSbom, runCli } from '../cli/redme-shield.mjs';
@@ -242,5 +244,44 @@ test('Adversarial security & performance: ReDoS <50ms, symlink escape blocked, _
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('the WebSocket upgrade adapter refuses a quarantined address and passes the application through otherwise', async () => {
+  const s = new Shield({ seed: 'unit-test-seed-0123456789abcdef' });
+  const attach = s.upgradeMiddleware();
+  assert.equal(typeof attach, 'function');
+  const server = http.createServer();
+  let applicationCalls = 0;
+  server.on('upgrade', (req, socket, head) => {
+    attach(req, socket, head, (_request, upgradedSocket) => {
+      applicationCalls++;
+      if (!upgradedSocket.destroyed) upgradedSocket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const handshake = (clientIp = '') => new Promise(resolve => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let response = '';
+    socket.setEncoding('utf8');
+    socket.setTimeout(2000, () => { socket.destroy(); resolve(response); });
+    socket.on('connect', () => {
+      const forwarded = clientIp ? `X-Forwarded-For: ${clientIp}\r\n` : '';
+      socket.write(`GET /chat HTTP/1.1\r\nHost: app.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n${forwarded}\r\n`);
+    });
+    socket.on('data', chunk => { response += chunk; });
+    socket.on('end', () => resolve(response));
+    socket.on('error', () => resolve(response));
+  });
+  try {
+    // The real loopback peer is protected, so it must pass just as it does through request middleware.
+    assert.match(await handshake(), /^HTTP\/1\.1 101 /);
+    assert.equal(applicationCalls, 1);
+    assert.equal(s._quarantineIp('203.0.113.77'), true);
+    assert.match(await handshake('203.0.113.77'), /^HTTP\/1\.1 403 /);
+    assert.equal(applicationCalls, 1, 'a refused handshake never reaches the application');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });

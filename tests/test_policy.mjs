@@ -283,8 +283,8 @@ test('expiry: lists that expire take plan and policy with them; an unconfirmed p
     // After expiry there is no mark left: the same revision is accepted again.
     await h.s.refreshNow();
     assert.equal(get(h.s, '45.1.2.3').status, 403);
-    // Updates keep arriving, but none of them confirms the policy in force (an older revision, then "not modified"
-    // for that older document).
+    // Updates keep arriving, but an older revision does not replace the policy in force. A signed not-modified
+    // for the current document still confirms it.
     h.s._pol.okAt -= 120_000;
     h.doc = fleetDoc(3, ['45.1.2.9'], { seq: 2000 });
     await h.s.refreshNow();
@@ -292,13 +292,13 @@ test('expiry: lists that expire take plan and policy with them; an unconfirmed p
     assert.equal(get(h.s, '45.1.2.3').status, 403, 'the newer policy stays');
     assert.equal(get(h.s, '45.1.2.9'), null, 'the older one is not applied');
     h.notModified = true;
+    h.sign304 = true;
     await h.s.refreshNow();
     h.s._cloud.nextRefresh = Infinity;
     h.s._tick();
-    assert.equal(get(h.s, '45.1.2.3'), null, 'nobody confirmed it for the stale limit');
-    p = h.s.stats().cloud.policy;
-    assert.deepEqual([p.plan, p.rev, p.sections], [null, null, []]);
-    assert.equal(h.s._etag, '', 'the next update is fetched in full');
+    assert.equal(get(h.s, '45.1.2.3').status, 403, 'a signed not-modified confirms the current policy');
+    assert.equal(h.s._pol.rev, 4, 'the signed policy is still in force');
+    assert.match(h.s._etag, /^v3-1-/, 'the signed not-modified keeps the current version');
   } finally { h.restore(); }
 });
 
@@ -798,7 +798,7 @@ test('a rules answer that is not a JSON object confirms nothing, signed "not mod
   } finally { h.restore(); }
 });
 
-test('requireSignedLists: false — unsigned answers keep the rules fresh and never confirm a signed policy (as in the Python and Go engines)', async () => {
+test('requireSignedLists: false — an allowed 304 confirms the policy in force (as in the Python and Go engines)', async () => {
   const h = ruleServer({ requireSignedLists: false, listsMaxStaleMs: 60_000 });
   try {
     h.doc = fleetDoc(6, ['45.1.2.3']);
@@ -808,12 +808,13 @@ test('requireSignedLists: false — unsigned answers keep the rules fresh and ne
     h.doc = { version: 'plain', seq: 2000 };
     const okAt = (h.s._pol.okAt -= 10_000);
     assert.equal(await h.s.refreshNow(), true);
-    assert.deepEqual([h.s._pol.confirmable, h.s._pol.rev, h.s._pol.okAt], [false, 6, okAt]);
+    assert.deepEqual([h.s._pol.rev, h.s._pol.okAt], [6, okAt], 'an unsigned 200 does not change the signed policy');
     h.notModified = true;
     const listsOk = (h.s._cloud.listsOk -= 10_000);
     assert.equal(await h.s.refreshNow(), true);
     assert.ok(h.s._cloud.listsOk > listsOk, 'the rules are confirmed');
-    assert.equal(h.s._pol.okAt, okAt, 'the policy is not');
+    assert.ok(h.s._pol.okAt > okAt, 'the allowed unsigned answer confirms the policy in force, as in Python and Go');
+    assert.equal(h.s._pol.confirmable, true, 'compatibility mode leaves the policy confirmable');
     // A signed document confirms the policy again.
     h.notModified = false;
     h.sign = true;

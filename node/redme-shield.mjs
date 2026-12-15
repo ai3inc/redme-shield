@@ -3431,6 +3431,42 @@ export class Shield {
     };
   }
 
+  // Ordinary HTTP/1 requests are handled by middleware(). A Node server dispatches a WebSocket handshake through its
+  // `upgrade` event, not the request middleware chain, so attach the same decision there explicitly. `next` is the
+  // application's handshake listener; a decoy is not an HTTP document for this channel, so only refusals apply.
+  upgradeMiddleware() {
+    if (this.disabled) return (req, socket, head, next) => next(req, socket, head);
+    return (req, socket, head, next) => {
+      try {
+        const rawUrl = String(req.originalUrl || req.url || '/');
+        const qIdx = rawUrl.indexOf('?');
+        let pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+        if (pathname.charCodeAt(0) !== 47) {
+          const sch = pathname.indexOf('://');
+          const sl = sch > 0 ? pathname.indexOf('/', sch + 3) : -1;
+          pathname = sch > 0 ? (sl >= 0 ? pathname.slice(sl) : '/') : pathname;
+        }
+        const long = pathname.length > MAX_PATH;
+        if (pathname.indexOf('%') >= 0) {
+          try { pathname = decodeURIComponent(pathname.length > MAX_PATH ? pathname.slice(0, MAX_PATH) : pathname); } catch { /* keep raw */ }
+        }
+        const qStr = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : '';
+        const headers = req.headers || {};
+        const who = this.resolveClient(req.socket?.remoteAddress || socket.remoteAddress || '', headers, req.ip || '');
+        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host: String(headers.host || ''), clientIp: who.ip, clientScope: who.scope, headers, req, _stream: false, _long: long });
+        if (dec === this._forbidden) {
+          const h = { ...(dec.headers || {}), 'Content-Type': dec.contentType, 'Content-Length': Buffer.byteLength(dec.body), Connection: 'close' };
+          const lines = [`HTTP/1.1 ${dec.status} Forbidden`, ...Object.entries(h).map(([k, v]) => `${k}: ${v}`)];
+          socket.end(`${lines.join('\r\n')}\r\n\r\n${req.method === 'HEAD' ? '' : dec.body}`);
+          return;
+        }
+        // A successful HTTP upgrade is not a page in which a decoy or maze can be served. Anything other than a
+        // refusal therefore passes; the application still decides whether to accept the protocol and its credentials.
+      } catch { /* fail open, exactly as the request middleware */ }
+      return next(req, socket, head);
+    };
+  }
+
   // ---- follow-up pages ---------------------------------------------------------------------------------------------
 
   // A validated `maze` section comes into force at the lower of the local setting and the mode it names, with
@@ -4196,13 +4232,14 @@ export class Shield {
   }
 
   // Takes plan and policy from a rules document. Only a document whose response signature was verified can add,
-  // change or confirm them; an unsigned one leaves what is in force untouched (and unconfirmed).
+  // change or confirm them. An unsigned one leaves what is in force untouched; when unsigned lists are allowed,
+  // an allowed 304 still confirms that same policy.
   _policyAccept(doc, signed) {
     const p = this._pol;
     if (!p.on) return;
     const r = inspectPolicy(doc, { signed, rev: p.rev, enabled: p.enabled });
     if (r.state === 'unsigned' || (r.state === 'none' && !signed)) {
-      p.confirmable = false;
+      p.confirmable = !this.requireSignedLists;
       if (r.state === 'unsigned') this._log('info', 'policy_unsigned', 'The rule server sent plan or policy data in a response without a valid signature; it was ignored.');
       return;
     }
@@ -4322,7 +4359,7 @@ export class Shield {
           unconfirmed = true;
         } else {
           if (signed304) cl.signedAt = nowMs();
-          if (this._pol.confirmable) this._pol.okAt = nowMs(); // the policy in force is still the server's
+          if (signed304 || this._pol.confirmable) this._pol.okAt = nowMs(); // the policy in force is still the server's
         }
       }
       if (!unconfirmed) cl.listsOk = nowMs();

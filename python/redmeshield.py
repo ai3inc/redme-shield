@@ -5131,13 +5131,14 @@ class Shield:
 
     def _policy_accept(self, doc: dict, signed: bool) -> None:
         """Takes plan and policy from a rules document. Only a document whose response signature was verified can add,
-        change or confirm them; an unsigned one leaves what is in force untouched (and unconfirmed)."""
+        change or confirm them. An unsigned one leaves what is in force untouched; when unsigned lists are allowed,
+        an allowed 304 still confirms that same policy."""
         p = self._pol
         if not p["on"]:
             return
         r = inspect_policy(doc, signed=signed, rev=p["rev"], enabled=p["enabled"])
         if r["state"] == "unsigned" or (r["state"] == "none" and not signed):
-            p["confirmable"] = False
+            p["confirmable"] = not self.require_signed_lists
             if r["state"] == "unsigned":
                 self._log("info", "policy_unsigned", "The rule server sent plan or policy data in a response without a valid signature; it was ignored.")
             return
@@ -5294,7 +5295,7 @@ class Shield:
                 else:
                     if signed:
                         cl["signed_at"] = time.monotonic()
-                    if self._pol["confirmable"]:
+                    if signed or self._pol["confirmable"]:
                         self._pol["ok_at"] = time.monotonic()  # the policy in force is still the server's
             if not unconfirmed:
                 cl["lists_ok"] = time.monotonic()

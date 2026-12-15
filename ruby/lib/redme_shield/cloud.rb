@@ -398,7 +398,25 @@ module RedmeShield
 
     # One background thread per process, started on first need and again in a forked worker (threads do not survive
     # a fork). It refreshes the lists, sends queued reports and the dependency inventory. Daemon: it never keeps the
-    # process alive.
+    # process alive. A close gives it a bounded grace period to deliver already queued reports.
+    CLOSE_DRAIN_S = 2.0
+
+    def close_drain?
+      @closing_deadline && !@closed && Process.clock_gettime(Process::CLOCK_MONOTONIC) < @closing_deadline
+    end
+
+    def close_deadline!
+      # Only the background thread may enter here: a close in the caller never waits on the transport.
+      return unless close_drain?
+
+      flush_probes
+      @lock.synchronize do
+        list = @jobs || []
+        @jobs = []
+        list
+      end.each(&:call)
+    end
+
     def start_background
       return if @closed || !@cloud_enabled || !@background
       return if @bg_pid == Process.pid && @bg&.alive?
@@ -414,13 +432,15 @@ module RedmeShield
     end
 
     def background_loop
-      refresh_now
-      report_sbom_now if @sbom_enabled
+      unless close_drain?
+        refresh_now
+        report_sbom_now if @sbom_enabled
+      end
       step = [@refresh_ms, 10_000].min / 1000.0
       last_tick = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       last_probes = last_tick
       until @closed
-        sleep 0.25
+        sleep(close_drain? ? 0.01 : 0.25)
         jobs = @lock.synchronize do
           list = @jobs || []
           @jobs = []
@@ -428,11 +448,11 @@ module RedmeShield
         end
         jobs.each(&:call)
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        if t - last_probes >= 3
+        if close_drain? || t - last_probes >= 3
           last_probes = t
           flush_probes
         end
-        next unless t - last_tick >= step
+        next if close_drain? || t - last_tick < step
 
         last_tick = t
         tick

@@ -83,6 +83,91 @@ class HardeningTest < Minitest::Test
     assert_equal '', RedmeShield::Crawlers.domain_fault('hs.fi'), 'the same label under another country code is an ordinary domain'
   end
 
+  def test_close_gives_queued_reports_a_bounded_chance_to_leave
+    calls = Queue.new
+    running = Queue.new
+    release = Queue.new
+    secret = 'shs_0123456789abcdef'
+    transport = lambda do |method, url, headers, body, _t, _m|
+      calls << "#{method} #{URI.parse(url).path} #{body}"
+      if url.end_with?('/v1/events')
+        running << true
+        release.pop
+      end
+      if url.end_with?('/v1/lists')
+        { status: 200, headers: { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', secret, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest('{}')}") }, body: '{}', error: '' }
+      else
+        { status: 200, headers: {}, body: '{}', error: '' }
+      end
+    end
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: secret, transport: transport, background: false)
+    assert s.refresh_now
+    s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
+    s.record_probe('recon_404', 'GET', 'app.example', '/missing', '', 404, '8.8.4.4', 'curl/8')
+    s.instance_variable_set(:@background, true)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    s.close
+    running.pop
+    release << true
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, RedmeShield::Cloud::CLOSE_DRAIN_S + 3.0
+    sent = []
+    sent << calls.pop until calls.empty?
+    assert sent.any? { |x| x.include?('/v1/events') && x.include?('8.8.4.4') }, sent
+    assert sent.any? { |x| x.include?('/v1/probes') && x.include?('8.8.4.4') }, sent
+    assert_equal 1, sent.count { |x| x.include?('/v1/events') }, sent
+    assert_empty s.instance_variable_get(:@jobs)
+  end
+
+  def test_close_does_not_wait_forever_for_a_stalled_report
+    calls = Queue.new
+    release = Queue.new
+    secret = 'shs_0123456789abcdef'
+    transport = lambda do |method, url, headers, body, _t, _m|
+      if url.end_with?('/v1/events')
+        calls << body
+        release.pop
+      end
+      if url.end_with?('/v1/lists')
+        { status: 200, headers: { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', secret, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest('{}')}") }, body: '{}', error: '' }
+      else
+        { status: 200, headers: {}, body: '{}', error: '' }
+      end
+    end
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: secret, transport: transport, timeout_ms: 30_000)
+    assert s.refresh_now
+    s.event('canary_trip', ip: '8.8.4.4', detail: { path: '/.env' })
+    sleep 0.05 until (bg = s.instance_variable_get(:@bg))&.alive? && s.instance_variable_get(:@jobs).empty?
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    s.close
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert_operator elapsed, :>=, RedmeShield::Cloud::CLOSE_DRAIN_S
+    assert_operator elapsed, :<, RedmeShield::Cloud::CLOSE_DRAIN_S + 3.0
+    assert_equal 1, calls.length
+    release << true
+  end
+
+  def test_close_does_not_start_a_new_rule_update
+    calls = Queue.new
+    release = Queue.new
+    secret = 'shs_0123456789abcdef'
+    transport = lambda do |_method, url, headers, _body, _t, _m|
+      calls << URI.parse(url).path
+      if url.end_with?('/v1/lists')
+        release.pop
+        { status: 200, headers: { 'x-shield-resp-sig' => OpenSSL::HMAC.hexdigest('SHA256', secret, "resp\n#{headers['x-shield-nonce']}\n200\n#{OpenSSL::Digest::SHA256.hexdigest('{}')}") }, body: '{}', error: '' }
+      else
+        { status: 200, headers: {}, body: '{}', error: '' }
+      end
+    end
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', url: 'https://rules.example', key_id: 'sk_app_0123456789ab', secret: secret, transport: transport, background: false)
+    s.instance_variable_set(:@background, true)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    s.close
+    release << true
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, RedmeShield::Cloud::CLOSE_DRAIN_S + 3.0
+    refute_includes calls.size.times.map { calls.pop }, '/v1/lists'
+  end
+
   def test_local_clients_are_not_reported_and_rules_not_applied_are_an_info_line
     calls = Queue.new
     events = Queue.new

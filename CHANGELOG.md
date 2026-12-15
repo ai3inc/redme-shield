@@ -29,7 +29,9 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   value that is not one of them, and when there is none the header counts as absent. One line is logged. Without
   declared ranges nothing changes.
 - **Rule updates** (paired installs): an answer whose body is not a rules document (`null`, a number, a list)
-  confirms nothing, and whether a "not modified" answer was signed is judged from that answer alone.
+  confirms nothing, and whether a "not modified" answer was signed is judged from that answer alone. When unsigned
+  lists are allowed, an unsigned answer no longer stops a later "not modified" answer from confirming the policy
+  already in force.
 - **Reports to the rule server:** of the 20 reports a burst may send, the last 5 are kept for a returned canary, so
   a flood of decoy hits cannot keep that report from being sent.
 - **Paths in `onEvent` and `stats().recent`** show `?` in place of a control character.
@@ -71,9 +73,13 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   also when sending that answer fails. `doctor`
   reads a response signature that is not plain text as invalid, and notes that a WSGI server cannot tell
   `X_Forwarded_For` from `X-Forwarded-For`.
-- **Node.js:** a rule that names an unknown kind of decoy gets the default decoy. `util.inspect` and
+- **Node.js:** `upgradeMiddleware()` applies the same client-address decisions to a Node `upgrade` listener, so an
+  address already refused over HTTP can be refused during a WebSocket handshake too. `REDME_SHIELD_DISABLED=1`
+  remains pure pass-through. A rule that names an unknown kind of decoy gets the default decoy. `util.inspect` and
   `JSON.stringify` of an engine show no key material. `npx redme-shield scan` sends a key to the address that is set
   in the same place as the key (the environment, or `.env`), as `doctor` does; `--url` decides otherwise.
+- **Ruby:** `close` gives already queued event and probe reports a bounded grace period to leave before its cloud
+  thread stops. A stalled transport cannot keep shutdown open indefinitely.
 - **Go:** a single IPv6 address in a block list is taken from global unicast space only, as ranges already were.
   `MaskIPs` also applies to the log line about an undeclared proxy. `CallbackHost` with an empty suffix finds
   nothing. The command line takes content, mode and owner of `.env` from the same open file.

@@ -653,9 +653,10 @@ func TestPolicyExpiresWithTheListsAndWhenUnconfirmed(t *testing.T) {
 	if policyGet(h.sh, "45.1.2.3", nil) != 403 {
 		t.Fatal("the same revision was not accepted after expiry")
 	}
-	// Updates keep arriving, but none of them confirms the policy in force (an older revision, then "not modified"
-	// for that older document).
+	// Updates keep arriving, but an older revision does not replace the policy in force. A signed not-modified
+	// for the current document still confirms it.
 	h.sh.pol.okAt = h.sh.pol.okAt.Add(-2 * time.Minute)
+	h.sign = true
 	h.doc = fleetDoc(3, "45.1.2.9")
 	h.doc["seq"] = 2000
 	h.sh.RefreshNow()
@@ -663,10 +664,46 @@ func TestPolicyExpiresWithTheListsAndWhenUnconfirmed(t *testing.T) {
 		t.Fatalf("rollback handling: %+v", h.sh.Stats().Cloud.Policy)
 	}
 	h.notModified = true
+	h.unsigned304 = false
 	h.sh.RefreshNow()
 	h.sh.expireListsIfStale()
-	if p := h.sh.Stats().Cloud.Policy; policyGet(h.sh, "45.1.2.3", nil) != 299 || p.Rev != -1 || h.sh.etag != "" {
-		t.Fatalf("an unconfirmed policy stayed: %+v etag %q", p, h.sh.etag)
+	if p := h.sh.Stats().Cloud.Policy; policyGet(h.sh, "45.1.2.3", nil) != 403 || p.Rev != 4 || h.sh.etag == "" {
+		t.Fatalf("a signed not-modified did not confirm the current policy: %+v etag %q", p, h.sh.etag)
+	}
+}
+
+func TestPolicyUnsignedCompatibilityModeKeepsThePolicyConfirmable(t *testing.T) {
+	h := newRuleServer(Options{AllowUnsignedLists: true, ListsMaxStale: time.Minute})
+	h.doc = fleetDoc(6, "45.1.2.3")
+	if !h.sh.RefreshNow() || policyGet(h.sh, "45.1.2.3", nil) != 403 {
+		t.Fatal("the signed policy was not applied")
+	}
+	h.sign = false
+	h.doc = map[string]any{"version": "plain", "seq": 2000}
+	okAt := time.Now().Add(-50 * time.Second)
+	h.sh.cloud.listsOK = time.Now()
+	h.sh.pol.okAt = okAt
+	if !h.sh.RefreshNow() {
+		t.Fatal("the allowed unsigned document was not accepted")
+	}
+	if h.sh.pol.rev != 6 || !h.sh.pol.okAt.Equal(okAt) {
+		t.Fatal("an unsigned document changed the signed policy")
+	}
+	h.notModified = true
+	h.unsigned304 = true
+	listsOK := h.sh.cloud.listsOK.Add(-10 * time.Second)
+	h.sh.cloud.listsOK = listsOK
+	if !h.sh.RefreshNow() {
+		t.Fatal("the allowed unsigned 304 was not accepted")
+	}
+	if !h.sh.cloud.listsOK.After(listsOK) || !h.sh.pol.okAt.After(okAt) || !h.sh.pol.confirmable {
+		t.Fatal("an allowed 304 did not confirm the policy in force")
+	}
+	h.sh.pol.okAt = h.sh.pol.okAt.Add(-2 * time.Minute)
+	h.sh.cloud.listsOK = time.Now()
+	h.sh.expireListsIfStale()
+	if policyGet(h.sh, "45.1.2.3", nil) != 299 {
+		t.Fatal("the policy must still have a bounded lifetime when no later 304 confirms it")
 	}
 }
 

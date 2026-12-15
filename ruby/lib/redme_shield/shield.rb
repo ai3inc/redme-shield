@@ -181,6 +181,17 @@ module RedmeShield
     end
 
     def close
+      # Give reports already queued a short, bounded chance to leave before the sole cloud thread stops. A stalled
+      # transport may make this wait reach twice CLOSE_DRAIN_S, never longer; closing never waits for a new rule update.
+      if @cloud_enabled && @background
+        @closing_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + RedmeShield::Cloud::CLOSE_DRAIN_S
+        start_background
+        flush_probes
+        until @lock.synchronize { @jobs.to_a.empty? } || !close_drain?
+          sleep(0.01)
+        end
+        @bg&.join(RedmeShield::Cloud::CLOSE_DRAIN_S)
+      end
       @closed = true
       @bg&.kill
       @bg = nil

@@ -361,6 +361,8 @@ export class Shield {
   }): ShieldDecision | null;
   middleware(): (req: IncomingMessage, res: ServerResponse, next: (err?: unknown) => void) => void;
   expressMiddleware(): (req: IncomingMessage, res: ServerResponse, next: (err?: unknown) => void) => void;
+  /** Node `server.on('upgrade', listener)` adapter. Refused handshakes get the same address decision as HTTP requests. */
+  upgradeMiddleware(): (req: IncomingMessage, socket: import('node:net').Socket, head: Buffer, next: (req: IncomingMessage, socket: import('node:net').Socket, head: Buffer) => void) => void;
   event(kind: string, payload?: { ip?: string; account?: Record<string, unknown>; detail?: Record<string, unknown> }): void;
   refreshNow(): Promise<boolean>;
   flushProbes(): Promise<number>;

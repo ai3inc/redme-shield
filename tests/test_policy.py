@@ -396,21 +396,45 @@ class TestExpiryAndRollback(PolicyCase):
         # After expiry there is no mark left: the same revision is accepted again.
         h.s.refresh_now()
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
-        # Updates keep arriving, but none of them confirms the policy in force (an older revision, then "not modified"
-        # for that older document).
+        # Updates keep arriving, but an older revision does not replace the policy in force. A signed not-modified
+        # for the current document still confirms it.
         h.s._pol["ok_at"] -= 120.0
+        h.sign = True
         h.doc = fleet_doc(3, ["45.1.2.9"], seq=2000)
         h.s.refresh_now()
         self.assertEqual(h.s.stats()["cloud"]["policy"]["rejected"].get("policy"), "rev_rollback")
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403, "the newer policy stays")
         self.assertIsNone(get(h.s, "45.1.2.9"), "the older one is not applied")
         h.not_modified = True
+        h.sign304 = True
         h.s.refresh_now()
         h.s._expire_lists_if_stale()
-        self.assertIsNone(get(h.s, "45.1.2.3"), "nobody confirmed it for the stale limit")
-        p = h.s.stats()["cloud"]["policy"]
-        self.assertEqual((p["plan"], p["rev"], p["sections"]), (None, None, []))
-        self.assertIsNone(h.s._etag, "the next update is fetched in full")
+        self.assertEqual(status(get(h.s, "45.1.2.3")), 403, "a signed not-modified confirms the current policy")
+        self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 4)
+        self.assertIsNotNone(h.s._etag, "the signed not-modified keeps the current version")
+
+    def test_unsigned_compatibility_mode_keeps_the_policy_in_force_confirmable(self):
+        h = self.server(require_signed_lists=False, lists_max_stale=60.0)
+        h.doc = fleet_doc(6, ["45.1.2.3"])
+        self.assertTrue(h.s.refresh_now())
+        self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
+        h.sign = False
+        h.doc = {"version": "plain", "seq": 2000}
+        ok_at = h.s._pol["ok_at"] = time.monotonic() - 50.0
+        h.s._cloud["lists_ok"] = time.monotonic()
+        self.assertTrue(h.s.refresh_now())
+        self.assertEqual((h.s._pol["rev"], h.s._pol["ok_at"]), (6, ok_at), "an unsigned 200 leaves the signed policy untouched")
+        h.not_modified = True
+        lists_ok = h.s._cloud["lists_ok"] = h.s._cloud["lists_ok"] - 10.0
+        self.assertTrue(h.s.refresh_now())
+        self.assertGreater(h.s._cloud["lists_ok"], lists_ok)
+        self.assertGreater(h.s._pol["ok_at"], ok_at, "the allowed 304 confirms the policy in force")
+        self.assertTrue(h.s._pol["confirmable"])
+        h.s._pol["ok_at"] -= 120.0
+        h.s._cloud["lists_ok"] = time.monotonic()
+        h.s._expire_lists_if_stale()
+        self.assertIsNone(get(h.s, "45.1.2.3"), "the policy still has a bounded lifetime when no later 304 confirms it")
+        h.restore()
 
     def test_not_modified_confirms_the_policy_in_force(self):
         h = self.server(lists_max_stale=60.0)
