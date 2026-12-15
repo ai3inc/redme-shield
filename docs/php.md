@@ -180,6 +180,13 @@ The engine only sees requests the web server hands to PHP.
 - Many configurations answer `*.php` paths that do not exist with their own 404 and never start PHP. Decoys for
   such paths then do not fire.
 - `php -S` with a router script ignores `auto_prepend_file`: put the `require` line at the top of the router.
+- `php -S` without a router script (`php -S localhost:8000 -t public`) hands a path that matches no file to
+  `index.php` only when the path has no dot in its last part. A path with a dot (`/.env`, `/backup.sql`,
+  `/wp-config.php.bak`) is answered by the built-in server itself with its own 404, and PHP is not started: on such
+  a server most decoy paths never fire. For a local check, start it with a router script
+  (`php -S localhost:8000 -t public router.php`, where `router.php` requires the engine and then your
+  `index.php`), or test behind the web server you use in production. `vendor/bin/redme-shield doctor` does not need
+  a server.
 
 ## Where state is kept
 
