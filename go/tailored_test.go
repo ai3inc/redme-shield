@@ -52,9 +52,10 @@ type tailoredVectors struct {
 	Scenarios []struct {
 		Name   string `json:"name"`
 		Config struct {
-			Tailored       string `json:"tailored"`
-			TelemetryPaths string `json:"telemetry_paths"`
-			TestToken      string `json:"test_token"`
+			Tailored       string            `json:"tailored"`
+			TelemetryPaths string            `json:"telemetry_paths"`
+			TestToken      string            `json:"test_token"`
+			ExtraDecoys    map[string]string `json:"extra_decoys"`
 		} `json:"config"`
 		Lists       map[string]any   `json:"lists"`
 		Steps       []tailoredStep   `json:"steps"`
@@ -185,7 +186,7 @@ func TestTailoredScenarios(t *testing.T) {
 	for _, sc := range v.Scenarios {
 		sc := sc
 		t.Run(sc.Name, func(t *testing.T) {
-			h := tailoredConnected(t, sc.Lists, Options{Seed: v.Seed, Tailored: sc.Config.Tailored, TelemetryPaths: sc.Config.TelemetryPaths, TestToken: sc.Config.TestToken})
+			h := tailoredConnected(t, sc.Lists, Options{Seed: v.Seed, Tailored: sc.Config.Tailored, TelemetryPaths: sc.Config.TelemetryPaths, TestToken: sc.Config.TestToken, ExtraDecoys: sc.Config.ExtraDecoys})
 			sh := h.sh
 			for i, step := range sc.Steps {
 				passed, w := tailoredRequest(sh, step)
@@ -356,6 +357,45 @@ func TestTailoredUnsignedAndExpiry(t *testing.T) {
 	}
 }
 
+func TestTailoredPathsComeFromASignedDocumentOnly(t *testing.T) {
+	v := loadTailored(t)
+	h := tailoredConnected(t, nil, Options{Seed: v.Seed, AllowUnsignedLists: true})
+	h.set(func() {
+		h.sign = false
+		h.doc = map[string]any{"version": "v-unsigned", "ip": []any{"45.9.22.9"}, "dynamic_decoys": map[string]any{"/made-up/old.bak": "env"},
+			"tailored": map[string]any{"v": 1, "watch": []any{map[string]any{"p": "/Team/Deploy.yml"}}, "decoys": []any{map[string]any{"p": "/made-up/zz.bak", "k": "env"}}}}
+	})
+	if !h.sh.RefreshNow() || !h.sh.BlockedIP("45.9.22.9") {
+		t.Fatal("the unsigned document is taken, as this installation allows, and its block list is in force")
+	}
+	if st := h.sh.Stats().Cloud.Tailored; st.Watch != 0 || st.Decoys != 0 {
+		t.Fatalf("tailored paths of an unsigned document are in force: %+v", st)
+	}
+	if passed, _ := tailoredRequest(h.sh, tailoredStep{Peer: "45.9.22.1", Path: "/made-up/zz.bak"}); !passed {
+		t.Fatal("a tailored decoy of an unsigned document")
+	}
+	if passed, _ := tailoredRequest(h.sh, tailoredStep{Peer: "45.9.22.1", Path: "/Team/Deploy.yml"}); !passed || h.sh.flushWatch() != 0 {
+		t.Fatal("a watched path of an unsigned document was reported")
+	}
+	if _, w := tailoredRequest(h.sh, tailoredStep{Peer: "45.9.22.2", Path: "/made-up/old.bak"}); w.Code != 200 {
+		t.Fatal("the decoy paths of the other lists work as before")
+	}
+}
+
+func TestPlantCanaryNeedsASeed(t *testing.T) {
+	for _, o := range []Options{{}, {Seed: "short"}} {
+		if got, err := NewWithOptions(o).PlantCanary("crm-admin", "key"); err == nil || got != "" || !strings.Contains(err.Error(), "REDME_SHIELD_SEED is not set") {
+			t.Fatalf("%+v: %q %v", o, got, err)
+		}
+	}
+	// with a pairing secret the engines of the installation share a key, so there is a value
+	paired := NewWithOptions(Options{Secret: "shs_made_up_pairing_secret_0123456789"})
+	got, err := paired.PlantCanary("crm-admin", "key")
+	if err != nil || !NewWithOptions(Options{Secret: "shs_made_up_pairing_secret_0123456789"}).IsDecoyCredential(got, nil) {
+		t.Fatalf("%q %v", got, err)
+	}
+}
+
 func TestTailoredReportsAreBounded(t *testing.T) {
 	v := loadTailored(t)
 	watch := []any{}
@@ -405,7 +445,8 @@ func TestIsDecoyCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tool := mkReq("45.9.70.1", "/Login", "next=/", map[string]string{"user-agent": "made-up-tool/1.0"})
+	toolHeaders := map[string]string{"user-agent": "made-up-tool/1.0"}
+	tool := mkReq("45.9.70.1", "/Login", "next=/", toolHeaders)
 	tool.Method = http.MethodPost
 	if sh.IsDecoyCredential("correct horse battery staple, and a few more words to be long enough", tool) || sh.BlockedIP("45.9.70.1") {
 		t.Fatal("an ordinary value")
@@ -423,8 +464,19 @@ func TestIsDecoyCredential(t *testing.T) {
 	// a canary taken from a decoy counts as well
 	w := httptest.NewRecorder()
 	sh.Middleware(http.NotFoundHandler()).ServeHTTP(w, mkReq("45.9.70.3", "/.env", "", nil))
-	if fromDecoy := canaryFind.FindString(w.Body.String()); fromDecoy == "" || !sh.IsDecoyCredential(fromDecoy, mkReq("45.9.70.4", "/login", "", nil)) || !sh.BlockedIP("45.9.70.4") {
+	if fromDecoy := canaryFind.FindString(w.Body.String()); fromDecoy == "" || !sh.IsDecoyCredential(fromDecoy, mkReq("45.9.70.4", "/login", "", toolHeaders)) || !sh.BlockedIP("45.9.70.4") {
 		t.Fatal("a canary of a decoy")
+	}
+
+	// A request without any header (put together by hand, not received) says nothing about its sender: reported only.
+	events = nil
+	bare := NewWithOptions(Options{Seed: v.Seed, OnEvent: func(e Event) {
+		if e.Type != "log" {
+			events = append(events, e)
+		}
+	}})
+	if !bare.IsDecoyCredential(value, mkReq("45.9.74.1", "/login", "", nil)) || bare.BlockedIP("45.9.74.1") || len(events) != 1 || events[0].Type != "canary_seen" || events[0].Rule != "body (planted:crm-admin)" {
+		t.Fatalf("a request without headers: %+v", events)
 	}
 
 	// Nobody is quarantined for a form a browser submitted, for a protected caller, or when no request is given.
@@ -449,7 +501,7 @@ func TestIsDecoyCredential(t *testing.T) {
 	for _, c := range []struct {
 		ip string
 		hd map[string]string
-	}{{"45.9.71.9", nil}, {"45.9.71.2", map[string]string{"x-session": "1"}}, {"10.0.0.7", nil}, {"127.0.0.1", nil}} {
+	}{{"45.9.71.9", toolHeaders}, {"45.9.71.2", map[string]string{"x-session": "1"}}, {"10.0.0.7", toolHeaders}, {"127.0.0.1", toolHeaders}} {
 		if !quiet.IsDecoyCredential(reset, mkReq(c.ip, "/login", "", c.hd)) || quiet.BlockedIP(c.ip) {
 			t.Fatalf("%s: quarantined", c.ip)
 		}
@@ -471,11 +523,11 @@ func TestIsDecoyCredential(t *testing.T) {
 		t.Fatal("a request without an address: the answer only")
 	}
 	off := NewWithOptions(Options{Seed: v.Seed, Disabled: true})
-	if !off.IsDecoyCredential(value, mkReq("45.9.72.2", "/", "", nil)) || off.BlockedIP("45.9.72.2") {
+	if !off.IsDecoyCredential(value, mkReq("45.9.72.2", "/", "", toolHeaders)) || off.BlockedIP("45.9.72.2") {
 		t.Fatal("a disabled engine answers and does nothing else")
 	}
 	observe := NewWithOptions(Options{Seed: v.Seed, Mode: "observe"})
-	if !observe.IsDecoyCredential(value, mkReq("45.9.72.3", "/", "", nil)) || observe.Stats().Observe.WouldBlock < 1 {
+	if !observe.IsDecoyCredential(value, mkReq("45.9.72.3", "/", "", toolHeaders)) || observe.Stats().Observe.WouldBlock < 1 {
 		t.Fatal("observe: reported")
 	}
 	w = httptest.NewRecorder()

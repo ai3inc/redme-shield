@@ -224,6 +224,7 @@ final class Cli
         $note('  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.');
         $note("  • When it comes back you are told `planted:{$label}` (onEvent, stats()['recent'], the log). The value itself is never logged or reported.");
         $note('  • Every server must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.');
+        $note('  • To check that the running application recognises it: send the value once in an Authorization header together with your QA token (REDME_SHIELD_TEST_TOKEN). The answer is 403 and nobody is blocked.');
         return 0;
     }
 
@@ -1196,7 +1197,7 @@ final class Cli
         }
         $seedLen = strlen($get('REDME_SHIELD_SEED'));
         if ($seedLen >= 16) {
-            $add('ok', 'seed', "Installation seed present (from {$known['REDME_SHIELD_SEED'][1]}; not shown): canaries are recognised by every server that has the same value.");
+            $add('ok', 'seed', "Installation seed present (from {$known['REDME_SHIELD_SEED'][1]}; not shown): canaries are recognised by every server that has the same value. Planted canaries are derived from it too: to check that the running application recognises one, send it once in an Authorization header together with the QA token (REDME_SHIELD_TEST_TOKEN) and expect 403 (enforce mode; nobody is blocked for that request).");
         } elseif ($paired) {
             $add('info', 'seed', 'No REDME_SHIELD_SEED: canaries are derived from the pairing secret (shared by every server of this key).');
         } else {

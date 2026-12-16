@@ -381,6 +381,7 @@ module RedmeShield
       note.call('  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.')
       note.call("  • When it comes back you are told `planted:#{label}` (on_event, stats[:recent], the log). The value itself is never logged or reported.")
       note.call('  • The workers must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.')
+      note.call('  • To check that the running application recognises it: send the value once in an Authorization header together with your QA token (REDME_SHIELD_TEST_TOKEN). The answer is 403 and nobody is blocked.')
       0
     end
 
@@ -631,7 +632,7 @@ module RedmeShield
       end
       seed_len = get.call('REDME_SHIELD_SEED').length
       if seed_len >= 16
-        add.call('ok', 'seed', "Installation seed present (from #{known['REDME_SHIELD_SEED'][1]}; not shown): canaries survive restarts and are shared by every worker that has the same value.")
+        add.call('ok', 'seed', "Installation seed present (from #{known['REDME_SHIELD_SEED'][1]}; not shown): canaries survive restarts and are shared by every worker that has the same value. Planted canaries are derived from it too: to check that the running application recognises one, send it once in an Authorization header together with the QA token (REDME_SHIELD_TEST_TOKEN) and expect 403 (enforce mode; nobody is blocked for that request).")
       elsif paired
         add.call('info', 'seed', 'No REDME_SHIELD_SEED: canaries are derived from the pairing secret (shared by every instance of this key).')
       else

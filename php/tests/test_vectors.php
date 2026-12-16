@@ -177,7 +177,9 @@ function run_scenario(array $sc, callable $storeFactory, bool $perRequest): void
             $s = $make();
         }
         $h0 = T::$hmacs;
+        $t0 = microtime(true);
         $r = call_step($s, $step, $bodies);
+        $ms = (microtime(true) - $t0) * 1000;
         $hmacs = T::$hmacs - $h0;
         $bodies[] = $r['body'];
         T::eq($r['got'], $step['want'], "step {$i} {$step['peer']} " . substr((string) $step['path'], 0, 40));
@@ -207,6 +209,9 @@ function run_scenario(array $sc, callable $storeFactory, bool $perRequest): void
             // put a time limit here; this one starts a process and opens its store for every request, and how long
             // that takes says more about the machine than about the engine.)
             T::ok($hmacs <= 64, "step {$i} computed {$hmacs} keyed hashes");
+            // And a limit on the clock, for work that is no keyed hash: three times the limit of the other engines,
+            // which is wide enough for a busy machine and narrow enough to notice a request that takes 200 ms.
+            T::ok($ms < 3 * $sc['max_ms_per_step'], sprintf('step %d took %.0fms', $i, $ms));
         }
     }
     $st = ($perRequest ? $make() : $s)->stats();

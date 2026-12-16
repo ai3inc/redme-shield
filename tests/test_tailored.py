@@ -18,6 +18,14 @@ with open(os.path.join(HERE, "tailored_vectors.json"), encoding="utf-8") as _fh:
 TOKEN_RX = r"[a-z][a-z0-9]{3}_[0-9a-f]{32}"
 
 
+def _message(h):
+    import email.message
+    m = email.message.Message()
+    for k, v in h.items():
+        m[k] = v
+    return m
+
+
 def generate(tailored, gen):
     """The large inputs of the shared vectors, built the same way in every language."""
     if not gen:
@@ -119,7 +127,7 @@ class TestTailoredScenarios(unittest.TestCase):
             for name, request, mw_class in ADAPTERS:
                 with self.subTest(f"{name}: {sc['name']}"):
                     cfg = sc.get("config") or {}
-                    h = connected(sc["lists"], **{k: cfg[k] for k in ("tailored", "telemetry_paths", "test_token") if k in cfg})
+                    h = connected(sc["lists"], **{k: cfg[k] for k in ("tailored", "telemetry_paths", "test_token", "extra_decoys") if k in cfg})
                     try:
                         mw_for = lambda app: mw_class(app, shield=h.s)  # noqa: E731
                         for i, step in enumerate(sc["steps"]):
@@ -198,6 +206,24 @@ class TestTailoredSwitches(unittest.TestCase):
         finally:
             h.restore()
 
+    def test_where_unsigned_rule_updates_are_allowed_an_unsigned_document_still_brings_no_tailored_paths(self):
+        h = connected({}, require_signed_lists=False)
+        try:
+            h.sign = False
+            h.doc = {"version": "v-unsigned", "ip": ["45.9.22.9"], "dynamic_decoys": {"/made-up/old.bak": "env"},
+                     "tailored": {"v": 1, "watch": [{"p": "/Team/Deploy.yml"}], "decoys": [{"p": "/made-up/zz.bak", "k": "env"}]}}
+            self.assertTrue(h.s.refresh_now(), "the unsigned document is taken, as this installation allows")
+            self.assertTrue(h.s.blocked(ip="45.9.22.9"), "its block list is in force")
+            t = h.s.stats()["cloud"]["tailored"]
+            self.assertEqual((t["watch"], t["decoys"]), (0, 0), "its tailored paths are not")
+            mw_for = lambda app: ShieldWSGIMiddleware(app, shield=h.s)  # noqa: E731
+            self.assertTrue(wsgi_request(mw_for, {"peer": "45.9.22.1", "path": "/made-up/zz.bak"})["passed"])
+            self.assertTrue(wsgi_request(mw_for, {"peer": "45.9.22.1", "path": "/Team/Deploy.yml"})["passed"])
+            self.assertEqual([x for x in h.s._pending_probes.values() if x["stage"] == "decoy_observe"], [])
+            self.assertEqual(wsgi_request(mw_for, {"peer": "45.9.22.2", "path": "/made-up/old.bak"})["status"], 200, "the decoy paths of the other lists work as before")
+        finally:
+            h.restore()
+
     def test_reports_of_watched_paths_take_at_most_a_quarter_of_the_queue(self):
         h = connected({"tailored": {"v": 1, "watch": [{"p": f"/made-up/w{i}.yml"} for i in range(64)]}})
         try:
@@ -238,7 +264,84 @@ class TestTailoredSwitches(unittest.TestCase):
             h.restore()
 
 
+TOOL = {"Host": "app.example.com", "User-Agent": "made-up-tool/1.0"}
+
+
+class _Mapping:
+    """A mapping that is no dict, as the header objects of web frameworks are."""
+
+    def __init__(self, d):
+        self._d = dict(d)
+
+    def items(self):
+        return self._d.items()
+
+    def __len__(self):
+        return len(self._d)
+
+
 class TestIsDecoyCredential(unittest.TestCase):
+    def test_headers_in_whatever_form_the_application_holds_them_are_read_and_a_browser_is_never_taken_for_a_tool(self):
+        browser = {"Host": "app.example.com", "Origin": "https://other.example", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/x-www-form-urlencoded"}
+
+        def forms(h):
+            return {
+                "names as a browser writes them": h,
+                "lower-case names": {k.lower(): v for k, v in h.items()},
+                "UPPER-CASE names": {k.upper(): v for k, v in h.items()},
+                "a list of values per name": {k: [v] for k, v in h.items()},
+                "a mapping that is no dict": _Mapping(h),
+                "a list of pairs": list(h.items()),
+                "pairs of bytes": [(k.encode(), v.encode()) for k, v in h.items()],
+                "an email.message.Message": _message(h),
+            }
+
+        for name, headers in forms(browser).items():
+            events = []
+            s = Shield(seed=V["seed"], on_event=events.append)
+            self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"client_ip": "45.9.73.1", "headers": headers, "path": "/login"}), name)
+            self.assertEqual(len(s._local_quarantine), 0, f"{name}: a form a browser submitted quarantines nobody")
+            self.assertEqual([(e["type"], e["rule"]) for e in events if e["type"] != "log"], [("canary_seen", "browser (planted:a)")], name)
+        for name, headers in forms(TOOL).items():
+            s = Shield(seed=V["seed"])
+            self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"client_ip": "45.9.73.2", "headers": headers, "path": "/login"}), name)
+            self.assertTrue(s.blocked(ip="45.9.73.2"), f"{name}: a tool is quarantined")
+
+    def test_without_headers_that_could_be_read_the_use_is_reported_and_nobody_is_quarantined(self):
+        cases = {"no headers given": None, "an empty dict": {}, "an empty mapping": _Mapping({}), "an empty list": [], "a number": 7, "text": "origin: x",
+                 "an object": object(), "a list that holds no pairs": ["origin", "x"], "values that are no text": {"origin": {}, "host": None}}
+        for name, headers in cases.items():
+            events = []
+            s = Shield(seed=V["seed"], on_event=events.append)
+            req = {"client_ip": "45.9.74.1", "path": "/login"}
+            if name != "no headers given":
+                req["headers"] = headers
+            self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), req), name)
+            self.assertEqual(len(s._local_quarantine), 0, f"{name}: nobody is quarantined")
+            self.assertEqual([(e["type"], e["ip"], e["rule"]) for e in events if e["type"] != "log"], [("canary_seen", "45.9.74.1", "body (planted:a)")], name)
+            self.assertIsNone(s.decide_request("GET", "/", client_ip="45.9.74.1"), name)
+        # A WSGI environ and an ASGI scope without any header are no different.
+        s = Shield(seed=V["seed"])
+        self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"REQUEST_METHOD": "POST", "PATH_INFO": "/login", "REMOTE_ADDR": "45.9.74.2"}))
+        self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"type": "http", "path": "/login", "headers": [], "client": ("45.9.74.3", 1)}))
+        self.assertEqual(len(s._local_quarantine), 0)
+
+    def test_the_hook_for_protected_callers_is_asked_in_the_plain_form_too(self):
+        s = Shield(seed=V["seed"], is_protected=lambda req: bool(req.get("headers", {}).get("X-Session")))
+        value = s.plant_canary("a")
+        self.assertTrue(s.is_decoy_credential(value, {"client_ip": "45.9.71.3", "headers": dict(TOOL, **{"X-Session": "1"}), "path": "/login"}))
+        self.assertFalse(s.blocked(ip="45.9.71.3"))
+        self.assertTrue(s.is_decoy_credential(value, {"client_ip": "45.9.71.4", "headers": TOOL, "path": "/login"}))
+        self.assertTrue(s.blocked(ip="45.9.71.4"), "control: a caller the hook does not protect")
+
+    def test_an_engine_without_a_seed_makes_no_value_as_the_command_line_makes_none(self):
+        with self.assertRaisesRegex(RuntimeError, "REDME_SHIELD_SEED is not set"):
+            Shield().plant_canary("crm-admin")
+        with self.assertRaisesRegex(RuntimeError, "REDME_SHIELD_SEED is not set"):
+            Shield(seed="short").plant_canary("crm-admin")
+        paired = Shield(secret="shs_made_up_pairing_secret_0123456789")
+        self.assertTrue(Shield(secret="shs_made_up_pairing_secret_0123456789").is_decoy_credential(paired.plant_canary("crm-admin")))
+
     def test_a_tool_that_submits_a_planted_canary_is_quarantined_and_reported_with_the_label_never_with_the_value(self):
         events = []
         s = Shield(seed=V["seed"], on_event=events.append)
@@ -258,7 +361,7 @@ class TestIsDecoyCredential(unittest.TestCase):
         s2 = Shield(seed=V["seed"])
         self.assertTrue(s2.is_decoy_credential(value, scope))
         self.assertTrue(s2.blocked(ip="45.9.70.2"))
-        self.assertTrue(s2.is_decoy_credential(value, {"client_ip": "45.9.70.3", "headers": {}, "path": "/api/token"}))
+        self.assertTrue(s2.is_decoy_credential(value, {"client_ip": "45.9.70.3", "headers": TOOL, "path": "/api/token"}))
         self.assertTrue(s2.blocked(ip="45.9.70.3"))
 
         class Like:
@@ -274,7 +377,7 @@ class TestIsDecoyCredential(unittest.TestCase):
         # a canary taken from a decoy counts as well
         s3 = Shield(seed=V["seed"])
         from_decoy = re.search(TOKEN_RX, s3.decide_request("GET", "/.env", client_ip="45.9.70.7")[2].decode()).group(0)
-        self.assertTrue(s3.is_decoy_credential(from_decoy, {"client_ip": "45.9.70.8", "headers": {}, "path": "/login"}))
+        self.assertTrue(s3.is_decoy_credential(from_decoy, {"client_ip": "45.9.70.8", "headers": TOOL, "path": "/login"}))
         self.assertTrue(s3.blocked(ip="45.9.70.8"))
 
     def test_nobody_is_quarantined_for_a_form_a_browser_submitted_for_a_protected_caller_or_when_no_request_is_given(self):
@@ -305,7 +408,7 @@ class TestIsDecoyCredential(unittest.TestCase):
         real = s._h
         s._h = lambda label: (calls.append(label), real(label))[1]
         for v in (None, 7, {}, [], "", "x" * 36, "x" * 100_000, b"bytes" * 20, s._pfx + "-not-the-form-" + "0" * 40):
-            self.assertFalse(s.is_decoy_credential(v, {"client_ip": "45.9.72.1", "headers": {}, "path": "/"}))
+            self.assertFalse(s.is_decoy_credential(v, {"client_ip": "45.9.72.1", "headers": TOOL, "path": "/"}))
         self.assertEqual(calls, [], "no keyed hash for a value without the prefix and the form")
         self.assertFalse(s.is_decoy_credential(s._pfx_u + "0" * 32))
         self.assertEqual(len(calls), 4, "a look-alike costs the four checks of one candidate")
@@ -315,10 +418,10 @@ class TestIsDecoyCredential(unittest.TestCase):
             self.assertIsInstance(s.is_decoy_credential(value, bad), bool)
         self.assertEqual(len(s._local_quarantine), 0)
         off = Shield(seed=V["seed"], disabled=True)
-        self.assertTrue(off.is_decoy_credential(off.plant_canary("a"), {"client_ip": "45.9.72.2", "headers": {}, "path": "/"}))
+        self.assertTrue(off.is_decoy_credential(off.plant_canary("a"), {"client_ip": "45.9.72.2", "headers": TOOL, "path": "/"}))
         self.assertEqual(len(off._local_quarantine), 0)
         observe = Shield(seed=V["seed"], mode="observe")
-        self.assertTrue(observe.is_decoy_credential(observe.plant_canary("a"), {"client_ip": "45.9.72.3", "headers": {}, "path": "/"}))
+        self.assertTrue(observe.is_decoy_credential(observe.plant_canary("a"), {"client_ip": "45.9.72.3", "headers": TOOL, "path": "/"}))
         self.assertIsNone(observe.decide_request("GET", "/", client_ip="45.9.72.3"), "observe: reported, nobody refused")
         self.assertGreaterEqual(observe.stats()["observe"]["would_block"], 1)
 

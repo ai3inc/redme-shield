@@ -3300,10 +3300,11 @@ test('isDecoyCredential: a tool that submits a planted canary is quarantined and
     T::eq($got, [['quarantine', '45.9.70.1', '/login', 'canary'], ['canary_trip', '45.9.70.1', '/login', 'planted:crm-admin']]);
     T::ok(strpos(json_encode($events) . json_encode($s->stats()), $value) === false, 'the value is in no event and no statistic');
     // the plain form of a request, and a canary taken from a decoy
-    T::eq($s->isDecoyCredential($value, ['clientIp' => '45.9.70.2', 'headers' => [], 'path' => '/api/token']), true);
+    $toolHeaders = ['Host' => 'app.example.com', 'User-Agent' => 'made-up-tool/1.0'];
+    T::eq($s->isDecoyCredential($value, ['clientIp' => '45.9.70.2', 'headers' => $toolHeaders, 'path' => '/api/token']), true);
     T::eq($s->blocked(['ip' => '45.9.70.2']), true);
     preg_match('/[a-z][a-z0-9]{3}_[0-9a-f]{32}/', $s->decideRequest(['path' => '/.env', 'clientIp' => '45.9.70.3'])->body, $m);
-    T::eq($s->isDecoyCredential($m[0], ['clientIp' => '45.9.70.4', 'headers' => [], 'path' => '/login']), true);
+    T::eq($s->isDecoyCredential($m[0], ['clientIp' => '45.9.70.4', 'headers' => $toolHeaders, 'path' => '/login']), true);
     T::eq($s->blocked(['ip' => '45.9.70.4']), true);
 
     // Nobody is quarantined for a form a browser submitted, for a protected caller, or when no request is given.
@@ -3349,6 +3350,74 @@ test('isDecoyCredential: a tool that submits a planted canary is quarantined and
     T::eq($observe->isDecoyCredential($value, $req('45.9.72.3')), true);
     T::eq($observe->decideRequest(['path' => '/', 'clientIp' => '45.9.72.3']), null, 'observe: reported, nobody refused');
     T::ok($observe->stats()['observe']['wouldBlock'] >= 1);
+});
+
+test('isDecoyCredential: headers in the form the application holds them are read; without readable headers nobody is quarantined', static function () {
+    $mk = static function (array $extra = [], ?array &$events = null) {
+        return new Shield($extra + ['seed' => 'unit-test-seed-0123456789', 'store' => new MemoryStore(), 'background' => 'off', 'onEvent' => static function ($e) use (&$events) {
+            if (($e['type'] ?? '') !== 'log') {
+                $events[] = [$e['type'], $e['rule']];
+            }
+        }]);
+    };
+    $browser = ['Host' => 'app.example.com', 'Origin' => 'https://other.example', 'Sec-Fetch-Site' => 'cross-site'];
+    $tool = ['Host' => 'app.example.com', 'User-Agent' => 'made-up-tool/1.0'];
+    $forms = static function (array $h): array {
+        $lists = [];
+        foreach ($h as $k => $v) {
+            $lists[$k] = [$v];
+        }
+        return ['names as a browser writes them' => $h, 'lower-case names' => array_change_key_case($h, CASE_LOWER), 'UPPER-CASE names' => array_change_key_case($h, CASE_UPPER),
+            'a list of values per name (PSR-7)' => $lists];
+    };
+    foreach ($forms($browser) as $name => $headers) {
+        $events = [];
+        $s = $mk([], $events);
+        T::eq($s->isDecoyCredential($s->plantCanary('a'), ['clientIp' => '45.9.73.1', 'headers' => $headers, 'path' => '/login']), true, $name);
+        T::eq($s->blocked(['ip' => '45.9.73.1']), false, "{$name}: a form a browser submitted quarantines nobody");
+        T::eq($events, [['canary_seen', 'browser (planted:a)']], $name);
+    }
+    foreach ($forms($tool) as $name => $headers) {
+        $s = $mk();
+        T::eq($s->isDecoyCredential($s->plantCanary('a'), ['clientIp' => '45.9.73.2', 'headers' => $headers, 'path' => '/login']), true, $name);
+        T::eq($s->blocked(['ip' => '45.9.73.2']), true, "{$name}: a tool is quarantined");
+    }
+    foreach (['no headers given' => null, 'an empty array' => [], 'a number' => 7, 'text' => 'origin: x', 'an object' => new stdClass(), 'values that are no text' => ['origin' => new stdClass(), 7 => 'x']] as $name => $headers) {
+        $events = [];
+        $s = $mk([], $events);
+        $req = ['clientIp' => '45.9.74.1', 'path' => '/login'] + ($name === 'no headers given' ? [] : ['headers' => $headers]);
+        T::eq($s->isDecoyCredential($s->plantCanary('a'), $req), true, $name);
+        T::eq($s->blocked(['ip' => '45.9.74.1']), false, "{$name}: nobody is quarantined");
+        T::eq($events, [['canary_seen', 'body (planted:a)']], $name);
+    }
+    // A $_SERVER array without any header is no different.
+    $s = $mk();
+    T::eq($s->isDecoyCredential($s->plantCanary('a'), ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/login', 'REMOTE_ADDR' => '45.9.74.2']), true);
+    T::eq($s->blocked(['ip' => '45.9.74.2']), false);
+    // The hook for protected callers is asked in the plain form too.
+    $p = $mk(['isProtected' => static function ($req) {
+        return is_array($req) && !empty($req['headers']['X-Session']);
+    }]);
+    T::eq($p->isDecoyCredential($p->plantCanary('a'), ['clientIp' => '45.9.71.3', 'headers' => $tool + ['X-Session' => '1'], 'path' => '/login']), true);
+    T::eq($p->blocked(['ip' => '45.9.71.3']), false);
+    T::eq($p->isDecoyCredential($p->plantCanary('a'), ['clientIp' => '45.9.71.4', 'headers' => $tool, 'path' => '/login']), true);
+    T::eq($p->blocked(['ip' => '45.9.71.4']), true, 'control: a caller the hook does not protect');
+});
+
+test('plantCanary: an engine without a seed makes no value, as the command line makes none', static function () {
+    foreach ([[], ['seed' => 'short']] as $opts) {
+        $threw = '';
+        try {
+            (new Shield($opts + ['store' => new MemoryStore(), 'background' => 'off']))->plantCanary('crm-admin');
+        } catch (\RuntimeException $e) {
+            $threw = $e->getMessage();
+        }
+        T::ok(strpos($threw, 'REDME_SHIELD_SEED is not set') !== false, json_encode($opts));
+    }
+    $mk = static function () {
+        return new Shield(['secret' => 'shs_made_up_pairing_secret_0123456789', 'store' => new MemoryStore(), 'background' => 'off']);
+    };
+    T::eq($mk()->isDecoyCredential($mk()->plantCanary('crm-admin')), true, 'with a pairing secret the servers of the installation share a key');
 });
 
 test('a decoy and its headers agree: If-None-Match in its forms, If-Modified-Since, only GET and HEAD', static function () {

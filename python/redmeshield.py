@@ -84,7 +84,7 @@ _FULL_STOP_LOOKALIKES = {cp: "." for cp in (0x3002, 0x2027, 0x00B7, 0x30FB, 0x07
 # bodies for that kind. Every path is one that public scanner wordlists probe and that an application
 # has no reason to serve. Placeholders: {T} canary, {B} base64("ci:" + canary), {H} 40 hex characters,
 # {N} operator notice (empty unless `decoy_notice` is set).
-_DECOY_SPEC = json.loads('{"kinds":{"actuator_env":["application/json; charset=utf-8",["{\\"activeProfiles\\":[\\"prod\\"],\\"propertySources\\":[{\\"name\\":\\"server.ports\\",\\"properties\\":{\\"local.server.port\\":{\\"value\\":8080}}},{\\"name\\":\\"systemEnvironment\\",\\"properties\\":{\\"SPRING_DATASOURCE_URL\\":{\\"value\\":\\"jdbc:postgresql://{W0}:5432/{W2}\\",\\"origin\\":\\"System Environment Property \\\\\\"SPRING_DATASOURCE_URL\\\\\\"\\"},\\"SPRING_DATASOURCE_USERNAME\\":{\\"value\\":\\"{W1}\\",\\"origin\\":\\"System Environment Property \\\\\\"SPRING_DATASOURCE_USERNAME\\\\\\"\\"},\\"SPRING_DATASOURCE_PASSWORD\\":{\\"value\\":\\"{P}\\",\\"origin\\":\\"System Environment Property \\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\"\\"}}}]}"]],"aws_config":["text/plain; charset=utf-8",["[default]\\nregion = us-east-1\\noutput = json\\n","[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n"]],"aws_credentials":["text/plain; charset=utf-8",["{N}[default]\\naws_access_key_id = {A}\\naws_secret_access_key = {T}\\n"]],"ci":["text/plain; charset=utf-8",["stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\"{T}\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n"]],"docker":["application/json; charset=utf-8",["{\\n\\t\\"auths\\": {\\n\\t\\t\\"registry.internal\\": {\\n\\t\\t\\t\\"auth\\": \\"{B}\\"\\n\\t\\t}\\n\\t}\\n}\\n"]],"env":["text/plain; charset=utf-8",["{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://{W1}:{P}@{W0}:5432/{W2}\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n","{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST={W0}\\nDB_USER={W1}\\nDB_NAME={W2}\\nDB_PASSWORD={P}\\nJWT_SECRET={T}\\n"]],"git_config":["text/plain; charset=utf-8",["[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\"origin\\"]\\n\\turl = https://{W5}:{G}@{W3}/{W4}.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\"{W6}\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/{W6}\\n"]],"git_head":["text/plain; charset=utf-8",["ref: refs/heads/{W6}\\n"]],"git_logs":["text/plain; charset=utf-8",["0000000000000000000000000000000000000000 {H} {W5} <{W5}@{W3}> {TS} +0000\\tclone: from https://{W5}:{G}@{W3}/{W4}.git\\n"]],"htpasswd":["text/plain; charset=utf-8",["admin:{T}\\n"]],"kube":["text/plain; charset=utf-8",["apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n"]],"npmrc":["text/plain; charset=utf-8",["registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n"]],"php":["text/plain; charset=utf-8",["<?php\\n{N}define( \'DB_NAME\', \'wordpress\' );\\ndefine( \'DB_USER\', \'wp\' );\\ndefine( \'DB_PASSWORD\', \'{T}\' );\\ndefine( \'DB_HOST\', \'wp-db.internal\' );\\ndefine( \'DB_CHARSET\', \'utf8mb4\' );\\ndefine( \'AUTH_KEY\', \'{T2}\' );\\n$table_prefix = \'wp_\';\\ndefine( \'WP_DEBUG\', false );\\nif ( ! defined( \'ABSPATH\' ) ) {\\n\\tdefine( \'ABSPATH\', __DIR__ . \'/\' );\\n}\\nrequire_once ABSPATH . \'wp-settings.php\';\\n"]],"sftp":["application/json; charset=utf-8",["{\\n    \\"name\\": \\"production\\",\\n    \\"host\\": \\"sftp.internal\\",\\n    \\"protocol\\": \\"sftp\\",\\n    \\"port\\": 22,\\n    \\"username\\": \\"deploy\\",\\n    \\"password\\": \\"{T}\\",\\n    \\"remotePath\\": \\"/var/www/app\\",\\n    \\"uploadOnSave\\": false\\n}\\n"]],"sql":["text/plain; charset=utf-8",["--\\n-- PostgreSQL database dump\\n--\\n\\n-- Dumped from database version 15.6\\n-- Dumped by pg_dump version 15.6\\n\\n-- Started on {DT} UTC\\n\\n{N}SET statement_timeout = 0;\\nSET client_encoding = \'UTF8\';\\n\\n--\\n-- Name: {W2}; Type: DATABASE; Schema: -; Owner: {W1}\\n--\\n\\n\\\\connect {W2}\\n\\n--\\n-- Name: api_keys; Type: TABLE; Schema: public; Owner: {W1}\\n--\\n\\nCREATE TABLE public.api_keys (\\n    id integer NOT NULL,\\n    token character varying(64) NOT NULL\\n);\\n\\nALTER TABLE public.api_keys OWNER TO {W1};\\n\\n--\\n-- Data for Name: api_keys; Type: TABLE DATA; Schema: public; Owner: {W1}\\n--\\n\\nCOPY public.api_keys (id, token) FROM stdin;\\n1\\t{T}\\n\\\\.\\n\\n-- Completed on {DT} UTC\\n\\n--\\n-- PostgreSQL database dump complete\\n--\\n"]],"ssh":["text/plain; charset=utf-8",["# moved to the deploy vault\\n# vault token: {T}\\n"]],"svn":["text/plain; charset=utf-8",["12\\n"]]},"paths":{"/.aws/config":"aws_config","/.aws/credentials":"aws_credentials","/.docker/config.json":"docker","/.env":"env","/.env.backup":"env","/.env.bak":"env","/.env.dev":"env","/.env.local":"env","/.env.prod":"env","/.env.production":"env","/.env.save":"env","/.git/config":"git_config","/.git/head":"git_head","/.git/logs/head":"git_logs","/.gitlab-ci.yml":"ci","/.htpasswd":"htpasswd","/.kube/config":"kube","/.npmrc":"npmrc","/.ssh/id_ed25519":"ssh","/.ssh/id_rsa":"ssh","/.svn/entries":"svn","/.travis.yml":"ci","/.vscode/sftp.json":"sftp","/actuator/env":"actuator_env","/backup.sql":"sql","/database.sql":"sql","/db.sql":"sql","/dump.sql":"sql","/id_rsa":"ssh","/sftp-config.json":"sftp","/wp-config.php":"php","/wp-config.php.bak":"php","/wp-config.php.old":"php"},"world":[["db.internal","db01.internal","pg.internal","sql.internal","database.internal","db-primary.internal","rds.internal","dbhost.internal"],["app","appuser","webapp","svc_app","api","backend","service","web"],["app","appdb","app_production","main","production","core","webapp","service"],["git.internal","scm.internal","gitlab.internal","code.internal"],["platform/app","web/site","backend/api","infra/deploy","team/service","core/web"],["ci","deploy","gitlab-ci","builder"],["main","master"]]}')
+_DECOY_SPEC = json.loads('{"kinds":{"actuator_env":["application/json; charset=utf-8",["{\\"activeProfiles\\":[\\"prod\\"],\\"propertySources\\":[{\\"name\\":\\"server.ports\\",\\"properties\\":{\\"local.server.port\\":{\\"value\\":8080}}},{\\"name\\":\\"systemEnvironment\\",\\"properties\\":{\\"SPRING_DATASOURCE_URL\\":{\\"value\\":\\"jdbc:postgresql://{W0}:5432/{W2}\\",\\"origin\\":\\"System Environment Property \\\\\\"SPRING_DATASOURCE_URL\\\\\\"\\"},\\"SPRING_DATASOURCE_USERNAME\\":{\\"value\\":\\"{W1}\\",\\"origin\\":\\"System Environment Property \\\\\\"SPRING_DATASOURCE_USERNAME\\\\\\"\\"},\\"SPRING_DATASOURCE_PASSWORD\\":{\\"value\\":\\"{P}\\",\\"origin\\":\\"System Environment Property \\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\"\\"}}}]}"]],"aws_config":["text/plain; charset=utf-8",["[default]\\nregion = us-east-1\\noutput = json\\n","[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n"]],"aws_credentials":["text/plain; charset=utf-8",["{N}[default]\\naws_access_key_id = {T2}\\naws_secret_access_key = {T}\\n"]],"ci":["text/plain; charset=utf-8",["stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\"{T}\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n"]],"docker":["application/json; charset=utf-8",["{\\n\\t\\"auths\\": {\\n\\t\\t\\"registry.internal\\": {\\n\\t\\t\\t\\"auth\\": \\"{B}\\"\\n\\t\\t}\\n\\t}\\n}\\n"]],"env":["text/plain; charset=utf-8",["{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://{W1}:{P}@{W0}:5432/{W2}\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n","{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST={W0}\\nDB_USER={W1}\\nDB_NAME={W2}\\nDB_PASSWORD={P}\\nJWT_SECRET={T}\\n"]],"git_config":["text/plain; charset=utf-8",["[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\"origin\\"]\\n\\turl = https://{W5}:{G}@{W3}/{W4}.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\"{W6}\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/{W6}\\n"]],"git_head":["text/plain; charset=utf-8",["ref: refs/heads/{W6}\\n"]],"git_logs":["text/plain; charset=utf-8",["0000000000000000000000000000000000000000 {H} {W5} <{W5}@{W3}> {TS} +0000\\tclone: from https://{W5}:{G}@{W3}/{W4}.git\\n"]],"htpasswd":["text/plain; charset=utf-8",["admin:{T}\\n"]],"kube":["text/plain; charset=utf-8",["apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n"]],"npmrc":["text/plain; charset=utf-8",["registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n"]],"php":["text/plain; charset=utf-8",["<?php\\n{N}define( \'DB_NAME\', \'wordpress\' );\\ndefine( \'DB_USER\', \'wp\' );\\ndefine( \'DB_PASSWORD\', \'{T}\' );\\ndefine( \'DB_HOST\', \'wp-db.internal\' );\\ndefine( \'DB_CHARSET\', \'utf8mb4\' );\\ndefine( \'AUTH_KEY\', \'{T2}\' );\\n$table_prefix = \'wp_\';\\ndefine( \'WP_DEBUG\', false );\\nif ( ! defined( \'ABSPATH\' ) ) {\\n\\tdefine( \'ABSPATH\', __DIR__ . \'/\' );\\n}\\nrequire_once ABSPATH . \'wp-settings.php\';\\n"]],"sftp":["application/json; charset=utf-8",["{\\n    \\"name\\": \\"production\\",\\n    \\"host\\": \\"sftp.internal\\",\\n    \\"protocol\\": \\"sftp\\",\\n    \\"port\\": 22,\\n    \\"username\\": \\"deploy\\",\\n    \\"password\\": \\"{T}\\",\\n    \\"remotePath\\": \\"/var/www/app\\",\\n    \\"uploadOnSave\\": false\\n}\\n"]],"sql":["text/plain; charset=utf-8",["--\\n-- PostgreSQL database dump\\n--\\n\\n-- Dumped from database version 15.6\\n-- Dumped by pg_dump version 15.6\\n\\n-- Started on {DT} UTC\\n\\n{N}SET statement_timeout = 0;\\nSET client_encoding = \'UTF8\';\\n\\n--\\n-- Name: {W2}; Type: DATABASE; Schema: -; Owner: {W1}\\n--\\n\\n\\\\connect {W2}\\n\\n--\\n-- Name: api_keys; Type: TABLE; Schema: public; Owner: {W1}\\n--\\n\\nCREATE TABLE public.api_keys (\\n    id integer NOT NULL,\\n    token character varying(64) NOT NULL\\n);\\n\\nALTER TABLE public.api_keys OWNER TO {W1};\\n\\n--\\n-- Data for Name: api_keys; Type: TABLE DATA; Schema: public; Owner: {W1}\\n--\\n\\nCOPY public.api_keys (id, token) FROM stdin;\\n1\\t{T}\\n\\\\.\\n\\n-- Completed on {DT} UTC\\n\\n--\\n-- PostgreSQL database dump complete\\n--\\n"]],"ssh":["text/plain; charset=utf-8",["# moved to the deploy vault\\n# vault token: {T}\\n"]],"svn":["text/plain; charset=utf-8",["12\\n"]]},"paths":{"/.aws/config":"aws_config","/.aws/credentials":"aws_credentials","/.docker/config.json":"docker","/.env":"env","/.env.backup":"env","/.env.bak":"env","/.env.dev":"env","/.env.local":"env","/.env.prod":"env","/.env.production":"env","/.env.save":"env","/.git/config":"git_config","/.git/head":"git_head","/.git/logs/head":"git_logs","/.gitlab-ci.yml":"ci","/.htpasswd":"htpasswd","/.kube/config":"kube","/.npmrc":"npmrc","/.ssh/id_ed25519":"ssh","/.ssh/id_rsa":"ssh","/.svn/entries":"svn","/.travis.yml":"ci","/.vscode/sftp.json":"sftp","/actuator/env":"actuator_env","/backup.sql":"sql","/database.sql":"sql","/db.sql":"sql","/dump.sql":"sql","/id_rsa":"ssh","/sftp-config.json":"sftp","/wp-config.php":"php","/wp-config.php.bak":"php","/wp-config.php.old":"php"},"world":[["db.internal","db01.internal","pg.internal","sql.internal","database.internal","db-primary.internal","rds.internal","dbhost.internal"],["app","appuser","webapp","svc_app","api","backend","service","web"],["app","appdb","app_production","main","production","core","webapp","service"],["git.internal","scm.internal","gitlab.internal","code.internal"],["platform/app","web/site","backend/api","infra/deploy","team/service","core/web"],["ci","deploy","gitlab-ci","builder"],["main","master"]]}')
 _CRAWLER_SPEC = json.loads("{\"date\":\"2026-12-14\",\"ops\":[[\"googlebot\",317,\"34.22.85.0/27 34.64.82.64/28 34.65.242.112/28 34.80.50.80/28 34.88.194.0/28 34.89.10.80/28 34.89.198.80/28 34.96.162.48/28 34.100.182.96/28 34.101.50.144/28 34.118.66.0/28 34.118.254.0/28 34.126.178.96/28 34.146.150.144/28 34.147.110.144/28 34.151.74.144/28 34.152.50.64/28 34.154.114.144/28 34.155.98.32/28 34.165.18.176/28 34.175.160.64/28 34.176.130.16/28 35.247.243.240/28 66.249.64.0/23 66.249.66.0/24 66.249.67.0/26 66.249.67.64/27 66.249.68.0/22 66.249.72.0/22 66.249.76.0/23 66.249.78.0/24 66.249.79.0/26 66.249.79.64/27 66.249.79.128/25 192.178.4.0/24 192.178.5.0/27 192.178.6.0/23 2001:4860:4801:2::/64 2001:4860:4801:c::/64 2001:4860:4801:f::/64 2001:4860:4801:10::/60 2001:4860:4801:20::/59 2001:4860:4801:40::/61 2001:4860:4801:48::/62 2001:4860:4801:4c::/63 2001:4860:4801:4e::/64 2001:4860:4801:50::/61 2001:4860:4801:58::/63 2001:4860:4801:60::/59 2001:4860:4801:80::/61 2001:4860:4801:88::/64 2001:4860:4801:90::/61 2001:4860:4801:a0::/61 2001:4860:4801:a8::/62 2001:4860:4801:ac::/63 2001:4860:4801:ae::/64 2001:4860:4801:b0::/62 2001:4860:4801:b4::/63 2001:4860:4801:b6::/64\"],[\"google-special\",272,\"66.249.87.0/24 66.249.89.0/24 66.249.90.0/23 66.249.92.0/24 72.14.199.0/24 74.125.148.0/23 74.125.150.0/25 74.125.150.128/26 74.125.150.192/27 74.125.151.0/24 74.125.216.0/22 108.177.2.0/24 192.178.16.0/24 192.178.17.0/27 209.85.238.0/24 2001:4860:4801:2008::/64 2001:4860:4801:200c::/63 2001:4860:4801:2010::/60 2001:4860:4801:2020::/59 2001:4860:4801:2040::/61 2001:4860:4801:2048::/62 2001:4860:4801:204c::/63 2001:4860:4801:204e::/64 2001:4860:4801:2050::/62 2001:4860:4801:2054::/63 2001:4860:4801:2056::/64 2001:4860:4801:2060::/59 2001:4860:4801:2080::/61 2001:4860:4801:2088::/64 2001:4860:4801:2090::/61 2001:4860:4801:20a0::/62 2001:4860:4801:20a4::/63 2001:4860:4801:20a6::/64 2001:4860:4801:20b0::/62 2001:4860:4801:20b4::/63 2001:4860:4801:20b6::/64\"],[\"google-fetchers\",504,\"64.233.172.0/23 66.102.6.0/23 66.102.8.0/23 66.249.80.0/22 66.249.84.0/24 66.249.85.0/25 66.249.85.128/26 66.249.88.0/24 66.249.93.0/24 74.125.208.0/24 74.125.209.0/25 74.125.209.128/26 74.125.209.192/27 74.125.210.0/24 74.125.211.0/25 74.125.212.0/24 74.125.213.0/25 74.125.214.0/23 142.250.32.0/24 142.250.33.0/25 142.250.33.128/27 172.253.180.0/26 172.253.180.64/27 172.253.181.0/24 172.253.182.0/25 172.253.182.128/27 172.253.183.0/24 192.178.8.0/25 192.178.8.128/27 192.178.9.0/24 192.178.10.0/25 192.178.10.128/27 192.178.11.0/24 192.178.12.0/25 192.178.12.128/26 192.178.12.192/27 192.178.13.0/24 192.178.14.0/27 192.178.15.0/24 2001:4860:4801:4004::/64 2001:4860:4801:4008::/63 2001:4860:4801:400f::/64 2001:4860:4801:4010::/64 2001:4860:4801:4015::/64 2001:4860:4801:4016::/63 2001:4860:4801:4018::/64 2001:4860:4801:401a::/63 2001:4860:4801:401c::/64 2001:4860:4801:4020::/61 2001:4860:4801:4028::/62 2001:4860:4801:4030::/60 2001:4860:4801:4040::/59 2001:4860:4801:4060::/61 2001:4860:4801:4068::/62 2001:4860:4801:406c::/63 2001:4860:4801:406e::/64 2001:4860:4801:4070::/60 2001:4860:4801:4080::/61 2001:4860:4801:4088::/62 2001:4860:4801:4090::/62 2001:4860:4801:4094::/63 2001:4860:4801:4096::/64 2001:4860:4801:40a0::/62 2001:4860:4801:40a4::/64 2001:4860:4801:40b0::/61 2001:4860:4801:40b8::/63 2001:4860:4801:40ba::/64 2001:4860:4801:40c0::/62 2001:4860:4801:40c4::/63 2001:4860:4801:40c6::/64 2001:4860:4801:40d0::/60 2001:4860:4801:40e0::/62 2001:4860:4801:40f0::/60 2001:4860:4801:4100::/61 2001:4860:4801:4110::/62 2001:4860:4801:4114::/64 2001:4860:4801:4120::/60 2001:4860:4801:4130::/62 2001:4860:4801:4134::/63 2001:4860:4801:4136::/64 2001:4860:4801:4140::/61 2001:4860:4801:4150::/61 2001:4860:4801:4158::/62 2001:4860:4801:415c::/63 2001:4860:4801:415e::/64 2001:4860:4801:4160::/61 2001:4860:4801:4168::/62\"],[\"google-agents\",20,\"74.125.232.0/25 136.121.16.0/24 136.121.24.0/21 136.121.40.0/21 136.122.0.0/16 2001:4860:c::/121\"],[\"bingbot\",29,\"13.66.139.0/24 13.66.144.0/24 13.67.10.16/28 13.69.66.240/28 13.71.172.224/28 20.15.133.160/27 20.36.108.32/28 20.43.120.16/28 20.74.197.0/28 20.79.107.240/28 20.125.163.80/28 40.77.139.0/25 40.77.167.0/24 40.77.177.0/24 40.77.178.0/23 40.77.188.0/22 40.77.202.0/24 40.79.131.208/28 40.79.186.176/28 51.105.67.0/28 52.130.224.112/28 52.167.144.0/24 52.231.148.0/28 65.55.210.0/24 139.217.52.0/28 157.55.39.0/24 191.233.204.224/28 199.30.24.0/23 207.46.13.0/24\"],[\"applebot\",24,\"17.166.20.0/22 17.166.24.0/23 17.166.150.0/23 17.166.152.0/22 17.166.192.48/28 17.166.232.0/22 17.166.236.0/23 17.166.240.48/28 17.166.248.48/28 17.241.193.160/27 17.241.200.160/27 17.241.208.160/27\"],[\"gptbot\",18,\"4.227.36.0/25 20.125.66.80/28 20.171.206.0/23 52.230.152.0/24 74.7.175.128/25 74.7.227.0/24 74.7.228.0/25 74.7.230.0/25 74.7.241.0/24 74.7.242.0/25 74.7.243.128/25 74.7.244.0/25 132.196.86.0/24 172.182.202.0/25 172.182.207.0/25\"],[\"oai-searchbot\",39,\"4.227.36.0/25 13.66.216.176/28 20.14.99.96/28 20.25.151.224/28 20.42.10.176/28 20.168.18.32/28 20.169.6.224/28 20.169.7.48/28 20.169.77.0/25 20.171.53.224/28 20.171.123.64/28 23.102.145.48/28 40.67.175.0/25 40.90.214.16/28 51.8.102.0/24 74.7.175.128/25 74.7.228.0/23 74.7.230.0/25 74.7.241.128/25 74.7.242.128/25 74.7.243.0/25 74.7.244.0/25 104.210.140.128/28 135.234.64.0/24 172.182.193.80/28 172.182.193.224/28 172.182.194.32/28 172.182.194.144/28 172.182.195.48/28 172.182.209.208/28 172.182.211.192/28 172.182.213.192/28 172.182.224.0/28 172.203.190.80/28 172.203.190.112/28 172.203.190.128/28\"],[\"chatgpt-user\",364,\"4.151.71.176/28 4.151.119.48/28 4.184.61.192/28 4.189.118.208/28 4.189.119.48/28 4.193.45.192/28 4.197.22.112/28 4.197.64.0/27 4.197.64.48/28 4.197.64.64/28 4.197.115.112/28 4.201.52.48/28 4.201.58.144/28 4.201.67.32/28 4.201.102.32/27 4.201.102.96/28 4.201.232.64/28 4.205.27.128/28 4.205.128.176/28 4.218.24.64/28 4.226.200.16/28 4.226.226.32/28 4.228.101.112/28 4.232.94.208/28 9.129.0.0/16 9.160.34.144/28 9.160.36.16/28 9.160.96.16/28 9.160.107.48/28 9.160.107.112/28 9.160.128.16/28 9.160.128.64/28 9.160.163.128/28 9.163.101.48/28 9.205.8.48/28 9.205.8.64/28 9.205.25.128/28 9.205.30.128/27 9.205.30.176/28 9.205.93.224/27 9.205.94.0/28 9.205.94.144/28 9.205.128.32/27 9.223.181.208/28 9.234.96.192/28 9.234.97.96/28 13.65.138.112/28 13.67.72.16/28 13.71.2.208/28 13.76.32.208/28 13.76.116.80/28 13.78.76.112/28 13.83.167.128/28 13.83.237.176/28 20.15.237.208/28 20.17.108.192/28 20.24.18.144/28 20.24.189.176/28 20.41.226.160/28 20.45.178.144/28 20.52.118.0/28 20.55.229.144/28 20.56.38.160/28 20.57.199.192/28 20.59.229.32/28 20.63.180.96/28 20.63.221.64/28 20.65.156.80/28 20.65.170.144/28 20.68.151.224/28 20.70.48.32/28 20.78.100.240/28 20.78.130.48/28 20.78.132.48/28 20.78.197.96/28 20.80.77.144/28 20.83.39.160/28 20.83.243.176/28 20.89.220.64/28 20.98.18.80/28 20.102.212.144/28 20.113.211.112/28 20.113.225.112/28 20.118.254.192/26 20.125.112.224/28 20.125.144.144/28 20.161.75.208/28 20.165.109.32/28 20.168.7.192/28 20.169.73.32/28 20.169.73.64/28 20.169.78.48/28 20.169.78.64/28 20.169.78.128/28 20.169.78.160/28 20.169.78.192/28 20.169.86.224/27 20.169.118.16/28 20.170.184.16/28 20.170.184.32/27 20.170.184.64/27 20.172.29.32/28 20.189.206.112/28 20.192.5.176/28 20.194.1.0/28 20.195.206.224/28 20.196.92.176/28 20.196.213.160/28 20.197.251.144/28 20.199.211.160/28 20.199.242.0/28 20.199.243.192/28 20.200.212.240/28 20.203.190.208/28 20.204.112.64/28 20.206.101.192/28 20.206.103.80/28 20.208.196.80/28 20.210.211.192/28 20.212.62.208/28 20.215.187.208/28 20.215.219.128/28 20.215.219.160/28 20.215.219.208/28 20.218.30.240/28 20.218.31.128/28 20.218.47.192/26 20.219.29.208/28 20.219.30.112/28 20.219.71.192/28 20.219.161.192/28 20.219.184.96/28 20.221.78.80/28 20.222.28.96/28 20.222.36.192/28 20.222.59.224/28 20.226.108.176/28 20.227.140.32/28 20.228.106.176/28 20.235.87.224/28 20.235.167.48/28 20.249.63.208/28 20.250.6.128/28 20.250.136.64/28 20.254.201.208/28 23.98.142.176/28 23.98.186.64/28 23.98.186.96/28 23.98.186.176/28 23.98.186.192/28 23.101.217.176/28 23.102.140.144/28 23.102.141.32/28 40.67.164.144/28 40.74.200.208/28 40.74.202.80/28 40.81.67.96/28 40.81.234.144/28 40.84.221.208/28 40.84.221.224/28 40.116.73.208/28 40.119.36.240/28 40.124.155.160/28 40.124.161.0/28 40.124.164.32/28 40.124.218.208/28 40.124.218.224/28 40.124.227.208/28 40.124.234.176/28 40.124.249.160/27 48.210.238.0/28 48.215.128.176/28 48.215.128.192/28 48.221.40.176/28 48.221.184.80/28 48.221.184.96/28 51.8.155.48/28 51.8.155.112/28 51.57.0.96/28 51.57.158.96/27 51.57.158.128/27 51.57.163.16/28 51.57.163.32/28 51.59.24.64/27 51.59.48.80/28 51.107.73.176/28 51.116.2.80/28 51.116.221.96/28 51.142.84.16/28 52.141.1.0/28 52.141.1.208/28 52.141.20.16/28 52.147.52.144/28 52.148.4.16/28 52.148.129.32/28 52.156.77.144/28 52.159.227.32/28 52.159.249.96/28 52.161.49.96/28 52.165.212.48/28 52.172.129.160/28 52.173.219.96/27 52.173.221.16/28 52.173.221.176/28 52.173.221.208/28 52.173.234.16/28 52.173.234.80/28 52.173.235.0/28 52.176.139.64/28 52.183.217.240/28 52.190.137.16/28 52.190.137.144/28 52.190.139.48/28 52.190.142.64/28 52.190.190.16/28 52.190.251.112/28 52.225.75.208/28 52.231.30.48/28 52.231.34.176/28 52.231.39.144/28 52.231.50.64/28 52.236.94.144/28 52.241.146.208/28 52.242.132.224/27 52.248.46.224/28 52.253.140.64/28 52.255.109.80/28 52.255.109.96/28 52.255.109.144/28 52.255.111.0/28 52.255.111.80/28 57.153.213.64/28 57.154.174.112/28 57.154.175.0/28 57.154.187.32/28 68.154.28.96/28 68.220.57.64/28 68.221.77.176/28 68.221.180.96/28 70.153.32.16/28 70.153.32.32/28 70.153.87.224/28 70.153.189.192/28 70.156.152.96/28 74.7.35.48/28 74.7.35.112/28 74.7.36.64/27 74.7.36.96/28 74.7.36.128/27 74.7.36.224/28 74.7.104.240/28 74.7.108.96/28 74.152.51.224/28 74.152.65.144/28 74.152.67.176/28 74.159.8.16/28 74.159.51.96/28 74.159.127.128/28 74.161.200.96/28 74.224.217.64/28 74.226.253.160/28 74.248.37.160/28 85.211.128.16/28 85.211.128.32/28 104.44.128.240/28 104.208.184.192/28 104.210.139.192/28 104.210.139.224/28 104.210.140.16/28 128.85.198.32/28 132.196.82.48/28 134.33.102.192/28 134.138.52.16/28 134.138.52.64/28 134.138.52.96/28 134.138.52.128/28 134.138.57.64/27 134.138.57.176/28 134.138.58.32/28 134.149.233.80/28 135.13.64.240/28 135.116.84.112/28 135.116.136.160/28 135.119.98.112/28 135.220.73.208/28 135.220.73.240/28 135.233.181.16/28 135.237.131.208/28 135.237.133.48/28 137.135.191.176/28 138.91.46.96/28 145.132.136.96/28 158.158.5.32/28 158.158.7.32/28 158.158.103.32/28 168.63.252.240/28 172.132.67.96/28 172.134.248.0/27 172.162.248.64/28 172.170.1.80/28 172.170.225.0/28 172.170.241.80/28 172.172.206.48/28 172.175.152.224/28 172.178.140.144/28 172.178.141.112/28 172.178.141.128/28 172.183.143.224/28 172.183.222.128/28 172.192.112.208/28 172.197.160.192/28 172.197.163.32/28 172.197.202.176/28 172.197.203.16/28 172.198.52.224/27 172.198.58.176/28 172.198.78.192/28 172.198.79.112/28 172.198.161.128/28 172.199.137.80/28 172.202.52.96/28 172.204.18.48/28 172.204.28.224/28 172.204.29.176/28 172.204.29.192/28 172.204.96.80/28 172.205.189.192/28 172.206.38.240/28 172.207.1.32/28 172.212.172.160/28 172.212.231.96/27 172.215.215.32/28 191.232.238.96/28 191.233.197.0/28 191.233.199.160/28 191.234.167.144/28 191.235.99.160/28 191.237.249.64/28\"],[\"oai-adsbot\",2,\"20.168.90.128/25 130.131.229.128/25\"],[\"anthropic\",15,\"34.152.124.140/32 34.153.21.190/32 34.162.27.34/32 34.162.86.102/32 34.162.90.102/32 34.162.111.78/32 34.162.153.71/32 34.162.191.81/32 34.162.230.222/32 34.162.244.71/32 34.186.252.4/32 136.79.143.251/32 136.83.20.215/32 153.61.208.192/27 216.73.216.0/22\"],[\"perplexitybot\",21,\"3.41.218.160/29 3.222.232.239/32 3.224.62.45/32 18.97.1.228/32 18.97.9.96/29 18.210.92.235/32 107.20.236.150/32\"],[\"perplexity-user\",10,\"18.97.43.80/29 34.193.163.52/32 44.208.221.197/32\"],[\"duckduckbot\",486,\"4.144.148.23/32 4.144.182.50/32 4.144.227.142/32 4.144.251.39/32 4.149.142.7/32 4.149.159.71/32 4.149.159.102/32 4.149.216.220/32 4.150.142.218/32 4.154.193.167/32 4.156.30.123/32 4.156.136.79/32 4.156.154.107/32 4.157.77.76/32 4.172.49.103/32 4.177.16.196/32 4.182.10.198/32 4.182.131.108/32 4.195.133.120/32 4.201.125.59/32 4.201.141.71/32 4.201.197.203/32 4.201.206.133/32 4.201.220.8/32 4.207.220.92/32 4.209.224.56/32 4.213.46.14/32 4.226.40.135/32 4.228.76.163/32 4.237.155.54/32 4.237.244.80/32 4.242.119.13/32 4.246.10.252/32 4.248.234.26/32 4.249.216.104/32 4.249.223.51/32 4.249.238.11/32 4.254.123.56/32 4.255.35.121/32 4.255.39.80/32 13.86.35.212/32 13.89.106.77/32 13.90.178.139/32 20.3.1.178/32 20.3.60.212/32 20.8.252.26/32 20.9.114.242/32 20.12.141.99/32 20.12.249.123/32 20.12.252.21/32 20.13.44.19/32 20.15.142.178/32 20.23.88.231/32 20.29.149.44/32 20.29.154.56/32 20.40.133.240/32 20.40.147.172/32 20.43.150.85/32 20.43.150.93/32 20.43.152.28/32 20.43.172.120/32 20.44.222.1/32 20.49.129.236/32 20.49.136.28/32 20.50.48.159/32 20.50.48.192/32 20.50.49.0/32 20.50.49.25/32 20.50.49.40/32 20.50.49.55/32 20.50.49.237/32 20.50.50.46/32 20.50.50.118/32 20.50.50.121/32 20.50.50.123/32 20.50.50.130/32 20.50.50.134/32 20.50.50.145/32 20.50.50.146/32 20.50.50.163/32 20.50.168.91/32 20.53.78.106/32 20.53.78.123/32 20.53.78.138/32 20.53.78.144/32 20.53.78.236/32 20.53.91.2/32 20.53.92.211/32 20.53.134.160/32 20.54.224.39/32 20.56.197.58/32 20.56.197.63/32 20.59.0.65/32 20.61.34.40/32 20.61.142.192/32 20.62.224.44/32 20.64.185.45/32 20.69.74.250/32 20.69.129.205/32 20.69.131.45/32 20.69.138.149/32 20.69.138.189/32 20.69.144.137/32 20.69.146.171/32 20.69.147.21/32 20.69.171.204/32 20.71.12.143/32 20.71.69.210/32 20.72.197.110/32 20.72.203.250/32 20.72.218.29/32 20.72.221.33/32 20.72.221.45/32 20.72.225.13/32 20.72.242.93/32 20.72.242.209/32 20.73.132.240/32 20.73.202.147/32 20.75.144.152/32 20.75.254.61/32 20.77.146.108/32 20.79.226.26/32 20.79.238.198/32 20.79.239.66/32 20.80.114.203/32 20.80.120.41/32 20.80.129.80/32 20.80.135.7/32 20.80.156.88/32 20.81.115.13/32 20.82.24.207/32 20.84.138.61/32 20.84.219.45/32 20.84.251.223/32 20.85.138.75/32 20.85.167.56/32 20.85.187.146/32 20.88.168.65/32 20.93.28.24/32 20.93.49.96/32 20.99.154.113/32 20.99.255.235/32 20.100.136.36/32 20.100.140.155/32 20.101.17.173/32 20.102.34.205/32 20.109.129.162/32 20.109.130.190/32 20.109.241.18/32 20.112.58.44/32 20.113.3.121/32 20.113.14.159/32 20.115.181.187/32 20.118.11.251/32 20.119.127.146/32 20.121.75.32/32 20.166.171.150/32 20.170.75.54/32 20.175.232.228/32 20.185.79.15/32 20.185.79.47/32 20.190.21.172/32 20.191.44.16/32 20.191.44.22/32 20.191.44.119/32 20.191.44.234/32 20.191.45.212/32 20.193.12.126/32 20.193.24.10/32 20.193.24.251/32 20.193.25.197/32 20.193.27.215/32 20.193.45.113/32 20.195.58.189/32 20.195.108.47/32 20.197.209.11/32 20.197.209.27/32 20.198.132.126/32 20.198.152.208/32 20.201.15.208/32 20.204.228.200/32 20.204.240.172/32 20.204.241.148/32 20.204.242.19/32 20.204.242.101/32 20.204.243.55/32 20.204.246.81/32 20.204.246.254/32 20.207.72.11/32 20.207.72.21/32 20.207.72.110/32 20.207.72.113/32 20.207.97.190/32 20.207.99.197/32 20.207.107.181/32 20.207.117.66/32 20.212.90.107/32 20.212.139.34/32 20.216.200.223/32 20.219.43.246/32 20.219.45.67/32 20.219.45.190/32 20.221.10.115/32 20.221.84.185/32 20.226.133.105/32 20.231.254.179/32 20.232.51.46/32 20.232.249.95/32 20.236.40.93/32 20.236.195.196/32 20.236.198.192/32 20.236.227.113/32 20.236.233.23/32 20.236.247.180/32 20.237.1.51/32 20.241.135.19/32 20.241.147.151/32 20.241.153.203/32 20.241.164.5/32 20.241.241.100/32 20.242.133.53/32 20.242.135.165/32 20.242.211.139/32 20.242.215.53/32 20.242.237.240/32 20.246.132.168/32 20.246.225.34/32 20.247.235.11/32 20.250.51.113/32 20.252.9.6/32 20.252.16.193/32 20.252.41.18/32 20.252.63.162/32 20.252.88.10/32 20.253.59.76/32 20.253.96.199/32 20.253.114.51/32 40.64.67.220/32 40.64.78.45/32 40.64.88.145/32 40.64.105.247/32 40.64.106.11/32 40.64.106.152/32 40.65.78.86/32 40.76.162.17/32 40.76.162.191/32 40.76.162.208/32 40.76.162.247/32 40.76.163.7/32 40.76.163.23/32 40.76.173.151/32 40.81.250.205/32 40.82.218.203/32 40.88.21.235/32 40.88.195.62/32 40.89.243.175/32 40.114.182.45/32 40.114.182.153/32 40.114.182.172/32 40.114.183.88/32 40.114.183.196/32 40.114.183.251/32 40.119.232.50/32 40.119.232.146/32 40.119.232.215/32 40.119.232.218/32 40.119.232.251/32 40.121.121.54/32 40.127.154.196/32 48.192.16.86/32 48.192.74.178/32 48.200.33.227/32 48.202.155.200/32 48.202.171.124/32 48.204.32.87/32 48.206.18.152/32 48.217.23.236/32 48.217.129.210/32 48.217.212.89/32 48.223.209.110/32 51.8.31.28/32 51.8.71.117/32 51.8.253.152/32 51.104.144.31/32 51.104.146.225/32 51.104.146.235/32 51.104.160.167/32 51.104.160.177/32 51.104.161.32/32 51.104.162.149/32 51.104.163.250/32 51.104.164.109/32 51.104.164.147/32 51.104.164.189/32 51.104.164.215/32 51.104.166.111/32 51.104.167.19/32 51.104.167.52/32 51.104.167.54/32 51.104.167.61/32 51.104.167.71/32 51.104.167.87/32 51.104.167.88/32 51.104.167.95/32 51.104.167.96/32 51.104.167.104/32 51.104.167.110/32 51.104.180.26/32 51.104.180.47/32 51.104.180.53/32 51.107.40.209/32 51.116.131.221/32 51.120.48.122/32 51.138.90.161/32 51.138.90.206/32 51.138.90.233/32 51.143.114.45/32 51.145.185.16/32 52.142.24.149/32 52.142.26.175/32 52.143.95.162/32 52.143.95.204/32 52.143.241.111/32 52.143.242.6/32 52.143.243.117/32 52.143.244.81/32 52.143.247.235/32 52.146.57.51/32 52.146.58.236/32 52.146.59.12/32 52.146.59.154/32 52.146.59.156/32 52.146.63.80/32 52.148.161.87/32 52.148.165.38/32 52.149.25.43/32 52.149.28.18/32 52.149.28.83/32 52.149.30.45/32 52.149.56.151/32 52.149.58.27/32 52.149.58.69/32 52.149.58.139/32 52.149.58.173/32 52.149.60.38/32 52.149.61.51/32 52.154.60.82/32 52.154.169.50/32 52.154.169.200/32 52.154.170.26/32 52.154.170.28/32 52.154.170.88/32 52.154.170.96/32 52.154.170.113/32 52.154.170.117/32 52.154.170.122/32 52.154.170.209/32 52.154.170.229/32 52.154.170.243/32 52.154.171.0/32 52.154.171.44/32 52.154.171.70/32 52.154.171.87/32 52.154.171.150/32 52.154.171.196/32 52.154.171.205/32 52.154.171.235/32 52.154.171.250/32 52.154.172.2/32 52.154.204.93/32 52.185.93.208/32 52.186.37.211/32 52.188.89.106/32 52.189.70.103/32 52.190.37.160/32 52.191.82.242/32 52.191.222.158/32 52.224.16.221/32 52.224.16.229/32 52.224.19.152/32 52.224.20.174/32 52.224.20.181/32 52.224.20.186/32 52.224.20.190/32 52.224.20.193/32 52.224.20.203/32 52.224.20.204/32 52.224.20.223/32 52.224.20.227/32 52.224.20.249/32 52.224.21.4/32 52.224.21.19/32 52.224.21.20/32 52.224.21.23/32 52.224.21.27/32 52.224.21.49/32 52.224.21.51/32 52.224.21.53/32 52.224.21.55/32 52.224.21.61/32 52.224.147.21/32 52.224.191.245/32 52.242.224.168/32 52.250.46.221/32 57.151.44.140/32 57.152.17.237/32 57.152.62.107/32 57.152.72.128/32 57.155.18.44/32 57.165.205.172/32 57.167.88.38/32 64.236.15.33/32 64.236.93.100/32 64.236.118.43/32 68.219.152.220/32 72.144.95.185/32 74.163.169.106/32 74.163.208.206/32 74.179.200.126/32 74.179.232.116/32 74.242.194.48/32 98.70.219.37/32 104.43.54.127/32 104.43.55.116/31 104.43.55.166/31 108.141.83.74/32 128.203.82.154/32 128.203.132.152/32 128.203.181.79/32 128.203.214.241/32 128.203.236.110/32 130.107.228.224/32 131.145.39.118/32 131.189.183.241/32 132.164.209.198/32 132.196.106.146/32 132.220.1.71/32 134.33.207.189/32 135.171.251.169/32 135.233.63.237/32 135.234.221.112/32 135.235.183.95/32 172.168.12.93/32 172.168.43.43/32 172.168.51.216/32 172.168.53.53/32 172.168.81.217/32 172.168.94.160/32 172.168.115.250/32 172.168.133.76/32 172.168.137.102/32 172.168.152.88/32 172.168.173.230/32 172.168.190.186/32 172.168.227.120/32 172.168.254.119/32 172.169.7.33/32 172.169.17.165/32 172.169.28.184/32 172.169.36.43/32 172.169.53.208/32 172.169.60.134/32 172.169.93.148/32 172.169.164.109/32 172.169.177.131/32 172.169.181.237/32 172.171.37.221/32 172.179.105.87/32 172.179.128.118/32 172.188.250.220/32 172.189.40.18/32 172.193.184.42/32 172.193.197.146/32 172.193.245.229/32 172.194.141.49/32 172.199.55.212/32 172.210.111.68/32 191.233.3.197/32 191.233.3.202/32 191.234.216.4/32 191.234.216.178/32 191.235.201.214/32 191.235.202.38/32 191.235.202.48/32\"],[\"meta\",27,\"31.13.24.0/21 31.13.64.0/18 45.64.40.0/22 57.141.0.0/19 57.141.32.0/22 57.144.0.0/14 66.220.144.0/20 69.63.176.0/20 69.171.224.0/19 74.119.76.0/22 103.4.96.0/22 129.134.0.0/16 147.75.208.0/20 157.240.0.0/16 163.70.128.0/17 163.77.128.0/17 173.252.64.0/18 179.60.192.0/22 185.60.216.0/22 185.89.216.0/22 204.15.20.0/22 2401:db00::/32 2620:0:1c00::/40 2a03:2880::/31 2a03:2887:ff2c::/47 2a03:83e1::/32 2a03:83e2::/31\"],[\"telegram\",14,\"91.105.192.0/23 91.108.4.0/22 91.108.8.0/21 91.108.16.0/21 91.108.56.0/22 149.154.160.0/20 185.76.151.0/24 2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280::/32\"],[\"discord\",20,\"34.73.62.161/32 34.74.100.84/32 34.74.113.139/32 34.75.19.245/32 34.138.20.118/32 34.138.218.50/32 34.139.115.226/32 34.148.171.212/32 35.190.130.193/32 35.196.132.85/32 35.227.34.53/32 35.227.62.178/32 35.231.24.24/32 35.231.179.220/32 35.237.4.214/32 35.237.58.227/32 35.237.169.55/32 35.243.226.206/32 104.196.23.152/32 104.196.222.45/32\"]],\"src\":{\"googlebot\":\"https://developers.google.com/static/crawling/ipranges/common-crawlers.json\",\"google-special\":\"https://developers.google.com/static/crawling/ipranges/special-crawlers.json\",\"google-fetchers\":\"https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers-google.json\",\"google-agents\":\"https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json\",\"bingbot\":\"https://www.bing.com/toolbox/bingbot.json\",\"applebot\":\"https://search.developer.apple.com/applebot.json\",\"gptbot\":\"https://openai.com/gptbot.json\",\"oai-searchbot\":\"https://openai.com/searchbot.json\",\"chatgpt-user\":\"https://openai.com/chatgpt-user.json\",\"oai-adsbot\":\"https://openai.com/adsbot.json\",\"anthropic\":\"https://claude.com/crawling/bots.json\",\"perplexitybot\":\"https://www.perplexity.ai/perplexitybot.json\",\"perplexity-user\":\"https://www.perplexity.ai/perplexity-user.json\",\"duckduckbot\":\"https://duckduckgo.com/duckduckbot.json\",\"telegram\":\"https://core.telegram.org/resources/cidr.txt\",\"discord\":\"https://cdn.discordapp.com/ipranges/discord.json\"},\"dns\":[[\"googlebot.com\",\"googlebot\",\"\"],[\"google.com\",\"google-fetchers\",\"google-proxy-\"],[\"google.com\",\"google-special\",\"rate-limited-proxy-\"],[\"search.msn.com\",\"bingbot\",\"\"],[\"applebot.apple.com\",\"applebot\",\"\"],[\"web.naver.com\",\"naver\",\"\"],[\"yandex.ru\",\"yandex\",\"\"],[\"yandex.net\",\"yandex\",\"\"],[\"yandex.com\",\"yandex\",\"\"]],\"rented\":[\"amazonaws.com\",\"amazonaws.com.cn\",\"compute.internal\",\"ec2.internal\",\"googleusercontent.com\",\"1e100.net\",\"azure.com\",\"cloudapp.net\",\"linode.com\",\"linodeusercontent.com\",\"vultr.com\",\"vultrusercontent.com\",\"choopa.net\",\"digitalocean.com\",\"digitaloceanspaces.com\",\"ondigitalocean.app\",\"ovh.net\",\"ovh.com\",\"your-server.de\",\"oraclecloud.com\",\"oraclevcn.com\",\"hwclouds-dns.com\",\"myhuaweicloud.com\",\"aliyuncs.com\",\"contaboserver.net\",\"contabo.net\",\"scw.cloud\",\"online.net\",\"poneytelecom.eu\",\"softlayer.com\",\"secureserver.net\",\"hostwindsdns.com\",\"colocrossing.com\",\"kimsufi.com\",\"ovh.ca\",\"leaseweb.com\",\"leaseweb.net\",\"scaleway.com\",\"onlinehome-server.com\",\"onlinehome-server.info\",\"hetzner.com\",\"hetzner.de\",\"hetzner.cloud\",\"comcast.net\",\"rr.com\",\"verizon.net\",\"sbcglobal.net\",\"cox.net\",\"charter.com\",\"t-ipconnect.de\",\"t-dialin.net\",\"kornet.net\",\"bbtec.net\",\"hinet.net\",\"btcentralplus.com\",\"virginm.net\",\"proxad.net\",\"wanadoo.fr\",\"uk.com\",\"us.com\",\"eu.com\",\"de.com\",\"gb.net\",\"uk.net\",\"se.net\",\"br.com\",\"cn.com\",\"jpn.com\",\"sa.com\",\"za.com\",\"ru.com\",\"co.com\",\"eu.org\",\"cloudfront.net\",\"akamaitechnologies.com\",\"akamaiedge.net\",\"fastly.net\",\"cloudflare.com\",\"cloudflare.net\",\"azureedge.net\",\"duckdns.org\",\"no-ip.com\",\"no-ip.org\",\"no-ip.biz\",\"no-ip.info\",\"noip.com\",\"ddns.net\",\"dyndns.org\",\"dyndns.com\",\"dyn.com\",\"dynu.com\",\"dynu.net\",\"hopto.org\",\"zapto.org\",\"sytes.net\",\"myftp.org\",\"servehttp.com\",\"afraid.org\",\"mooo.com\",\"changeip.com\",\"ddnss.de\",\"nip.io\",\"sslip.io\",\"xip.io\",\"traefik.me\",\"ngrok.io\",\"ngrok.app\",\"ngrok-free.app\",\"trycloudflare.com\",\"loca.lt\",\"serveo.net\",\"dynv6.net\",\"freeddns.org\"],\"sld\":[\"ac\",\"co\",\"com\",\"edu\",\"gov\",\"mil\",\"net\",\"org\"],\"sldcc\":{\"ad\":\"jp vn\",\"biz\":\"az bb cy et fj gh id in ki ls mv mw my ni nr pk pl pr ss tj tr tt ua vn zm\",\"ed\":\"ao ci cr jp\",\"es\":\"kr\",\"go\":\"ci cr id it jp ke kr th tj tz ug\",\"gob\":\"ar bo cl cu do ec es gt hn mx ni pa pe pk sv ve\",\"gouv\":\"ci fr ht km ml sn\",\"gr\":\"it jp\",\"hs\":\"kr\",\"info\":\"az bb bd bj bo ec eg et fj gu ht hu in ke ki la ls ml mv nf ni nr pl pr ro sd tn tr tt tz ve vn zm\",\"int\":\"ar az bo ci cv in la lk mv mw ni pt tj ve vn\",\"kg\":\"kr\",\"lg\":\"jp ua\",\"ltd\":\"cy gi lk uk\",\"me\":\"bw eg in it ke kr so ss tz uk us\",\"ms\":\"it kr us\",\"ne\":\"jp ke kr tz ug us\",\"nhs\":\"uk\",\"nom\":\"ag co es fr io km mg nc ni pa pe pl ro tm ve za\",\"or\":\"at bi ci cr id it jp ke kr mu th tz ug us\",\"pe\":\"ca it kr\",\"plc\":\"ly uk\",\"police\":\"uk\",\"pp\":\"az se ua\",\"re\":\"it kr no\",\"sc\":\"cn ke kr ls tz ug us\",\"sch\":\"ae bd id ir jo lk ly ng qa sa ss uk zm\"}}")
 _EDGE_DECOYS = _DECOY_SPEC["paths"]
 _DECOY_KINDS = _DECOY_SPEC["kinds"]
@@ -99,6 +99,12 @@ _HEX32_RX = re.compile(r"[0-9a-f]{32}\Z")
 _BASIC_RX = re.compile(r"basic ", re.I)
 _PCT5F_RX = re.compile(r"%5f", re.I)
 _SECRET_QKEY_RX = re.compile(
+    r"(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$"
+    r"|token|secret|password|apikey|api_key)",
+    re.I,
+)
+_PATH_WORD_RX = re.compile(r"\.?[a-z][a-z0-9._-]{0,23}\Z")
+_QKEY_RX = re.compile(
     r"(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$"
     r"|token|secret|password|apikey|api_key)",
     re.I,
@@ -181,6 +187,36 @@ def _header_shape(hdr: dict) -> str:
     if "cookie" in hdr:
         bits.append("ck")
     return "|".join(bits)
+
+
+def _plain_headers(raw):
+    """The headers of a request as the engine reads them (lower-case name, one text per name), from whatever an
+    application holds: any mapping (any letter case, text or bytes, a value or a list of values) or a list of
+    (name, value) pairs. None when it is none of these: "could not be read" is not "has no headers"."""
+    if raw is None:
+        return None
+    try:
+        pairs = raw.items() if hasattr(raw, "items") else raw
+        out: dict = {}
+        n = 0
+        for pair in pairs:
+            k, v = pair
+            n += 1
+            if n > 256:
+                break
+            if isinstance(k, bytes):
+                k = k.decode("latin1")
+            if isinstance(v, bytes):
+                v = v.decode("latin1")
+            elif isinstance(v, (list, tuple)):
+                v = ", ".join(x.decode("latin1") if isinstance(x, bytes) else str(x) for x in v)
+            if not isinstance(k, str) or not isinstance(v, (str, int)):
+                continue
+            name = k.lower()
+            out[name] = f"{out[name]}, {v}" if name in out else str(v)
+        return out
+    except Exception:
+        return None
 
 
 def _sent_by_browser(hdr: dict, page_load: bool = True) -> bool:
@@ -292,15 +328,6 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_RefuseRedirects)
 
 
-def _path_word(seg: str) -> bool:
-    if _PATH_WORD_RX.match(seg):
-        return True
-    if len(seg) > 25 or not seg.isascii():
-        return False
-    low = seg.lower()
-    return low != seg and _PATH_WORD_RX.match(low) is not None and _PATH_CASED_RX.match(seg) is not None
-
-
 def shape_path(path: str, words: bool = True) -> str:
     """What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme
     (`wp-login.php`, `.env`, `api`) are kept — that is what attack probes consist of; anything else (tokens, ids,
@@ -309,7 +336,7 @@ def shape_path(path: str, words: bool = True) -> str:
     for seg in (path or "/")[:512].split("/")[:12]:
         if not seg:
             out.append("")
-        elif words and sum(1 for ch in seg if "0" <= ch <= "9") <= 3 and _path_word(seg):
+        elif words and sum(1 for ch in seg if "0" <= ch <= "9") <= 3 and _PATH_WORD_RX.match(seg):
             out.append(seg)
         else:
             out.append(f"~{len(seg)}")
@@ -876,8 +903,9 @@ class _SystemResolver:
 
 
 # Paths the rule server tailors to one workspace (the key `tailored` of the rules document, version 1):
-#   watch   paths to look at only. A request to one is passed to the application untouched, whatever other list
-#           names the path, and the middleware reports the class of status the application answered with;
+#   watch   paths to look at only. A request to one is passed to the application untouched, whatever other list of
+#           the rule server names the path, and the middleware reports the class of status the application answered
+#           with. A built-in decoy path, or one of the operator's own (`extra_decoys`), stays a decoy;
 #   decoys  decoy paths that match as written (`cs: false` asks for the lower-case comparison of the other lists)
 #           and only for the methods named (`m`, by default GET and HEAD).
 # An entry that fails a check, or carries a field this engine does not know, is dropped by itself; a version this
@@ -909,7 +937,8 @@ def _compile_tailored(sec) -> dict:
         return out
     tmap = out["map"]
     for it in _as_list(sec.get("watch"))[:_TAILORED_MAX]:
-        if not isinstance(it, dict) or len(it) != 1 or not _tailored_path(it.get("p")):
+        # A built-in decoy path is never one to look at: nothing the rule server sends switches a built-in decoy off.
+        if not isinstance(it, dict) or len(it) != 1 or not _tailored_path(it.get("p")) or it["p"].lower() in _EDGE_DECOYS:
             out["rejected"] += 1
             continue
         e = tmap.setdefault(it["p"].lower(), [None, []])
@@ -3642,13 +3671,18 @@ class Shield:
         """A canary to plant in your own data: `<prefix>_<nonce><mac><kind and label, masked, in hex>` (an API key
         gets `sk_` in front). It is derived from the seed and the label alone, so the same label gives the same value
         on every worker and after a restart, and nothing has to be stored for it to be recognised. Raises ValueError
-        on a label that is not 1 to 24 characters of a-z, 0-9, `_`, `.`, `-`."""
+        on a label that is not 1 to 24 characters of a-z, 0-9, `_`, `.`, `-`, and RuntimeError on an engine without a
+        seed."""
         name = label if isinstance(label, str) else ""
         k = _PLANTED_KINDS.get(kind, "") if isinstance(kind, str) else ""
         if not _PLANTED_LABEL_RX.match(name):
             raise ValueError('plant_canary: the label must be 1 to 24 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit')
         if not k:
             raise ValueError("plant_canary: the kind must be one of key, bearer, session, reset")
+        if not self._seeded and not self._sec:
+            # Without a seed (or a pairing secret) the key is random per process: no other worker would know the value.
+            raise RuntimeError("plant_canary: REDME_SHIELD_SEED is not set, so a planted canary would not be recognised by another worker or after "
+                               "a restart. Set the seed first (`python -m redme_shield init --offline` writes one).")
         plain = (k + name).encode("latin1")
         nonce = self._h(f"pn|{k}{name}")[:12]
         # The name is not readable in the value: it is mixed with bytes only this installation can derive.
@@ -4083,11 +4117,9 @@ class Shield:
         on every worker and after a restart."""
         w = self._world
         if w is None:
-            ak = self._h("ak")
             w = {
                 "words": [lst[int(self._h(f"w|{i}")[:2], 16) % len(lst)] for i, lst in enumerate(_DECOY_WORLD)],
                 "t0": 1_700_000_000 + int(self._h("w|t")[:6], 16) % 34_560_000,
-                "key_id": "AKIA" + "".join("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[int(ak[2 * i:2 * i + 2], 16) % 32] for i in range(16)),
                 "commit": self._h("h|#git")[:40],
             }
             self._world = w
@@ -4115,8 +4147,6 @@ class Shield:
                 body = body.replace("{B}", base64.b64encode(f"{w['words'][5]}:{self._token(ip, f'#{k}')}".encode()).decode())
             if "{H}" in body:
                 body = body.replace("{H}", w["commit"])
-            if "{A}" in body:
-                body = body.replace("{A}", w["key_id"])
             for i, word in enumerate(w["words"]):
                 mark = "{W%d}" % i
                 if mark in body:
@@ -4908,10 +4938,11 @@ class Shield:
                     self._by_rule["ua"] += 1
                     return self._forbidden
 
-        # 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else names it.
+        # 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else of the rule
+        # server names it; a decoy path of the operator's own stays a decoy.
         tmap = L["tailored"]["map"]
         tl = tmap.get(pl) if tmap else None
-        if tl is not None and tl[0] is not None:
+        if tl is not None and tl[0] is not None and pl not in self.extra_decoys:
             if watch is not None and not test:
                 watch.append(tl[0])
                 watch.append(written != tl[0])
@@ -5020,7 +5051,7 @@ class Shield:
                     if sig:
                         detail["hdr_sig"] = sig
                     self._auto_event("canary_seen", sa, detail)
-            elif tie and tie.get("orig") and not _sent_by_browser(hdr):
+            elif canary[1] != "body" and tie and tie.get("orig") and not _sent_by_browser(hdr):
                 # Otherwise reported to the rule server only when it ties two addresses together and no
                 # browser assembled the request (a page can make a visitor's browser send a canary).
                 self._auto_event("canary_seen", sa, {"path": shape_path(pl, self._path_words), "where": canary[1], "narrow": narrow, **tie})
@@ -5032,9 +5063,12 @@ class Shield:
         answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With
         the request as second argument, the caller is treated as if the value had arrived in a credential header: a
         tool's address is quarantined and reported; a request a browser assembled is reported only, because a page
-        on another site can make a visitor's browser submit a form. Without it nothing happens besides the answer.
-        Never raises. `request` is a WSGI environ, an ASGI scope, a request object of Flask, Django or Starlette, or
-        a dict `{"client_ip": ..., "headers": {...}, "path": ..., "client_scope": ...}`."""
+        on another site can make a visitor's browser submit a form. Nobody is quarantined unless the headers of the
+        request could be read and say that no browser sent it: without headers (none given, an empty set, a form
+        this engine cannot read) the use is reported and that is all. Without a request nothing happens besides the
+        answer. Never raises. `request` is the request object of the framework (pass it as it is: a WSGI environ, an
+        ASGI scope, a request of Flask, Django or Starlette), or a dict `{"client_ip": ..., "headers": ...,
+        "path": ..., "client_scope": ...}` whose headers are any mapping or a list of pairs."""
         try:
             if not isinstance(value, str) or len(value) < 37:
                 return False
@@ -5043,53 +5077,56 @@ class Shield:
                 return False
             if request is None or self.disabled:
                 return True
-            req = request
-            for attr in ("environ", "META", "scope"):
-                inner = getattr(request, attr, None)
-                if isinstance(inner, dict):
-                    req = inner
-                    break
-            if not isinstance(req, dict):
-                return True
-            hdr: dict = {}
-            path = "/"
-            if "REQUEST_METHOD" in req:        # WSGI
-                for k, v in req.items():
-                    if isinstance(k, str) and k.startswith("HTTP_"):
-                        hdr[k[5:].replace("_", "-").lower()] = str(v)
-                a, sc = self._resolve(req.get("REMOTE_ADDR", "") or "", hdr)
-                path = req.get("PATH_INFO", "/") or "/"
-            elif "type" in req and isinstance(req.get("headers"), (list, tuple)):   # ASGI
-                for hk, hv in req["headers"]:
-                    name = hk.decode("latin1").lower()
-                    val = hv.decode("latin1")
-                    hdr[name] = f"{hdr[name]}, {val}" if name in hdr else val
-                a, sc = self._resolve((req.get("client") or ("", 0))[0], hdr)
-                path = req.get("path", "/") or "/"
-            else:
-                raw = req.get("headers")
-                hdr = {str(k).lower(): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
-                a = _parse_ip(req.get("client_ip"))
-                sc = _parse_ip(req.get("client_scope")) if req.get("client_scope") else None
-                path = str(req.get("path") or "/")
-                req = req.get("req")
-            if a is None:
-                return True
-            pl = path.split("?", 1)[0][:_MAX_PATH].lower()
-            sa = str(a)
-            ssc = str(sc) if sc is not None else ""
-            ua = hdr.get("user-agent", "")[:_MAX_UA]
-            q_scope = ssc or (f"ua~{self._h('ua|' + ua)[:10]}" if self._ua_scope and ua else "")
-            test = False
-            if self._test_digest is not None:
-                got = hdr.get("x-redme-shield-test")
-                test = bool(got) and len(got) <= 256 and hmac.compare_digest(hashlib.sha256(got.encode("utf-8", "replace")).digest(), self._test_digest)
-            canary = (hit, "browser" if _sent_by_browser(hdr) else "credential")
-            if self._canary_used(canary, a, sa, sc, ssc, q_scope, bool(q_scope) and q_scope != sa, pl, "", ua, hdr, req, test):
-                self._count("canary", pl, hdr, test, self.mode == "enforce")
+            try:
+                self._decoy_credential_used(hit, request)
+            except Exception:
+                pass  # the answer stands
             return True
         except Exception:
             return False
+
+    def _decoy_credential_used(self, hit: str, request) -> None:
+        req = request
+        for attr in ("environ", "META", "scope"):
+            inner = getattr(request, attr, None)
+            if isinstance(inner, dict):
+                req = inner
+                break
+        if not isinstance(req, dict):
+            return
+        hook_req = req
+        if "REQUEST_METHOD" in req:        # WSGI
+            hdr = {k[5:].replace("_", "-").lower(): str(v) for k, v in req.items() if isinstance(k, str) and k.startswith("HTTP_")}
+            a, sc = self._resolve(req.get("REMOTE_ADDR", "") or "", hdr)
+            path = req.get("PATH_INFO", "/") or "/"
+        elif "type" in req and isinstance(req.get("headers"), (list, tuple)):   # ASGI
+            hdr = _plain_headers(req["headers"])
+            a, sc = self._resolve((req.get("client") or ("", 0))[0], hdr or {})
+            path = req.get("path", "/") or "/"
+        else:
+            hdr = _plain_headers(req.get("headers"))
+            a = _parse_ip(req.get("client_ip"))
+            sc = _parse_ip(req.get("client_scope")) if req.get("client_scope") else None
+            path = str(req.get("path") or "/")
+            if req.get("req") is not None:
+                hook_req = req["req"]
+        if a is None:
+            return
+        read = bool(hdr)
+        hdr = hdr or {}
+        pl = path.split("?", 1)[0][:_MAX_PATH].lower()
+        sa = str(a)
+        ssc = str(sc) if sc is not None else ""
+        ua = hdr.get("user-agent", "")[:_MAX_UA]
+        q_scope = ssc or (f"ua~{self._h('ua|' + ua)[:10]}" if self._ua_scope and ua else "")
+        test = False
+        if self._test_digest is not None:
+            got = hdr.get("x-redme-shield-test")
+            test = bool(got) and len(got) <= 256 and hmac.compare_digest(hashlib.sha256(got.encode("utf-8", "replace")).digest(), self._test_digest)
+        # "body": the headers were not there to be read, so nothing says who sent the request.
+        where = "body" if not read else "browser" if _sent_by_browser(hdr) else "credential"
+        if self._canary_used((hit, where), a, sa, sc, ssc, q_scope, bool(q_scope) and q_scope != sa, pl, "", ua, hdr, hook_req, test):
+            self._count("canary", pl, hdr, test, self.mode == "enforce")
 
     def _q_wide_stats(self, now_m: float) -> dict:
         """How many whole networks are quarantined at this moment, by size."""
@@ -5995,7 +6032,8 @@ class Shield:
                     raise RuntimeError("stale_lists_rejected")
                 if seq is not None and signed:
                     self._pol["seq"] = seq
-                compiled = _compile_lists(doc, self._tailored_on)
+                # Tailored paths are taken from a signed document only, whatever `require_signed_lists` says.
+                compiled = _compile_lists(doc, self._tailored_on and bool(signed))
                 # The version comes back in a request header: anything that is not a short printable token is not kept.
                 ver = doc.get("version")
                 with self._lock:
@@ -6115,7 +6153,7 @@ class Shield:
             # A cache older than the staleness limit is ignored: nobody could retract those rules meanwhile.
             if age < -86400 or (self.lists_max_stale and age > self.lists_max_stale):
                 return
-            self._lists = _compile_lists(doc, self._tailored_on)
+            self._lists = _compile_lists(doc, self._tailored_on and box.get("signed") is True)
             self._cloud["lists_ok"] = time.monotonic() - max(0.0, age)
         except Exception:
             pass

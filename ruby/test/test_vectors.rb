@@ -152,7 +152,9 @@ class SharedVectorsTest < Minitest::Test
       end
       sc['steps'].each_with_index do |step, i|
         before = hmacs
+        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         r = call_step(mw, step, bodies, s)
+        ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000
         bodies << r[:body]
         assert_equal step['want'], r[:got], "step #{i} #{step['peer']} #{step['path'].to_s[0, 40]}"
         if step['want'] == 200
@@ -169,6 +171,9 @@ class SharedVectorsTest < Minitest::Test
         refute_includes r[:body], step['body_not_contains'] if step['body_not_contains']
         assert_includes r[:body], step['body_contains'] if step['body_contains']
         assert_operator hmacs - before, :<=, 64, "step #{i} computed #{hmacs - before} keyed hashes" if sc['max_ms_per_step']
+        # And a limit on the clock, for work that is no keyed hash: three times the limit of the other engines, which
+        # is wide enough for a busy machine and narrow enough to notice a request that takes 200 ms.
+        assert_operator ms, :<, 3 * sc['max_ms_per_step'], "step #{i} took #{ms.round}ms" if sc['max_ms_per_step']
       end
       st = s.stats
       want = sc['stats'] || {}

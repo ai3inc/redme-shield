@@ -1473,7 +1473,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	seedLen := len(get("REDME_SHIELD_SEED"))
 	switch {
 	case seedLen >= 16:
-		add("ok", "seed", "Installation seed present (from "+settings["REDME_SHIELD_SEED"].from+"; not shown): canaries survive restarts and are shared by every worker that has the same value.", "")
+		add("ok", "seed", "Installation seed present (from "+settings["REDME_SHIELD_SEED"].from+"; not shown): canaries survive restarts and are shared by every worker that has the same value. Planted canaries are derived from it too: to check that the running application recognises one, send it once in an Authorization header together with the QA token (REDME_SHIELD_TEST_TOKEN) and expect 403 (enforce mode; nobody is blocked for that request).", "")
 	case paired:
 		add("info", "seed", "No REDME_SHIELD_SEED: canaries are derived from the pairing secret (shared by every instance of this key).", "")
 	default:
@@ -1891,6 +1891,7 @@ func cmdCanary(e *env, o options, cwd string) int {
 	fmt.Fprintln(e.errw, "  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.")
 	fmt.Fprintf(e.errw, "  • When it comes back you are told `planted:%s` (OnEvent, Stats().Recent, the log). The value itself is never logged or reported.\n", label)
 	fmt.Fprintln(e.errw, "  • The engines must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.")
+	fmt.Fprintln(e.errw, "  • To check that the running application recognises it: send the value once in an Authorization header together with your QA token (REDME_SHIELD_TEST_TOKEN). The answer is 403 and nobody is blocked.")
 	return 0
 }
 

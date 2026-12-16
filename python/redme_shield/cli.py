@@ -588,7 +588,8 @@ def _doctor(o: dict, cwd: str, io: dict) -> int:
 
     seed_len = len(get("REDME_SHIELD_SEED"))
     if seed_len >= 16:
-        add("ok", "seed", f"Installation seed present (from {settings['REDME_SHIELD_SEED']['from']}; not shown): canaries survive restarts and are shared by every worker that has the same value.")
+        add("ok", "seed", f"Installation seed present (from {settings['REDME_SHIELD_SEED']['from']}; not shown): canaries survive restarts and are shared by every worker that has the same value."
+            " Planted canaries are derived from it too: to check that the running application recognises one, send it once in an Authorization header together with the QA token (REDME_SHIELD_TEST_TOKEN) and expect 403 (enforce mode; nobody is blocked for that request).")
     elif paired:
         add("info", "seed", "No REDME_SHIELD_SEED: canaries are derived from the pairing secret (shared by every instance of this key).")
     else:
@@ -936,6 +937,7 @@ def _canary(o: dict, cwd: str, io: dict) -> int:
     err("  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.")
     err(f"  • When it comes back you are told `planted:{label}` (on_event, stats()[\"recent\"], the log). The value itself is never logged or reported.")
     err("  • The engines must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.")
+    err("  • To check that the running application recognises it: send the value once in an Authorization header together with your QA token (REDME_SHIELD_TEST_TOKEN). The answer is 403 and nobody is blocked.")
     return 0
 
 

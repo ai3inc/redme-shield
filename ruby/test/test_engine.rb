@@ -1931,12 +1931,12 @@ class EngineTest < Minitest::Test
     assert_equal [['quarantine', '45.9.70.1', '/login', 'canary'], ['canary_trip', '45.9.70.1', '/login', 'planted:crm-admin']], events.first(2).map { |e| [e[:type], e[:ip], e[:path], e[:rule]] }
     refute_includes events.inspect + s.stats.inspect, value, 'the value is in no event and no statistic'
     # the plain form of a request, a request object, and a canary taken from a decoy
-    assert s.decoy_credential?(value, { client_ip: '45.9.70.2', headers: {}, path: '/api/token' })
+    assert s.decoy_credential?(value, { client_ip: '45.9.70.2', headers: TOOL_HEADERS, path: '/api/token' })
     assert s.blocked(ip: '45.9.70.2')
-    assert s.decoy_credential?(value, Struct.new(:env).new(env_for('/login', '45.9.70.5')))
+    assert s.decoy_credential?(value, Struct.new(:env).new(env_for('/login', '45.9.70.5', 'HTTP_USER_AGENT' => 'made-up-tool/1.0')))
     assert s.blocked(ip: '45.9.70.5')
     from_decoy = TOKEN.match(s.decide_request(path: '/.env', client_ip: '45.9.70.3').body)[0]
-    assert s.decoy_credential?(from_decoy, { client_ip: '45.9.70.4', headers: {}, path: '/login' })
+    assert s.decoy_credential?(from_decoy, { client_ip: '45.9.70.4', headers: TOOL_HEADERS, path: '/login' })
     assert s.blocked(ip: '45.9.70.4')
   end
 
@@ -1968,7 +1968,7 @@ class EngineTest < Minitest::Test
       super(label)
     end
     [nil, 7, {}, [], '', 'x' * 36, 'x' * 100_000, :sym, "#{s.prefix}-not-the-form-#{'0' * 40}", "\xff".b * 60].each do |v|
-      refute s.decoy_credential?(v, { client_ip: '45.9.72.1', headers: {}, path: '/' })
+      refute s.decoy_credential?(v, { client_ip: '45.9.72.1', headers: TOOL_HEADERS, path: '/' })
     end
     assert_equal 0, hmacs, 'no keyed hash for a value without the prefix and the form'
     refute s.decoy_credential?("#{s.prefix}_#{'0' * 32}")
@@ -1981,6 +1981,72 @@ class EngineTest < Minitest::Test
     assert observe.decoy_credential?(value, env_for('/', '45.9.72.3'))
     assert_equal 'pass', hit(observe, '/', '45.9.72.3'), 'observe: reported, nobody refused'
     assert_operator observe.stats[:observe][:would_block], :>=, 1
+  end
+
+  TOOL_HEADERS = { 'Host' => 'app.example.com', 'User-Agent' => 'made-up-tool/1.0' }.freeze
+
+  # A set of headers that is no Hash, as the header objects of web frameworks are.
+  class HeaderBag
+    def initialize(hash)
+      @hash = hash
+    end
+
+    def each(&block)
+      @hash.each(&block)
+    end
+  end
+
+  def test_headers_in_whatever_form_the_application_holds_them_are_read_and_a_browser_is_never_taken_for_a_tool
+    browser = { 'Host' => 'app.example.com', 'Origin' => 'https://other.example', 'Sec-Fetch-Site' => 'cross-site' }
+    forms = lambda do |h|
+      { 'names as a browser writes them' => h, 'lower-case names' => h.transform_keys(&:downcase), 'UPPER-CASE names' => h.transform_keys(&:upcase),
+        'symbols' => h.transform_keys { |k| k.downcase.to_sym }, 'names as a Rack env writes them' => h.transform_keys { |k| "HTTP_#{k.upcase.tr('-', '_')}" },
+        'a list of values per name' => h.transform_values { |v| [v] }, 'an object that is no Hash' => HeaderBag.new(h), 'a list of pairs' => h.to_a }
+    end
+    forms.call(browser).each do |name, headers|
+      events = []
+      s = shield(on_event: ->(e) { events << [e[:type], e[:rule]] unless e[:type] == 'log' })
+      assert s.decoy_credential?(s.plant_canary('a'), { client_ip: '45.9.73.1', headers: headers, path: '/login' }), name
+      refute s.blocked(ip: '45.9.73.1'), "#{name}: a form a browser submitted quarantines nobody"
+      assert_equal [['canary_seen', 'browser (planted:a)']], events, name
+    end
+    forms.call(TOOL_HEADERS).each do |name, headers|
+      s = shield
+      assert s.decoy_credential?(s.plant_canary('a'), { client_ip: '45.9.73.2', headers: headers, path: '/login' }), name
+      assert s.blocked(ip: '45.9.73.2'), "#{name}: a tool is quarantined"
+    end
+  end
+
+  def test_without_headers_that_could_be_read_the_use_is_reported_and_nobody_is_quarantined
+    { 'no headers given' => :none, 'nil' => nil, 'an empty Hash' => {}, 'an empty list' => [], 'a number' => 7, 'text' => 'origin: x', 'an object' => Object.new,
+      'values that are no text' => { 'origin' => Object.new, 7 => 'x' } }.each do |name, headers|
+      events = []
+      s = shield(on_event: ->(e) { events << [e[:type], e[:rule]] unless e[:type] == 'log' })
+      req = { client_ip: '45.9.74.1', path: '/login' }
+      req[:headers] = headers unless headers == :none
+      assert s.decoy_credential?(s.plant_canary('a'), req), name
+      refute s.blocked(ip: '45.9.74.1'), "#{name}: nobody is quarantined"
+      assert_equal [['canary_seen', 'body (planted:a)']], events, name
+    end
+    # A Rack env without any header is no different.
+    s = shield
+    assert s.decoy_credential?(s.plant_canary('a'), { 'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/login', 'REMOTE_ADDR' => '45.9.74.2' })
+    refute s.blocked(ip: '45.9.74.2')
+    # The hook for protected callers is asked in the plain form too.
+    p = shield(is_protected: ->(req) { req.is_a?(Hash) && !req[:headers].to_h['X-Session'].to_s.empty? })
+    assert p.decoy_credential?(p.plant_canary('a'), { client_ip: '45.9.71.3', headers: TOOL_HEADERS.merge('X-Session' => '1'), path: '/login' })
+    refute p.blocked(ip: '45.9.71.3')
+    assert p.decoy_credential?(p.plant_canary('a'), { client_ip: '45.9.71.4', headers: TOOL_HEADERS, path: '/login' })
+    assert p.blocked(ip: '45.9.71.4'), 'control: a caller the hook does not protect'
+  end
+
+  def test_an_engine_without_a_seed_makes_no_value_as_the_command_line_makes_none
+    [{ seed: '' }, { seed: 'short' }].each do |opts|
+      e = assert_raises(RuntimeError, opts.inspect) { RedmeShield::Shield.new(background: false, logger: ->(*) {}, **opts).plant_canary('crm-admin') }
+      assert_includes e.message, 'REDME_SHIELD_SEED is not set'
+    end
+    mk = -> { RedmeShield::Shield.new(seed: '', secret: 'shs_made_up_pairing_secret_0123456789', background: false, logger: ->(*) {}) }
+    assert mk.call.decoy_credential?(mk.call.plant_canary('crm-admin')), 'with a pairing secret the workers of the installation share a key'
   end
 
   def test_a_decoy_and_its_headers_agree

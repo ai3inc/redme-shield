@@ -1,5 +1,5 @@
 {
- "_comment": "Shared behaviour vectors. The Node.js, Python and Go test suites all execute this file, so the three engines cannot drift apart. want: 'pass' = request reaches the app, 200 = Mirage decoy, 403 = refused. canary_stuff: N look-alike tokens ('<prefix>_' + 32 times one hex digit, joined by spaces) are sent before the canary: in an X-Pad header, or with canary_stuff_in 'same' in front of it in the Authorization value. canary_junk: N headers 'x-junk-<i>: 1' are sent before every other header. canary_also: the same canary is sent a second time, in an X-Request-Note header ('plain_header') or as the query 'next=<canary>' ('query'). Canaries are '<4-char prefix>_<32 hex>' (prefix and key derive from the seed). A refusal is the engine's stock 403. planted: [label, kind] \u2014 the canary of the step is the planted canary of that label and kind (see seeded.planted) instead of one taken from an earlier decoy. shape_path: what a reported path looks like (words: false = every segment replaced).",
+ "_comment": "Shared behaviour vectors. The Node.js, Python and Go test suites all execute this file, so the three engines cannot drift apart. want: 'pass' = request reaches the app, 200 = Mirage decoy, 403 = refused. canary_stuff: N look-alike tokens ('<prefix>_' + 32 times one hex digit, joined by spaces) are sent before the canary: in an X-Pad header, or with canary_stuff_in 'same' in front of it in the Authorization value. canary_junk: N headers 'x-junk-<i>: 1' are sent before every other header. canary_also: the same canary is sent a second time, in an X-Request-Note header ('plain_header') or as the query 'next=<canary>' ('query'). Canaries are '<4-char prefix>_<32 hex>' (prefix and key derive from the seed). A refusal is the engine's stock 403. planted: [label, kind] \u2014 the canary of the step is the planted canary of that label and kind (see seeded.planted) instead of one taken from an earlier decoy. shape_path: what a reported path looks like: a segment with a capital letter is replaced like any other that is not a lower-case word (words: false = every segment replaced).",
  "canonical_email": [
   {
    "in": "Dev.Ops+ci@googlemail.com",
@@ -3940,9 +3940,9 @@
    {
     "path": "/.aws/credentials",
     "ip": "198.51.1.7",
-    "body_sha256": "f7aa1fd1e1572020e3e59f666929770018be56caa2b8a78dfc20f6b2c41def20",
+    "body_sha256": "b05fb382b065cb023a523bfea911b412a9e4e86bd6d33c471e07b31fe0c58e6a",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"71-44338920b62bd94b\"",
+    "etag": "\"82-216256f969945d5d\"",
     "last_modified": "Sun, 10 Mar 2024 17:08:23 GMT"
    },
    {
@@ -4317,10 +4317,11 @@
     {
      "path": "/.aws/credentials",
      "texts": [
-      "aws_access_key_id = AKIA5GRNQIQL5CN2R4YO\n"
+      "aws_access_key_id = y3hm_ce2edc28a97e76bc581e0428716a3649\n",
+      "aws_secret_access_key = y3hm_fe0edc68ad4af8b4fd96bb855048edbb\n"
      ],
-     "body_sha256": "6ac1e4a43aa27fbae9cbeb546de20c2c2e8f4956af817eb84b35336a0bae037e",
-     "etag": "\"71-476faa3baa09e072\"",
+     "body_sha256": "b0fea4f03471d3223efa9bdb76c14d0b89ab39421f935056bd17d0dc565bd6f0",
+     "etag": "\"82-92c6605c416ff861\"",
      "last_modified": "Sun, 10 Mar 2024 17:08:23 GMT"
     },
     {
@@ -4504,7 +4505,7 @@
   },
   {
    "in": "/Team/Deploy.yml",
-   "out": "/Team/Deploy.yml"
+   "out": "/~4/~10"
   },
   {
    "in": "/README.md",
@@ -4516,15 +4517,15 @@
   },
   {
    "in": "/.Env",
-   "out": "/.Env"
+   "out": "/~4"
   },
   {
    "in": "/Old/Export_2024.csv",
-   "out": "/Old/~15"
+   "out": "/~3/~15"
   },
   {
    "in": "/Old/Export_24.csv",
-   "out": "/Old/Export_24.csv"
+   "out": "/~3/~13"
   },
   {
    "in": "/phpMyAdmin/index.php",
@@ -4561,7 +4562,7 @@
   },
   {
    "in": "/API/v1/Users/1234567",
-   "out": "/~3/v1/Users/~7"
+   "out": "/~3/v1/~5/~7"
   },
   {
    "in": "/",
@@ -4569,15 +4570,23 @@
   },
   {
    "in": "/Jane.Doe/Profile",
-   "out": "/Jane.Doe/Profile"
+   "out": "/~8/~7"
   },
   {
    "in": "/My-File_Name.Bak",
-   "out": "/My-File_Name.Bak"
+   "out": "/~16"
   },
   {
    "in": "/a/Ab1C",
    "out": "/a/~4"
+  },
+  {
+   "in": "/First-Last/Xxxx-Xxxx",
+   "out": "/~10/~9"
+  },
+  {
+   "in": "/reports/Report-final.pdf",
+   "out": "/reports/~16"
   }
  ]
 }

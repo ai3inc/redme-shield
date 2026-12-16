@@ -26,7 +26,7 @@ AI hacking tools scan servers all day, looking for exposed keys, settings files 
 - **Free, and it stays on your server.** It works without an account and makes no network calls unless you connect it.
 - **Your visitors pass.** Search engines, link previews and known AI crawlers get through too.
 - **Your service keeps running.** If Shield hits an error, requests go straight to your app.
-- **Fast.** It adds about 1 µs per request in Node.js and Go, and about 9 µs in Python. ([How we measured](docs/guide.md#measured-overhead))
+- **Fast.** It adds about 1 µs per request in Node.js and Go, and about 10 µs in Python. ([How we measured](docs/guide.md#measured-overhead))
 - **No package dependencies.**
 
 We run Redme Shield in front of more than 50 of our own live services, which receive over 748,000 AI hacking attempts a week.

@@ -1,5 +1,5 @@
 {
- "note": "Shared vectors for the paths a rule server tailors to one workspace (the key `tailored` of the rules document), read by the Node.js, Python and Go tests. Every path, host and address here is made up. `compile`: what the engine keeps of a `tailored` value (watch and decoys: how many entries are in force; rejected: how many were dropped one by one; `pad_bytes` adds a field `zz_pad` of that many characters to the value first). `scenarios`: the rules document in `lists` is in force (signed); every step is one request through the middleware, in front of an application that answers `app` (a status, 404 when left out) with the body 'app:<status>'. want: 'pass' = the application's answer reached the client unchanged, 200 = a decoy, 403 = refused. `reports`: the `decoy_observe` lines queued for the rule server afterwards, in order, compared field by field (ts and ua are not compared; a line has no other fields than these, ts and ua). `probes_have`: for every [stage, path, hdr_sig] one queued line of that stage and path carries exactly that hdr_sig. `quarantined`: the addresses in quarantine afterwards. `never_sent`: texts that stand nowhere in what is queued.",
+ "note": "Shared vectors for the paths a rule server tailors to one workspace (the key `tailored` of the rules document), read by the Node.js, Python and Go tests. Every path, host and address here is made up. `compile`: what the engine keeps of a `tailored` value (watch and decoys: how many entries are in force; rejected: how many were dropped one by one; `pad_bytes` adds a field `zz_pad` of that many characters to the value first). `scenarios`: the rules document in `lists` is in force (signed); every step is one request through the middleware, in front of an application that answers `app` (a status, 404 when left out) with the body 'app:<status>'. want: 'pass' = the application's answer reached the client unchanged, 200 = a decoy, 403 = refused. `reports`: the `decoy_observe` lines queued for the rule server afterwards, in order, compared field by field (ts and ua are not compared; a line has no other fields than these, ts and ua). `probes_have`: for every [stage, path, hdr_sig] one queued line of that stage and path carries exactly that hdr_sig. `config.extra_decoys`: decoy paths the operator set in the engine. `quarantined`: the addresses in quarantine afterwards. `never_sent`: texts that stand nowhere in what is queued.",
  "seed": "tailored-vector-seed-0123456789abcdef",
  "compile": [
   {
@@ -412,6 +412,32 @@
    "watch": 1,
    "decoys": 0,
    "rejected": 0
+  },
+  {
+   "name": "a built-in decoy path is not one to look at, in any letter case",
+   "tailored": {
+    "v": 1,
+    "watch": [
+     {
+      "p": "/.env"
+     },
+     {
+      "p": "/.ENV"
+     },
+     {
+      "p": "/.git/config"
+     },
+     {
+      "p": "/wp-config.php.bak"
+     },
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ]
+   },
+   "watch": 1,
+   "decoys": 0,
+   "rejected": 4
   }
  ],
  "scenarios": [
@@ -850,7 +876,7 @@
    ]
   },
   {
-   "name": "a private address and a request with the QA token are not reported; a watched built-in decoy path gets no decoy",
+   "name": "a private address and a request with the QA token are not reported",
    "config": {
     "test_token": "zz-qa-token-0123456789"
    },
@@ -859,7 +885,7 @@
      "v": 1,
      "watch": [
       {
-       "p": "/.env"
+       "p": "/made-up/w.yml"
       }
      ]
     }
@@ -868,14 +894,14 @@
     {
      "peer": "10.1.2.3",
      "method": "GET",
-     "path": "/.env",
+     "path": "/made-up/w.yml",
      "app": 404,
      "want": "pass"
     },
     {
      "peer": "45.9.5.1",
      "method": "GET",
-     "path": "/.env",
+     "path": "/made-up/w.yml",
      "app": 404,
      "want": "pass",
      "headers": {
@@ -885,21 +911,15 @@
     {
      "peer": "45.9.5.2",
      "method": "GET",
-     "path": "/.ENV",
+     "path": "/MADE-UP/W.YML",
      "app": 404,
      "want": "pass"
-    },
-    {
-     "peer": "45.9.5.2",
-     "method": "GET",
-     "path": "/.env.bak",
-     "want": 200
     }
    ],
    "reports": [
     {
      "stage": "decoy_observe",
-     "path": "/.env",
+     "path": "/made-up/w.yml",
      "cv": true,
      "method": "GET",
      "status_class": "404",
@@ -908,8 +928,87 @@
      "n": 1
     }
    ],
+   "quarantined": []
+  },
+  {
+   "name": "a built-in decoy path and a decoy path of the operator stay decoys when the rule server asks to look at them",
+   "config": {
+    "extra_decoys": {
+     "/made-up/own.bak": "env"
+    }
+   },
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "watch": [
+      {
+       "p": "/.env"
+      },
+      {
+       "p": "/.Git/Config"
+      },
+      {
+       "p": "/made-up/own.bak"
+      },
+      {
+       "p": "/Made-Up/Own.bak"
+      },
+      {
+       "p": "/Team/Deploy.yml"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.12.1",
+     "method": "GET",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "45.9.12.2",
+     "method": "GET",
+     "path": "/.git/config",
+     "want": 200
+    },
+    {
+     "peer": "45.9.12.3",
+     "method": "GET",
+     "path": "/made-up/own.bak",
+     "want": 200
+    },
+    {
+     "peer": "45.9.12.4",
+     "method": "POST",
+     "path": "/MADE-UP/OWN.BAK",
+     "want": 200
+    },
+    {
+     "peer": "45.9.12.5",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 404,
+     "want": "pass"
+    }
+   ],
+   "reports": [
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": false,
+     "method": "GET",
+     "status_class": "404",
+     "status_code": 404,
+     "ip": "45.9.12.5",
+     "n": 1
+    }
+   ],
    "quarantined": [
-    "45.9.5.2"
+    "45.9.12.1",
+    "45.9.12.2",
+    "45.9.12.3",
+    "45.9.12.4"
    ]
   },
   {
@@ -1108,7 +1207,7 @@
    ]
   },
   {
-   "name": "a 404 is reported in the letter case it was asked for, when the capitals are first letters only",
+   "name": "a 404 is reported as before: a segment with a capital letter is replaced, a name or a code included",
    "lists": {},
    "steps": [
     {
@@ -1121,7 +1220,14 @@
     {
      "peer": "45.9.11.1",
      "method": "GET",
-     "path": "/invite/ZZAB-CDEF",
+     "path": "/users/Jane.Doe",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.11.1",
+     "method": "GET",
+     "path": "/invite/Zzab-Cdef",
      "app": 404,
      "want": "pass"
     },
@@ -1131,13 +1237,25 @@
      "path": "/reset/zzAb3xYz9QwErT",
      "app": 404,
      "want": "pass"
+    },
+    {
+     "peer": "45.9.11.1",
+     "method": "GET",
+     "path": "/wp-login.php",
+     "app": 404,
+     "want": "pass"
     }
    ],
    "reports": [],
    "probes_have": [
     [
      "recon_404",
-     "/Team/Deploy.yml",
+     "/~4/~10",
+     ""
+    ],
+    [
+     "recon_404",
+     "/users/~8",
      ""
     ],
     [
@@ -1149,12 +1267,19 @@
      "recon_404",
      "/reset/~14",
      ""
+    ],
+    [
+     "recon_404",
+     "/wp-login.php",
+     ""
     ]
    ],
    "quarantined": [],
    "never_sent": [
-    "ZZAB",
-    "zzAb3"
+    "Jane",
+    "Zzab",
+    "zzAb3",
+    "Deploy"
    ]
   }
  ]

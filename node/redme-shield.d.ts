@@ -365,16 +365,19 @@ export class Shield {
    * A canary to plant in your own data (a made-up admin row, an unused entry of a secret store). Derived from the
    * seed and the label alone: the same label gives the same value on every worker and after a restart, and nothing
    * is stored. When it comes back in a credential header the sender is quarantined and the event names the label
-   * (`rule: "planted:<label>"`). Throws on a label that is not 1 to 24 characters of a-z, 0-9, `_`, `.`, `-`.
+   * (`rule: "planted:<label>"`). Throws on a label that is not 1 to 24 characters of a-z, 0-9, `_`, `.`, `-`, and on
+   * an engine without a seed (and on a runtime the engine cannot run on).
    */
   plantCanary(label: string, kind?: 'key' | 'bearer' | 'session' | 'reset'): string;
   /**
    * For a value that arrived in a request body (a login form, a token check): true when it holds a canary of this
    * installation, one from a decoy or one you planted. With the request as second argument the caller is treated as
    * if the value had arrived in a credential header: a tool's address is quarantined and reported; a request a
-   * browser assembled is reported only. Without it nothing happens besides the answer. Never throws.
+   * browser assembled is reported only. Pass the request object as it is: when no headers are given, or they are
+   * empty or cannot be read, the use is reported and nobody is quarantined. Without a request nothing happens
+   * besides the answer. Never throws.
    */
-  isDecoyCredential(value: unknown, req?: object | { clientIp: string; clientScope?: string; headers?: Record<string, string | string[] | undefined>; path?: string } | null): boolean;
+  isDecoyCredential(value: unknown, req?: object | { clientIp: string; clientScope?: string; headers?: Record<string, string | string[] | undefined> | Headers | Map<string, string> | [string, string][]; path?: string; req?: unknown } | null): boolean;
   blocked(input: { ip?: string; email?: string; scope?: string }): boolean;
   /** Applies the proxy trust boundary. `scope` is set when `ip` may be a shared intermediary. */
   resolveClient(peerAddress: string, headers?: Record<string, string | string[] | undefined>, frameworkIp?: string): { ip: string; scope: string };

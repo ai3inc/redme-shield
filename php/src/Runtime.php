@@ -149,6 +149,9 @@ final class Runtime
             header($k . ': ' . $v);
         }
         if ($dec->notModified((string) ($ctx['inm'] ?? ''), (string) ($ctx['ims'] ?? ''), (string) ($ctx['method'] ?? 'GET'))) {
+            // No body, so no type for it: without this PHP adds its default type (text/html) to the answer.
+            @ini_set('default_mimetype', '');
+            @header_remove('Content-Type');
             http_response_code(304);
             return;
         }

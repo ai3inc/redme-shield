@@ -103,10 +103,6 @@ module RedmeShield
 
   NO_STORE = { 'cache-control' => 'private, no-store' }.freeze
   PATH_WORD_RX = /\A\.?[a-z][a-z0-9._-]{0,23}\z/
-  # A word is reported in the letter case it was asked for when its only capitals are first letters: every part
-  # between `.`, `_` and `-` is lower case, or one capital followed by lower case (`Team`, `Deploy.yml`). Capitals
-  # anywhere else are what a token or a code looks like, and such a segment is replaced.
-  PATH_CASED_RX = /\A\.?(?:[A-Z]?[a-z0-9]*)(?:[._-][A-Z]?[a-z0-9]*)*\z/
   # A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
   # entry of a secret store). It is a canary followed by its own name in hex, so every worker that shares the seed can
   # say which one came back, without a table (the name is not readable in it).
@@ -176,6 +172,33 @@ module RedmeShield
     str.ascii_only? ? str.length : str.each_char.sum { |ch| ch.ord > 0xffff ? 2 : 1 }
   end
 
+  # The headers of a request as the engine reads them (lower-case name, one text per name), from whatever an
+  # application holds: a Hash (any letter case, a value or a list of values), or anything that can be turned into
+  # one or walked as pairs. nil when it is none of these: "could not be read" is not "has no headers".
+  def plain_headers(raw)
+    return nil if raw.nil?
+
+    pairs = if raw.is_a?(Hash) then raw
+            elsif raw.respond_to?(:to_h) then raw.to_h
+            elsif raw.respond_to?(:each) then raw
+            else return nil
+            end
+    out = {}
+    n = 0
+    pairs.each do |k, v|
+      break if (n += 1) > 256
+
+      v = v.select { |x| x.is_a?(String) }.join(', ') if v.is_a?(Array)
+      next unless (k.is_a?(String) || k.is_a?(Symbol)) && (v.is_a?(String) || v.is_a?(Integer))
+
+      name = bin(k.to_s).downcase.tr('_', '-').delete_prefix('http-')
+      out[name] = out.key?(name) ? "#{out[name]}, #{v}" : bin(v.to_s)
+    end
+    out
+  rescue StandardError
+    nil
+  end
+
   # True when a GET or HEAD request for a decoy says it already holds this very file: its If-None-Match names the
   # validator (in a list, or as a weak one, or `*`), or, without If-None-Match, its If-Modified-Since is the date of
   # the file as it was sent. A static file server answers such a request with 304.
@@ -196,14 +219,6 @@ module RedmeShield
     !ims.empty? && ims.strip == decoy_headers['last-modified']
   end
 
-  def path_word?(seg)
-    return true if PATH_WORD_RX.match?(seg)
-    return false if seg.bytesize > 25
-
-    low = seg.downcase
-    low != seg && PATH_WORD_RX.match?(low) && PATH_CASED_RX.match?(seg)
-  end
-
   # What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme are kept;
   # anything else (tokens, ids, e-mail addresses, file names, non-ASCII text) is replaced with `~<length>`.
   def shape_path(path, words = true)
@@ -220,7 +235,7 @@ module RedmeShield
         next
       end
       digits = seg.count('0-9')
-      out << (words && digits <= 3 && path_word?(seg) ? seg : "~#{utf16_length(seg)}")
+      out << (words && digits <= 3 && PATH_WORD_RX.match?(seg) ? seg : "~#{utf16_length(seg)}")
     end
     s = out.join('/')[0, 180]
     s.empty? ? '/' : s

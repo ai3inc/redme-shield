@@ -250,7 +250,7 @@ export async function runDoctor({ cwd = process.cwd(), url = '', json = false, o
   }
 
   const seedLen = get('REDME_SHIELD_SEED').length;
-  if (seedLen >= 16) add('ok', 'seed', `Installation seed present (from ${settings.REDME_SHIELD_SEED.from}; not shown): canaries survive restarts and are shared by every worker that has the same value.`);
+  if (seedLen >= 16) add('ok', 'seed', `Installation seed present (from ${settings.REDME_SHIELD_SEED.from}; not shown): canaries survive restarts and are shared by every worker that has the same value. Planted canaries are derived from it too: to check that the running application recognises one, send it once in an Authorization header together with the QA token (REDME_SHIELD_TEST_TOKEN) and expect 403 (enforce mode; nobody is blocked for that request).`);
   else if (paired) add('info', 'seed', 'No REDME_SHIELD_SEED: canaries are derived from the pairing secret (shared by every instance of this key).');
   else add('warn', 'seed', seedLen ? 'REDME_SHIELD_SEED is shorter than 16 characters and is ignored.' : 'No REDME_SHIELD_SEED: canary tokens are tied to one process (lost on restart, not shared between workers).', 'Run `npx redme-shield init --offline` (writes a seed to .env) or set REDME_SHIELD_SEED to 32+ random characters, identical on every instance.');
 

@@ -600,28 +600,10 @@ final class Shield
             if (preg_match('/[\x80-\xff]/', $seg) === 1) {
                 $len = (int) preg_match_all('/./us', $seg) + (int) preg_match_all('/[\x{10000}-\x{10ffff}]/u', $seg);
             }
-            $out[] = $words && $digits <= 3 && self::pathWord($seg) ? $seg : '~' . $len;
+            $out[] = $words && $digits <= 3 && preg_match('/^\.?[a-z][a-z0-9._-]{0,23}$/D', $seg) === 1 ? $seg : '~' . $len;
         }
         $s = substr(implode('/', $out), 0, 180);
         return $s !== '' ? $s : '/';
-    }
-
-    /**
-     * A word is reported in the letter case it was asked for when its only capitals are first letters: every part
-     * between `.`, `_` and `-` is lower case, or one capital followed by lower case (`Team`, `Deploy.yml`). Capitals
-     * anywhere else are what a token or a code looks like, and such a segment is replaced.
-     */
-    private static function pathWord(string $seg): bool
-    {
-        if (preg_match('/^\.?[a-z][a-z0-9._-]{0,23}$/D', $seg) === 1) {
-            return true;
-        }
-        if (strlen($seg) > 25) {
-            return false;
-        }
-        $low = strtolower($seg);
-        return $low !== $seg && preg_match('/^\.?[a-z][a-z0-9._-]{0,23}$/D', $low) === 1
-            && preg_match('/^\.?(?:[A-Z]?[a-z0-9]*)(?:[._-][A-Z]?[a-z0-9]*)*$/D', $seg) === 1;
     }
 
     // ---- canaries ---------------------------------------------------------------------------------------------------
@@ -680,7 +662,7 @@ final class Shield
      * `sk_` in front). The kind is `key`, `bearer`, `session` or `reset`. The value is derived from the seed and the
      * label alone, so the same label gives the same value on every server and after a restart, and nothing has to be
      * stored for it to be recognised. Throws \InvalidArgumentException on a label that is not 1 to 24 characters of
-     * a-z, 0-9, `_`, `.`, `-`.
+     * a-z, 0-9, `_`, `.`, `-`, and \RuntimeException on an engine without a seed.
      */
     public function plantCanary($label, $kind = 'key'): string
     {
@@ -691,6 +673,10 @@ final class Shield
         }
         if ($k === '') {
             throw new \InvalidArgumentException('plantCanary: the kind must be one of key, bearer, session, reset');
+        }
+        if (!$this->seeded && $this->sec === '') {
+            // Without a seed (or a pairing secret) the key belongs to this server alone: no other server would know the value.
+            throw new \RuntimeException('plantCanary: REDME_SHIELD_SEED is not set, so a planted canary would not be recognised by another server. Set the seed first (`vendor/bin/redme-shield init --offline` writes one).');
         }
         $plain = $k . $name;
         $nonce = substr($this->h("pn|{$plain}"), 0, 12);
@@ -1308,11 +1294,6 @@ final class Shield
                 $w['words'][] = $list[hexdec(substr($this->h("w|{$i}"), 0, 2)) % count($list)];
             }
             $w['t0'] = 1700000000 + (hexdec(substr($this->h('w|t'), 0, 6)) % 34560000);
-            $ak = $this->h('ak');
-            $w['keyId'] = 'AKIA';
-            for ($i = 0; $i < 16; $i++) {
-                $w['keyId'] .= 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[hexdec(substr($ak, 2 * $i, 2)) % 32];
-            }
             $w['commit'] = substr($this->h('h|#git'), 0, 40);
             $this->world = $w;
         }
@@ -1339,7 +1320,7 @@ final class Shield
             if (strpos($body, '{B}') !== false) {
                 $body = str_replace('{B}', base64_encode($w['words'][5] . ':' . $this->token($ip, "#{$k}")), $body);
             }
-            $marks = ['{H}' => $w['commit'], '{A}' => $w['keyId'], '{TS}' => (string) $w['t0'], '{DT}' => gmdate('Y-m-d H:i:s', $at)];
+            $marks = ['{H}' => $w['commit'], '{TS}' => (string) $w['t0'], '{DT}' => gmdate('Y-m-d H:i:s', $at)];
             foreach ($w['words'] as $i => $word) {
                 $marks["{W{$i}}"] = $word;
             }
@@ -1704,13 +1685,44 @@ final class Shield
     }
 
     /**
+     * The headers of a request as the engine reads them (lower-case name, one text per name), from a name => text
+     * array or a name => list of texts array (PSR-7 `getHeaders()`, Laravel `headers->all()`), in any letter case.
+     * null when it is not an array: "could not be read" is not "has no headers".
+     */
+    private static function plainHeaders($raw): ?array
+    {
+        if (!is_array($raw)) {
+            return null;
+        }
+        $out = [];
+        $n = 0;
+        foreach ($raw as $k => $v) {
+            if (++$n > 256) {
+                break;
+            }
+            if (is_array($v)) {
+                $v = implode(', ', array_filter($v, 'is_string'));
+            }
+            if (!is_string($k) || !(is_string($v) || is_int($v))) {
+                continue;
+            }
+            $name = strtolower($k);
+            $out[$name] = isset($out[$name]) ? $out[$name] . ', ' . $v : (string) $v;
+        }
+        return $out;
+    }
+
+    /**
      * For the one place the engine cannot look into: a request body. Call it where your application has just refused
      * a credential (a login, a token check): `if ($shield->isDecoyCredential($_POST['password'], $_SERVER)) { ... }`.
      * It answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With
      * the request as second argument, the caller is treated as if the value had arrived in a credential header: a
      * tool's address is quarantined and reported; a request a browser assembled is reported only, because a page on
-     * another site can make a visitor's browser submit a form. Without it nothing happens besides the answer. Never
-     * throws. `$request` is a `$_SERVER`-style array, or `['clientIp' => ..., 'headers' => [...], 'path' => ...]`.
+     * another site can make a visitor's browser submit a form. Nobody is quarantined unless the headers of the
+     * request could be read and say that no browser sent it: without headers (none given, an empty set, a form this
+     * engine cannot read) the use is reported and that is all. Without a request nothing happens besides the answer.
+     * Never throws. `$request` is a `$_SERVER`-style array (pass it as it is), a PSR-7 server request, or
+     * `['clientIp' => ..., 'headers' => [...], 'path' => ...]` with headers as name => text or name => list of texts.
      */
     public function isDecoyCredential($value, $request = null): bool
     {
@@ -1724,26 +1736,30 @@ final class Shield
             if ($hit === '') {
                 return false;
             }
-            if (!is_array($request) || $this->disabled) {
+            if ($request === null || $this->disabled) {
                 return true;
             }
             try {
-                if (isset($request['clientIp']) || (isset($request['headers']) && is_array($request['headers']))) {
-                    $headers = [];
-                    foreach ((isset($request['headers']) && is_array($request['headers']) ? $request['headers'] : []) as $k => $v) {
-                        if (is_string($k) && is_string($v)) {
-                            $headers[strtolower($k)] = $v;
-                        }
-                    }
+                $hookReq = $request;
+                if (is_object($request) && method_exists($request, 'getHeaders') && method_exists($request, 'getServerParams')) {
+                    // A PSR-7 server request.
+                    $server = $request->getServerParams();
+                    $read = self::plainHeaders($request->getHeaders());
+                    $who = $this->resolveClient(is_array($server) ? ($server['REMOTE_ADDR'] ?? '') : '', $read ?? []);
+                    $raw = method_exists($request, 'getUri') ? (string) $request->getUri()->getPath() : '/';
+                } elseif (!is_array($request)) {
+                    return true;
+                } elseif (isset($request['clientIp']) || array_key_exists('headers', $request)) {
+                    $read = self::plainHeaders($request['headers'] ?? null);
                     $who = ['ip' => $request['clientIp'] ?? '', 'scope' => $request['clientScope'] ?? ''];
                     $raw = (string) ($request['path'] ?? '/');
-                    $req = $request['req'] ?? null;
+                    $hookReq = $request['req'] ?? $request;
                 } else {
-                    $headers = self::headersFromServer($request);
-                    $who = $this->resolveClient($request['REMOTE_ADDR'] ?? '', $headers);
+                    $read = self::headersFromServer($request);
+                    $who = $this->resolveClient($request['REMOTE_ADDR'] ?? '', $read);
                     $raw = (string) ($request['REQUEST_URI'] ?? '/');
-                    $req = $request;
                 }
+                $headers = $read ?? [];
                 $ip = Ip::clean($who['ip']);
                 if ($ip === '') {
                     return true;
@@ -1751,11 +1767,13 @@ final class Shield
                 $scope = $who['scope'] ? Ip::clean($who['scope']) : '';
                 $qIdx = strpos($raw, '?');
                 $pl = strtolower(substr($qIdx !== false ? substr($raw, 0, $qIdx) : $raw, 0, self::MAX_PATH));
-                $ua = isset($headers['user-agent']) && is_string($headers['user-agent']) ? substr($headers['user-agent'], 0, self::MAX_UA) : '';
+                $pl = $pl !== '' ? $pl : '/';
+                $ua = isset($headers['user-agent']) ? substr($headers['user-agent'], 0, self::MAX_UA) : '';
                 $qScope = $scope !== '' ? $scope : ($this->uaScope && $ua !== '' ? 'ua~' . substr($this->h("ua|{$ua}"), 0, 10) : '');
                 $test = $this->testDigest !== null && $this->isTest($headers);
-                $canary = [$hit, self::sentByBrowser($headers) ? 'browser' : 'credential'];
-                if ($this->canaryUsed($canary, $ip, $qScope, $pl !== '' ? $pl : '/', $ua, $req, $test)) {
+                // 'body': the headers were not there to be read, so nothing says who sent the request.
+                $where = !$headers ? 'body' : (self::sentByBrowser($headers) ? 'browser' : 'credential');
+                if ($this->canaryUsed([$hit, $where], $ip, $qScope, $pl, $ua, $hookReq, $test)) {
                     $this->count('canary', $pl, $headers, $test, $this->mode === 'enforce');
                 }
                 $this->flush();

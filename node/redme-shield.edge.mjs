@@ -51,7 +51,10 @@ export class Shield {
   close() {}
   event() {}
   mintCanary() { return need(); }
+  plantCanary() { return need(); }
   verifyCanary() { return false; }
+  isDecoyCredential() { return false; }
+  upgradeMiddleware() { return (req, socket, head, next) => (typeof next === 'function' ? next(req, socket, head) : undefined); }
   async refreshNow() { return false; }
   async flushProbes() { return 0; }
   collectRuntimeSbom() { return collectRuntimeSbom(); }

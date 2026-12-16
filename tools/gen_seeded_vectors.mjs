@@ -39,7 +39,7 @@ sv.mint_env_203_0_113_10 = mk().mintCanary('203.0.113.10', 'env');
     '/.git/config': [remote, `[branch "${branch}"]`],
     '/.git/head': [`ref: refs/heads/${branch}\n`],
     '/.git/logs/head': [remote, ` ${w.commit} ${deployUser} <${deployUser}@${gitHost}> ${w.t0} +0000`],
-    '/.aws/credentials': [`aws_access_key_id = ${w.keyId}\n`],
+    '/.aws/credentials': [`aws_access_key_id = ${s.mintCanary(ip, '#aws_credentials2')}\n`, `aws_secret_access_key = ${s.mintCanary(ip, '#aws_credentials')}\n`],
     '/.docker/config.json': [Buffer.from(`${deployUser}:${s.mintCanary(ip, '#docker')}`).toString('base64')],
   };
   sv.one_client = {

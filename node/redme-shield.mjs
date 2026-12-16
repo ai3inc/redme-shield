@@ -34,10 +34,10 @@ export const UNSUPPORTED_RUNTIME = false;
 // has no reason to serve. `world` holds the lists from which an installation takes the made-up names its decoys agree
 // on. Placeholders: {T} the canary of this kind of file, {T2} a second one, {P} the database password and {G} the
 // repository credential (canaries too, the same in every decoy that names them), {B} base64("<W5>:" + canary),
-// {H} 40 hex characters, {A} an access key id, {W0}…{W6} the names from `world` (database host, user and name,
+// {H} 40 hex characters, {W0}…{W6} the names from `world` (database host, user and name,
 // repository host and path, deploy user, branch), {TS} the time of the clone, {DT} the date of the file,
 // {N} operator notice (empty unless `decoyNotice` is set).
-const DECOY_SPEC = JSON.parse("{\"kinds\":{\"actuator_env\":[\"application/json; charset=utf-8\",[\"{\\\"activeProfiles\\\":[\\\"prod\\\"],\\\"propertySources\\\":[{\\\"name\\\":\\\"server.ports\\\",\\\"properties\\\":{\\\"local.server.port\\\":{\\\"value\\\":8080}}},{\\\"name\\\":\\\"systemEnvironment\\\",\\\"properties\\\":{\\\"SPRING_DATASOURCE_URL\\\":{\\\"value\\\":\\\"jdbc:postgresql://{W0}:5432/{W2}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_URL\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_USERNAME\\\":{\\\"value\\\":\\\"{W1}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_USERNAME\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_PASSWORD\\\":{\\\"value\\\":\\\"{P}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\\"\\\"}}}]}\"]],\"aws_config\":[\"text/plain; charset=utf-8\",[\"[default]\\nregion = us-east-1\\noutput = json\\n\",\"[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n\"]],\"aws_credentials\":[\"text/plain; charset=utf-8\",[\"{N}[default]\\naws_access_key_id = {A}\\naws_secret_access_key = {T}\\n\"]],\"ci\":[\"text/plain; charset=utf-8\",[\"stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\\"{T}\\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n\"]],\"docker\":[\"application/json; charset=utf-8\",[\"{\\n\\t\\\"auths\\\": {\\n\\t\\t\\\"registry.internal\\\": {\\n\\t\\t\\t\\\"auth\\\": \\\"{B}\\\"\\n\\t\\t}\\n\\t}\\n}\\n\"]],\"env\":[\"text/plain; charset=utf-8\",[\"{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://{W1}:{P}@{W0}:5432/{W2}\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n\",\"{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST={W0}\\nDB_USER={W1}\\nDB_NAME={W2}\\nDB_PASSWORD={P}\\nJWT_SECRET={T}\\n\"]],\"git_config\":[\"text/plain; charset=utf-8\",[\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\\"origin\\\"]\\n\\turl = https://{W5}:{G}@{W3}/{W4}.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"{W6}\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/{W6}\\n\"]],\"git_head\":[\"text/plain; charset=utf-8\",[\"ref: refs/heads/{W6}\\n\"]],\"git_logs\":[\"text/plain; charset=utf-8\",[\"0000000000000000000000000000000000000000 {H} {W5} <{W5}@{W3}> {TS} +0000\\tclone: from https://{W5}:{G}@{W3}/{W4}.git\\n\"]],\"htpasswd\":[\"text/plain; charset=utf-8\",[\"admin:{T}\\n\"]],\"kube\":[\"text/plain; charset=utf-8\",[\"apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n\"]],\"npmrc\":[\"text/plain; charset=utf-8\",[\"registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n\"]],\"php\":[\"text/plain; charset=utf-8\",[\"<?php\\n{N}define( 'DB_NAME', 'wordpress' );\\ndefine( 'DB_USER', 'wp' );\\ndefine( 'DB_PASSWORD', '{T}' );\\ndefine( 'DB_HOST', 'wp-db.internal' );\\ndefine( 'DB_CHARSET', 'utf8mb4' );\\ndefine( 'AUTH_KEY', '{T2}' );\\n$table_prefix = 'wp_';\\ndefine( 'WP_DEBUG', false );\\nif ( ! defined( 'ABSPATH' ) ) {\\n\\tdefine( 'ABSPATH', __DIR__ . '/' );\\n}\\nrequire_once ABSPATH . 'wp-settings.php';\\n\"]],\"sftp\":[\"application/json; charset=utf-8\",[\"{\\n    \\\"name\\\": \\\"production\\\",\\n    \\\"host\\\": \\\"sftp.internal\\\",\\n    \\\"protocol\\\": \\\"sftp\\\",\\n    \\\"port\\\": 22,\\n    \\\"username\\\": \\\"deploy\\\",\\n    \\\"password\\\": \\\"{T}\\\",\\n    \\\"remotePath\\\": \\\"/var/www/app\\\",\\n    \\\"uploadOnSave\\\": false\\n}\\n\"]],\"sql\":[\"text/plain; charset=utf-8\",[\"--\\n-- PostgreSQL database dump\\n--\\n\\n-- Dumped from database version 15.6\\n-- Dumped by pg_dump version 15.6\\n\\n-- Started on {DT} UTC\\n\\n{N}SET statement_timeout = 0;\\nSET client_encoding = 'UTF8';\\n\\n--\\n-- Name: {W2}; Type: DATABASE; Schema: -; Owner: {W1}\\n--\\n\\n\\\\connect {W2}\\n\\n--\\n-- Name: api_keys; Type: TABLE; Schema: public; Owner: {W1}\\n--\\n\\nCREATE TABLE public.api_keys (\\n    id integer NOT NULL,\\n    token character varying(64) NOT NULL\\n);\\n\\nALTER TABLE public.api_keys OWNER TO {W1};\\n\\n--\\n-- Data for Name: api_keys; Type: TABLE DATA; Schema: public; Owner: {W1}\\n--\\n\\nCOPY public.api_keys (id, token) FROM stdin;\\n1\\t{T}\\n\\\\.\\n\\n-- Completed on {DT} UTC\\n\\n--\\n-- PostgreSQL database dump complete\\n--\\n\"]],\"ssh\":[\"text/plain; charset=utf-8\",[\"# moved to the deploy vault\\n# vault token: {T}\\n\"]],\"svn\":[\"text/plain; charset=utf-8\",[\"12\\n\"]]},\"paths\":{\"/.aws/config\":\"aws_config\",\"/.aws/credentials\":\"aws_credentials\",\"/.docker/config.json\":\"docker\",\"/.env\":\"env\",\"/.env.backup\":\"env\",\"/.env.bak\":\"env\",\"/.env.dev\":\"env\",\"/.env.local\":\"env\",\"/.env.prod\":\"env\",\"/.env.production\":\"env\",\"/.env.save\":\"env\",\"/.git/config\":\"git_config\",\"/.git/head\":\"git_head\",\"/.git/logs/head\":\"git_logs\",\"/.gitlab-ci.yml\":\"ci\",\"/.htpasswd\":\"htpasswd\",\"/.kube/config\":\"kube\",\"/.npmrc\":\"npmrc\",\"/.ssh/id_ed25519\":\"ssh\",\"/.ssh/id_rsa\":\"ssh\",\"/.svn/entries\":\"svn\",\"/.travis.yml\":\"ci\",\"/.vscode/sftp.json\":\"sftp\",\"/actuator/env\":\"actuator_env\",\"/backup.sql\":\"sql\",\"/database.sql\":\"sql\",\"/db.sql\":\"sql\",\"/dump.sql\":\"sql\",\"/id_rsa\":\"ssh\",\"/sftp-config.json\":\"sftp\",\"/wp-config.php\":\"php\",\"/wp-config.php.bak\":\"php\",\"/wp-config.php.old\":\"php\"},\"world\":[[\"db.internal\",\"db01.internal\",\"pg.internal\",\"sql.internal\",\"database.internal\",\"db-primary.internal\",\"rds.internal\",\"dbhost.internal\"],[\"app\",\"appuser\",\"webapp\",\"svc_app\",\"api\",\"backend\",\"service\",\"web\"],[\"app\",\"appdb\",\"app_production\",\"main\",\"production\",\"core\",\"webapp\",\"service\"],[\"git.internal\",\"scm.internal\",\"gitlab.internal\",\"code.internal\"],[\"platform/app\",\"web/site\",\"backend/api\",\"infra/deploy\",\"team/service\",\"core/web\"],[\"ci\",\"deploy\",\"gitlab-ci\",\"builder\"],[\"main\",\"master\"]]}");
+const DECOY_SPEC = JSON.parse("{\"kinds\":{\"actuator_env\":[\"application/json; charset=utf-8\",[\"{\\\"activeProfiles\\\":[\\\"prod\\\"],\\\"propertySources\\\":[{\\\"name\\\":\\\"server.ports\\\",\\\"properties\\\":{\\\"local.server.port\\\":{\\\"value\\\":8080}}},{\\\"name\\\":\\\"systemEnvironment\\\",\\\"properties\\\":{\\\"SPRING_DATASOURCE_URL\\\":{\\\"value\\\":\\\"jdbc:postgresql://{W0}:5432/{W2}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_URL\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_USERNAME\\\":{\\\"value\\\":\\\"{W1}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_USERNAME\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_PASSWORD\\\":{\\\"value\\\":\\\"{P}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\\"\\\"}}}]}\"]],\"aws_config\":[\"text/plain; charset=utf-8\",[\"[default]\\nregion = us-east-1\\noutput = json\\n\",\"[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n\"]],\"aws_credentials\":[\"text/plain; charset=utf-8\",[\"{N}[default]\\naws_access_key_id = {T2}\\naws_secret_access_key = {T}\\n\"]],\"ci\":[\"text/plain; charset=utf-8\",[\"stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\\"{T}\\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n\"]],\"docker\":[\"application/json; charset=utf-8\",[\"{\\n\\t\\\"auths\\\": {\\n\\t\\t\\\"registry.internal\\\": {\\n\\t\\t\\t\\\"auth\\\": \\\"{B}\\\"\\n\\t\\t}\\n\\t}\\n}\\n\"]],\"env\":[\"text/plain; charset=utf-8\",[\"{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://{W1}:{P}@{W0}:5432/{W2}\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n\",\"{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST={W0}\\nDB_USER={W1}\\nDB_NAME={W2}\\nDB_PASSWORD={P}\\nJWT_SECRET={T}\\n\"]],\"git_config\":[\"text/plain; charset=utf-8\",[\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\\"origin\\\"]\\n\\turl = https://{W5}:{G}@{W3}/{W4}.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"{W6}\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/{W6}\\n\"]],\"git_head\":[\"text/plain; charset=utf-8\",[\"ref: refs/heads/{W6}\\n\"]],\"git_logs\":[\"text/plain; charset=utf-8\",[\"0000000000000000000000000000000000000000 {H} {W5} <{W5}@{W3}> {TS} +0000\\tclone: from https://{W5}:{G}@{W3}/{W4}.git\\n\"]],\"htpasswd\":[\"text/plain; charset=utf-8\",[\"admin:{T}\\n\"]],\"kube\":[\"text/plain; charset=utf-8\",[\"apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n\"]],\"npmrc\":[\"text/plain; charset=utf-8\",[\"registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n\"]],\"php\":[\"text/plain; charset=utf-8\",[\"<?php\\n{N}define( 'DB_NAME', 'wordpress' );\\ndefine( 'DB_USER', 'wp' );\\ndefine( 'DB_PASSWORD', '{T}' );\\ndefine( 'DB_HOST', 'wp-db.internal' );\\ndefine( 'DB_CHARSET', 'utf8mb4' );\\ndefine( 'AUTH_KEY', '{T2}' );\\n$table_prefix = 'wp_';\\ndefine( 'WP_DEBUG', false );\\nif ( ! defined( 'ABSPATH' ) ) {\\n\\tdefine( 'ABSPATH', __DIR__ . '/' );\\n}\\nrequire_once ABSPATH . 'wp-settings.php';\\n\"]],\"sftp\":[\"application/json; charset=utf-8\",[\"{\\n    \\\"name\\\": \\\"production\\\",\\n    \\\"host\\\": \\\"sftp.internal\\\",\\n    \\\"protocol\\\": \\\"sftp\\\",\\n    \\\"port\\\": 22,\\n    \\\"username\\\": \\\"deploy\\\",\\n    \\\"password\\\": \\\"{T}\\\",\\n    \\\"remotePath\\\": \\\"/var/www/app\\\",\\n    \\\"uploadOnSave\\\": false\\n}\\n\"]],\"sql\":[\"text/plain; charset=utf-8\",[\"--\\n-- PostgreSQL database dump\\n--\\n\\n-- Dumped from database version 15.6\\n-- Dumped by pg_dump version 15.6\\n\\n-- Started on {DT} UTC\\n\\n{N}SET statement_timeout = 0;\\nSET client_encoding = 'UTF8';\\n\\n--\\n-- Name: {W2}; Type: DATABASE; Schema: -; Owner: {W1}\\n--\\n\\n\\\\connect {W2}\\n\\n--\\n-- Name: api_keys; Type: TABLE; Schema: public; Owner: {W1}\\n--\\n\\nCREATE TABLE public.api_keys (\\n    id integer NOT NULL,\\n    token character varying(64) NOT NULL\\n);\\n\\nALTER TABLE public.api_keys OWNER TO {W1};\\n\\n--\\n-- Data for Name: api_keys; Type: TABLE DATA; Schema: public; Owner: {W1}\\n--\\n\\nCOPY public.api_keys (id, token) FROM stdin;\\n1\\t{T}\\n\\\\.\\n\\n-- Completed on {DT} UTC\\n\\n--\\n-- PostgreSQL database dump complete\\n--\\n\"]],\"ssh\":[\"text/plain; charset=utf-8\",[\"# moved to the deploy vault\\n# vault token: {T}\\n\"]],\"svn\":[\"text/plain; charset=utf-8\",[\"12\\n\"]]},\"paths\":{\"/.aws/config\":\"aws_config\",\"/.aws/credentials\":\"aws_credentials\",\"/.docker/config.json\":\"docker\",\"/.env\":\"env\",\"/.env.backup\":\"env\",\"/.env.bak\":\"env\",\"/.env.dev\":\"env\",\"/.env.local\":\"env\",\"/.env.prod\":\"env\",\"/.env.production\":\"env\",\"/.env.save\":\"env\",\"/.git/config\":\"git_config\",\"/.git/head\":\"git_head\",\"/.git/logs/head\":\"git_logs\",\"/.gitlab-ci.yml\":\"ci\",\"/.htpasswd\":\"htpasswd\",\"/.kube/config\":\"kube\",\"/.npmrc\":\"npmrc\",\"/.ssh/id_ed25519\":\"ssh\",\"/.ssh/id_rsa\":\"ssh\",\"/.svn/entries\":\"svn\",\"/.travis.yml\":\"ci\",\"/.vscode/sftp.json\":\"sftp\",\"/actuator/env\":\"actuator_env\",\"/backup.sql\":\"sql\",\"/database.sql\":\"sql\",\"/db.sql\":\"sql\",\"/dump.sql\":\"sql\",\"/id_rsa\":\"ssh\",\"/sftp-config.json\":\"sftp\",\"/wp-config.php\":\"php\",\"/wp-config.php.bak\":\"php\",\"/wp-config.php.old\":\"php\"},\"world\":[[\"db.internal\",\"db01.internal\",\"pg.internal\",\"sql.internal\",\"database.internal\",\"db-primary.internal\",\"rds.internal\",\"dbhost.internal\"],[\"app\",\"appuser\",\"webapp\",\"svc_app\",\"api\",\"backend\",\"service\",\"web\"],[\"app\",\"appdb\",\"app_production\",\"main\",\"production\",\"core\",\"webapp\",\"service\"],[\"git.internal\",\"scm.internal\",\"gitlab.internal\",\"code.internal\"],[\"platform/app\",\"web/site\",\"backend/api\",\"infra/deploy\",\"team/service\",\"core/web\"],[\"ci\",\"deploy\",\"gitlab-ci\",\"builder\"],[\"main\",\"master\"]]}");
 const EDGE_DECOYS = DECOY_SPEC.paths;
 const DECOY_KINDS = DECOY_SPEC.kinds;
 const DECOY_WORLD = DECOY_SPEC.world;
@@ -97,6 +97,31 @@ const ETAG_RX = /^[\x21-\x7e]{1,128}$/;
 const SEC_FETCH_SITE_VALUES = new Set(['cross-site', 'same-origin', 'same-site', 'none']);
 const ORIGIN_RX = /^(?:null|[a-z][a-z0-9+.-]{0,31}:\/\/[^\s\/]{1,255})$/i;
 const firstValue = (v) => (typeof v === 'string' ? v : Array.isArray(v) && typeof v[0] === 'string' ? v[0] : '');
+// The headers of a request as the engine reads them (lower-case name, one text per name), from whatever an
+// application holds: a plain object (any letter case, a value or a list of values), a Fetch `Headers`, a `Map`, or a
+// list of [name, value] pairs. null when it is none of these: "could not be read" is not "has no headers".
+function plainHeaders(h) {
+  if (h === null || typeof h !== 'object') return null;
+  const out = {};
+  let n = 0;
+  const put = (k, v) => {
+    if (typeof k !== 'string' || ++n > 256) return;
+    const text = typeof v === 'string' ? v : Array.isArray(v) ? v.filter((x) => typeof x === 'string').join(', ') : typeof v === 'number' ? String(v) : null;
+    if (text === null) return;
+    const name = k.toLowerCase();
+    out[name] = hasOwn(out, name) ? `${out[name]}, ${text}` : text;
+  };
+  if (Array.isArray(h)) {
+    for (const pair of h) { if (!Array.isArray(pair) || pair.length < 2) return null; put(pair[0], pair[1]); }
+  } else if (typeof h.forEach === 'function' && typeof h.get === 'function') {
+    h.forEach((v, k) => put(k, v));
+  } else {
+    const proto = Object.getPrototypeOf(h);
+    if (proto !== null && proto !== Object.prototype) return null;
+    for (const k of Object.keys(h)) put(k, h[k]);
+  }
+  return out;
+}
 function sentByBrowser(headers, pageLoad = true) {
   const sfs = firstValue(headers['sec-fetch-site']);
   if (sfs && SEC_FETCH_SITE_VALUES.has(sfs.trim().toLowerCase())) return true;
@@ -195,17 +220,7 @@ export function ruleIsTooBroad(kind, value) {
 // What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme
 // (`wp-login.php`, `.env`, `api`) are kept — that is what attack probes consist of; anything else (tokens, ids,
 // e-mail addresses, file names, non-ASCII text) is replaced with `~<length>`. With `words = false` every segment is.
-// A word is reported in the letter case it was asked for when its only capitals are first letters: every part
-// between `.`, `_` and `-` is lower case, or one capital followed by lower case (`Team`, `Deploy.yml`). Capitals
-// anywhere else are what a token or a code looks like, and such a segment is replaced.
 const PATH_WORD_RX = /^\.?[a-z][a-z0-9._-]{0,23}$/;
-const PATH_CASED_RX = /^\.?(?:[A-Z]?[a-z0-9]*)(?:[._-][A-Z]?[a-z0-9]*)*$/;
-function pathWord(seg) {
-  if (PATH_WORD_RX.test(seg)) return true;
-  if (seg.length > 25) return false;
-  const low = seg.toLowerCase();
-  return low !== seg && PATH_WORD_RX.test(low) && PATH_CASED_RX.test(seg);
-}
 export function shapePath(path, words = true) {
   const segs = String(path || '/').slice(0, 512).split('/');
   const out = [];
@@ -214,7 +229,7 @@ export function shapePath(path, words = true) {
     if (!seg) { out.push(''); continue; }
     let digits = 0;
     for (let j = 0; j < seg.length; j++) { const c = seg.charCodeAt(j); if (c >= 48 && c <= 57) digits++; }
-    out.push(words && digits <= 3 && pathWord(seg) ? seg : `~${seg.length}`);
+    out.push(words && digits <= 3 && PATH_WORD_RX.test(seg) ? seg : `~${seg.length}`);
   }
   return out.join('/').slice(0, 180) || '/';
 }
@@ -691,8 +706,9 @@ export async function fetchCrawlerRanges({ timeoutMs = 5000 } = {}) {
 }
 
 // Paths the rule server tailors to one workspace (the key `tailored` of the rules document, version 1):
-//   watch   paths to look at only. A request to one is passed to the application untouched, whatever other list
-//           names the path, and the middleware reports the class of status the application answered with;
+//   watch   paths to look at only. A request to one is passed to the application untouched, whatever other list of
+//           the rule server names the path, and the middleware reports the class of status the application answered
+//           with. A built-in decoy path, or one of the operator's own (`extraDecoys`), stays a decoy;
 //   decoys  decoy paths that match as written (`cs: false` asks for the lower-case comparison of the other lists)
 //           and only for the methods named (`m`, by default GET and HEAD).
 // An entry that fails a check, or carries a field this engine does not know, is dropped by itself; a version this
@@ -720,7 +736,8 @@ function compileTailored(sec) {
     return e;
   };
   for (const it of (Array.isArray(sec.watch) ? sec.watch : []).slice(0, TAILORED_MAX)) {
-    if (!isRecordObject(it) || Object.keys(it).length !== 1 || !tailoredPath(it.p)) { out.rejected++; continue; }
+    // A built-in decoy path is never one to look at: nothing the rule server sends switches a built-in decoy off.
+    if (!isRecordObject(it) || Object.keys(it).length !== 1 || !tailoredPath(it.p) || hasOwn(EDGE_DECOYS, it.p.toLowerCase())) { out.rejected++; continue; }
     const e = at(it.p);
     if (e.watch === null) { e.watch = it.p; out.watch++; }
   }
@@ -2738,12 +2755,14 @@ export class Shield {
   // A canary to plant in your own data: `<prefix>_<nonce><mac><kind and label, masked, in hex>` (an API key gets
   // `sk_` in front). It is derived from the seed and the label alone, so the same label gives the same value on every worker
   // and after a restart, and nothing has to be stored for it to be recognised. Throws on a label that is not
-  // 1 to 24 characters of a-z, 0-9, `_`, `.`, `-`.
+  // 1 to 24 characters of a-z, 0-9, `_`, `.`, `-`, and on an engine without a seed.
   plantCanary(label, kind = 'key') {
     const name = String(label ?? '');
     const k = hasOwn(PLANTED_KINDS, kind) ? PLANTED_KINDS[kind] : '';
     if (!PLANTED_LABEL_RX.test(name)) throw new TypeError('plantCanary: the label must be 1 to 24 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit');
     if (!k) throw new TypeError('plantCanary: the kind must be one of key, bearer, session, reset');
+    // Without a seed (or a pairing secret) the key is random per process: no other worker would know the value.
+    if (!this._seeded && !this._sec) throw new Error('plantCanary: REDME_SHIELD_SEED is not set, so a planted canary would not be recognised by another worker or after a restart. Set the seed first (`npx redme-shield init --offline` writes one).');
     const plain = Buffer.from(k + name, 'latin1');
     const nonce = this._h(`pn|${k}${name}`).slice(0, 12);
     // The name is not readable in the value: it is mixed with bytes only this installation can derive.
@@ -3117,9 +3136,6 @@ export class Shield {
     if (w === undefined) {
       w = { words: DECOY_WORLD.map((list, i) => list[parseInt(this._h(`w|${i}`).slice(0, 2), 16) % list.length]) };
       w.t0 = 1_700_000_000 + (parseInt(this._h('w|t').slice(0, 6), 16) % 34_560_000);
-      const ak = this._h('ak');
-      w.keyId = 'AKIA';
-      for (let i = 0; i < 16; i++) w.keyId += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[parseInt(ak.slice(2 * i, 2 * i + 2), 16) % 32];
       w.commit = this._h('h|#git').slice(0, 40);
       hidden(this, '_world', w);
     }
@@ -3144,7 +3160,6 @@ export class Shield {
     if (body.indexOf('{') >= 0) {
       put('{B}', () => Buffer.from(`${w.words[5]}:${this._token(ip, `#${k}`)}`).toString('base64'));
       put('{H}', () => w.commit);
-      put('{A}', () => w.keyId);
       for (let i = 0; i < w.words.length; i++) put(`{W${i}}`, () => w.words[i]);
       put('{TS}', () => String(w.t0));
       put('{DT}', () => new Date(at * 1000).toISOString().slice(0, 19).replace('T', ' '));
@@ -3732,7 +3747,7 @@ export class Shield {
           const sig = headerShape(headers);
           this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: 'browser', ua: ua.slice(0, 160), narrow: true, browser: true, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : tag === 't' ? { kind: 'planted' } : {}), ...(sig ? { hdr_sig: sig } : {}) });
         }
-      } else if (tie && tie.orig && !sentByBrowser(headers)) {
+      } else if (canary.where !== 'body' && tie && tie.orig && !sentByBrowser(headers)) {
         // Otherwise reported to the rule server only when it ties two addresses together and no browser
         // assembled the request (a page can make a visitor's browser send a canary).
         this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: canary.where, narrow, ...tie });
@@ -3746,34 +3761,41 @@ export class Shield {
   // value holds a canary of this installation (one from a decoy, or one you planted). With the request as second
   // argument, the caller is treated as if the value had arrived in a credential header: a tool's address is
   // quarantined and reported; a request a browser assembled is reported only, because a page on another site can
-  // make a visitor's browser submit a form. Without it nothing happens besides the answer. Never throws.
-  // `req` is the Node request, or `{ clientIp, clientScope, headers, path }` as for decideRequest().
+  // make a visitor's browser submit a form. Nobody is quarantined unless the headers of the request could be read
+  // and say that no browser sent it: without headers (none given, an empty set, a form this engine cannot read)
+  // the use is reported and that is all. Without a request nothing happens besides the answer. Never throws.
+  // `req` is the request object of the framework (pass it as it is), or `{ clientIp, clientScope, headers, path }`
+  // as for decideRequest(); `headers` may be a plain object, a Fetch `Headers`, a `Map` or a list of pairs.
   isDecoyCredential(value, req = null) {
     try {
       if (typeof value !== 'string' || value.length < 37) return false;
       const hit = this._canaryIn(value.length > MAX_AUTH ? value.slice(0, MAX_AUTH) : value, { n: CANARY_MAX_CHECKS, w: CANARY_MAX_PREFIXES });
       if (!hit) return false;
       if (req && typeof req === 'object' && !this.disabled) {
-        const headers = req.headers && typeof req.headers === 'object' ? req.headers : {};
-        let who = { ip: req.clientIp, scope: req.clientScope || '' };
-        let raw = req.path;
-        if (typeof who.ip !== 'string') {
-          who = this.resolveClient(req.socket?.remoteAddress || '', headers, req.ip || '');
-          raw = req.originalUrl || req.url;
-        }
-        raw = String(raw || '/');
-        const qIdx = raw.indexOf('?');
-        const pl = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).slice(0, MAX_PATH).toLowerCase();
-        const ip = cleanIp(who.ip);
-        const scope = who.scope ? cleanIp(who.scope) : '';
-        let ua = String(headers['user-agent'] || '');
-        if (ua.length > MAX_UA) ua = ua.slice(0, MAX_UA);
-        const qScope = scope || (this._uaScope && ua ? `ua~${this._h(`ua|${ua}`).slice(0, 10)}` : '');
-        const test = this._testDigest !== null && this._isTest(headers);
-        const canary = { nonce: hit, where: sentByBrowser(headers) ? 'browser' : 'credential' };
-        if (ip && this._canaryUsed(canary, ip, scope, qScope, Boolean(qScope) && qScope !== ip, pl, '', ua, headers, req.socket ? req : (req.req || null), test)) {
-          this._count('canary', pl, headers, test, this.mode === 'enforce');
-        }
+        try {
+          const read = plainHeaders(req.headers);
+          const headers = read || {};
+          let who = { ip: req.clientIp, scope: req.clientScope || '' };
+          let raw = req.path;
+          if (typeof who.ip !== 'string') {
+            who = this.resolveClient(req.socket?.remoteAddress || '', headers, typeof req.ip === 'string' ? req.ip : '');
+            raw = req.originalUrl || req.url;
+          }
+          raw = String(raw || '/');
+          const qIdx = raw.indexOf('?');
+          const pl = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).slice(0, MAX_PATH).toLowerCase();
+          const ip = cleanIp(who.ip);
+          const scope = who.scope ? cleanIp(who.scope) : '';
+          let ua = String(headers['user-agent'] || '');
+          if (ua.length > MAX_UA) ua = ua.slice(0, MAX_UA);
+          const qScope = scope || (this._uaScope && ua ? `ua~${this._h(`ua|${ua}`).slice(0, 10)}` : '');
+          const test = this._testDigest !== null && this._isTest(headers);
+          // 'body': the headers were not there to be read, so nothing says who sent the request.
+          const where = read === null || Object.keys(read).length === 0 ? 'body' : sentByBrowser(headers) ? 'browser' : 'credential';
+          if (ip && this._canaryUsed({ nonce: hit, where }, ip, scope, qScope, Boolean(qScope) && qScope !== ip, pl, '', ua, headers, req.req || req, test)) {
+            this._count('canary', pl, headers, test, this.mode === 'enforce');
+          }
+        } catch { /* the answer stands */ }
       }
       return true;
     } catch { return false; }
@@ -3897,9 +3919,10 @@ export class Shield {
       }
     }
 
-    // 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else names it.
+    // 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else of the rule
+    // server names it; a decoy path of the operator's own stays a decoy.
     const tl = this._lists.tailored.map.size ? this._lists.tailored.map.get(pl) : undefined;
-    if (tl !== undefined && tl.watch !== null) {
+    if (tl !== undefined && tl.watch !== null && !this.extraDecoys.has(pl)) {
       if (watch !== null && !test) { watch.p = tl.watch; watch.cv = written !== tl.watch; }
     } else if (this.mirageMode !== 'off') {
       let kind = this.extraDecoys.get(pl);
@@ -3984,8 +4007,8 @@ export class Shield {
           res.statusCode = dec.status;
           res.setHeader('Content-Type', dec.contentType);
           if (req.method !== 'HEAD') return res.end(dec.body);
-          // A HEAD answer names the length of the body it leaves out, as a file server's does.
-          res.setHeader('Content-Length', Buffer.byteLength(String(dec.body ?? '')));
+          // A HEAD answer for a decoy names the length of the body it leaves out, as a file server's does.
+          if (h && h.ETag) res.setHeader('Content-Length', Buffer.byteLength(String(dec.body ?? '')));
           return res.end();
         }
         if (this._dlp !== null && req.method !== 'HEAD') this._dlpWrap(res, pathname, who.ip, headers, long);
@@ -3994,7 +4017,7 @@ export class Shield {
             const sc = res.statusCode;
             // A watched path is reported under the name the rule server gave it, and only so.
             const watched = watch !== null && watch.p !== '' && this._pathWords;
-            if (watched) this._recordWatch(watch, req.method, sc, who.ip, headers);
+            if (watched) { try { this._recordWatch(watch, req.method, sc, who.ip, headers); } catch { /* a report never reaches the application */ } }
             if (sc !== 404 && sc !== 401) return;
             this._noteStatus(sc, who.ip, who.scope, pathname, sentByBrowser(headers));
             if (sc === 404 && this.cloudEnabled && !watched) {
@@ -4955,7 +4978,8 @@ export class Shield {
         const seq = policyInt(doc.seq, 0, POLICY_MAX_INT) ? doc.seq : null;
         if (seq !== null && this._pol.seq !== null && seq < this._pol.seq) throw new Error('STALE_LISTS_REJECTED');
         if (seq !== null && doc.__signed) this._pol.seq = seq;
-        this._lists = compileLists(doc, this._tailoredOn);
+        // Tailored paths are taken from a signed document only, whatever `requireSignedLists` says.
+        this._lists = compileLists(doc, this._tailoredOn && Boolean(doc.__signed));
         // The version comes back in a request header: anything that is not a short printable token is not kept.
         this._etag = typeof doc.version === 'string' && ETAG_RX.test(doc.version) ? doc.version : '';
         cl.signedLists = Boolean(doc.__signed);

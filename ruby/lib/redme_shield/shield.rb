@@ -296,12 +296,15 @@ module RedmeShield
     # `sk_` in front). The kind is 'key', 'bearer', 'session' or 'reset'. The value is derived from the seed and the
     # label alone, so the same label gives the same value on every worker and after a restart, and nothing has to be
     # stored for it to be recognised. Raises ArgumentError on a label that is not 1 to 24 characters of a-z, 0-9,
-    # `_`, `.`, `-`.
+    # `_`, `.`, `-`, and RuntimeError on an engine without a seed.
     def plant_canary(label, kind = 'key')
       name = label.is_a?(String) ? label : ''
       k = kind.is_a?(String) ? PLANTED_KINDS[kind].to_s : ''
       raise ArgumentError, 'plant_canary: the label must be 1 to 24 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit' unless PLANTED_LABEL_RX.match?(name)
       raise ArgumentError, 'plant_canary: the kind must be one of key, bearer, session, reset' if k.empty?
+
+      # Without a seed (or a pairing secret) the key is random per process: no other worker would know the value.
+      raise 'plant_canary: REDME_SHIELD_SEED is not set, so a planted canary would not be recognised by another worker or after a restart. Set the seed first (`bundle exec redme-shield init --offline` writes one).' if !@seeded && @sec.empty?
 
       plain = "#{k}#{name}".b
       nonce = h("pn|#{plain}")[0, 12]
@@ -800,11 +803,9 @@ module RedmeShield
     # every worker and after a restart.
     def decoy_world
       @world ||= begin
-        ak = h('ak')
         {
           words: DECOY_WORLD.each_with_index.map { |list, i| list[h("w|#{i}")[0, 2].to_i(16) % list.length] }.freeze,
           t0: 1_700_000_000 + (h('w|t')[0, 6].to_i(16) % 34_560_000),
-          key_id: "AKIA#{(0...16).map { |i| 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[ak[2 * i, 2].to_i(16) % 32] }.join}",
           commit: h('h|#git')[0, 40]
         }.freeze
       end
@@ -825,7 +826,6 @@ module RedmeShield
       if body.include?('{')
         body = body.gsub('{B}') { ["#{w[:words][5]}:#{token(ip, "##{k}")}"].pack('m0') } if body.include?('{B}')
         body = body.gsub('{H}') { w[:commit] } if body.include?('{H}')
-        body = body.gsub('{A}') { w[:key_id] } if body.include?('{A}')
         w[:words].each_with_index { |word, i| body = body.gsub("{W#{i}}") { word } if body.include?("{W#{i}}") }
         body = body.gsub('{TS}') { w[:t0].to_s } if body.include?('{TS}')
         body = body.gsub('{DT}') { Time.at(at).utc.strftime('%Y-%m-%d %H:%M:%S') } if body.include?('{DT}')
@@ -1317,9 +1317,11 @@ module RedmeShield
     # answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With the
     # request as second argument, the caller is treated as if the value had arrived in a credential header: a tool's
     # address is quarantined and reported; a request a browser assembled is reported only, because a page on another
-    # site can make a visitor's browser submit a form. Without it nothing happens besides the answer. Never raises.
-    # `request` is a Rack env, a request object that answers `env`, or
-    # `{ client_ip: ..., headers: { ... }, path: ..., client_scope: ... }`.
+    # site can make a visitor's browser submit a form. Nobody is quarantined unless the headers of the request could
+    # be read and say that no browser sent it: without headers (none given, an empty set, a form this engine cannot
+    # read) the use is reported and that is all. Without a request nothing happens besides the answer. Never raises.
+    # `request` is a Rack env (pass it as it is), a request object that answers `env`, or
+    # `{ client_ip: ..., headers: ..., path: ..., client_scope: ... }` with headers as a Hash or as pairs.
     def decoy_credential?(value, request = nil)
       return false unless value.is_a?(String) && value.bytesize >= 37
 
@@ -1329,8 +1331,10 @@ module RedmeShield
 
       begin
         request = request.env if !request.is_a?(Hash) && request.respond_to?(:env)
+        request = request.to_h if !request.is_a?(Hash) && request.respond_to?(:to_h)
         return true unless request.is_a?(Hash)
 
+        hook_req = request
         if request.key?('REQUEST_METHOD') || request.key?('REMOTE_ADDR')
           headers = {}
           request.each do |k, v|
@@ -1338,27 +1342,27 @@ module RedmeShield
           end
           ip, scope = resolve_client(request['REMOTE_ADDR'], headers)
           raw = "#{request['SCRIPT_NAME']}#{request['PATH_INFO']}"
-          req = request
         else
-          headers = {}
-          src = request[:headers] || request['headers']
-          src.each { |k, v| headers[k.to_s.downcase] = v.to_s } if src.is_a?(Hash)
+          headers = RedmeShield.plain_headers(request[:headers] || request['headers'])
           ip = request[:client_ip] || request['client_ip']
           scope = request[:client_scope] || request['client_scope']
           raw = (request[:path] || request['path']).to_s
-          req = request[:req] || request['req']
+          hook_req = request[:req] || request['req'] || request
         end
         ip = Net.clean_ip(ip)
         return true if ip.empty?
 
+        # 'body': the headers were not there to be read, so nothing says who sent the request.
+        where = headers.nil? || headers.empty? ? 'body' : nil
+        headers ||= {}
+        where ||= sent_by_browser?(headers) ? 'browser' : 'credential'
         scope = scope.to_s.empty? ? '' : Net.clean_ip(scope)
         pl = RedmeShield.utf8(RedmeShield.bin(raw.empty? ? '/' : raw)).split('?', 2)[0].to_s[0, MAX_PATH].downcase
         pl = '/' if pl.empty?
         ua = RedmeShield.utf8(headers['user-agent'])[0, MAX_UA]
         q_scope = scope.empty? ? (@ua_scope && !ua.empty? ? "ua~#{h("ua|#{ua}")[0, 10]}" : '') : scope
         test = !@test_digest.nil? && test_request?(headers)
-        canary = [hit, sent_by_browser?(headers) ? 'browser' : 'credential']
-        count('canary', pl, headers, test, @mode == 'enforce') if canary_used?(canary, ip, q_scope, pl, ua, req, test)
+        count('canary', pl, headers, test, @mode == 'enforce') if canary_used?([hit, where], ip, q_scope, pl, ua, hook_req, test)
       rescue StandardError => e
         @last_error = e.message.to_s[0, 120]
       end

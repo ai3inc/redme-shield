@@ -1029,3 +1029,17 @@ for (const how of ['a key block is replaced, the rest is counted', 'every rule r
   }
   assert.ok(checked > texts * (how === 'every rule replaces' ? 0.5 : 0.9), `only ${checked} texts were checked`);
 });
+
+test('the response check leaves the engine\'s own decoys as they are: none of the built-in decoys is changed or counted as replaced', () => {
+  const src = fs.readFileSync(new URL('../node/redme-shield.mjs', import.meta.url), 'utf8');
+  const paths = Object.keys(JSON.parse(JSON.parse(/^const DECOY_SPEC = JSON\.parse\((".*")\);$/m.exec(src)[1])).paths);
+  assert.equal(paths.length, 33);
+  const s = new Shield({ seed: V.seed, mode: 'observe', logger: () => {} });
+  for (const p of paths) {
+    const body = s.decideRequest({ path: p, clientIp: V.ip, headers: {} }).body;
+    const r = s._dlpTry({ ...V.policy, budget_us: 50000 }, [body], { mode: 'swap', ip: V.ip, clock: () => 0 });
+    assert.equal(Buffer.concat(r.out).toString(), body, `${p}: a decoy that passes the check (an application that hands it on) comes out as it went in`);
+  }
+  s.close();
+});
+

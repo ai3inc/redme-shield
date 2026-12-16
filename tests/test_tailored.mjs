@@ -70,7 +70,7 @@ for (const c of V.compile) {
 for (const sc of V.scenarios) {
   test(`tailored paths: ${sc.name}`, async () => {
     const cfg = sc.config || {};
-    const h = await connected(sc.lists, { ...(cfg.tailored ? { tailored: cfg.tailored } : {}), ...(cfg.telemetry_paths ? { telemetryPaths: cfg.telemetry_paths } : {}), ...(cfg.test_token ? { testToken: cfg.test_token } : {}) });
+    const h = await connected(sc.lists, { ...(cfg.tailored ? { tailored: cfg.tailored } : {}), ...(cfg.telemetry_paths ? { telemetryPaths: cfg.telemetry_paths } : {}), ...(cfg.test_token ? { testToken: cfg.test_token } : {}), ...(cfg.extra_decoys ? { extraDecoys: cfg.extra_decoys } : {}) });
     try {
       const mw = h.s.expressMiddleware();
       sc.steps.forEach((step, i) => {
@@ -143,6 +143,47 @@ test('tailored paths: an unsigned rules document brings none, and they go when t
   } finally { h.restore(); }
 });
 
+test('tailored paths: where unsigned rule updates are allowed, an unsigned document still brings no tailored paths', async () => {
+  const h = await connected({}, { requireSignedLists: false });
+  const inner = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ version: 'v-unsigned', ip: ['45.9.22.9'], dynamic_decoys: { '/made-up/old.bak': 'env' }, tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }], decoys: [{ p: '/made-up/zz.bak', k: 'env' }] } }), { status: 200 });
+    assert.equal(await h.s.refreshNow(), true, 'the unsigned document is taken, as this installation allows');
+    assert.equal(h.s.blocked({ ip: '45.9.22.9' }), true, 'its block list is in force');
+    assert.deepEqual([h.s.stats().cloud.tailored.watch, h.s.stats().cloud.tailored.decoys], [0, 0], 'its tailored paths are not');
+    const mw = h.s.expressMiddleware();
+    assert.equal(request(mw, { peer: '45.9.22.1', path: '/made-up/zz.bak' }).passed, true);
+    assert.equal(request(mw, { peer: '45.9.22.1', path: '/Team/Deploy.yml' }).passed, true);
+    assert.equal(h.s._pendingProbes.size ? [...h.s._pendingProbes.values()].filter((x) => x.stage === 'decoy_observe').length : 0, 0);
+    assert.equal(request(mw, { peer: '45.9.22.2', path: '/made-up/old.bak' }).status, 200, 'the decoy paths of the other lists work as before');
+  } finally { globalThis.fetch = inner; h.restore(); }
+});
+
+test('the label of a planted canary never goes to the rule server, and neither does the value', async () => {
+  const h = await connected({});
+  try {
+    const s = h.s;
+    const value = s.plantCanary('zz-label-of-mine', 'key');
+    const tool = { host: 'app.example.com', 'user-agent': 'made-up-tool/1.0' };
+    assert.equal(s.decideRequest({ path: '/api', clientIp: '45.9.23.1', headers: { ...tool, authorization: `Bearer ${value}` } }).status, 403);
+    assert.equal(s.decideRequest({ path: '/api', clientIp: '45.9.23.2', headers: { ...tool, authorization: `Bearer ${value}`, origin: 'https://other.example' } }).status, 403);
+    assert.equal(s.decideRequest({ path: `/api?k=${value}`, query: `k=${value}`, clientIp: '45.9.23.3', headers: tool }).status, 403);
+    assert.equal(s.isDecoyCredential(value, { clientIp: '45.9.23.4', headers: tool, path: '/login' }), true);
+    assert.equal(s.isDecoyCredential(value, { clientIp: '45.9.23.5', headers: { ...tool, origin: 'https://other.example' }, path: '/login' }), true);
+    assert.equal(s.isDecoyCredential(value, { clientIp: '45.9.23.6', path: '/login' }), true);
+    await settle();
+    await s.flushProbes();
+    await settle();
+    const events = h.sent.filter((x) => x.path === '/v1/events').map((x) => x.body);
+    const trips = events.filter((e) => e.kind === 'canary_trip');
+    assert.deepEqual(trips.map((e) => [e.ip, e.detail.kind]), [['45.9.23.1', 'planted'], ['45.9.23.4', 'planted']], JSON.stringify(events));
+    for (const e of trips) assert.deepEqual(Object.keys(e.detail).sort(), ['kind', 'narrow', 'path', 'ua']);
+    const all = JSON.stringify(h.sent);
+    assert.ok(!all.includes('zz-label-of-mine') && !all.includes(value) && !all.includes(value.slice(-12)), 'neither the label nor the value is in anything that was sent');
+    assert.ok(s.stats().recent.some((r) => r.rule === 'planted:zz-label-of-mine'), 'the label is in the local record');
+  } finally { h.restore(); }
+});
+
 test('tailored paths: reports of watched paths take at most a quarter of the queue', async () => {
   const watch = Array.from({ length: 64 }, (_, i) => ({ p: `/made-up/w${i}.yml` }));
   const h = await connected({ tailored: { v: 1, watch } });
@@ -183,11 +224,13 @@ test('an ordinary request is answered the same with and without tailored paths i
 
 // ---- a planted canary that reaches the application in a request body ----------------------------------------------
 
+const TOOL = { host: 'app.example.com', 'user-agent': 'made-up-tool/1.0' };
+
 test('isDecoyCredential: a tool that submits a planted canary is quarantined and reported with the label, never with the value', () => {
   const events = [];
   const s = new Shield({ seed: V.seed, onEvent: (e) => events.push(e) });
   const value = s.plantCanary('crm-admin', 'key');
-  const tool = { method: 'POST', url: '/login?next=/', headers: { host: 'app.example.com', 'user-agent': 'made-up-tool/1.0' }, socket: { remoteAddress: '45.9.70.1' } };
+  const tool = { method: 'POST', url: '/login?next=/', headers: TOOL, socket: { remoteAddress: '45.9.70.1' } };
   assert.equal(s.isDecoyCredential('correct horse battery staple', tool), false);
   assert.equal(s.isDecoyCredential(`${value.slice(0, -1)}`, tool), true, 'a value cut at its end is still this canary (only its label is lost)');
   assert.equal(s.blocked({ ip: '45.9.70.1' }), true);
@@ -200,12 +243,12 @@ test('isDecoyCredential: a tool that submits a planted canary is quarantined and
   assert.equal(s2.stats().byRule.canary, 1);
   // the same with the plain form of a request
   const s3 = new Shield({ seed: V.seed });
-  assert.equal(s3.isDecoyCredential(value, { clientIp: '45.9.70.2', headers: {}, path: '/api/token' }), true);
+  assert.equal(s3.isDecoyCredential(value, { clientIp: '45.9.70.2', headers: TOOL, path: '/api/token' }), true);
   assert.equal(s3.blocked({ ip: '45.9.70.2' }), true);
   // a canary taken from a decoy counts as well
   const s4 = new Shield({ seed: V.seed });
   const fromDecoy = /[a-z][a-z0-9]{3}_[0-9a-f]{32}/.exec(s4.decideRequest({ path: '/.env', clientIp: '45.9.70.3', headers: {} }).body)[0];
-  assert.equal(s4.isDecoyCredential(fromDecoy, { clientIp: '45.9.70.4', headers: {}, path: '/login' }), true);
+  assert.equal(s4.isDecoyCredential(fromDecoy, { clientIp: '45.9.70.4', headers: TOOL, path: '/login' }), true);
   assert.equal(s4.blocked({ ip: '45.9.70.4' }), true);
 });
 
@@ -213,7 +256,7 @@ test('isDecoyCredential: nobody is quarantined for a form a browser submitted, f
   const events = [];
   const s = new Shield({ seed: V.seed, onEvent: (e) => events.push(e), allowIps: ['45.9.71.9'], isProtected: (req) => Boolean(req.headers['x-session']) });
   const value = s.plantCanary('reset-row', 'reset');
-  const req = (ip, headers = {}) => ({ method: 'POST', url: '/login', headers: { host: 'app.example.com', ...headers }, socket: { remoteAddress: ip } });
+  const req = (ip, headers = {}) => ({ method: 'POST', url: '/login', headers: { ...TOOL, ...headers }, socket: { remoteAddress: ip } });
   assert.equal(s.isDecoyCredential(value), true);
   assert.equal(s.isDecoyCredential(value, null), true);
   assert.equal(events.filter((e) => e.type !== 'log').length, 0, 'without a request nothing happens besides the answer');
@@ -225,9 +268,65 @@ test('isDecoyCredential: nobody is quarantined for a form a browser submitted, f
   assert.equal(s.stats().canarySeen, 3);
   assert.equal(s.isDecoyCredential(value, req('45.9.71.9')), true);
   assert.equal(s.isDecoyCredential(value, req('45.9.71.2', { 'x-session': '1' })), true);
+  // the hook is asked in the plain form too: it is handed what the application handed in
+  assert.equal(s.isDecoyCredential(value, { clientIp: '45.9.71.3', headers: { ...TOOL, 'x-session': '1' }, path: '/login' }), true);
   assert.equal(s.isDecoyCredential(value, req('10.0.0.7')), true);
   assert.equal(s.isDecoyCredential(value, req('127.0.0.1')), true);
-  for (const ip of ['45.9.71.9', '45.9.71.2', '10.0.0.7', '127.0.0.1']) assert.equal(s.blocked({ ip }), false, ip);
+  for (const ip of ['45.9.71.9', '45.9.71.2', '45.9.71.3', '10.0.0.7', '127.0.0.1']) assert.equal(s.blocked({ ip }), false, ip);
+  assert.equal(s._quarantine.size, 0);
+  assert.ok(s.stats().protectedHits >= 2);
+});
+
+test('isDecoyCredential: headers in whatever form the application holds them are read, and a browser is never taken for a tool', () => {
+  const browser = { Host: 'app.example.com', Origin: 'https://other.example', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/x-www-form-urlencoded' };
+  const tool = { Host: 'app.example.com', 'User-Agent': 'made-up-tool/1.0' };
+  const forms = (h) => ({
+    'names as a browser writes them': h,
+    'lower-case names': Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v])),
+    'UPPER-CASE names': Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toUpperCase(), v])),
+    'a list of values per name': Object.fromEntries(Object.entries(h).map(([k, v]) => [k, [v]])),
+    'Fetch Headers': new Headers(h),
+    'a Map': new Map(Object.entries(h)),
+    'a list of pairs': Object.entries(h),
+    'an object without a prototype': Object.assign(Object.create(null), h),
+  });
+  for (const [name, headers] of Object.entries(forms(browser))) {
+    const events = [];
+    const s = new Shield({ seed: V.seed, onEvent: (e) => events.push(e) });
+    assert.equal(s.isDecoyCredential(s.plantCanary('a'), { clientIp: '45.9.73.1', headers, path: '/login' }), true, name);
+    assert.equal(s._quarantine.size, 0, `${name}: a form a browser submitted quarantines nobody`);
+    assert.deepEqual(events.filter((e) => e.type !== 'log').map((e) => [e.type, e.rule]), [['canary_seen', 'browser (planted:a)']], name);
+  }
+  for (const [name, headers] of Object.entries(forms(tool))) {
+    const s = new Shield({ seed: V.seed });
+    assert.equal(s.isDecoyCredential(s.plantCanary('a'), { clientIp: '45.9.73.2', headers, path: '/login' }), true, name);
+    assert.equal(s.blocked({ ip: '45.9.73.2' }), true, `${name}: a tool is quarantined`);
+  }
+  // A Fetch Request (a route handler), with the address given beside it.
+  const s = new Shield({ seed: V.seed });
+  const fetchReq = new Request('https://app.example.com/login', { method: 'POST', headers: browser });
+  assert.equal(s.isDecoyCredential(s.plantCanary('a'), { clientIp: '45.9.73.3', headers: fetchReq.headers, path: '/login' }), true);
+  assert.equal(s.isDecoyCredential(s.plantCanary('a'), fetchReq), true, 'a request without an address: the answer only');
+  assert.equal(s._quarantine.size, 0);
+});
+
+test('isDecoyCredential: without headers that could be read the use is reported and nobody is quarantined', () => {
+  class Opaque { constructor() { this.origin = 'x'; } }
+  const cases = { 'no headers given': undefined, 'null': null, 'an empty object': {}, 'empty Headers': new Headers(), 'an empty Map': new Map(), 'an empty list': [], 'a number': 7, 'text': 'origin: x',
+    'an object of a class': new Opaque(), 'a list that holds no pairs': ['origin', 'x'], 'values that are no text': { origin: {}, host: null } };
+  for (const [name, headers] of Object.entries(cases)) {
+    const events = [];
+    const s = new Shield({ seed: V.seed, onEvent: (e) => events.push(e) });
+    const req = { clientIp: '45.9.74.1', path: '/login' };
+    if (name !== 'no headers given') req.headers = headers;
+    assert.equal(s.isDecoyCredential(s.plantCanary('a'), req), true, name);
+    assert.equal(s._quarantine.size, 0, `${name}: nobody is quarantined`);
+    assert.deepEqual(events.filter((e) => e.type !== 'log').map((e) => [e.type, e.ip, e.rule]), [['canary_seen', '45.9.74.1', 'body (planted:a)']], name);
+    assert.equal(s.decideRequest({ path: '/', clientIp: '45.9.74.1', headers: {} }), null, name);
+  }
+  // A framework request whose headers are missing is no different.
+  const s = new Shield({ seed: V.seed });
+  assert.equal(s.isDecoyCredential(s.plantCanary('a'), { method: 'POST', url: '/login', socket: { remoteAddress: '45.9.74.2' } }), true);
   assert.equal(s._quarantine.size, 0);
 });
 
@@ -236,18 +335,52 @@ test('isDecoyCredential: never throws, costs nothing for a value that holds no p
   let hmacs = 0;
   const h = s._h.bind(s);
   s._h = (label) => { hmacs++; return h(label); };
-  for (const v of [undefined, null, 7, {}, [], '', 'x'.repeat(36), 'x'.repeat(100_000), Symbol('x'), `${s._pfx}-not-the-form-${'0'.repeat(40)}`]) assert.equal(s.isDecoyCredential(v, { clientIp: '45.9.72.1', headers: {}, path: '/' }), false);
+  for (const v of [undefined, null, 7, {}, [], '', 'x'.repeat(36), 'x'.repeat(100_000), Symbol('x'), `${s._pfx}-not-the-form-${'0'.repeat(40)}`]) assert.equal(s.isDecoyCredential(v, { clientIp: '45.9.72.1', headers: TOOL, path: '/' }), false);
   assert.equal(hmacs, 0, 'no keyed hash for a value without the prefix and the form');
   assert.equal(s.isDecoyCredential(`${s._pfxU}${'0'.repeat(32)}`), false);
   assert.equal(hmacs, 4, 'a look-alike costs the four checks of one candidate');
-  for (const bad of [7, 'x', [], { headers: 7 }, { headers: null, socket: null }, { get headers() { throw new Error('boom'); } }]) assert.equal(typeof s.isDecoyCredential(s.plantCanary('a'), bad), 'boolean');
+  const hostile = { clientIp: '45.9.72.9', path: '/', headers: new Proxy({}, { ownKeys() { throw new Error('boom'); }, get() { throw new Error('boom'); } }) };
+  for (const bad of [7, 'x', [], { headers: 7 }, { headers: null, socket: null }, { get headers() { throw new Error('boom'); } }, hostile, { clientIp: '45.9.72.9', headers: TOOL, get path() { throw new Error('boom'); } }]) assert.equal(s.isDecoyCredential(s.plantCanary('a'), bad), true);
+  assert.equal(s._quarantine.size, 0);
   const off = new Shield({ seed: V.seed, disabled: true });
-  assert.equal(off.isDecoyCredential(off.plantCanary('a'), { clientIp: '45.9.72.2', headers: {}, path: '/' }), true);
+  assert.equal(off.isDecoyCredential(s.plantCanary('a'), { clientIp: '45.9.72.2', headers: TOOL, path: '/' }), true);
   assert.equal(off._quarantine.size, 0);
   const observe = new Shield({ seed: V.seed, mode: 'observe' });
-  assert.equal(observe.isDecoyCredential(observe.plantCanary('a'), { clientIp: '45.9.72.3', headers: {}, path: '/' }), true);
+  assert.equal(observe.isDecoyCredential(s.plantCanary('a'), { clientIp: '45.9.72.3', headers: TOOL, path: '/' }), true);
   assert.equal(observe.decideRequest({ path: '/', clientIp: '45.9.72.3', headers: {} }), null, 'observe: reported, nobody refused');
   assert.equal(observe.stats().observe.wouldBlock >= 1, true);
+});
+
+test('plantCanary: an engine without a seed makes no value, as the command line makes none', () => {
+  const quiet = { logger: () => {} };
+  assert.throws(() => new Shield(quiet).plantCanary('crm-admin'), /REDME_SHIELD_SEED is not set/);
+  assert.throws(() => new Shield({ ...quiet, seed: 'short' }).plantCanary('crm-admin'), /REDME_SHIELD_SEED is not set/);
+  // with a pairing secret the engines of the installation share a key, so there is a value
+  const paired = new Shield({ ...quiet, secret: 'shs_made_up_pairing_secret_0123456789' });
+  assert.equal(new Shield({ ...quiet, secret: 'shs_made_up_pairing_secret_0123456789' }).isDecoyCredential(paired.plantCanary('crm-admin')), true);
+  paired.close();
+});
+
+test('the stand-in for runtimes without Node.js built-ins has every public method of the engine, and the new ones never throw there', async () => {
+  const saved = console.error;
+  console.error = () => {};
+  try {
+    const edge = await import('../node/redme-shield.edge.mjs');
+    const real = Object.getOwnPropertyNames(Shield.prototype).filter((n) => n !== 'constructor' && !n.startsWith('_'));
+    const standIn = Object.getOwnPropertyNames(edge.Shield.prototype);
+    assert.deepEqual(real.filter((n) => !standIn.includes(n)), [], 'methods of the engine that the stand-in lacks');
+    const s = new edge.Shield();
+    for (const req of [undefined, null, {}, { clientIp: '45.9.75.1', headers: { host: 'a' }, path: '/login' }, new Request('https://app.example.com/login')]) {
+      assert.equal(s.isDecoyCredential('zz_0123456789abcdef0123456789abcdef', req), false, 'nothing is recognised, and nothing is thrown');
+    }
+    assert.equal(s.verifyCanary('x'), false);
+    assert.throws(() => s.plantCanary('crm-admin'), /NOT ACTIVE/, 'a value cannot be made where the engine does not run: said in so many words');
+    let passed = false;
+    s.upgradeMiddleware()({}, {}, null, () => { passed = true; });
+    assert.equal(passed, true);
+    const real2 = await import('../node/redme-shield.mjs');
+    assert.deepEqual(Object.keys(real2).filter((k) => !(k in edge)), [], 'exports of the engine that the stand-in lacks');
+  } finally { console.error = saved; }
 });
 
 test('a planted canary in a header is found with one more keyed hash than a decoy canary, and an ordinary request with none', () => {
@@ -298,6 +431,14 @@ test('a decoy and its headers agree: HEAD, If-None-Match in its forms, If-Modifi
     const ranged = get(path, { range: 'bytes=0-9' });
     assert.deepEqual([ranged.status, ranged.body, ranged.hdr['accept-ranges'], ranged.hdr['content-range']], [200, full.body, undefined, undefined]);
   }
+  // A refusal is not a file: a HEAD request that is refused gets no length (as before).
+  const strict = new Shield({ seed: V.seed });
+  const smw = strict.expressMiddleware();
+  assert.equal(request(smw, { peer: '45.9.80.9', path: '/.env' }).status, 200);
+  const refused = request(smw, { peer: '45.9.80.9', method: 'HEAD', path: '/' });
+  assert.deepEqual([refused.status, refused.hdr['content-length'], Object.keys(refused.hdr).sort()], [403, undefined, ['cache-control', 'content-type']]);
+  // No decoy carries a value in the form of a real cloud key id: the made-up secrets are canaries, nothing else.
+  for (const p of ['/.aws/credentials', '/.env', '/.docker/config.json', '/backup.sql']) assert.ok(!/\b(?:AKIA|ASIA|AIza|ghp_|xox[bp]-)[A-Za-z0-9]{8}/.test(get(p).body), p);
   // decideRequest() itself always returns the file: the caller writes the response.
   assert.equal(s.decideRequest({ path: '/.env', clientIp: '45.9.80.1', headers: { 'if-none-match': '*' } }).status, 200);
 });

@@ -359,7 +359,8 @@ A planted canary is a value you store where no honest client reads a credential 
 entry of a secret store). The engine recognises it in a credential header without any table, because it is derived
 from `REDME_SHIELD_SEED` and the label; the sender is quarantined and the event carries `rule: "planted:<label>"`.
 Request bodies are not read, so for a login form call `isDecoyCredential()` where your code has just refused the
-credential. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
+credential. Pass `$_SERVER` (or a PSR-7 server request) as it is: without headers the use is reported and nobody is
+blocked. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
 
 Options have the names of the Node.js engine (`trustedProxies`, `allowPaths`, `isProtected`, `onEvent`, …) plus
 `store`, `storeKind`, `stateDir`, `stateMax`, `preset`, `realPath`, `deferRoutedDecoys` and `background`. One-line rollback: `REDME_SHIELD_MODE=observe` stops
