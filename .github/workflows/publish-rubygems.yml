@@ -1,0 +1,140 @@
+name: Publish to RubyGems
+
+# Started by hand, never by a push, a tag or a pull request: Actions -> "Publish to RubyGems" -> Run workflow, with the
+# release TAG chosen under "Use workflow from" (a tag, not a branch) and the same tag typed as the input. The workflow file
+# that runs is therefore the one in the tagged commit, and that commit must be on the main branch. The build job makes the
+# gem and checks what is in it; the publish job takes exactly that file and pushes it through RubyGems Trusted Publishing
+# (OpenID Connect: no API key is stored anywhere). The publish job runs in the `rubygems` environment, which holds the
+# required approval and accepts runs from `v*` tags only.
+#
+# Actions are pinned to a commit, not a tag. To update one, change the SHA and the version in the comment together.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, in the form vMAJOR.MINOR.PATCH: the same tag that is chosen under Use workflow from (it must be on main and match the version in ruby/lib/redme_shield/version.rb)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-rubygems
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and check
+    # Not from a fork, and only from a tag: the workflow file that runs is the one on the ref it was started from.
+    if: github.repository == 'ai3inc/redme-shield' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      gem_sha256: ${{ steps.build.outputs.gem }}
+    env:
+      RUBY_IMAGE: ruby:3.3-slim@sha256:cda9dadf8f3f78c2e0021dc2932170ddf461ff1269ab96e0f931320a315c7b7c
+    steps:
+      # The input is only ever read through the environment, and only after it has been matched against the one shape a
+      # release tag has and against the tag this run was started from.
+      - name: The input is the release tag this run was started from
+        env:
+          TAG: ${{ inputs.tag }}
+          STARTED_FROM: ${{ github.ref_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The input is not a release tag. Use the form vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
+          if [ "$TAG" != "$STARTED_FROM" ]; then
+            echo "::error::The input ($TAG) is not the tag this run was started from ($STARTED_FROM). Choose that tag under Use workflow from."
+            exit 1
+          fi
+
+      # The commit of the run itself: the tag cannot move (tag rules), and what is built is what the run started from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag is on main and the gem's version is the tag's
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "refs/tags/${TAG}^{commit}")" = "$GITHUB_SHA" || { echo "::error::The tag does not point at the commit of this run."; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::The tag is not on the main branch."; exit 1; }
+          version="${TAG#v}"
+          grep -q "SDK_VERSION = '${version}'" ruby/lib/redme_shield/version.rb || { echo "::error::The tag is ${version}, but ruby/lib/redme_shield/version.rb differs."; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Built in the official image, pinned by digest, with no network: the same way the tests build it.
+      - name: Build the gem, run the tests and check what is in it
+        id: build
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm --network none -v "$PWD":/w:ro -v "$PWD/out":/out "$RUBY_IMAGE" sh -c '
+            set -eu
+            cp -r /w/ruby /tmp/g
+            cd /w/ruby && ruby tools/sync_spec.rb --check && ruby test/test_vectors.rb && ruby test/test_engine.rb && ruby test/test_hardening.rb
+            cd /tmp/g && gem build redme-shield.gemspec >/dev/null
+            tar -xOf redme-shield-*.gem data.tar.gz | tar -tz | sort > /tmp/files.txt
+            cat /tmp/files.txt
+            test "$(wc -l < /tmp/files.txt)" = 18
+            ! grep -E "^(test|tools)/" /tmp/files.txt
+            cp redme-shield-*.gem /out/'
+          gem="out/redme-shield-${VERSION}.gem"
+          test "$(find out -type f | wc -l)" -eq 1 && test -f "$gem"
+          echo "gem=$(sha256sum "$gem" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha256sum "$gem"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ruby-gem
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish to RubyGems
+    needs: build
+    if: github.repository == 'ai3inc/redme-shield' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Required reviewers, and `v*` tags as the only refs allowed to deploy, are set on this environment in the repository settings.
+    environment:
+      name: rubygems
+      url: https://rubygems.org/gems/redme-shield/versions/${{ needs.build.outputs.version }}
+    # The only job that can ask for an OpenID Connect token; it checks nothing out and holds no other permission.
+    permissions:
+      id-token: write  # Trusted Publishing: RubyGems exchanges this run's identity for a short-lived push token
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ruby-gem
+          path: artifact
+
+      - name: This is the file the build job made
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          GEM_SHA256: ${{ needs.build.outputs.gem_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(find artifact -type f | wc -l)" -eq 1
+          echo "${GEM_SHA256}  artifact/redme-shield-${VERSION}.gem" | sha256sum --check
+
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+
+      - name: Push the gem
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: gem push "artifact/redme-shield-${VERSION}.gem"
