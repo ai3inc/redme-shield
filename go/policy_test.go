@@ -268,6 +268,8 @@ type ruleServer struct {
 	listCaps    []string
 	listHeaders []http.Header
 	other       []*http.Request
+	bodies      []string // what the other calls carried
+	etagHeader  string   // an ETag header on the answer to a rule update (not the version of the document)
 	events      []Event
 }
 
@@ -301,6 +303,9 @@ func (h *ruleServer) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		body, _ := json.Marshal(h.doc)
 		hdr := http.Header{}
+		if h.etagHeader != "" {
+			hdr.Set("ETag", h.etagHeader)
+		}
 		if h.sign {
 			sum := sha256.Sum256(body)
 			mac := hmac.New(sha256.New, []byte(policySecret))
@@ -320,6 +325,11 @@ func (h *ruleServer) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, errors.New("down")
 		}
 		return answer(h.usageStatus, `{"ok":true}`, nil)
+	}
+	if r.Body != nil {
+		raw, _ := io.ReadAll(r.Body)
+		h.bodies = append(h.bodies, string(raw))
+		r.Body = io.NopCloser(strings.NewReader(string(raw))) // tests that look at h.other read it again
 	}
 	return answer(200, `{"ok":true}`, nil)
 }
@@ -456,7 +466,7 @@ func TestPolicyEveryCapabilityHeaderThisEngineCanBuildIsReadAsIntended(t *testin
 			}
 		}
 	}
-	if !built["p2;fleet1;dlp1;maze1;chain1;usage1"] || !built[""] {
+	if !built["p2;fleet1;dlp1;maze1;chain1;usage1;td1"] || !built[""] {
 		t.Errorf("the full and the empty header were not among the %d built", len(built))
 	}
 }
@@ -465,7 +475,7 @@ func TestPolicyCapabilitiesFollowTheLocalSwitches(t *testing.T) {
 	h := newRuleServer(Options{})
 	h.sh.RefreshNow()
 	h.sh.sendEvent(eventItem{kind: "login", ip: "45.1.2.3"})
-	if h.listCaps[0] != "p2;fleet1;chain1;usage1" {
+	if h.listCaps[0] != "p2;fleet1;chain1;usage1;td1" {
 		t.Fatalf("caps %q", h.listCaps[0])
 	}
 	if len(h.other) != 1 || h.other[0].Header.Get("X-Shield-Caps") != "" {
@@ -475,10 +485,10 @@ func TestPolicyCapabilitiesFollowTheLocalSwitches(t *testing.T) {
 		o    Options
 		want string
 	}{
-		{Options{Fleet: "off"}, "p2;chain1;usage1"}, {Options{Usage: "off"}, "p2;fleet1;chain1"}, {Options{Usage: "0"}, "p2;fleet1;chain1"}, {Options{Policy: "off"}, "usage1"},
-		{Options{QuarantineScope: "ip+ua"}, "p2;chain1;usage1"}, {Options{Policy: "off", Usage: "off"}, ""},
-		{Options{Chain: "off"}, "p2;fleet1;usage1"}, {Options{Maze: "on"}, "p2;fleet1;maze1;chain1;usage1"}, {Options{Maze: "observe"}, "p2;fleet1;maze1;chain1;usage1"},
-		{Options{Maze: "on", QuarantineScope: "ip+ua"}, "p2;chain1;usage1"},
+		{Options{Fleet: "off"}, "p2;chain1;usage1;td1"}, {Options{Usage: "off"}, "p2;fleet1;chain1;td1"}, {Options{Usage: "0"}, "p2;fleet1;chain1;td1"}, {Options{Policy: "off"}, "usage1"},
+		{Options{QuarantineScope: "ip+ua"}, "p2;chain1;usage1;td1"}, {Options{Policy: "off", Usage: "off"}, ""},
+		{Options{Chain: "off"}, "p2;fleet1;usage1;td1"}, {Options{Maze: "on"}, "p2;fleet1;maze1;chain1;usage1;td1"}, {Options{Maze: "observe"}, "p2;fleet1;maze1;chain1;usage1;td1"},
+		{Options{Maze: "on", QuarantineScope: "ip+ua"}, "p2;chain1;usage1;td1"},
 	} {
 		h := newRuleServer(c.o)
 		h.sh.RefreshNow()
@@ -1347,10 +1357,32 @@ func TestADecoyReportCarriesThePathAsWrittenOnlyForADecoyPathAndMarksWhatABrowse
 		t.Fatalf("canary_seen: %v", seen)
 	}
 	raw, _ := json.Marshal(seen[0]["detail"])
-	if string(raw) != `{"browser":true,"hdr_sig":"ac:json|al|sf","narrow":true,"path":"/api/me","ua":"","where":"browser"}` {
+	if string(raw) != `{"browser":true,"hdr_sig":"ac:json|al|sf|au|ck","narrow":true,"path":"/api/me","ua":"","where":"browser"}` {
 		t.Errorf("canary_seen detail: %s", raw)
 	}
 	if len(trip) != 1 || trip[0]["ip"] != "45.4.0.5" || trip[0]["detail"].(map[string]any)["browser"] != nil {
 		t.Errorf("canary_trip: %v", trip)
+	}
+}
+
+func TestARuleUpdateIsAskedForByTheVersionTheDocumentNames(t *testing.T) {
+	h := newRuleServer(Options{})
+	// The answer carries an ETag header that is not the version of the document (a proxy or a cache may add one).
+	h.set(func() {
+		h.etagHeader = `W/"zz-added-on-the-way"`
+		h.doc = map[string]any{"version": "v7-of-the-document", "seq": 7, "ip": []any{"45.3.3.3"}}
+	})
+	if !h.sh.RefreshNow() {
+		t.Fatal("the rules document was not taken")
+	}
+	h.set(func() { h.notModified = true })
+	if !h.sh.RefreshNow() {
+		t.Fatal(`a signed "not modified" was not taken`)
+	}
+	if got := h.listHeaders[len(h.listHeaders)-1].Get("If-None-Match"); got != "v7-of-the-document" {
+		t.Fatalf("asked with %q", got)
+	}
+	if policyGet(h.sh, "45.3.3.3", nil) != 403 || !h.sh.Stats().Cloud.SignedLists {
+		t.Fatal(`the signed "not modified" did not confirm the rules in use`)
 	}
 }

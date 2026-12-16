@@ -31,6 +31,11 @@ final class Shield
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
     public const SDK_VERSION = '6.4.2';
 
+    // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
+    // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed
+    // can say which one came back, without a table (the name is not readable in it).
+    public const PLANTED_KINDS = ['key' => 'k', 'bearer' => 'b', 'session' => 's', 'reset' => 'r'];
+    private const PLANTED_LABEL_RX = '/^[a-z0-9][a-z0-9_.-]{0,23}$/D';
     public const LEGACY_KINDS = ['git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env'];
     public const NOTICE_PREFIX = ['env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- '];
     // Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.
@@ -41,6 +46,7 @@ final class Shield
     // Input bounds (identical in every engine).
     public const MAX_PATH = 2048;
     public const MAX_UA = 512;
+    public const MAX_AUTH = 4096;
     public const MAX_QUERY = 4096;
     public const MAX_EMAIL = 320;
     public const MAX_XFF = 1024;
@@ -594,10 +600,28 @@ final class Shield
             if (preg_match('/[\x80-\xff]/', $seg) === 1) {
                 $len = (int) preg_match_all('/./us', $seg) + (int) preg_match_all('/[\x{10000}-\x{10ffff}]/u', $seg);
             }
-            $out[] = $words && $digits <= 3 && preg_match('/^\.?[a-z][a-z0-9._-]{0,23}$/D', $seg) === 1 ? $seg : '~' . $len;
+            $out[] = $words && $digits <= 3 && self::pathWord($seg) ? $seg : '~' . $len;
         }
         $s = substr(implode('/', $out), 0, 180);
         return $s !== '' ? $s : '/';
+    }
+
+    /**
+     * A word is reported in the letter case it was asked for when its only capitals are first letters: every part
+     * between `.`, `_` and `-` is lower case, or one capital followed by lower case (`Team`, `Deploy.yml`). Capitals
+     * anywhere else are what a token or a code looks like, and such a segment is replaced.
+     */
+    private static function pathWord(string $seg): bool
+    {
+        if (preg_match('/^\.?[a-z][a-z0-9._-]{0,23}$/D', $seg) === 1) {
+            return true;
+        }
+        if (strlen($seg) > 25) {
+            return false;
+        }
+        $low = strtolower($seg);
+        return $low !== $seg && preg_match('/^\.?[a-z][a-z0-9._-]{0,23}$/D', $low) === 1
+            && preg_match('/^\.?(?:[A-Z]?[a-z0-9]*)(?:[._-][A-Z]?[a-z0-9]*)*$/D', $seg) === 1;
     }
 
     // ---- canaries ---------------------------------------------------------------------------------------------------
@@ -651,8 +675,47 @@ final class Shield
         return $this->token(Ip::clean($ip), substr(strtolower((string) ($kind ?: 'env')), 0, 64));
     }
 
+    /**
+     * A canary to plant in your own data: `<prefix>_<nonce><mac><kind and label, masked, in hex>` (an API key gets
+     * `sk_` in front). The kind is `key`, `bearer`, `session` or `reset`. The value is derived from the seed and the
+     * label alone, so the same label gives the same value on every server and after a restart, and nothing has to be
+     * stored for it to be recognised. Throws \InvalidArgumentException on a label that is not 1 to 24 characters of
+     * a-z, 0-9, `_`, `.`, `-`.
+     */
+    public function plantCanary($label, $kind = 'key'): string
+    {
+        $name = is_string($label) ? $label : '';
+        $k = is_string($kind) ? (self::PLANTED_KINDS[$kind] ?? '') : '';
+        if (preg_match(self::PLANTED_LABEL_RX, $name) !== 1) {
+            throw new \InvalidArgumentException('plantCanary: the label must be 1 to 24 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit');
+        }
+        if ($k === '') {
+            throw new \InvalidArgumentException('plantCanary: the kind must be one of key, bearer, session, reset');
+        }
+        $plain = $k . $name;
+        $nonce = substr($this->h("pn|{$plain}"), 0, 12);
+        // The name is not readable in the value: it is mixed with bytes only this installation can derive.
+        $pad = (string) hex2bin($this->h("px|{$nonce}"));
+        return ($k === 'k' ? 'sk_' : '') . $this->prefix() . '_' . $nonce . substr($this->h("mp|{$nonce}"), 0, 20) . bin2hex($plain ^ substr($pad, 0, strlen($plain)));
+    }
+
+    /** The label of a planted canary, read from what follows it. '' when that is not the name it was made with. */
+    private function plantedLabel(string $nonce, string $rest): string
+    {
+        if (preg_match('/^(?:[0-9a-f]{2}){2,25}/', $rest, $m) !== 1) {
+            return '';
+        }
+        $raw = (string) hex2bin($m[0]);
+        $text = $raw ^ substr((string) hex2bin($this->h("px|{$nonce}")), 0, strlen($raw));
+        if (strpos('kbsr', $text[0]) === false || preg_match(self::PLANTED_LABEL_RX, substr($text, 1)) !== 1) {
+            return '';
+        }
+        return hash_equals(substr($this->h("pn|{$text}"), 0, 12), $nonce) ? substr($text, 1) : '';
+    }
+
     // Searched for by position: every `<prefix>_` occurrence (up to the budget, within the first CANARY_SCAN_BYTES)
-    // is checked. Returns the nonce of a valid token, or ''. With $prefixes (a request's budget for places where only
+    // is checked. Returns the nonce of a valid token, or ''. The nonce of a planted canary (see plantCanary) is
+    // followed by `t` and, when the label is intact, the label. With $prefixes (a request's budget for places where only
     // the prefix stands) a candidate in the form of a canary costs $budget (each costs keyed hashes) and any other place
     // costs $prefixes (each costs a comparison); without it every place costs $budget.
     private function canaryIn(string $text, int &$budget, ?int &$prefixes = null): string
@@ -672,6 +735,9 @@ final class Shield
                 $nonce = substr($body, 0, 12);
                 if (hash_equals(substr($this->h("m|{$nonce}"), 0, 20), substr($body, 12))) {
                     return $nonce;
+                }
+                if (hash_equals(substr($this->h("mp|{$nonce}"), 0, 20), substr($body, 12))) {
+                    return $nonce . 't' . $this->plantedLabel($nonce, substr($t, $i + 37, 50));
                 }
             }
             $i = strpos($t, $pu, $i + 5);
@@ -1203,13 +1269,54 @@ final class Shield
         return self::$decoyPaths;
     }
 
+    /** @var array|null */
+    private static $decoySpec = null;
+
+    /** The decoy table (data/decoys.json, shared with the other engines): `kinds`, `paths` and `world`. */
+    private static function decoySpec(): array
+    {
+        if (self::$decoySpec === null) {
+            $doc = json_decode((string) file_get_contents(__DIR__ . '/../data/decoys.json'), true);
+            self::$decoySpec = is_array($doc) ? $doc + ['kinds' => [], 'world' => []] : ['kinds' => [], 'world' => []];
+        }
+        return self::$decoySpec;
+    }
+
     private static function decoyKinds(): array
     {
         if (self::$decoyKinds === null) {
-            $doc = json_decode((string) file_get_contents(__DIR__ . '/../data/decoys.json'), true);
-            self::$decoyKinds = is_array($doc) && isset($doc['kinds']) && is_array($doc['kinds']) ? $doc['kinds'] : [];
+            $kinds = self::decoySpec()['kinds'];
+            self::$decoyKinds = is_array($kinds) ? $kinds : [];
         }
         return self::$decoyKinds;
+    }
+
+    /** @var array|null */
+    private $world = null;
+
+    /**
+     * The made-up facts every decoy of this installation agrees on: the name of the database host, its user and
+     * database, where the repository lives, who deploys, the branch, and the moment the repository was cloned. They
+     * are derived from the seed, so a client that reads several decoys finds the same server behind all of them, on
+     * every server and after a restart.
+     */
+    private function decoyWorld(): array
+    {
+        if ($this->world === null) {
+            $w = ['words' => []];
+            foreach (self::decoySpec()['world'] as $i => $list) {
+                $w['words'][] = $list[hexdec(substr($this->h("w|{$i}"), 0, 2)) % count($list)];
+            }
+            $w['t0'] = 1700000000 + (hexdec(substr($this->h('w|t'), 0, 6)) % 34560000);
+            $ak = $this->h('ak');
+            $w['keyId'] = 'AKIA';
+            for ($i = 0; $i < 16; $i++) {
+                $w['keyId'] .= 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[hexdec(substr($ak, 2 * $i, 2)) % 32];
+            }
+            $w['commit'] = substr($this->h('h|#git'), 0, 40);
+            $this->world = $w;
+        }
+        return $this->world;
     }
 
     private function renderDecoy(string $kind, string $ip, string $path): Decision
@@ -1217,19 +1324,40 @@ final class Shield
         $kinds = self::decoyKinds();
         $k = isset($kinds[$kind]) ? $kind : (self::LEGACY_KINDS[$kind] ?? 'env');
         [$contentType, $variants] = $kinds[$k];
-        $tpl = $variants[hexdec(substr($this->h("tpl|{$path}"), 0, 2)) % count($variants)];
-        $tok = $this->token($ip, $path);
-        $body = str_replace('{T}', $tok, $tpl);
-        if (strpos($body, '{') !== false) {
-            $notice = $this->decoyNotice !== '' && isset(self::NOTICE_PREFIX[$k]) ? self::NOTICE_PREFIX[$k] . $this->decoyNotice . "\n" : '';
-            $body = str_replace(['{B}', '{H}', '{N}'], [base64_encode("ci:{$tok}"), substr($this->h("h|{$path}"), 0, 40), $notice], $body);
+        $w = $this->decoyWorld();
+        // One form per kind, and one secret per kind and requester: a copy of a file (`/.env.bak` beside `/.env`) reads
+        // like the file, and the password of the database is the same wherever a decoy names it.
+        $body = $variants[hexdec(substr($this->h("tpl|{$k}"), 0, 2)) % count($variants)];
+        // The files of a clone carry its date; any other file was changed later, at a time that is its own.
+        $at = strncmp($k, 'git_', 4) === 0 ? $w['t0'] : $w['t0'] + 3600 + (hexdec(substr($this->h("lm|{$path}"), 0, 6)) % 7772400);
+        foreach (['{T2}' => "#{$k}2", '{T}' => "#{$k}", '{P}' => '#db', '{G}' => '#git'] as $mark => $slot) {
+            if (strpos($body, $mark) !== false) {
+                $body = str_replace($mark, $this->token($ip, $slot), $body);
+            }
         }
-        // Served the way a static file is: a stable validator and modification date (the same on every request and
-        // on every server that shares the seed). `private` keeps shared caches and CDNs from storing it.
-        $lm = gmdate('D, d M Y H:i:s', 1700000000 + (hexdec(substr($this->h("lm|{$path}"), 0, 6)) % 34560000)) . ' GMT';
+        if (strpos($body, '{') !== false) {
+            if (strpos($body, '{B}') !== false) {
+                $body = str_replace('{B}', base64_encode($w['words'][5] . ':' . $this->token($ip, "#{$k}")), $body);
+            }
+            $marks = ['{H}' => $w['commit'], '{A}' => $w['keyId'], '{TS}' => (string) $w['t0'], '{DT}' => gmdate('Y-m-d H:i:s', $at)];
+            foreach ($w['words'] as $i => $word) {
+                $marks["{W{$i}}"] = $word;
+            }
+            foreach ($marks as $mark => $value) {
+                if (strpos($body, $mark) !== false) {
+                    $body = str_replace($mark, $value, $body);
+                }
+            }
+            // Last, so that nothing in the operator's notice is taken for a placeholder.
+            if (strpos($body, '{N}') !== false) {
+                $body = str_replace('{N}', $this->decoyNotice !== '' && isset(self::NOTICE_PREFIX[$k]) ? self::NOTICE_PREFIX[$k] . $this->decoyNotice . "\n" : '', $body);
+            }
+        }
+        // Served the way a static file is: a validator made from the body and a modification date (the same on every
+        // request and on every server that shares the seed). `private` keeps shared caches and CDNs from storing it.
         return new Decision(200, $contentType, $body, [
-            'ETag' => '"' . dechex(strlen($body)) . '-' . substr($this->h("e|{$tok}"), 0, 16) . '"',
-            'Last-Modified' => $lm,
+            'ETag' => '"' . dechex(strlen($body)) . '-' . substr($this->h("e|{$body}"), 0, 16) . '"',
+            'Last-Modified' => gmdate('D, d M Y H:i:s', $at) . ' GMT',
             'Cache-Control' => 'private, no-cache',
             'X-Robots-Tag' => 'noindex, nofollow',
         ]);
@@ -1537,6 +1665,109 @@ final class Shield
      * Keys: method, path (decoded), query, host, clientIp, clientScope, headers (lower-case names), req (handed to the
      * isProtected hook). Never throws.
      */
+    /**
+     * What a canary that came back leads to (see findCanary for the places). Returns true when the request is one to
+     * refuse: the canary stood in a credential header, a URL or another header, and the caller is not exempt.
+     */
+    private function canaryUsed(array $canary, string $ip, string $qScope, string $pl, string $ua, $req, bool $test): bool
+    {
+        if ($canary[1] === 'cookie') {
+            if (!$test && $this->mayAct('canary', $ip, $pl, $req, $test)) {
+                $this->bump('cv', 'canarySeen');
+                $this->seen('canary_seen', $ip, $pl, 'cookie');
+            }
+            return false;
+        }
+        if (!$this->mayAct('canary', $ip, $pl, $req, $test)) {
+            return false;
+        }
+        if ($test) {
+            return true;
+        }
+        // A planted canary was given to nobody: it names itself (the label the operator chose), never an address.
+        $nonce = substr($canary[0], 0, 12);
+        $planted = substr($canary[0], 12, 1) === 't' ? 'planted:' . (strlen($canary[0]) > 13 ? substr($canary[0], 13) : '?') : '';
+        if ($canary[1] === 'credential') {
+            if ($this->quarantineIp($ip, min($this->quarantineTtlMs * 2, 86400000), $qScope)) {
+                $this->seen('quarantine', $ip, $pl, 'canary');
+            }
+            $issued = $planted === '' ? $this->sget('is/' . $nonce) : null;
+            $this->seen('canary_trip', $ip, $pl, $planted !== '' ? $planted : (is_string($issued) && $issued !== '' ? 'issued to ' . ($this->maskIps ? 'a requester' : $issued) : 'canary'));
+            // `kind: "planted"`: the canary is one the operator planted (its label is in the local event only).
+            $this->autoEvent('canary_trip', $ip, ['path' => self::shapePath($pl, $this->pathWords), 'ua' => substr($ua, 0, 160)] + ($planted !== '' ? ['kind' => 'planted'] : []));
+        } else {
+            // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
+            $this->bump('cv', 'canarySeen');
+            $this->seen('canary_seen', $ip, $pl, $planted !== '' ? "{$canary[1]} ({$planted})" : $canary[1]);
+        }
+        return true;
+    }
+
+    /**
+     * For the one place the engine cannot look into: a request body. Call it where your application has just refused
+     * a credential (a login, a token check): `if ($shield->isDecoyCredential($_POST['password'], $_SERVER)) { ... }`.
+     * It answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With
+     * the request as second argument, the caller is treated as if the value had arrived in a credential header: a
+     * tool's address is quarantined and reported; a request a browser assembled is reported only, because a page on
+     * another site can make a visitor's browser submit a form. Without it nothing happens besides the answer. Never
+     * throws. `$request` is a `$_SERVER`-style array, or `['clientIp' => ..., 'headers' => [...], 'path' => ...]`.
+     */
+    public function isDecoyCredential($value, $request = null): bool
+    {
+        try {
+            if (!is_string($value) || strlen($value) < 37) {
+                return false;
+            }
+            $budget = self::CANARY_MAX_CHECKS;
+            $prefixes = self::CANARY_MAX_PREFIXES;
+            $hit = $this->canaryIn(strlen($value) > self::MAX_AUTH ? substr($value, 0, self::MAX_AUTH) : $value, $budget, $prefixes);
+            if ($hit === '') {
+                return false;
+            }
+            if (!is_array($request) || $this->disabled) {
+                return true;
+            }
+            try {
+                if (isset($request['clientIp']) || (isset($request['headers']) && is_array($request['headers']))) {
+                    $headers = [];
+                    foreach ((isset($request['headers']) && is_array($request['headers']) ? $request['headers'] : []) as $k => $v) {
+                        if (is_string($k) && is_string($v)) {
+                            $headers[strtolower($k)] = $v;
+                        }
+                    }
+                    $who = ['ip' => $request['clientIp'] ?? '', 'scope' => $request['clientScope'] ?? ''];
+                    $raw = (string) ($request['path'] ?? '/');
+                    $req = $request['req'] ?? null;
+                } else {
+                    $headers = self::headersFromServer($request);
+                    $who = $this->resolveClient($request['REMOTE_ADDR'] ?? '', $headers);
+                    $raw = (string) ($request['REQUEST_URI'] ?? '/');
+                    $req = $request;
+                }
+                $ip = Ip::clean($who['ip']);
+                if ($ip === '') {
+                    return true;
+                }
+                $scope = $who['scope'] ? Ip::clean($who['scope']) : '';
+                $qIdx = strpos($raw, '?');
+                $pl = strtolower(substr($qIdx !== false ? substr($raw, 0, $qIdx) : $raw, 0, self::MAX_PATH));
+                $ua = isset($headers['user-agent']) && is_string($headers['user-agent']) ? substr($headers['user-agent'], 0, self::MAX_UA) : '';
+                $qScope = $scope !== '' ? $scope : ($this->uaScope && $ua !== '' ? 'ua~' . substr($this->h("ua|{$ua}"), 0, 10) : '');
+                $test = $this->testDigest !== null && $this->isTest($headers);
+                $canary = [$hit, self::sentByBrowser($headers) ? 'browser' : 'credential'];
+                if ($this->canaryUsed($canary, $ip, $qScope, $pl !== '' ? $pl : '/', $ua, $req, $test)) {
+                    $this->count('canary', $pl, $headers, $test, $this->mode === 'enforce');
+                }
+                $this->flush();
+            } catch (\Throwable $e) {
+                $this->lastError = substr($e->getMessage(), 0, 120);
+            }
+            return true;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
     public function decideRequest(array $r = []): ?Decision
     {
         if ($this->disabled) {
@@ -1602,26 +1833,7 @@ final class Shield
         $q = strlen($query) > 65536 ? substr($query, 0, 65536) : $query;
         $qScope = $scope !== '' ? $scope : ($this->uaScope && $ua !== '' ? 'ua~' . substr($this->h("ua|{$ua}"), 0, 10) : '');
         $canary = $this->findCanary($headers, $q, $pl);
-        if ($canary !== null && $canary[1] === 'cookie') {
-            if (!$test && $this->mayAct('canary', $ip, $pl, $req, $test)) {
-                $this->bump('cv', 'canarySeen');
-                $this->seen('canary_seen', $ip, $pl, 'cookie');
-            }
-        } elseif ($canary !== null && $this->mayAct('canary', $ip, $pl, $req, $test)) {
-            if (!$test) {
-                if ($canary[1] === 'credential') {
-                    if ($this->quarantineIp($ip, min($this->quarantineTtlMs * 2, 86400000), $qScope)) {
-                        $this->seen('quarantine', $ip, $pl, 'canary');
-                    }
-                    $issued = $this->sget('is/' . $canary[0]);
-                    $this->seen('canary_trip', $ip, $pl, is_string($issued) && $issued !== '' ? 'issued to ' . ($this->maskIps ? 'a requester' : $issued) : 'canary');
-                    $this->autoEvent('canary_trip', $ip, ['path' => self::shapePath($pl, $this->pathWords), 'ua' => substr($ua, 0, 160)]);
-                } else {
-                    // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
-                    $this->bump('cv', 'canarySeen');
-                    $this->seen('canary_seen', $ip, $pl, $canary[1]);
-                }
-            }
+        if ($canary !== null && $this->canaryUsed($canary, $ip, $qScope, $pl, $ua, $req, $test)) {
             $this->count('canary', $pl, $headers, $test, $enforce);
             if ($enforce) {
                 if (!$test) {
@@ -1890,6 +2102,7 @@ final class Shield
             $ctx['host'] = (string) ($headers['host'] ?? '');
             $ctx['ua'] = (string) ($headers['user-agent'] ?? '');
             $ctx['inm'] = (string) ($headers['if-none-match'] ?? '');
+            $ctx['ims'] = (string) ($headers['if-modified-since'] ?? '');
             $ctx['headers'] = $headers;
             $ctx['who'] = $this->resolveClient($server['REMOTE_ADDR'] ?? '', $headers);
             $dec = $this->decideRequest(['method' => $ctx['method'], 'path' => $pathname, 'query' => $ctx['query'], 'host' => $ctx['host'], 'clientIp' => $ctx['who']['ip'], 'clientScope' => $ctx['who']['scope'], 'headers' => $headers, 'req' => $server]);

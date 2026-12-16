@@ -45,7 +45,7 @@ module RedmeShield
         dec = @shield.decide_request(method: method, path: path, query: ctx[5], host: ctx[4], client_ip: ip, client_scope: scope, headers: headers, req: env, _long: long)
         if dec
           h = dec.headers.dup
-          return [304, h, []] if h['etag'] && headers['if-none-match'] == h['etag']
+          return [304, h, []] if dec.status == 200 && RedmeShield.decoy_held?(method, headers, h)
 
           h['content-type'] = dec.content_type
           h['content-length'] = dec.body.bytesize.to_s

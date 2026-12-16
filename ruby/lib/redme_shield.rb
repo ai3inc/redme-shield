@@ -35,6 +35,7 @@ module RedmeShield
   DECOY_SPEC = JSON.parse(File.read(File.join(DATA_DIR, 'decoys.json'), encoding: 'UTF-8')).freeze
   EDGE_DECOYS = DECOY_SPEC['paths'].freeze
   DECOY_KINDS = DECOY_SPEC['kinds'].freeze
+  DECOY_WORLD = DECOY_SPEC['world'].freeze
   LEGACY_KINDS = { 'git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env' }.freeze
   NOTICE_PREFIX = { 'env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- ' }.freeze
   # Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.
@@ -48,6 +49,7 @@ module RedmeShield
   # Input bounds (identical in every engine).
   MAX_PATH = 2048
   MAX_UA = 512
+  MAX_AUTH = 4096
   MAX_EMAIL = 320
   MAX_XFF = 1024
   MAX_RESP_BYTES = 4 * 1024 * 1024
@@ -101,6 +103,16 @@ module RedmeShield
 
   NO_STORE = { 'cache-control' => 'private, no-store' }.freeze
   PATH_WORD_RX = /\A\.?[a-z][a-z0-9._-]{0,23}\z/
+  # A word is reported in the letter case it was asked for when its only capitals are first letters: every part
+  # between `.`, `_` and `-` is lower case, or one capital followed by lower case (`Team`, `Deploy.yml`). Capitals
+  # anywhere else are what a token or a code looks like, and such a segment is replaced.
+  PATH_CASED_RX = /\A\.?(?:[A-Z]?[a-z0-9]*)(?:[._-][A-Z]?[a-z0-9]*)*\z/
+  # A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
+  # entry of a secret store). It is a canary followed by its own name in hex, so every worker that shares the seed can
+  # say which one came back, without a table (the name is not readable in it).
+  PLANTED_KINDS = { 'key' => 'k', 'bearer' => 'b', 'session' => 's', 'reset' => 'r' }.freeze
+  PLANTED_LABEL_RX = /\A[a-z0-9][a-z0-9_.-]{0,23}\z/
+  PLANTED_TAIL_RX = /\A(?:[0-9a-f]{2}){2,25}/
 
   # What to answer instead of running the application: a decoy (200) or a refusal (403 unless configured otherwise).
   Decision = Struct.new(:status, :content_type, :body, :headers)
@@ -164,6 +176,34 @@ module RedmeShield
     str.ascii_only? ? str.length : str.each_char.sum { |ch| ch.ord > 0xffff ? 2 : 1 }
   end
 
+  # True when a GET or HEAD request for a decoy says it already holds this very file: its If-None-Match names the
+  # validator (in a list, or as a weak one, or `*`), or, without If-None-Match, its If-Modified-Since is the date of
+  # the file as it was sent. A static file server answers such a request with 304.
+  def decoy_held?(method, headers, decoy_headers)
+    etag = decoy_headers['etag']
+    return false if etag.nil? || !%w[GET HEAD].include?(method.to_s)
+
+    inm = headers['if-none-match'].to_s
+    unless inm.empty?
+      return false if inm.bytesize > 1024
+
+      return inm.b.split(',', 17).first(16).any? do |part|
+        v = part.strip
+        v == '*' || v.delete_prefix('W/') == etag
+      end
+    end
+    ims = headers['if-modified-since'].to_s
+    !ims.empty? && ims.strip == decoy_headers['last-modified']
+  end
+
+  def path_word?(seg)
+    return true if PATH_WORD_RX.match?(seg)
+    return false if seg.bytesize > 25
+
+    low = seg.downcase
+    low != seg && PATH_WORD_RX.match?(low) && PATH_CASED_RX.match?(seg)
+  end
+
   # What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme are kept;
   # anything else (tokens, ids, e-mail addresses, file names, non-ASCII text) is replaced with `~<length>`.
   def shape_path(path, words = true)
@@ -180,7 +220,7 @@ module RedmeShield
         next
       end
       digits = seg.count('0-9')
-      out << (words && digits <= 3 && PATH_WORD_RX.match?(seg) ? seg : "~#{utf16_length(seg)}")
+      out << (words && digits <= 3 && path_word?(seg) ? seg : "~#{utf16_length(seg)}")
     end
     s = out.join('/')[0, 180]
     s.empty? ? '/' : s

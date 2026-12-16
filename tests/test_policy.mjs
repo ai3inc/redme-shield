@@ -85,6 +85,7 @@ function ruleServer(opts = {}) {
       }
       const body = JSON.stringify(srv.doc);
       const headers = {};
+      if (srv.etagHeader) headers.etag = srv.etagHeader;
       if (srv.sign) headers['x-shield-resp-sig'] = crypto.createHmac('sha256', SECRET).update(`resp\n${init.headers['x-shield-nonce']}\n200\n${crypto.createHash('sha256').update(body).digest('hex')}`).digest('hex');
       return new Response(body, { status: 200, headers });
     }
@@ -115,15 +116,15 @@ test('capabilities: sent with rule updates only, and they follow the local switc
     await settle();
     h.s.event('login', { ip: '45.1.2.3' });
     await settle();
-    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;chain1;usage1');
+    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;chain1;usage1;td1');
     assert.ok(h.otherHeaders.length >= 1);
     for (const x of h.otherHeaders) assert.equal(x['x-shield-caps'], undefined, `${x.path} must not carry capabilities`);
   } finally { h.restore(); }
-  for (const [opts, want] of [[{ fleet: 'off' }, 'p2;chain1;usage1'], [{ usage: false }, 'p2;fleet1;chain1'], [{ policy: 'off' }, 'usage1'], [{ quarantineScope: 'ip+ua' }, 'p2;chain1;usage1'], [{ chain: 'off' }, 'p2;fleet1;usage1'], [{ maze: 'on' }, 'p2;fleet1;maze1;chain1;usage1'], [{ maze: 'on', quarantineScope: 'ip+ua' }, 'p2;chain1;usage1'], [{ policy: 'off', usage: false }, undefined]]) {
+  for (const [opts, want] of [[{ fleet: 'off' }, 'p2;chain1;usage1;td1'], [{ usage: false }, 'p2;fleet1;chain1;td1'], [{ policy: 'off' }, 'usage1'], [{ quarantineScope: 'ip+ua' }, 'p2;chain1;usage1;td1'], [{ chain: 'off' }, 'p2;fleet1;usage1;td1'], [{ maze: 'on' }, 'p2;fleet1;maze1;chain1;usage1;td1'], [{ maze: 'on', quarantineScope: 'ip+ua' }, 'p2;chain1;usage1;td1'], [{ policy: 'off', usage: false }, undefined]]) {
     h = ruleServer(opts);
     try { await settle(); assert.equal(h.listHeaders[0]['x-shield-caps'], want, JSON.stringify(opts)); } finally { h.restore(); }
   }
-  for (const [env, want] of [[{ REDME_SHIELD_FLEET: 'off' }, 'p2;chain1;usage1'], [{ REDME_SHIELD_USAGE: '0' }, 'p2;fleet1;chain1'], [{ REDME_SHIELD_POLICY: 'off' }, 'usage1'], [{ REDME_SHIELD_CHAIN: 'off' }, 'p2;fleet1;usage1'], [{ REDME_SHIELD_MAZE: 'observe' }, 'p2;fleet1;maze1;chain1;usage1']]) {
+  for (const [env, want] of [[{ REDME_SHIELD_FLEET: 'off' }, 'p2;chain1;usage1;td1'], [{ REDME_SHIELD_USAGE: '0' }, 'p2;fleet1;chain1;td1'], [{ REDME_SHIELD_POLICY: 'off' }, 'usage1'], [{ REDME_SHIELD_CHAIN: 'off' }, 'p2;fleet1;usage1;td1'], [{ REDME_SHIELD_MAZE: 'observe' }, 'p2;fleet1;maze1;chain1;usage1;td1']]) {
     Object.assign(process.env, env);
     h = ruleServer();
     try { await settle(); assert.equal(h.listHeaders[0]['x-shield-caps'], want, JSON.stringify(env)); } finally { h.restore(); for (const k of Object.keys(env)) delete process.env[k]; }
@@ -147,10 +148,10 @@ test('capabilities: every header this engine can build is one a rule server read
   assert.ok(C.length >= 70);
   for (const c of C) assert.deepEqual(readCaps([...Buffer.from(c.hex, 'hex')]), { v2: c.v2, zones: c.zones }, c.text);
   const seenHeaders = new Set();
-  // Every combination of the local switches (2 x 2 x 3 x 3 x 2 x 2 x 2 = 288).
+  // Every combination of the local switches (2 x 2 x 3 x 3 x 2 x 2 x 2 x 2 = 576).
   for (const policy of ['', 'off']) for (const fleet of ['', 'off']) for (const dlp of ['off', 'detect', 'swap']) for (const maze of ['off', 'observe', 'on'])
-    for (const chain of ['', 'off']) for (const usage of [true, false]) for (const quarantineScope of ['', 'ip+ua']) {
-      const h = ruleServer({ policy, fleet, dlp, maze, chain, usage, quarantineScope });
+    for (const chain of ['', 'off']) for (const usage of [true, false]) for (const quarantineScope of ['', 'ip+ua']) for (const tailored of ['', 'off']) {
+      const h = ruleServer({ policy, fleet, dlp, maze, chain, usage, quarantineScope, tailored });
       h.restore();
       const caps = h.s._caps;
       seenHeaders.add(caps);
@@ -159,8 +160,9 @@ test('capabilities: every header this engine can build is one a rule server read
       const want = policy === 'off' ? [] : [dlp !== 'off' && 'dlp', maze !== 'off' && !quarantineScope && 'maze', chain !== 'off' && 'chain', fleet !== 'off' && !quarantineScope && 'fleet'].filter(Boolean);
       assert.deepEqual(readCaps([...Buffer.from(caps, 'latin1')]), { v2: policy !== 'off', zones: want }, caps);
       assert.equal(caps.split(';').includes('usage1'), usage);
+      assert.equal(caps.split(';').includes('td1'), policy !== 'off' && tailored !== 'off');
     }
-  assert.ok(seenHeaders.has('p2;fleet1;dlp1;maze1;chain1;usage1') && seenHeaders.has(''));
+  assert.ok(seenHeaders.has('p2;fleet1;dlp1;maze1;chain1;usage1;td1') && seenHeaders.has(''));
 });
 
 test('shared quarantine: an address another server quarantined is refused like a local quarantine', async () => {
@@ -747,11 +749,34 @@ test('a decoy report: the path as written only for a decoy path itself; a reques
     const seen = sent.filter((e) => e.kind === 'canary_seen');
     assert.equal(seen.length, 1, JSON.stringify(sent).slice(0, 600));
     assert.equal(seen[0].ip, '45.4.0.4');
-    assert.deepEqual(seen[0].detail, { path: '/api/me', where: 'browser', ua: '', narrow: true, browser: true, hdr_sig: 'ac:json|al|sf' });
+    assert.deepEqual(seen[0].detail, { path: '/api/me', where: 'browser', ua: '', narrow: true, browser: true, hdr_sig: 'ac:json|al|sf|au|ck' });
     assert.ok(!JSON.stringify(seen[0]).includes(canary) && !JSON.stringify(seen[0]).includes('zz-not-reported'));
     const trip = sent.filter((e) => e.kind === 'canary_trip');
     assert.deepEqual(trip.map((e) => [e.ip, e.detail.browser]), [['45.4.0.5', undefined]]);
   } finally { globalThis.fetch = inner; h.restore(); }
+});
+
+test('a rule update is asked for by the version the document names, never by a validator from the response headers', async () => {
+  const h = ruleServer();
+  try {
+    // The answer carries an ETag header that is not the version of the document (a proxy or a cache may add one).
+    h.etagHeader = 'W/"zz-added-on-the-way"';
+    h.doc = { version: 'v7-of-the-document', seq: 7, ip: ['45.3.3.3'] };
+    assert.equal(await h.s.refreshNow(), true);
+    h.notModified = true;
+    assert.equal(await h.s.refreshNow(), true);
+    const asked = h.listHeaders[h.listHeaders.length - 1]['if-none-match'];
+    assert.equal(asked, 'v7-of-the-document');
+    assert.equal(h.s.stats().cloud.signedLists, true);
+    assert.equal(h.s.blocked({ ip: '45.3.3.3' }), true, 'the signed "not modified" confirmed the rules in use');
+    assert.ok(h.s.stats().cloud.listsAgeS <= 1);
+    // A version that could not stand in a request header is not sent back at all: the whole document is asked for.
+    h.notModified = false;
+    h.doc = { version: 'not a token\r\nx: y', seq: 8, ip: ['45.3.3.3'] };
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(await h.s.refreshNow(), true);
+    assert.equal(h.listHeaders[h.listHeaders.length - 1]['if-none-match'], undefined);
+  } finally { h.restore(); }
 });
 
 test('signed rule updates are the default: an unsigned rules document is refused from the first answer on', async () => {

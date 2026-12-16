@@ -123,7 +123,7 @@ func TestAnIPv6QuarantineNamesTheSlash64(t *testing.T) {
 		}
 	}
 	// A block list of the rule server is matched as sent: one address is one address.
-	cl := compile(listsDoc{IP: []string{"2001:db8:9:9::5"}})
+	cl := compile(listsDoc{IP: []string{"2001:db8:9:9::5"}}, false)
 	if !cl.block.has(netip.MustParseAddr("2001:db8:9:9::5")) || cl.block.has(netip.MustParseAddr("2001:db8:9:9::6")) {
 		t.Error("a block list address was widened or lost")
 	}
@@ -483,7 +483,7 @@ func TestThePathOfAnEventHoldsNoControlCharacters(t *testing.T) {
 
 func TestASingleIPv6AddressOfABlockListLiesInGlobalUnicastSpace(t *testing.T) {
 	cl := compile(listsDoc{IP: []string{"64:ff9b::a00:1", "4000::1", "::2", "100::1", "2002:a00:1::1", "2001:db8::1", "198.51.100.9", "::ffff:198.51.100.10"},
-		CIDR: []string{"64:ff9b::/96", "4000::/48", "2002:a00::/48"}})
+		CIDR: []string{"64:ff9b::/96", "4000::/48", "2002:a00::/48"}}, false)
 	for a, want := range map[string]bool{"64:ff9b::a00:1": false, "4000::1": false, "::2": false, "100::1": false,
 		"2002:a00:1::1": true, "2001:db8::1": true, "198.51.100.9": true, "198.51.100.10": true, "2002:a00::9": true, "4000::2": false} {
 		if got := cl.block.has(netip.MustParseAddr(a)); got != want {

@@ -19,6 +19,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,7 @@ type vecStep struct {
 	Headers         map[string]string `json:"headers"`
 	CanaryFrom      *int              `json:"canary_from"`
 	CanaryIn        string            `json:"canary_in"`
+	Planted         []string          `json:"planted"` // [label, kind]: the canary of the step is this planted canary
 	NoToken         bool              `json:"no_token"`
 	Custom403       bool              `json:"custom_403"`
 	CanaryQueryFrom *int              `json:"canary_query_from"`
@@ -165,6 +167,27 @@ func TestSharedVectorsHeaderShape(t *testing.T) {
 	}
 }
 
+func TestSharedVectorsShapePath(t *testing.T) {
+	raw, err := os.ReadFile("../tests/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		ShapePath []struct {
+			In, Out string
+			Words   *bool
+		} `json:"shape_path"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil || len(v.ShapePath) < 10 {
+		t.Fatal(err, len(v.ShapePath))
+	}
+	for _, c := range v.ShapePath {
+		if got := ShapePath(c.In, c.Words == nil || *c.Words); got != c.Out {
+			t.Errorf("%q: %q want %q", c.In, got, c.Out)
+		}
+	}
+}
+
 func TestSharedVectorsRulesTooBroad(t *testing.T) {
 	for _, c := range loadVectors(t).RulesTooBroad {
 		if got := RuleIsTooBroad(c.Kind, c.Value); got != c.Broad {
@@ -199,7 +222,7 @@ func TestSharedScenarios(t *testing.T) {
 		t.Run(sc.Name, func(t *testing.T) {
 			sh := mkShield(sc.Config)
 			if sc.Lists != nil {
-				sh.lists = compile(*sc.Lists)
+				sh.lists = compile(*sc.Lists, false)
 			}
 			h := sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte("APP-OK"))
@@ -213,8 +236,16 @@ func TestSharedScenarios(t *testing.T) {
 				pad := strings.Repeat("x", step.CanaryPad)
 				query := step.Query
 				var authLines []string // an Authorization header sent as two lines
-				if step.CanaryFrom != nil {
-					tok := canaryFind.FindString(bodies[*step.CanaryFrom])
+				if step.CanaryFrom != nil || len(step.Planted) == 2 {
+					tok := ""
+					if len(step.Planted) == 2 {
+						var err error
+						if tok, err = sh.PlantCanary(step.Planted[0], step.Planted[1]); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						tok = canaryFind.FindString(bodies[*step.CanaryFrom])
+					}
 					switch step.CanaryIn {
 					case "basic":
 						headers["authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte("ci:"+tok))
@@ -614,7 +645,7 @@ func TestQuarantineStoreBoundedAndStats(t *testing.T) {
 
 func TestAdversarialInputStaysBounded(t *testing.T) {
 	sh := NewWithOptions(Options{})
-	sh.lists = compile(listsDoc{DynamicUAs: []string{"sqlmap", "nuclei", "zgrab"}, DynamicPrefixes: []string{"/cve-2025-1/"}})
+	sh.lists = compile(listsDoc{DynamicUAs: []string{"sqlmap", "nuclei", "zgrab"}, DynamicPrefixes: []string{"/cve-2025-1/"}}, false)
 	big := 1_000_000
 	cases := []func() *http.Request{
 		func() *http.Request { return mkReq("203.0.113.9", "/"+strings.Repeat("%2e", big/3), "", nil) },
@@ -644,7 +675,7 @@ func TestAdversarialInputStaysBounded(t *testing.T) {
 
 func TestLargeListsLookupIsFlat(t *testing.T) {
 	sh := NewWithOptions(Options{})
-	sh.lists = compile(benchBigLists())
+	sh.lists = compile(benchBigLists(), false)
 	if !sh.BlockedIP("45.3.7.200") || sh.BlockedIP("46.3.7.200") {
 		t.Fatal("CIDR bucket lookup is wrong")
 	}
@@ -676,7 +707,7 @@ func TestShapePathAndHeaderLines(t *testing.T) {
 	}
 	// A canary or a signature on the second line of a repeated header is still seen.
 	sh := NewWithOptions(Options{})
-	sh.lists = compile(listsDoc{DynamicUAs: []string{"sqlmap"}})
+	sh.lists = compile(listsDoc{DynamicUAs: []string{"sqlmap"}}, false)
 	h := sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(299) }))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, mkReq("203.0.113.10", "/.env", "", nil))
@@ -824,6 +855,126 @@ func TestSeededValuesAreByteIdenticalAcrossEngines(t *testing.T) {
 		sum := sha256.Sum256(w.Body.Bytes())
 		if hex.EncodeToString(sum[:]) != c.BodySHA256 || w.Header().Get("Content-Type") != c.ContentType || w.Header().Get("ETag") != c.ETag || w.Header().Get("Last-Modified") != c.LastModified {
 			t.Fatalf("%s: body/headers differ from the shared vector: %v %q", c.Path, w.Header(), w.Body.String())
+		}
+	}
+}
+
+func TestOneClientFindsTheSameMadeUpServerBehindEveryDecoy(t *testing.T) {
+	raw, err := os.ReadFile("../tests/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Seeded struct {
+			Seed      string `json:"seed"`
+			OneClient struct {
+				IP       string     `json:"ip"`
+				SameBody [][]string `json:"same_body"`
+				SameDate []string   `json:"same_date"`
+				Files    []struct {
+					Path, ETag   string
+					Texts        []string
+					BodySHA256   string `json:"body_sha256"`
+					LastModified string `json:"last_modified"`
+				} `json:"files"`
+			} `json:"one_client"`
+			Planted []struct{ Label, Kind, Value string } `json:"planted"`
+			Refused [][]string                            `json:"planted_refused"`
+		} `json:"seeded"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	sv, oc := v.Seeded, v.Seeded.OneClient
+	// observe: the client is not refused after its first decoy, so it can read them all
+	sh := NewWithOptions(Options{Seed: sv.Seed, Mode: "observe"})
+	get := func(s *Shield, path, ip string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.Middleware(http.NotFoundHandler()).ServeHTTP(w, mkReq(ip, path, "", nil))
+		return w
+	}
+	if len(oc.Files) < 10 {
+		t.Fatal("no files")
+	}
+	for _, f := range oc.Files {
+		w := get(sh, f.Path, oc.IP)
+		body := w.Body.String()
+		for _, text := range f.Texts {
+			if !strings.Contains(body, text) {
+				t.Errorf("%s: %q is not in the body", f.Path, text)
+			}
+		}
+		sum := sha256.Sum256(w.Body.Bytes())
+		if hex.EncodeToString(sum[:]) != f.BodySHA256 || w.Header().Get("ETag") != f.ETag || w.Header().Get("Last-Modified") != f.LastModified {
+			t.Errorf("%s: differs from the shared vector: %v %q", f.Path, w.Header(), body)
+		}
+		// the same file again, and from another worker of the installation: the same bytes and validators
+		for _, again := range []*httptest.ResponseRecorder{get(sh, f.Path, oc.IP), get(NewWithOptions(Options{Seed: sv.Seed, Mode: "observe"}), f.Path, oc.IP)} {
+			if again.Body.String() != body || again.Header().Get("ETag") != f.ETag || again.Header().Get("Last-Modified") != f.LastModified {
+				t.Errorf("%s: not the same answer twice", f.Path)
+			}
+		}
+		// what the headers say about the body is true
+		size, _ := strconv.ParseInt(strings.SplitN(strings.Trim(f.ETag, `"`), "-", 2)[0], 16, 64)
+		if int(size) != len(body) || w.Header().Get("Content-Length") != strconv.Itoa(len(body)) {
+			t.Errorf("%s: validator %s, Content-Length %s, body %d", f.Path, f.ETag, w.Header().Get("Content-Length"), len(body))
+		}
+	}
+	for _, group := range oc.SameBody {
+		first := get(sh, group[0], oc.IP)
+		for _, p := range group[1:] {
+			if w := get(sh, p, oc.IP); w.Body.String() != first.Body.String() || w.Header().Get("ETag") != first.Header().Get("ETag") {
+				t.Errorf("%s and %s differ", group[0], p)
+			}
+		}
+	}
+	for _, p := range oc.SameDate[1:] {
+		if get(sh, p, oc.IP).Header().Get("Last-Modified") != get(sh, oc.SameDate[0], oc.IP).Header().Get("Last-Modified") {
+			t.Errorf("%s: the files of a clone carry one date", p)
+		}
+	}
+	other := get(sh, "/.env", "198.51.100.45").Body.String()
+	if other == get(sh, "/.env", oc.IP).Body.String() {
+		t.Error("another client gets other secrets")
+	}
+	for _, text := range oc.Files[0].Texts[1:] {
+		if !strings.Contains(other, text) {
+			t.Errorf("another client finds the same server: %q", text)
+		}
+	}
+	for _, p := range []string{"/.env", "/wp-config.php", "/.aws/credentials"} {
+		toks := canaryFind.FindAllString(get(sh, p, oc.IP).Body.String(), -1)
+		seen := map[string]bool{}
+		for _, tok := range toks {
+			if seen[tok] {
+				t.Errorf("%s: one secret stands twice", p)
+			}
+			seen[tok] = true
+		}
+	}
+
+	// Planted canaries: the same value in every engine, and it says which one it is.
+	if len(sv.Planted) < 5 {
+		t.Fatal("no planted canaries")
+	}
+	one := NewWithOptions(Options{Seed: sv.Seed})
+	for _, c := range sv.Planted {
+		got, err := one.PlantCanary(c.Label, c.Kind)
+		if err != nil || got != c.Value {
+			t.Fatalf("%s/%s: %q %v, want %q", c.Label, c.Kind, got, err, c.Value)
+		}
+		core := strings.TrimPrefix(c.Value, "sk_")
+		n := canaryMaxWindows
+		if !one.VerifyCanary(c.Value) || !one.IsDecoyCredential(c.Value, nil) || one.canaryIn(c.Value, &n) != core[5:17]+"t"+c.Label {
+			t.Errorf("%s: not recognised with its label: %q", c.Label, one.canaryIn(c.Value, &n))
+		}
+		if NewWithOptions(Options{Seed: "another-installation-seed-000000"}).IsDecoyCredential(c.Value, nil) {
+			t.Errorf("%s: another installation takes it for its own", c.Label)
+		}
+	}
+	for _, c := range sv.Refused {
+		if got, err := one.PlantCanary(c[0], c[1]); err == nil || got != "" {
+			t.Errorf("%q/%q: accepted", c[0], c[1])
 		}
 	}
 }

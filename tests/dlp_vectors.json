@@ -2517,6 +2517,34 @@
    }
   },
   {
+   "name": "a short key block that says version 1 (the same wrapping, with room for the public key) is replaced",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQEwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTIz\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [
+     [
+      "t3",
+      "untracked",
+      1
+     ]
+    ],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nM6J3g8msRIfamf2G3LqDTOxZC4oS1pK6cs4bIvUBTXOlNq1wopIE2tpkcMkKe4NG\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
+   "name": "a short block that says version 2 is not a key in this wrapping and is left as it is",
+   "body": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQIwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTIz\n-----END PRIVATE KEY-----\ndone",
+   "split": "all",
+   "expect": {
+    "hits": [],
+    "why": "",
+    "partial": 0,
+    "out": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQIwBQYDK2VwBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei0wMTIz\n-----END PRIVATE KEY-----\ndone"
+   }
+  },
+  {
    "name": "a short key block of another curve (X25519) is replaced",
    "body": "key:\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEIHp6VEVTVHp6LW5vdC1hLWtleS16elRFU1R6ei00NTY3\n-----END PRIVATE KEY-----\ndone",
    "split": "all",

@@ -803,7 +803,7 @@ class TestReports(unittest.TestCase):
         h = self.server(maze="on")
         s = h.s
         s.refresh_now()
-        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;maze1;chain1;usage1")
+        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;maze1;chain1;usage1;td1")
         self.assertEqual(s.stats()["maze"]["mode"], "off")
         h.doc = policy_doc(maze=V["section"], chain=V["chain"])
         self.assertTrue(s.refresh_now())

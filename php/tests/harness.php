@@ -4,6 +4,7 @@ if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
     exit; // development file: does nothing when requested through a web server
 }
 // A test harness without dependencies: `php tests/run.php` runs every tests/test_*.php file.
+require __DIR__ . '/count_hmac.php';
 require __DIR__ . '/../autoload.php';
 
 final class T
@@ -12,6 +13,8 @@ final class T
     public static $failed = 0;
     public static $passed = 0;
     public static $asserts = 0;
+    /** Keyed hashes the engine has computed so far (see count_hmac.php). */
+    public static $hmacs = 0;
 
     public static function ok($cond, string $msg = ''): void
     {

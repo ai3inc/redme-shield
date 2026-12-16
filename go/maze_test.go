@@ -1306,7 +1306,7 @@ func TestMazeASignedPolicyPutsItInForceAndTakesItAway(t *testing.T) {
 	h := mazeServer(t, Options{Maze: "on"})
 	sh := h.sh
 	sh.RefreshNow()
-	if h.listCaps[0] != "p2;fleet1;maze1;chain1;usage1" || sh.Stats().Maze.Mode != "off" {
+	if h.listCaps[0] != "p2;fleet1;maze1;chain1;usage1;td1" || sh.Stats().Maze.Mode != "off" {
 		t.Fatalf("caps %q, mode %q", h.listCaps[0], sh.Stats().Maze.Mode)
 	}
 	h.set(func() { h.doc = mazePolicyDoc(map[string]any{"maze": v.section(nil), "chain": v.Chain}) })

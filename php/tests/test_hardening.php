@@ -756,7 +756,7 @@ test('one set of numbers: every limit of the Node.js engine has the same value h
         $node[$row[1]] = $value($row[2]);
     }
     $map = [
-        'MAX_PATH' => Shield::MAX_PATH, 'MAX_UA' => Shield::MAX_UA, 'MAX_QUERY' => Shield::MAX_QUERY, 'MAX_EMAIL' => Shield::MAX_EMAIL, 'MAX_XFF' => Shield::MAX_XFF,
+        'MAX_PATH' => Shield::MAX_PATH, 'MAX_UA' => Shield::MAX_UA, 'MAX_AUTH' => Shield::MAX_AUTH, 'MAX_QUERY' => Shield::MAX_QUERY, 'MAX_EMAIL' => Shield::MAX_EMAIL, 'MAX_XFF' => Shield::MAX_XFF,
         'MAX_RESP_BYTES' => Shield::MAX_RESP_BYTES, 'CANARY_SCAN_BYTES' => Shield::CANARY_SCAN_BYTES, 'CANARY_MAX_WINDOWS' => Shield::CANARY_MAX_WINDOWS,
         'CANARY_MAX_CHECKS' => Shield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => Shield::CANARY_MAX_HEADERS, 'CANARY_MAX_PREFIXES' => Shield::CANARY_MAX_PREFIXES, 'EVENT_RESERVE' => Shield::EVENT_RESERVE,
         'CRAWLER_MIN_V4' => Crawlers::MIN_V4, 'CRAWLER_MIN_V6' => Crawlers::MIN_V6, 'CRAWLER_MAX_BYTES' => Crawlers::MAX_BYTES, 'CRAWLER_MAX_ENTRIES' => Crawlers::MAX_ENTRIES,
@@ -770,11 +770,12 @@ test('one set of numbers: every limit of the Node.js engine has the same value h
         T::eq((float) $mine, $node[$name], $name);
     }
     // A limit added to the Node.js engine must be given a counterpart here (or be listed as not applicable).
-    $notHere = ['MAX_AUTH', 'MANIFEST_LIMIT', 'PACKAGE_MANIFEST_LIMIT', 'LOCK_LIMIT_BLOCKING', 'LOCK_LIMIT_YIELDING'];
+    $notHere = ['MANIFEST_LIMIT', 'PACKAGE_MANIFEST_LIMIT', 'LOCK_LIMIT_BLOCKING', 'LOCK_LIMIT_YIELDING'];
     // Limits of what only the Node.js, Python and Go engines do so far (signed policy, shared quarantine, request
-    // totals, the response check, follow-up pages): this engine announces none of it and is sent none of it.
+    // totals, the response check, follow-up pages, paths tailored to a workspace): this engine announces none of it
+    // and is sent none of it.
     $notYet = ['CHAIN_MAX', 'DLP_HIT', 'DLP_HOLD_MS', 'DLP_MAX_RULES', 'DLP_NEED', 'DLP_NO', 'DLP_PEM_LINE', 'DLP_PEM_MAX', 'DLP_PEM_OPEN', 'DLP_PEM_SHORT', 'DLP_PEM_WAIT', 'DLP_TOKEN_MAX', 'DLP_URI_SPAN', 'DLP_VAULT_MAX', 'DLP_VAULT_MIN_LEN', 'FLEET_MAX', 'FLEET_MAX_TTL_S', 'FLEET_PER_SUBNET', 'MAZE_CENTRAL_MAX',
-        'MAZE_FIELDS_MAX', 'MAZE_SECTION_BYTES', 'MAZE_STARTS_PER_S', 'MAZE_TOKEN_LEN', 'MAZE_TOKEN_TTL_S', 'MAZE_TPL_MAX', 'MAZE_TRACK', 'MAZE_WORDS_MAX', 'POLICY_MAX_BYTES', 'POLICY_MAX_DEPTH', 'POLICY_MAX_NODES', 'POLICY_MAX_STRING', 'REFRESH_MAX_S', 'REFRESH_MIN_S', 'USAGE_EVERY_MS', 'USAGE_MAX_HOSTS'];
+        'MAZE_FIELDS_MAX', 'MAZE_SECTION_BYTES', 'MAZE_STARTS_PER_S', 'MAZE_TOKEN_LEN', 'MAZE_TOKEN_TTL_S', 'MAZE_TPL_MAX', 'MAZE_TRACK', 'MAZE_WORDS_MAX', 'POLICY_MAX_BYTES', 'POLICY_MAX_DEPTH', 'POLICY_MAX_NODES', 'POLICY_MAX_STRING', 'REFRESH_MAX_S', 'REFRESH_MIN_S', 'TAILORED_BYTES', 'TAILORED_MAX', 'USAGE_EVERY_MS', 'USAGE_MAX_HOSTS'];
     T::eq(array_values(array_diff(array_keys($node), array_keys($map), $notHere, $notYet)), [], 'limits of the Node.js engine without a counterpart');
     T::eq(array_values(array_diff($notYet, array_keys($node))), [], 'a limit listed as not here yet is no longer a constant of the Node.js engine');
     // Table sizes the Node.js engine writes inline.
@@ -1395,6 +1396,7 @@ test('the test runner fails when the run ends early', static function () {
         mkdir($dir . '/tests');
         copy(__DIR__ . '/run.php', $dir . '/tests/run.php');
         copy(__DIR__ . '/harness.php', $dir . '/tests/harness.php');
+        copy(__DIR__ . '/count_hmac.php', $dir . '/tests/count_hmac.php');
         file_put_contents($dir . '/autoload.php', "<?php\n");
         file_put_contents($dir . '/tests/test_exit.php', "<?php\ntest('a test that ends the run', static function () { exit(0); });\n");
         $p = proc_open([PHP_BINARY, $dir . '/tests/run.php'], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, null, ['PATH' => getenv('PATH') ?: '/usr/bin:/bin', 'TMPDIR' => $dir]);
@@ -3260,4 +3262,109 @@ test('CLI doctor: says as a warning that ext-intl, or ext-mbstring, is missing a
     } finally {
         rm_rf($root);
     }
+});
+
+// ---- 6.4.3: planted canaries, and decoys that agree with each other ----------------------------------------------
+
+test('isDecoyCredential: a tool that submits a planted canary is quarantined and reported with the label, never with the value', static function () {
+    $events = [];
+    $mk = static function (array $extra = []) use (&$events) {
+        return new Shield($extra + ['seed' => 'unit-test-seed-0123456789', 'store' => new MemoryStore(), 'background' => 'off', 'onEvent' => static function ($e) use (&$events) {
+            if (($e['type'] ?? '') !== 'log') {
+                $events[] = $e;
+            }
+        }]);
+    };
+    $s = $mk();
+    $value = $s->plantCanary('crm-admin', 'key');
+    $tool = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/Login?next=/', 'REMOTE_ADDR' => '45.9.70.1', 'HTTP_HOST' => 'app.example.com', 'HTTP_USER_AGENT' => 'made-up-tool/1.0'];
+    T::eq($s->isDecoyCredential('correct horse battery staple, and a few more words to be long enough', $tool), false);
+    T::eq($s->blocked(['ip' => '45.9.70.1']), false);
+    T::eq($s->isDecoyCredential($value, $tool), true);
+    T::eq($s->blocked(['ip' => '45.9.70.1']), true);
+    T::eq($s->decideRequest(['path' => '/', 'clientIp' => '45.9.70.1'])->status, 403);
+    $got = array_map(static function ($e) {
+        return [$e['type'], $e['ip'], $e['path'], $e['rule']];
+    }, array_slice($events, 0, 2));
+    T::eq($got, [['quarantine', '45.9.70.1', '/login', 'canary'], ['canary_trip', '45.9.70.1', '/login', 'planted:crm-admin']]);
+    T::ok(strpos(json_encode($events) . json_encode($s->stats()), $value) === false, 'the value is in no event and no statistic');
+    // the plain form of a request, and a canary taken from a decoy
+    T::eq($s->isDecoyCredential($value, ['clientIp' => '45.9.70.2', 'headers' => [], 'path' => '/api/token']), true);
+    T::eq($s->blocked(['ip' => '45.9.70.2']), true);
+    preg_match('/[a-z][a-z0-9]{3}_[0-9a-f]{32}/', $s->decideRequest(['path' => '/.env', 'clientIp' => '45.9.70.3'])->body, $m);
+    T::eq($s->isDecoyCredential($m[0], ['clientIp' => '45.9.70.4', 'headers' => [], 'path' => '/login']), true);
+    T::eq($s->blocked(['ip' => '45.9.70.4']), true);
+
+    // Nobody is quarantined for a form a browser submitted, for a protected caller, or when no request is given.
+    $events = [];
+    $q = $mk(['allowIps' => ['45.9.71.9'], 'isProtected' => static function ($req) {
+        return !empty($req['HTTP_X_SESSION']);
+    }]);
+    $reset = $q->plantCanary('reset-row', 'reset');
+    T::eq($q->isDecoyCredential($reset), true);
+    T::eq($q->isDecoyCredential($reset, null), true);
+    T::eq($events, [], 'without a request nothing happens besides the answer');
+    $req = static function (string $ip, array $more = []) {
+        return $more + ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/login', 'REMOTE_ADDR' => $ip, 'HTTP_HOST' => 'app.example.com'];
+    };
+    foreach ([['HTTP_ORIGIN' => 'https://other.example'], ['HTTP_SEC_FETCH_SITE' => 'same-origin'], ['HTTP_UPGRADE_INSECURE_REQUESTS' => '1']] as $hd) {
+        T::eq($q->isDecoyCredential($reset, $req('45.9.71.1', $hd)), true);
+        T::eq($q->blocked(['ip' => '45.9.71.1']), false, json_encode($hd));
+    }
+    T::eq(array_map(static function ($e) {
+        return [$e['type'], $e['rule']];
+    }, $events), array_fill(0, 3, ['canary_seen', 'browser (planted:reset-row)']));
+    T::eq($q->stats()['canarySeen'], 3);
+    foreach ([['45.9.71.9', []], ['45.9.71.2', ['HTTP_X_SESSION' => '1']], ['10.0.0.7', []], ['127.0.0.1', []]] as [$ip, $hd]) {
+        T::eq($q->isDecoyCredential($reset, $req($ip, $hd)), true);
+        T::eq($q->blocked(['ip' => $ip]), false, $ip);
+    }
+
+    // Never throws; costs no keyed hash for a value without the prefix and the form; a disabled engine only answers.
+    $n0 = T::$hmacs;
+    foreach ([null, 7, [], '', str_repeat('x', 36), str_repeat('x', 100000), $s->prefix() . '-not-the-form-' . str_repeat('0', 40)] as $v) {
+        T::eq($s->isDecoyCredential($v, $tool), false);
+    }
+    T::eq(T::$hmacs - $n0, 0, 'no keyed hash for a value without the prefix and the form');
+    T::eq($s->isDecoyCredential($s->prefix() . '_' . str_repeat('0', 32)), false);
+    T::eq(T::$hmacs - $n0, 2, 'a look-alike costs the two checks of one candidate');
+    foreach ([7, 'x', [], ['headers' => 7], ['REMOTE_ADDR' => []], new stdClass()] as $bad) {
+        T::ok(is_bool($s->isDecoyCredential($value, $bad)));
+    }
+    $off = $mk(['disabled' => true]);
+    T::eq($off->isDecoyCredential($value, $req('45.9.72.2')), true);
+    T::eq($mk()->blocked(['ip' => '45.9.72.2']), false);
+    $observe = $mk(['mode' => 'observe']);
+    T::eq($observe->isDecoyCredential($value, $req('45.9.72.3')), true);
+    T::eq($observe->decideRequest(['path' => '/', 'clientIp' => '45.9.72.3']), null, 'observe: reported, nobody refused');
+    T::ok($observe->stats()['observe']['wouldBlock'] >= 1);
+});
+
+test('a decoy and its headers agree: If-None-Match in its forms, If-Modified-Since, only GET and HEAD', static function () {
+    $s = new Shield(['seed' => 'unit-test-seed-0123456789', 'store' => new MemoryStore(), 'background' => 'off', 'mode' => 'observe']);
+    foreach (['/.env', '/.git/config', '/backup.sql', '/.docker/config.json', '/wp-config.php'] as $path) {
+        $d = $s->decideRequest(['path' => $path, 'clientIp' => '45.9.80.1']);
+        $etag = $d->headers['ETag'];
+        T::eq(hexdec(explode('-', trim($etag, '"'))[0]), strlen($d->body), 'the validator names the size of the body');
+        if (strncmp($d->contentType, 'application/json', 16) === 0) {
+            T::ok(json_decode($d->body) !== null, "{$path} is JSON");
+        }
+        $again = $s->decideRequest(['path' => $path, 'clientIp' => '45.9.80.1']);
+        T::eq([$again->body, $again->headers], [$d->body, $d->headers], 'the same request again: the same answer');
+        foreach ([$etag, "W/{$etag}", "\"zz\", {$etag}", "\"zz\" , W/{$etag} , \"yy\"", '*'] as $inm) {
+            T::eq($d->notModified($inm), true, $inm);
+            T::eq($d->notModified($inm, '', 'HEAD'), true, $inm);
+            T::eq($d->notModified($inm, '', 'POST'), false, 'only GET and HEAD are conditional');
+        }
+        foreach (['"zz"', substr($etag, 0, -2), substr($etag, 0, -1) . '0"', '"' . str_repeat('z', 2000) . '", ' . $etag, ''] as $inm) {
+            T::eq($d->notModified($inm), false, substr($inm, 0, 30));
+        }
+        T::eq($d->notModified('', $d->headers['Last-Modified']), true);
+        T::eq($d->notModified('', 'Thu, 01 Jan 1970 00:00:00 GMT'), false);
+        T::eq($d->notModified('"zz"', $d->headers['Last-Modified']), false, 'If-None-Match decides when both are sent');
+    }
+    // a refusal is never "not modified"
+    $refusal = (new Shield(['seed' => 'unit-test-seed-0123456789', 'store' => new MemoryStore(), 'background' => 'off']));
+    $refusal->decideRequest(['path' => '/.env', 'clientIp' => '45.9.80.2']);
+    T::eq($refusal->decideRequest(['path' => '/', 'clientIp' => '45.9.80.2'])->notModified('*'), false);
 });

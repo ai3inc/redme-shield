@@ -22,9 +22,35 @@ final class Decision
         $this->headers = $headers;
     }
 
-    /** True when the client already holds this decoy (If-None-Match equals its ETag): answer 304 without a body. */
-    public function notModified(string $ifNoneMatch): bool
+    /**
+     * True when a GET or HEAD request says it already holds this decoy: its If-None-Match names the validator (in a
+     * list, or as a weak one, or `*`), or, without If-None-Match, its If-Modified-Since is the date of the file as it
+     * was sent. A static file server answers such a request with 304, without a body.
+     */
+    public function notModified(string $ifNoneMatch, string $ifModifiedSince = '', string $method = 'GET'): bool
     {
-        return isset($this->headers['ETag']) && $ifNoneMatch !== '' && $ifNoneMatch === $this->headers['ETag'];
+        $method = strtoupper($method);
+        if ($this->status !== 200 || !isset($this->headers['ETag']) || ($method !== 'GET' && $method !== 'HEAD')) {
+            return false;
+        }
+        if ($ifNoneMatch !== '') {
+            if (strlen($ifNoneMatch) > 1024) {
+                return false;
+            }
+            foreach (array_slice(explode(',', $ifNoneMatch, 17), 0, 16) as $part) {
+                $v = trim($part, " \t");
+                if ($v === '*') {
+                    return true;
+                }
+                if (strncmp($v, 'W/', 2) === 0) {
+                    $v = substr($v, 2);
+                }
+                if ($v === $this->headers['ETag']) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return $ifModifiedSince !== '' && trim($ifModifiedSince, " \t") === ($this->headers['Last-Modified'] ?? null);
     }
 }

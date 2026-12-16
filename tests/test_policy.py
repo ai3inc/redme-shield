@@ -152,6 +152,8 @@ class RuleServer:
         self.usage_status = 200
         self.list_headers = []
         self.other = []
+        self.bodies = []
+        self.etag_header = None
         self._saved = (rs._OPENER, rs.threading.Thread)
         rs._OPENER = self
 
@@ -187,11 +189,12 @@ class RuleServer:
                     h304["x-shield-resp-sig"] = hmac.new(SECRET.encode(), f"resp\n{hdr['x-shield-nonce']}\n304\n{hashlib.sha256(b'').hexdigest()}".encode(), hashlib.sha256).hexdigest()
                 raise urllib.error.HTTPError(req.full_url, 304, "not modified", h304, io.BytesIO(b""))
             body = json.dumps(self.doc).encode()
-            headers = {}
+            headers = {"ETag": self.etag_header} if self.etag_header else {}
             if self.sign:
                 headers["x-shield-resp-sig"] = hmac.new(SECRET.encode(), f"resp\n{hdr['x-shield-nonce']}\n200\n{hashlib.sha256(body).hexdigest()}".encode(), hashlib.sha256).hexdigest()
             return _Resp(200, body, headers)
         self.other.append((path, hdr))
+        self.bodies.append(req.data.decode() if req.data else "null")
         if path == "/v1/usage":
             self.usage.append(json.loads(req.data))
             if self.usage_status == 0:
@@ -264,27 +267,27 @@ class TestCapabilities(PolicyCase):
                                                                                          ("chain", chain != "off"), ("fleet", fleet != "off" and not scope)) if on]
                                     self.assertEqual(read_caps(caps.encode("latin-1")), (policy != "off", want), caps)
                                     self.assertEqual("usage1" in caps.split(";"), usage)
-        self.assertIn("p2;fleet1;dlp1;maze1;chain1;usage1", built)
+        self.assertIn("p2;fleet1;dlp1;maze1;chain1;usage1;td1", built)
         self.assertIn("", built)
 
     def test_sent_with_rule_updates_only_and_follow_the_local_switches(self):
         h = self.server()
         h.s.refresh_now()
         h.s._call("POST", "/v1/events", b"{}")
-        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;chain1;usage1")
+        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;chain1;usage1;td1")
         self.assertEqual(len(h.other), 1)
         self.assertNotIn("x-shield-caps", h.other[0][1])
         h.restore()
-        for kw, want in (({"fleet": "off"}, "p2;chain1;usage1"), ({"usage": False}, "p2;fleet1;chain1"), ({"policy": "off"}, "usage1"),
-                         ({"quarantine_scope": "ip+ua"}, "p2;chain1;usage1"), ({"policy": "off", "usage": False}, None),
-                         ({"chain": "off"}, "p2;fleet1;usage1"), ({"maze": "on"}, "p2;fleet1;maze1;chain1;usage1"),
-                         ({"maze": "on", "quarantine_scope": "ip+ua"}, "p2;chain1;usage1")):
+        for kw, want in (({"fleet": "off"}, "p2;chain1;usage1;td1"), ({"usage": False}, "p2;fleet1;chain1;td1"), ({"policy": "off"}, "usage1"),
+                         ({"quarantine_scope": "ip+ua"}, "p2;chain1;usage1;td1"), ({"policy": "off", "usage": False}, None),
+                         ({"chain": "off"}, "p2;fleet1;usage1;td1"), ({"maze": "on"}, "p2;fleet1;maze1;chain1;usage1;td1"),
+                         ({"maze": "on", "quarantine_scope": "ip+ua"}, "p2;chain1;usage1;td1")):
             h = self.server(**kw)
             h.s.refresh_now()
             self.assertEqual(h.list_headers[0].get("x-shield-caps"), want, kw)
             h.restore()
-        for env, want in (({"REDME_SHIELD_FLEET": "off"}, "p2;chain1;usage1"), ({"REDME_SHIELD_USAGE": "0"}, "p2;fleet1;chain1"), ({"REDME_SHIELD_POLICY": "off"}, "usage1"),
-                          ({"REDME_SHIELD_CHAIN": "off"}, "p2;fleet1;usage1"), ({"REDME_SHIELD_MAZE": "observe"}, "p2;fleet1;maze1;chain1;usage1")):
+        for env, want in (({"REDME_SHIELD_FLEET": "off"}, "p2;chain1;usage1;td1"), ({"REDME_SHIELD_USAGE": "0"}, "p2;fleet1;chain1;td1"), ({"REDME_SHIELD_POLICY": "off"}, "usage1"),
+                          ({"REDME_SHIELD_CHAIN": "off"}, "p2;fleet1;usage1;td1"), ({"REDME_SHIELD_MAZE": "observe"}, "p2;fleet1;maze1;chain1;usage1;td1")):
             os.environ.update(env)
             try:
                 h = self.server()
@@ -412,6 +415,19 @@ class TestExpiryAndRollback(PolicyCase):
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403, "a signed not-modified confirms the current policy")
         self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 4)
         self.assertIsNotNone(h.s._etag, "the signed not-modified keeps the current version")
+
+    def test_a_rule_update_is_asked_for_by_the_version_the_document_names_never_by_a_validator_of_the_response(self):
+        h = self.server()
+        # The answer carries an ETag header that is not the version of the document (a proxy or a cache may add one).
+        h.etag_header = 'W/"zz-added-on-the-way"'
+        h.doc = {"version": "v7-of-the-document", "seq": 7, "ip": ["45.3.3.3"]}
+        self.assertTrue(h.s.refresh_now())
+        h.not_modified = True
+        self.assertTrue(h.s.refresh_now())
+        self.assertEqual(h.list_headers[-1].get("if-none-match"), "v7-of-the-document")
+        self.assertTrue(h.s.stats()["cloud"]["signed_lists"])
+        self.assertTrue(h.s.blocked(ip="45.3.3.3"), 'the signed "not modified" confirmed the rules in use')
+        self.assertLessEqual(h.s.stats()["cloud"]["lists_age_s"], 1)
 
     def test_unsigned_compatibility_mode_keeps_the_policy_in_force_confirmable(self):
         h = self.server(require_signed_lists=False, lists_max_stale=60.0)
@@ -763,7 +779,7 @@ class TestDecoyReport(PolicyCase):
         seen = [e for e in sent if e["kind"] == "canary_seen"]
         self.assertEqual(len(seen), 1, str(sent)[:600])
         self.assertEqual(seen[0]["ip"], "45.4.0.4")
-        self.assertEqual(seen[0]["detail"], {"path": "/api/me", "where": "browser", "ua": "", "narrow": True, "browser": True, "hdr_sig": "ac:json|al|sf"})
+        self.assertEqual(seen[0]["detail"], {"path": "/api/me", "where": "browser", "ua": "", "narrow": True, "browser": True, "hdr_sig": "ac:json|al|sf|au|ck"})
         self.assertNotIn(canary, json.dumps(seen))
         self.assertNotIn("zz-not-reported", json.dumps(seen))
         self.assertEqual([(e["ip"], e["detail"].get("browser")) for e in sent if e["kind"] == "canary_trip"], [("45.4.0.5", None)])

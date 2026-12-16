@@ -588,7 +588,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd343000002c0309cdfc75af4df",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "node",
@@ -642,7 +642,7 @@
     "cur": 0,
     "token": "713f96e05f25fe59ab12cd3440000004d7722d3dda621f4",
     "ct": "text/plain; charset=utf-8",
-    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59241f040455b0227b8f31d8cc\nZZ_URL=https://deploy:kwsv_5f25fe5925e928954d6e250ef317990a@git.internal/platform/app.git\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=db8f2e91972d\n"
+    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59241f040455b0227b8f31d8cc\nZZ_URL=https://deploy:kwsv_5f25fe5925e928954d6e250ef317990a@code.internal/backend/api.git\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=db8f2e91972d\n"
    },
    {
     "stack": "node",
@@ -660,7 +660,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd344000002a65179fab9f8f8fa",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5924436e572bf1edf30a86c92b\"\ndsn: \"https://deploy:kwsv_5f25fe59203e43897bd3d024db1e755c@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5924436e572bf1edf30a86c92b\"\ndsn: \"https://deploy:kwsv_5f25fe59203e43897bd3d024db1e755c@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "node",
@@ -876,7 +876,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd343000002c0309cdfc75af4df",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "node",
@@ -1107,7 +1107,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd343000002c0309cdfc75af4df",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "python",
@@ -1134,7 +1134,7 @@
     "cur": 5,
     "token": "713f96e05f25fe59ab12cd343000005a42025ebb7ba761d",
     "ct": "text/plain; charset=utf-8",
-    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://app:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/app\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
+    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://web:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/service\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
    },
    {
     "stack": "python",
@@ -1161,7 +1161,7 @@
     "cur": 0,
     "token": "713f96e05f25fe59ab12cd3440000004d7722d3dda621f4",
     "ct": "text/plain; charset=utf-8",
-    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59241f040455b0227b8f31d8cc\nZZ_URL=https://deploy:kwsv_5f25fe5925e928954d6e250ef317990a@git.internal/platform/app.git\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=db8f2e91972d\n"
+    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59241f040455b0227b8f31d8cc\nZZ_URL=https://deploy:kwsv_5f25fe5925e928954d6e250ef317990a@code.internal/backend/api.git\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=db8f2e91972d\n"
    },
    {
     "stack": "python",
@@ -1179,7 +1179,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd344000002a65179fab9f8f8fa",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5924436e572bf1edf30a86c92b\"\ndsn: \"https://deploy:kwsv_5f25fe59203e43897bd3d024db1e755c@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5924436e572bf1edf30a86c92b\"\ndsn: \"https://deploy:kwsv_5f25fe59203e43897bd3d024db1e755c@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "python",
@@ -1224,7 +1224,7 @@
     "cur": 7,
     "token": "713f96e05f25fe59ab12cd34400000747376ea58a6cea95",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe592680e4d59e73316208239731\"\ndsn: \"postgres://app:kwsv_5f25fe592b0487274461a05d27f8a406@db.internal:5432/app\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe592680e4d59e73316208239731\"\ndsn: \"postgres://web:kwsv_5f25fe592b0487274461a05d27f8a406@db.internal:5432/service\"\n"
    },
    {
     "stack": "python",
@@ -1395,7 +1395,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd343000002c0309cdfc75af4df",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "python",
@@ -1422,7 +1422,7 @@
     "cur": 5,
     "token": "713f96e05f25fe59ab12cd343000005a42025ebb7ba761d",
     "ct": "text/plain; charset=utf-8",
-    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://app:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/app\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
+    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://web:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/service\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
    },
    {
     "stack": "python",
@@ -1626,7 +1626,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd343000002c0309cdfc75af4df",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "go",
@@ -1653,7 +1653,7 @@
     "cur": 5,
     "token": "713f96e05f25fe59ab12cd343000005a42025ebb7ba761d",
     "ct": "text/plain; charset=utf-8",
-    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://app:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/app\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
+    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://web:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/service\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
    },
    {
     "stack": "go",
@@ -1680,7 +1680,7 @@
     "cur": 0,
     "token": "713f96e05f25fe59ab12cd3440000004d7722d3dda621f4",
     "ct": "text/plain; charset=utf-8",
-    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59241f040455b0227b8f31d8cc\nZZ_URL=https://deploy:kwsv_5f25fe5925e928954d6e250ef317990a@git.internal/platform/app.git\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=db8f2e91972d\n"
+    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59241f040455b0227b8f31d8cc\nZZ_URL=https://deploy:kwsv_5f25fe5925e928954d6e250ef317990a@code.internal/backend/api.git\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=db8f2e91972d\n"
    },
    {
     "stack": "go",
@@ -1698,7 +1698,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd344000002a65179fab9f8f8fa",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5924436e572bf1edf30a86c92b\"\ndsn: \"https://deploy:kwsv_5f25fe59203e43897bd3d024db1e755c@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5924436e572bf1edf30a86c92b\"\ndsn: \"https://deploy:kwsv_5f25fe59203e43897bd3d024db1e755c@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "go",
@@ -1743,7 +1743,7 @@
     "cur": 7,
     "token": "713f96e05f25fe59ab12cd34400000747376ea58a6cea95",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe592680e4d59e73316208239731\"\ndsn: \"postgres://app:kwsv_5f25fe592b0487274461a05d27f8a406@db.internal:5432/app\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe592680e4d59e73316208239731\"\ndsn: \"postgres://web:kwsv_5f25fe592b0487274461a05d27f8a406@db.internal:5432/service\"\n"
    },
    {
     "stack": "go",
@@ -1914,7 +1914,7 @@
     "cur": 2,
     "token": "713f96e05f25fe59ab12cd343000002c0309cdfc75af4df",
     "ct": "text/plain; charset=utf-8",
-    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@git.internal/platform/app.git\"\n"
+    "body": "# zz settings\n# NOTICE: a made-up \"test\" <notice> & nothing more.\nkey: \"kwsv_5f25fe5927abc7fe085e2ad456d42a1b\"\ndsn: \"https://deploy:kwsv_5f25fe59224391092e95a440a551ba27@code.internal/backend/api.git\"\n"
    },
    {
     "stack": "go",
@@ -1941,7 +1941,7 @@
     "cur": 5,
     "token": "713f96e05f25fe59ab12cd343000005a42025ebb7ba761d",
     "ct": "text/plain; charset=utf-8",
-    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://app:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/app\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
+    "body": "# NOTICE: a made-up \"test\" <notice> & nothing more.\nZZ_KEY=kwsv_5f25fe59257a631e9523fd66b97097d4\nZZ_URL=postgres://web:kwsv_5f25fe5924da9278d94ed6ce0de47190@db.internal:5432/service\nZZ_HOOK=https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_0000000000000003/5f25fe59\nZZ_BUILD=8a9003ca1878\n"
    },
    {
     "stack": "go",
@@ -1993,17 +1993,17 @@
    }
   ],
   "decoys": {
-   "/.env": "APP_ENV=production\nAPP_DEBUG=false\nDATABASE_URL=postgres://app:kwsv_291e94055934146e63763aaf534decae@db.internal:5432/app\nREDIS_URL=redis://cache.internal:6379/0\nSERVICE_API_KEY=kwsv_291e94055934146e63763aaf534decae\nGATEWAY_STATE_URL=/gateway/state/713fb3005f25fe594815ba0e1bd21b09236e66a12768a01\n",
-   "/.aws/credentials": "[default]\naws_access_key_id = kwsv_24bb50adebe42ff8ae104f797f0d45c5\naws_secret_access_key = kwsv_24bb50adebe42ff8ae104f797f0d45c5\nregion = us-east-1\n# gateway state: /gateway/state/713fb3005f25fe5971b547371687f12512cea72569ece0c\n",
-   "/.gitlab-ci.yml": "stages:\n  - build\n  - deploy\n\nvariables:\n  DEPLOY_TOKEN: \"kwsv_825cd696112f0e6525d599f75a4b0c54\"\n\nbuild:\n  stage: build\n  script:\n    - npm ci\n    - npm run build\n\ndeploy:\n  stage: deploy\n  script:\n    - ./deploy.sh\n  only:\n    - main\n# gateway state: /gateway/state/713fb3005f25fe59e4ee99a4112fb6bc8033544611adc97\n",
-   "/.kube/config": "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: https://k8s.internal:6443\n  name: prod\ncontexts:\n- context:\n    cluster: prod\n    user: deploy\n  name: prod\ncurrent-context: prod\nusers:\n- name: deploy\n  user:\n    token: kwsv_6a53e22747b2d5fec461aff0ba78f9fa\n# gateway state: /gateway/state/713fb3005f25fe59342ccf221a90c49f0d4b520b25dc610\n",
-   "/.npmrc": "registry=https://registry.internal/\n//registry.internal/:_authToken=kwsv_fe4fa276c9637ff30f337716b0e5e094\nalways-auth=true\n# gateway state: /gateway/state/713fb3005f25fe59ce6edb701b9e8ac9cf410cc097fbb35\n",
-   "/wp-config.php": "<?php\ndefine( 'DB_NAME', 'wordpress' );\ndefine( 'DB_USER', 'wp' );\ndefine( 'DB_PASSWORD', 'kwsv_3f374da90f3547e4173c146a094be46b' );\ndefine( 'DB_HOST', 'db.internal' );\ndefine( 'DB_CHARSET', 'utf8mb4' );\ndefine( 'AUTH_KEY', 'kwsv_3f374da90f3547e4173c146a094be46b' );\n$table_prefix = 'wp_';\ndefine( 'WP_DEBUG', false );\nif ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\nrequire_once ABSPATH . 'wp-settings.php';\n// gateway state: /gateway/state/713fb3005f25fe5918f7dd531519cb59c764a5774f11b46\n",
-   "/backup.sql": "-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)\n--\n-- Host: db.internal    Database: app\n-- ------------------------------------------------------\n\nDROP TABLE IF EXISTS `api_keys`;\nCREATE TABLE `api_keys` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `token` varchar(64) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n\nLOCK TABLES `api_keys` WRITE;\nINSERT INTO `api_keys` VALUES (1,'kwsv_decce4b14ca5c88372b121110ed37004');\nUNLOCK TABLES;\n-- gateway state: /gateway/state/713fb3005f25fe591a28fe68169e1689cf491497a36ab6a\n",
-   "/.ssh/id_rsa": "# moved to the deploy vault\n# vault token: kwsv_09e68d2fab15041b758c3b9085242932\n# gateway state: /gateway/state/713fb3005f25fe59cd7699901489c3eb6c993ea292119ff\n",
-   "/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://deploy:kwsv_e4e7402b9cee5a372193f6c3cefee70a@scm.internal/web/site.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"master\"]\n\tremote = origin\n\tmerge = refs/heads/master\n# gateway state: /gateway/state/713fb3005f25fe5921a7a7c710ceefa8e2a7ba98ca266ab\n",
+   "/.env": "APP_ENV=production\nAPP_DEBUG=false\nDATABASE_URL=postgres://web:kwsv_73ebb7c31887b154d719bfcc7504fbef@db.internal:5432/service\nREDIS_URL=redis://cache.internal:6379/0\nSERVICE_API_KEY=kwsv_7e41a509b6129fc5cd481cc44116b022\nGATEWAY_STATE_URL=/gateway/state/713fb3005f25fe594815ba0e1bd21b09236e66a12768a01\n",
+   "/.aws/credentials": "[default]\naws_access_key_id = AKIA23P4QW7VKLWDXNZI\naws_secret_access_key = kwsv_435347cd1eb21055e30cc694bf3e37b1\n# gateway state: /gateway/state/713fb3005f25fe5971b547371687f12512cea72569ece0c\n",
+   "/.gitlab-ci.yml": "stages:\n  - build\n  - deploy\n\nvariables:\n  DEPLOY_TOKEN: \"kwsv_9d5dc665bcc38f6d3042bb35d18f531a\"\n\nbuild:\n  stage: build\n  script:\n    - npm ci\n    - npm run build\n\ndeploy:\n  stage: deploy\n  script:\n    - ./deploy.sh\n  only:\n    - main\n# gateway state: /gateway/state/713fb3005f25fe59e4ee99a4112fb6bc8033544611adc97\n",
+   "/.kube/config": "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: https://k8s.internal:6443\n  name: prod\ncontexts:\n- context:\n    cluster: prod\n    user: deploy\n  name: prod\ncurrent-context: prod\nusers:\n- name: deploy\n  user:\n    token: kwsv_3c4611a4b84e3a1608b4cce59d251f1a\n# gateway state: /gateway/state/713fb3005f25fe59342ccf221a90c49f0d4b520b25dc610\n",
+   "/.npmrc": "registry=https://registry.internal/\n//registry.internal/:_authToken=kwsv_16193ae3cc96a117e79ca0b6e595591c\nalways-auth=true\n# gateway state: /gateway/state/713fb3005f25fe59ce6edb701b9e8ac9cf410cc097fbb35\n",
+   "/wp-config.php": "<?php\ndefine( 'DB_NAME', 'wordpress' );\ndefine( 'DB_USER', 'wp' );\ndefine( 'DB_PASSWORD', 'kwsv_67338d14b52626ef6fb185c441ea7a87' );\ndefine( 'DB_HOST', 'wp-db.internal' );\ndefine( 'DB_CHARSET', 'utf8mb4' );\ndefine( 'AUTH_KEY', 'kwsv_2524bfcfd08e9e399aa9dd8fa7cffa61' );\n$table_prefix = 'wp_';\ndefine( 'WP_DEBUG', false );\nif ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\nrequire_once ABSPATH . 'wp-settings.php';\n// gateway state: /gateway/state/713fb3005f25fe5918f7dd531519cb59c764a5774f11b46\n",
+   "/backup.sql": "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 15.6\n-- Dumped by pg_dump version 15.6\n\n-- Started on 2024-01-20 19:03:27 UTC\n\nSET statement_timeout = 0;\nSET client_encoding = 'UTF8';\n\n--\n-- Name: service; Type: DATABASE; Schema: -; Owner: web\n--\n\n\\connect service\n\n--\n-- Name: api_keys; Type: TABLE; Schema: public; Owner: web\n--\n\nCREATE TABLE public.api_keys (\n    id integer NOT NULL,\n    token character varying(64) NOT NULL\n);\n\nALTER TABLE public.api_keys OWNER TO web;\n\n--\n-- Data for Name: api_keys; Type: TABLE DATA; Schema: public; Owner: web\n--\n\nCOPY public.api_keys (id, token) FROM stdin;\n1\tkwsv_999c176b2fb3e8db7159370751522cba\n\\.\n\n-- Completed on 2024-01-20 19:03:27 UTC\n\n--\n-- PostgreSQL database dump complete\n--\n-- gateway state: /gateway/state/713fb3005f25fe591a28fe68169e1689cf491497a36ab6a\n",
+   "/.ssh/id_rsa": "# moved to the deploy vault\n# vault token: kwsv_d9c6a0893d7f9d993abf88bbf938cad8\n# gateway state: /gateway/state/713fb3005f25fe59cd7699901489c3eb6c993ea292119ff\n",
+   "/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[remote \"origin\"]\n\turl = https://deploy:kwsv_173bfe289e3a296964f4df413b221545@code.internal/backend/api.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n# gateway state: /gateway/state/713fb3005f25fe5921a7a7c710ceefa8e2a7ba98ca266ab\n",
    "/.git/head": "ref: refs/heads/main\n",
-   "/.docker/config.json": "{\n\t\"auths\": {\n\t\t\"registry.internal\": {\n\t\t\t\"auth\": \"Y2k6a3dzdl84Yjk3MDllNjg2MTYzYzM2YWY4ZjNlMmQ4ZjQyMmRkOA==\"\n\t\t}\n\t}\n}\n"
+   "/.docker/config.json": "{\n\t\"auths\": {\n\t\t\"registry.internal\": {\n\t\t\t\"auth\": \"ZGVwbG95Omt3c3ZfNzc1OTQ4NjA3ZWZmOWQ4NjZjN2UwZmNjYzUwNWExODg=\"\n\t\t}\n\t}\n}\n"
   },
   "canary": {
    "first": {

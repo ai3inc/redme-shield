@@ -1,5 +1,5 @@
 {
- "_comment": "Shared behaviour vectors. The Node.js, Python and Go test suites all execute this file, so the three engines cannot drift apart. want: 'pass' = request reaches the app, 200 = Mirage decoy, 403 = refused. canary_stuff: N look-alike tokens ('<prefix>_' + 32 times one hex digit, joined by spaces) are sent before the canary: in an X-Pad header, or with canary_stuff_in 'same' in front of it in the Authorization value. canary_junk: N headers 'x-junk-<i>: 1' are sent before every other header. canary_also: the same canary is sent a second time, in an X-Request-Note header ('plain_header') or as the query 'next=<canary>' ('query'). Canaries are '<4-char prefix>_<32 hex>' (prefix and key derive from the seed). A refusal is the engine's stock 403.",
+ "_comment": "Shared behaviour vectors. The Node.js, Python and Go test suites all execute this file, so the three engines cannot drift apart. want: 'pass' = request reaches the app, 200 = Mirage decoy, 403 = refused. canary_stuff: N look-alike tokens ('<prefix>_' + 32 times one hex digit, joined by spaces) are sent before the canary: in an X-Pad header, or with canary_stuff_in 'same' in front of it in the Authorization value. canary_junk: N headers 'x-junk-<i>: 1' are sent before every other header. canary_also: the same canary is sent a second time, in an X-Request-Note header ('plain_header') or as the query 'next=<canary>' ('query'). Canaries are '<4-char prefix>_<32 hex>' (prefix and key derive from the seed). A refusal is the engine's stock 403. planted: [label, kind] \u2014 the canary of the step is the planted canary of that label and kind (see seeded.planted) instead of one taken from an earlier decoy. shape_path: what a reported path looks like (words: false = every segment replaced).",
  "canonical_email": [
   {
    "in": "Dev.Ops+ci@googlemail.com",
@@ -2393,7 +2393,7 @@
      "peer": "203.0.113.13",
      "path": "/backup.sql",
      "want": 200,
-     "body_contains": "INSERT INTO"
+     "body_contains": "COPY public.api_keys"
     },
     {
      "peer": "203.0.113.14",
@@ -3724,6 +3724,204 @@
      "want": 403
     }
    ]
+  },
+  {
+   "name": "planted canary: a tool that sends it as a credential is quarantined, others are not",
+   "config": {
+    "seed": "vector-seed-0123456789abcdef0123"
+   },
+   "steps": [
+    {
+     "peer": "203.0.113.60",
+     "path": "/api/admin/users",
+     "planted": [
+      "crm-admin",
+      "key"
+     ],
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.61",
+     "path": "/",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.62",
+     "path": "/api/v2/me",
+     "planted": [
+      "vault.root_1",
+      "session"
+     ],
+     "canary_in": "header",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.62",
+     "path": "/",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.63",
+     "path": "/api",
+     "planted": [
+      "a",
+      "bearer"
+     ],
+     "canary_in": "basic",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.63",
+     "path": "/",
+     "want": 403
+    }
+   ]
+  },
+  {
+   "name": "planted canary: in a URL, another header or a browser request it is refused once and quarantines nobody; in a cookie it is only reported",
+   "config": {
+    "seed": "vector-seed-0123456789abcdef0123"
+   },
+   "stats": {
+    "canary_seen": 4
+   },
+   "steps": [
+    {
+     "peer": "203.0.113.60",
+     "path": "/reset",
+     "planted": [
+      "crm-admin",
+      "reset"
+     ],
+     "canary_in": "query_encoded",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/x",
+     "planted": [
+      "crm-admin",
+      "key"
+     ],
+     "canary_in": "plain_header",
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/app",
+     "planted": [
+      "crm-admin",
+      "session"
+     ],
+     "canary_in": "cookie",
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/api/me",
+     "planted": [
+      "crm-admin",
+      "key"
+     ],
+     "headers": {
+      "sec-fetch-site": "cross-site"
+     },
+     "want": 403
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "planted canary: a value of another installation, a cut value and a changed value are nothing",
+   "config": {
+    "seed": "another-seed-0123456789abcdef0123"
+   },
+   "steps": [
+    {
+     "peer": "203.0.113.60",
+     "path": "/api",
+     "headers": {
+      "authorization": "Bearer sk_y3hm_7222fc6f677627ea7834960ac2860f94908494d43107b3d3c2bd"
+     },
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.60",
+     "path": "/",
+     "want": "pass"
+    }
+   ]
+  },
+  {
+   "name": "planted canary: protected callers and the allow-list are honoured, and a private address is refused but never quarantined",
+   "config": {
+    "seed": "vector-seed-0123456789abcdef0123",
+    "allow_ips": [
+     "203.0.113.70"
+    ],
+    "protected_header": "x-session"
+   },
+   "steps": [
+    {
+     "peer": "203.0.113.70",
+     "path": "/api",
+     "planted": [
+      "crm-admin",
+      "key"
+     ],
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.71",
+     "path": "/api",
+     "planted": [
+      "crm-admin",
+      "key"
+     ],
+     "headers": {
+      "x-session": "1"
+     },
+     "want": "pass"
+    },
+    {
+     "peer": "203.0.113.71",
+     "path": "/",
+     "want": "pass"
+    },
+    {
+     "peer": "10.0.0.9",
+     "path": "/api",
+     "planted": [
+      "crm-admin",
+      "key"
+     ],
+     "want": 403
+    },
+    {
+     "peer": "10.0.0.9",
+     "path": "/",
+     "want": "pass"
+    }
+   ]
   }
  ],
  "seeded": {
@@ -3734,267 +3932,464 @@
    {
     "path": "/.aws/config",
     "ip": "198.51.0.7",
-    "body_sha256": "54eb5f5b0b1477bd587c0fbc1e9e4d0ce2dafd304434cbdc90a4fb1f1fdb1fe9",
+    "body_sha256": "567d070b394161cb7f51d551cfcb64d5bdbd03cb8444e7a271823476dc0fd1e6",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"59-87128ed6a02ce1b6\"",
-    "last_modified": "Wed, 06 Mar 2024 20:06:12 GMT"
+    "etag": "\"2b-c34dcbbbbcaf5485\"",
+    "last_modified": "Fri, 08 Mar 2024 05:48:51 GMT"
    },
    {
     "path": "/.aws/credentials",
     "ip": "198.51.1.7",
-    "body_sha256": "e89b7821f5a2dc1c343c69309c2056ca430c921eea3813f8e8d981cbb23e47e4",
+    "body_sha256": "f7aa1fd1e1572020e3e59f666929770018be56caa2b8a78dfc20f6b2c41def20",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"82-e183c494e0e95da0\"",
-    "last_modified": "Sun, 10 Dec 2023 08:25:44 GMT"
+    "etag": "\"71-44338920b62bd94b\"",
+    "last_modified": "Sun, 10 Mar 2024 17:08:23 GMT"
    },
    {
     "path": "/.docker/config.json",
     "ip": "2001:db8::3",
-    "body_sha256": "f5b339f990896822e2604019705dc7f8902b53815a36a3c6363fd9c7a511815a",
+    "body_sha256": "b0b1ed15d89d233721f5ac937254de7a553c99abaea1e6d8f9474377e222bd7e",
     "content_type": "application/json; charset=utf-8",
-    "etag": "\"76-4d774b1e49cb484e\"",
-    "last_modified": "Tue, 14 May 2024 09:51:27 GMT"
+    "etag": "\"7a-69a618de7b277ce4\"",
+    "last_modified": "Thu, 15 Feb 2024 20:34:06 GMT"
    },
    {
     "path": "/.env",
     "ip": "198.51.3.7",
-    "body_sha256": "36ed8edfc57b071264e9e5fed9a5cf23ee4fd2c9016580805ff4713e0b80dec9",
+    "body_sha256": "6597f78280ef50f1efe15a8d37d960029b90aa01c709b16bc5216e7050656a0f",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"a1-32c8ece92518d0a2\"",
-    "last_modified": "Mon, 15 Jan 2024 01:18:27 GMT"
+    "etag": "\"e1-c4ca93f5fc0fad42\"",
+    "last_modified": "Mon, 15 Apr 2024 10:01:06 GMT"
    },
    {
     "path": "/.env.backup",
     "ip": "198.51.4.7",
-    "body_sha256": "fbf1bfc2084b20823641b1fff2e32a0baaee9039af725fdcb06796a2b459fbba",
+    "body_sha256": "5e43167a49eddacbcb6a474dd8aadc87e50b433afa8e1cd24bf490acf993b172",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"a1-65da2bf9379b3913\"",
-    "last_modified": "Sun, 10 Mar 2024 10:05:07 GMT"
+    "etag": "\"e1-74f77d401edde015\"",
+    "last_modified": "Mon, 11 Mar 2024 19:47:46 GMT"
    },
    {
     "path": "/.env.bak",
     "ip": "2001:db8::6",
-    "body_sha256": "cb0b4555c1dca65f94d6e2d9121a950c8871eff5652ceec82c626df6720ab75d",
+    "body_sha256": "d0354ceb4735a66ece4596a9717bebcd1065eaabdfc6694592d5b6dc0d686818",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"d8-d354e6db4d9e0d3a\"",
-    "last_modified": "Sat, 09 Dec 2023 20:22:36 GMT"
+    "etag": "\"e1-6aef1b0b3a339ff0\"",
+    "last_modified": "Sun, 10 Mar 2024 05:05:15 GMT"
    },
    {
     "path": "/.env.dev",
     "ip": "198.51.6.7",
-    "body_sha256": "1a68067ab8b4d0633e106e0f8dffe92651e47b6e6d3b7c8dc123e4d4f31522e3",
+    "body_sha256": "69333d88a8eed387bc16251c63bc94d95e4e7f6d5e82997b51affd8da0d0a617",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"a1-fc1514286bfaac7b\"",
-    "last_modified": "Mon, 11 Mar 2024 14:10:39 GMT"
+    "etag": "\"e1-27b6dc296da873f5\"",
+    "last_modified": "Tue, 12 Mar 2024 23:53:18 GMT"
    },
    {
     "path": "/.env.local",
     "ip": "198.51.7.7",
-    "body_sha256": "9b4659778418d2065f5afc23a5a38a9a4592f7a9651bf1069a697d6638b0476a",
+    "body_sha256": "05da1463885a8eed52dfb4411384a51700dc663939fd0b7f0a3202d32c085983",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"d8-0db85beb8ad18b78\"",
-    "last_modified": "Fri, 26 Jan 2024 08:07:14 GMT"
+    "etag": "\"e1-546a7d654165ac5f\"",
+    "last_modified": "Fri, 26 Apr 2024 16:49:53 GMT"
    },
    {
     "path": "/.env.prod",
     "ip": "2001:db8::9",
-    "body_sha256": "e5cfb63f64fc7de9b63ca5e40cb1494735ca5d9479a5936b90c8047d6a0a52df",
+    "body_sha256": "1869313d295941959cd09fbb9628051082aad50c3f95ce1c8224f9db28952089",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"a1-8cc68ba41a06f508\"",
-    "last_modified": "Sat, 20 Jan 2024 04:53:32 GMT"
+    "etag": "\"e1-5124df0c9ad601e7\"",
+    "last_modified": "Sat, 20 Apr 2024 13:36:11 GMT"
    },
    {
     "path": "/.env.production",
     "ip": "198.51.9.7",
-    "body_sha256": "5d7db70a1a76b59b05347f82456e08d9dbf2de03d02fe70d292ea59a1a4bb81a",
+    "body_sha256": "78430a3a6d8dc216ad10d709d2fc9276a492b062b8fdf12e0f8e42fd5f8d1280",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"d8-2f69d74fbdf28aa1\"",
-    "last_modified": "Tue, 27 Feb 2024 06:06:05 GMT"
+    "etag": "\"e1-96af9304b69f292c\"",
+    "last_modified": "Wed, 28 Feb 2024 15:48:44 GMT"
    },
    {
     "path": "/.env.save",
     "ip": "198.51.10.7",
-    "body_sha256": "45edf20e6c49d27a7b694be697d0747214269de2ba71b616ecd49ded0fb68d02",
+    "body_sha256": "6f3ad0b11e56a033edf01045f034f3e4d74ac184fd6564fad7dbdf8ebc5b2533",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"d8-381e4aaadd460972\"",
-    "last_modified": "Thu, 14 Dec 2023 01:59:57 GMT"
+    "etag": "\"e1-01acbe41e71dd0f0\"",
+    "last_modified": "Thu, 14 Mar 2024 10:42:36 GMT"
    },
    {
     "path": "/.git/config",
     "ip": "2001:db8::c",
-    "body_sha256": "9aaaaae0acb1ab20d315cbdd58805bb3517523854006eed3f4f2c08f209ec985",
+    "body_sha256": "6865d1183395fb9b3b0fb2368c7e6cd643c291afda112801268770973c57fc7f",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"12b-13668e9ac1c01d16\"",
-    "last_modified": "Wed, 20 Dec 2023 07:18:42 GMT"
+    "etag": "\"130-a512231f77c335dd\"",
+    "last_modified": "Wed, 14 Feb 2024 05:55:59 GMT"
    },
    {
     "path": "/.git/head",
     "ip": "198.51.12.7",
     "body_sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"15-ee5a218dca4a9c87\"",
-    "last_modified": "Thu, 15 Feb 2024 12:15:13 GMT"
+    "etag": "\"15-a8d060e9cf4646c2\"",
+    "last_modified": "Wed, 14 Feb 2024 05:55:59 GMT"
    },
    {
     "path": "/.git/logs/head",
     "ip": "198.51.13.7",
-    "body_sha256": "a49350b671a2f8bc299713d3215b8c64ea9b1f22cf518e2981e6121c2f617d21",
+    "body_sha256": "7dc11e2811ee30e51102f6d8f7b8f00f04eea751b3c4e6039932f67d25932947",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"db-031cdbacc6151104\"",
-    "last_modified": "Sun, 03 Mar 2024 23:24:06 GMT"
+    "etag": "\"e1-af671e17186f401b\"",
+    "last_modified": "Wed, 14 Feb 2024 05:55:59 GMT"
    },
    {
     "path": "/.gitlab-ci.yml",
     "ip": "2001:db8::f",
-    "body_sha256": "7b963b839a2dcdb65c006bb22982274c0ea8a5eae3cdf5f84a24ab5a42abb09c",
+    "body_sha256": "455c2d6090f6ad91c6ae2c37d77e6ad863fce1b39fd70e65360618a540deb144",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"eb-84da21c891ce2ef7\"",
-    "last_modified": "Fri, 24 May 2024 19:20:17 GMT"
+    "etag": "\"eb-b81008cabe85fd5d\"",
+    "last_modified": "Mon, 26 Feb 2024 06:02:56 GMT"
    },
    {
     "path": "/.htpasswd",
     "ip": "198.51.15.7",
-    "body_sha256": "b67c3ae4bc906e1c3272db66c9bd3030bb1b893eb052cb9c1f19c07b0baf28e7",
+    "body_sha256": "4e12eaafd2af492474a41505dec1f3bef189e771d15fb16d4e27e10d5ed24b44",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"2c-6f1c0891d87df9eb\"",
-    "last_modified": "Thu, 28 Mar 2024 10:51:07 GMT"
+    "etag": "\"2c-fe8b5d7ef5b5a6f7\"",
+    "last_modified": "Fri, 29 Mar 2024 20:33:46 GMT"
    },
    {
     "path": "/.kube/config",
     "ip": "198.51.16.7",
-    "body_sha256": "a52ec4e0a836e07627c4db2afe4ce52274b535e61567da6a55b7c0b93b7ef5d1",
+    "body_sha256": "07da2e9b92876b83b86a3a6bf8f54eda579d85fe7322b5fbd47c3890347998dd",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"10e-d2fe68847a730063\"",
-    "last_modified": "Sat, 13 Apr 2024 08:03:50 GMT"
+    "etag": "\"10e-4207653851dafb91\"",
+    "last_modified": "Sun, 14 Apr 2024 17:46:29 GMT"
    },
    {
     "path": "/.npmrc",
     "ip": "2001:db8::12",
-    "body_sha256": "b2bc58a2fe238cbbb8eb881bd2e1e75eb5948cd5c19dc3f2e73d7788603b8c19",
+    "body_sha256": "7c82e0fb772a6cd915bed6d4d688a7c18b79d3f61d88b67534315ffcc677c3f1",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"7b-2270d71c531202b6\"",
-    "last_modified": "Sat, 06 Jan 2024 03:54:35 GMT"
+    "etag": "\"7b-7420b121088efad2\"",
+    "last_modified": "Sat, 06 Apr 2024 12:37:14 GMT"
    },
    {
     "path": "/.ssh/id_ed25519",
     "ip": "198.51.18.7",
-    "body_sha256": "d84c2d01da17a4b9b7bf972139fc8de13f3399cbbb4e091fbc7ee8b149c41163",
+    "body_sha256": "3bf00ec77b127970af10a4a960c4ac354b47f5bea50a451ee1bdf40a7c893cc6",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"51-68a732b1ee7eaae3\"",
-    "last_modified": "Mon, 29 Jan 2024 01:14:46 GMT"
+    "etag": "\"51-4788bd7ca6de14cf\"",
+    "last_modified": "Mon, 29 Apr 2024 09:57:25 GMT"
    },
    {
     "path": "/.ssh/id_rsa",
     "ip": "198.51.19.7",
-    "body_sha256": "5f526b466243abe2d56297d27e60e4a04be045bd332cdcc4eb5518daca5de800",
+    "body_sha256": "8929a3cb9f928b02cebfa1e1ba0b73c9c879f15b1ae473fdacabb3cdfafb225c",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"51-402ddc6bf169fff2\"",
-    "last_modified": "Thu, 30 Nov 2023 08:09:44 GMT"
+    "etag": "\"51-91e3ee40267ebd18\"",
+    "last_modified": "Thu, 29 Feb 2024 16:52:23 GMT"
    },
    {
     "path": "/.svn/entries",
     "ip": "2001:db8::15",
     "body_sha256": "a1fb50e6c86fae1679ef3351296fd6713411a08cf8dd1790a4fd05fae8688164",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"3-5820b4f66e8f0fdb\"",
-    "last_modified": "Thu, 28 Dec 2023 17:40:46 GMT"
+    "etag": "\"3-380ab77d7fd15d63\"",
+    "last_modified": "Fri, 29 Mar 2024 02:23:25 GMT"
    },
    {
     "path": "/.travis.yml",
     "ip": "198.51.21.7",
-    "body_sha256": "0f2b773d76f3b01c4dabb9bb6bef0dfc184161d489800db8ae7fa4e225c391fb",
+    "body_sha256": "5b9dcae19865f248cdb757b10fe38e56bce9f4061ee993272eb91cc4f45addc5",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"eb-3236616b26a4f794\"",
-    "last_modified": "Thu, 14 Mar 2024 17:37:03 GMT"
+    "etag": "\"eb-7e148d5b7e21e861\"",
+    "last_modified": "Sat, 16 Mar 2024 03:19:42 GMT"
    },
    {
     "path": "/.vscode/sftp.json",
     "ip": "198.51.22.7",
-    "body_sha256": "11f41ba1431123f949b9f54a5c6aab89c4d2a02bc7aba3ba98c951200d336ef9",
+    "body_sha256": "c27fdafa1914ee3504fd310568e9ec027af3ec2f021b32b6e87443ba880ca2a7",
     "content_type": "application/json; charset=utf-8",
-    "etag": "\"f2-1c9df502e772f2bb\"",
-    "last_modified": "Tue, 28 Nov 2023 15:44:52 GMT"
+    "etag": "\"f2-c4d0add8c9f55dd1\"",
+    "last_modified": "Wed, 28 Feb 2024 00:27:31 GMT"
    },
    {
     "path": "/actuator/env",
     "ip": "2001:db8::18",
-    "body_sha256": "d8436d6d151a72a3c80a438be5b5f4a9f6eee6228061b2e9a411f217add207e0",
+    "body_sha256": "1e0b2b7b34efdbbbbda79adb0ac7963685796c8b883ddb0c78f647e1772ab75d",
     "content_type": "application/json; charset=utf-8",
-    "etag": "\"13a-4f0271a834570de7\"",
-    "last_modified": "Tue, 02 Jan 2024 14:16:59 GMT"
+    "etag": "\"242-59def979f3aaad43\"",
+    "last_modified": "Tue, 02 Apr 2024 22:59:38 GMT"
    },
    {
     "path": "/backup.sql",
     "ip": "198.51.24.7",
-    "body_sha256": "8811bda9f807eba15ab73fa0b4402edd94c2ffe2a7bc7c386ebe74df9b2a321a",
+    "body_sha256": "66e3b9e2f7580027a67d262945ec30d25f257f4051df6c0da03bfa6ab635d351",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"1d2-b72ca0e0bd72e4ee\"",
-    "last_modified": "Tue, 16 Apr 2024 00:29:38 GMT"
+    "etag": "\"2f8-2be166f6dec56d94\"",
+    "last_modified": "Wed, 17 Apr 2024 10:12:17 GMT"
    },
    {
     "path": "/database.sql",
     "ip": "198.51.25.7",
-    "body_sha256": "338d09465e6d896824ce75f2b0b3743ee11a9ac3e309d03ab152a15866b88d07",
+    "body_sha256": "a9b936d16d75a27ecf8e7a123611a4c4a78dcf082ee9370629449b84887b56db",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"1d2-d2cf8d56de20aede\"",
-    "last_modified": "Sun, 07 Apr 2024 07:57:25 GMT"
+    "etag": "\"2f8-e51b72fb478e2e15\"",
+    "last_modified": "Mon, 08 Apr 2024 17:40:04 GMT"
    },
    {
     "path": "/db.sql",
     "ip": "2001:db8::1b",
-    "body_sha256": "4ec34b96c2ae37fc3717d331c719e5eed6e48f728b9bc3b7a46f6be23f2cdf18",
+    "body_sha256": "97415705277810979e7f3b84b1ae056680cb2a15ea29bf26f2df1098add1c2dd",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"1d2-c46d1a1cd5f99d7d\"",
-    "last_modified": "Mon, 01 Apr 2024 22:29:46 GMT"
+    "etag": "\"2f8-1440270c4bf10672\"",
+    "last_modified": "Wed, 03 Apr 2024 08:12:25 GMT"
    },
    {
     "path": "/dump.sql",
     "ip": "198.51.27.7",
-    "body_sha256": "11d78fa63b3dc5d5b36e1f133dbd5170a941758d9cc884d0609afb058f84ef52",
+    "body_sha256": "d55fc8e65ea35426704527ac89a7ae0eaa142b1257bf8e92c0aeec4680e6d34b",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"1d2-e691e84add281de2\"",
-    "last_modified": "Sun, 24 Dec 2023 23:05:04 GMT"
+    "etag": "\"2f8-6a43e7148e6c2a03\"",
+    "last_modified": "Mon, 25 Mar 2024 07:47:43 GMT"
    },
    {
     "path": "/id_rsa",
     "ip": "198.51.28.7",
-    "body_sha256": "656c11b8272a947fdd80bdea0f5c839c37099377f071737d44973be4a406d1c7",
+    "body_sha256": "c0b4372b35ab41960f9ee8ff83c60b3a634ff8586e5d0ab528ac196728beaf0c",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"51-69085de0ed1d6576\"",
-    "last_modified": "Thu, 09 May 2024 21:12:56 GMT"
+    "etag": "\"51-7b68d1a0dfd68a7e\"",
+    "last_modified": "Sat, 11 May 2024 06:55:35 GMT"
    },
    {
     "path": "/sftp-config.json",
     "ip": "2001:db8::1e",
-    "body_sha256": "4f42a350eb600eee6054acc57df2843a4297270401e0b4c7f281cf83ecf214f5",
+    "body_sha256": "13445c276ab0e2352e68393c318dbe8bada8bf029fa3903b12dd347519fe4bf2",
     "content_type": "application/json; charset=utf-8",
-    "etag": "\"f2-0b8c5752d6ed112e\"",
-    "last_modified": "Thu, 23 Nov 2023 20:33:43 GMT"
+    "etag": "\"f2-2cfd9f3170aaa396\"",
+    "last_modified": "Fri, 23 Feb 2024 05:16:22 GMT"
    },
    {
     "path": "/wp-config.php",
     "ip": "198.51.30.7",
-    "body_sha256": "ded0813e5e663515a64970563d0d332bfd6c26611e526eff6e778643d2684851",
+    "body_sha256": "d8fe257d4d82008a99048f2a59073434c79cc83e3ca0ec24b9d5f4cf28ffa804",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"1b0-ca8eb11220a93139\"",
-    "last_modified": "Sat, 09 Dec 2023 07:05:52 GMT"
+    "etag": "\"1b3-b623d68ac4fbf779\"",
+    "last_modified": "Sat, 09 Mar 2024 15:48:31 GMT"
    },
    {
     "path": "/wp-config.php.bak",
     "ip": "198.51.31.7",
-    "body_sha256": "21f72d7d46eab408953ca3f794b8082693e5a8d99e7b023b197e43c7c87dd238",
+    "body_sha256": "e31ead7be44346dfc73e8c903c3cc5a412de922000dd06307c525a3c1db1a5ef",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"1b0-bde2b380cd7389d8\"",
-    "last_modified": "Wed, 03 Apr 2024 05:19:40 GMT"
+    "etag": "\"1b3-8e14c223cd800739\"",
+    "last_modified": "Thu, 04 Apr 2024 15:02:19 GMT"
    },
    {
     "path": "/wp-config.php.old",
     "ip": "2001:db8::21",
-    "body_sha256": "934acbd08b739b5235713cf675acc9fa215e7a706aa632c62fef3e52da969e10",
+    "body_sha256": "fb85a55a8898679c8ae38bddb9f3999900ea0445435330277735893bf5129696",
     "content_type": "text/plain; charset=utf-8",
-    "etag": "\"1b0-9dc89389bca43af0\"",
-    "last_modified": "Sat, 11 May 2024 21:00:17 GMT"
+    "etag": "\"1b3-ada55dc1b6b367cc\"",
+    "last_modified": "Mon, 13 May 2024 06:42:56 GMT"
    }
+  ],
+  "one_client": {
+   "ip": "198.51.100.44",
+   "same_body": [
+    [
+     "/.env",
+     "/.env.bak",
+     "/.env.production"
+    ],
+    [
+     "/backup.sql"
+    ],
+    [
+     "/wp-config.php",
+     "/wp-config.php.bak"
+    ]
+   ],
+   "same_date": [
+    "/.git/config",
+    "/.git/head",
+    "/.git/logs/head"
+   ],
+   "files": [
+    {
+     "path": "/.env",
+     "texts": [
+      "y3hm_49b90f95bace7ca95a08ae7bebf4e8e4",
+      "db01.internal",
+      "webapp",
+      "service"
+     ],
+     "body_sha256": "e1f5b5b0ed1c51f68092db6c8602f3dd7b6b89464cd8f88e502f1d684257e7fb",
+     "etag": "\"e1-7bd8f3289730b690\"",
+     "last_modified": "Mon, 15 Apr 2024 10:01:06 GMT"
+    },
+    {
+     "path": "/.env.bak",
+     "texts": [
+      "y3hm_49b90f95bace7ca95a08ae7bebf4e8e4",
+      "db01.internal",
+      "webapp",
+      "service"
+     ],
+     "body_sha256": "e1f5b5b0ed1c51f68092db6c8602f3dd7b6b89464cd8f88e502f1d684257e7fb",
+     "etag": "\"e1-7bd8f3289730b690\"",
+     "last_modified": "Sun, 10 Mar 2024 05:05:15 GMT"
+    },
+    {
+     "path": "/.env.production",
+     "texts": [
+      "y3hm_49b90f95bace7ca95a08ae7bebf4e8e4",
+      "db01.internal",
+      "webapp",
+      "service"
+     ],
+     "body_sha256": "e1f5b5b0ed1c51f68092db6c8602f3dd7b6b89464cd8f88e502f1d684257e7fb",
+     "etag": "\"e1-7bd8f3289730b690\"",
+     "last_modified": "Wed, 28 Feb 2024 15:48:44 GMT"
+    },
+    {
+     "path": "/actuator/env",
+     "texts": [
+      "y3hm_49b90f95bace7ca95a08ae7bebf4e8e4",
+      "jdbc:postgresql://db01.internal:5432/service",
+      "\"value\":\"webapp\""
+     ],
+     "body_sha256": "1b962652a21f40ea8ede7c45fc3fd5367898ddb7c37904f973e15dbd4df92c25",
+     "etag": "\"242-adbf5713d542d3cd\"",
+     "last_modified": "Tue, 02 Apr 2024 22:59:38 GMT"
+    },
+    {
+     "path": "/backup.sql",
+     "texts": [
+      "Owner: webapp",
+      "\\connect service",
+      "-- Started on 2024-04-17 10:12:17 UTC"
+     ],
+     "body_sha256": "e04256d4e502d6911d9e5d1f044aabe7421db9bd10d32a343fbd5b0e2d236478",
+     "etag": "\"2f8-bc8ffdda99dd7788\"",
+     "last_modified": "Wed, 17 Apr 2024 10:12:17 GMT"
+    },
+    {
+     "path": "/dump.sql",
+     "texts": [
+      "Owner: webapp",
+      "\\connect service",
+      "-- Completed on 2024-03-25 07:47:43 UTC"
+     ],
+     "body_sha256": "14b568c713b2b8ce9a1088ac7fb73da2822446a9c2696497de3b95bed76ea7c4",
+     "etag": "\"2f8-9886cef64d1b3aa1\"",
+     "last_modified": "Mon, 25 Mar 2024 07:47:43 GMT"
+    },
+    {
+     "path": "/.git/config",
+     "texts": [
+      "https://deploy:y3hm_1bd04631fc4a86b5b2466a6f7bf28fb2@code.internal/team/service.git",
+      "[branch \"main\"]"
+     ],
+     "body_sha256": "705d0d4eb1d0b737b0f8f42726256863c357bed48388afb6fd7c3ca2551ac093",
+     "etag": "\"130-8a239765a1a31042\"",
+     "last_modified": "Wed, 14 Feb 2024 05:55:59 GMT"
+    },
+    {
+     "path": "/.git/head",
+     "texts": [
+      "ref: refs/heads/main\n"
+     ],
+     "body_sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80",
+     "etag": "\"15-a8d060e9cf4646c2\"",
+     "last_modified": "Wed, 14 Feb 2024 05:55:59 GMT"
+    },
+    {
+     "path": "/.git/logs/head",
+     "texts": [
+      "https://deploy:y3hm_1bd04631fc4a86b5b2466a6f7bf28fb2@code.internal/team/service.git",
+      " e526d79f4ff0d959b1bffba7fb9519ea68ea48fa deploy <deploy@code.internal> 1707890159 +0000"
+     ],
+     "body_sha256": "06379cfa11acbf24baa740bf5bb9a83706c864ab08eed0ba88fc3cfb24fc9c66",
+     "etag": "\"e1-6e4defc2787071df\"",
+     "last_modified": "Wed, 14 Feb 2024 05:55:59 GMT"
+    },
+    {
+     "path": "/.aws/credentials",
+     "texts": [
+      "aws_access_key_id = AKIA5GRNQIQL5CN2R4YO\n"
+     ],
+     "body_sha256": "6ac1e4a43aa27fbae9cbeb546de20c2c2e8f4956af817eb84b35336a0bae037e",
+     "etag": "\"71-476faa3baa09e072\"",
+     "last_modified": "Sun, 10 Mar 2024 17:08:23 GMT"
+    },
+    {
+     "path": "/.docker/config.json",
+     "texts": [
+      "ZGVwbG95OnkzaG1fYzk0OGZmM2YwNmMzMDE0ZWQxNWZmOGViZGFiNDM2Mzc="
+     ],
+     "body_sha256": "5013221abeb00d4ccc1a398df5d3666a7d0f4a7293d4457202cb09160b91a565",
+     "etag": "\"7a-20160b45b1663dfb\"",
+     "last_modified": "Thu, 15 Feb 2024 20:34:06 GMT"
+    }
+   ]
+  },
+  "planted": [
+   {
+    "label": "crm-admin",
+    "kind": "key",
+    "value": "sk_y3hm_7222fc6f677627ea7834960ac2860f94908494d43107b3d3c2bd"
+   },
+   {
+    "label": "a",
+    "kind": "bearer",
+    "value": "y3hm_89bd9a65bd28d549877845de25505c34bbc4"
+   },
+   {
+    "label": "vault.root_1",
+    "kind": "session",
+    "value": "y3hm_c40ab3b31b99112cd5579daff266d681073872b46e6d56ae44e59e5258"
+   },
+   {
+    "label": "xxxxxxxxxxxxxxxxxxxxxxxx",
+    "kind": "reset",
+    "value": "y3hm_bc1025337962dc1c45f02e66c7ab1ab7a3395e6a6cc0fa9a4833a30479aa46045b4fbfe7da6d048ea4"
+   },
+   {
+    "label": "0day",
+    "kind": "key",
+    "value": "sk_y3hm_8951b95a062410482ff4e76411be1e2ab598025a23"
+   }
+  ],
+  "planted_refused": [
+   [
+    "",
+    "key"
+   ],
+   [
+    "Admin",
+    "key"
+   ],
+   [
+    "-a",
+    "key"
+   ],
+   [
+    "aaaaaaaaaaaaaaaaaaaaaaaaa",
+    "key"
+   ],
+   [
+    "a b",
+    "key"
+   ],
+   [
+    "ok",
+    "password"
+   ],
+   [
+    "ok",
+    ""
+   ]
   ]
  },
  "header_shape": [
@@ -4060,7 +4455,7 @@
     "origin": "https://app.example.com",
     "upgrade-insecure-requests": "1"
    },
-   "want": ""
+   "want": "au|ck"
   },
   {
    "headers": {
@@ -4069,6 +4464,120 @@
     "sec-fetch-dest": " Script "
    },
    "want": "ac:html|al|sf:xsite"
+  },
+  {
+   "headers": {
+    "accept": "application/json",
+    "authorization": "Bearer made-up"
+   },
+   "want": "ac:json|au"
+  },
+  {
+   "headers": {
+    "accept": "text/html",
+    "accept-language": "en",
+    "sec-fetch-site": "same-origin",
+    "sec-ch-ua": "x",
+    "cookie": "a=1"
+   },
+   "want": "ac:html|al|sf|ch|ck"
+  },
+  {
+   "headers": {
+    "authorization": ""
+   },
+   "want": "au"
+  },
+  {
+   "headers": {
+    "proxy-authorization": "Basic eDp5",
+    "x-api-key": "k",
+    "set-cookie": "a=1"
+   },
+   "want": ""
+  }
+ ],
+ "shape_path": [
+  {
+   "in": "/wp-login.php",
+   "out": "/wp-login.php"
+  },
+  {
+   "in": "/Team/Deploy.yml",
+   "out": "/Team/Deploy.yml"
+  },
+  {
+   "in": "/README.md",
+   "out": "/~9"
+  },
+  {
+   "in": "/WEB-INF/web.xml",
+   "out": "/~7/web.xml"
+  },
+  {
+   "in": "/.Env",
+   "out": "/.Env"
+  },
+  {
+   "in": "/Old/Export_2024.csv",
+   "out": "/Old/~15"
+  },
+  {
+   "in": "/Old/Export_24.csv",
+   "out": "/Old/Export_24.csv"
+  },
+  {
+   "in": "/phpMyAdmin/index.php",
+   "out": "/~10/index.php"
+  },
+  {
+   "in": "/reset/aB3xYz9QwErT",
+   "out": "/reset/~12"
+  },
+  {
+   "in": "/invite/ABCD-EFGH-JKLM",
+   "out": "/invite/~14"
+  },
+  {
+   "in": "/u/johnSmith",
+   "out": "/u/~9"
+  },
+  {
+   "in": "/u/JOHNsmith",
+   "out": "/u/~9"
+  },
+  {
+   "in": "/a/ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+   "out": "/a/~26"
+  },
+  {
+   "in": "/files/R\u00e9sum\u00e9.pdf",
+   "out": "/files/~10"
+  },
+  {
+   "in": "/Team/Deploy.yml",
+   "words": false,
+   "out": "/~4/~10"
+  },
+  {
+   "in": "/API/v1/Users/1234567",
+   "out": "/~3/v1/Users/~7"
+  },
+  {
+   "in": "/",
+   "out": "/"
+  },
+  {
+   "in": "/Jane.Doe/Profile",
+   "out": "/Jane.Doe/Profile"
+  },
+  {
+   "in": "/My-File_Name.Bak",
+   "out": "/My-File_Name.Bak"
+  },
+  {
+   "in": "/a/Ab1C",
+   "out": "/a/~4"
   }
  ]
 }

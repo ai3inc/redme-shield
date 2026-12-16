@@ -1873,4 +1873,103 @@ class EngineTest < Minitest::Test
       assert_equal 403, hit(shield(state_dir: dir), '/', '2001:db8:5:6::1'), 'control'
     end
   end
+
+  # ---- 6.4.3: planted canaries, and decoys that agree with each other ----------------------------------------------
+
+  def test_a_tool_that_submits_a_planted_canary_is_quarantined_and_reported_with_the_label_never_with_the_value
+    events = []
+    s = shield(on_event: ->(e) { events << e unless e[:type] == 'log' })
+    value = s.plant_canary('crm-admin', 'key')
+    tool = env_for('/Login', '45.9.70.1', 'REQUEST_METHOD' => 'POST', 'QUERY_STRING' => 'next=/', 'HTTP_USER_AGENT' => 'made-up-tool/1.0')
+    refute s.decoy_credential?('correct horse battery staple, and a few more words to be long enough', tool)
+    refute s.blocked(ip: '45.9.70.1')
+    assert s.decoy_credential?(value, tool)
+    assert s.blocked(ip: '45.9.70.1')
+    assert_equal 403, hit(s, '/', '45.9.70.1')
+    assert_equal [['quarantine', '45.9.70.1', '/login', 'canary'], ['canary_trip', '45.9.70.1', '/login', 'planted:crm-admin']], events.first(2).map { |e| [e[:type], e[:ip], e[:path], e[:rule]] }
+    refute_includes events.inspect + s.stats.inspect, value, 'the value is in no event and no statistic'
+    # the plain form of a request, a request object, and a canary taken from a decoy
+    assert s.decoy_credential?(value, { client_ip: '45.9.70.2', headers: {}, path: '/api/token' })
+    assert s.blocked(ip: '45.9.70.2')
+    assert s.decoy_credential?(value, Struct.new(:env).new(env_for('/login', '45.9.70.5')))
+    assert s.blocked(ip: '45.9.70.5')
+    from_decoy = TOKEN.match(s.decide_request(path: '/.env', client_ip: '45.9.70.3').body)[0]
+    assert s.decoy_credential?(from_decoy, { client_ip: '45.9.70.4', headers: {}, path: '/login' })
+    assert s.blocked(ip: '45.9.70.4')
+  end
+
+  def test_nobody_is_quarantined_for_a_form_a_browser_submitted_for_a_protected_caller_or_when_no_request_is_given
+    events = []
+    s = shield(on_event: ->(e) { events << e unless e[:type] == 'log' }, allow_ips: ['45.9.71.9'], is_protected: ->(env) { !env['HTTP_X_SESSION'].to_s.empty? })
+    value = s.plant_canary('reset-row', 'reset')
+    assert s.decoy_credential?(value)
+    assert s.decoy_credential?(value, nil)
+    assert_equal [], events, 'without a request nothing happens besides the answer'
+    [{ 'HTTP_ORIGIN' => 'https://other.example' }, { 'HTTP_SEC_FETCH_SITE' => 'same-origin' }, { 'HTTP_UPGRADE_INSECURE_REQUESTS' => '1' }].each do |hd|
+      assert s.decoy_credential?(value, env_for('/login', '45.9.71.1', hd))
+      refute s.blocked(ip: '45.9.71.1'), hd.inspect
+    end
+    assert_equal [['canary_seen', 'browser (planted:reset-row)']] * 3, events.map { |e| [e[:type], e[:rule]] }
+    assert_equal 3, s.stats[:canary_seen]
+    [['45.9.71.9', {}], ['45.9.71.2', { 'HTTP_X_SESSION' => '1' }], ['10.0.0.7', {}], ['127.0.0.1', {}]].each do |ip, hd|
+      assert s.decoy_credential?(value, env_for('/login', ip, hd))
+      refute s.blocked(ip: ip), ip
+    end
+  end
+
+  def test_decoy_credential_never_raises_costs_nothing_without_the_prefix_and_does_nothing_on_a_disabled_engine
+    s = shield
+    value = s.plant_canary('a')
+    hmacs = 0
+    s.define_singleton_method(:h) do |label|
+      hmacs += 1
+      super(label)
+    end
+    [nil, 7, {}, [], '', 'x' * 36, 'x' * 100_000, :sym, "#{s.prefix}-not-the-form-#{'0' * 40}", "\xff".b * 60].each do |v|
+      refute s.decoy_credential?(v, { client_ip: '45.9.72.1', headers: {}, path: '/' })
+    end
+    assert_equal 0, hmacs, 'no keyed hash for a value without the prefix and the form'
+    refute s.decoy_credential?("#{s.prefix}_#{'0' * 32}")
+    assert_equal 2, hmacs, 'a look-alike costs the two checks of one candidate'
+    [7, 'x', [], { headers: 7 }, { 'REMOTE_ADDR' => 7 }, Object.new].each { |bad| assert_includes [true, false], s.decoy_credential?(value, bad) }
+    off = shield(disabled: true)
+    assert off.decoy_credential?(value, env_for('/', '45.9.72.2'))
+    refute shield.blocked(ip: '45.9.72.2')
+    observe = shield(mode: 'observe')
+    assert observe.decoy_credential?(value, env_for('/', '45.9.72.3'))
+    assert_equal 'pass', hit(observe, '/', '45.9.72.3'), 'observe: reported, nobody refused'
+    assert_operator observe.stats[:observe][:would_block], :>=, 1
+  end
+
+  def test_a_decoy_and_its_headers_agree
+    s = shield(mode: 'observe')
+    mw = RedmeShield::Middleware.new(APP, shield: s)
+    get = ->(path, headers = {}, method = 'GET') { mw.call(env_for(path, '45.9.80.1', { 'REQUEST_METHOD' => method }.merge(headers))) }
+    %w[/.env /.git/config /backup.sql /.docker/config.json /wp-config.php].each do |path|
+      status, hdr, body = get.call(path)
+      full = body.join
+      etag = hdr['etag']
+      assert_equal 200, status
+      assert_equal %w[cache-control content-length content-type etag last-modified x-robots-tag], hdr.keys.sort
+      assert_equal full.bytesize, etag.delete('"').split('-')[0].to_i(16), 'the validator names the size of the body'
+      assert_equal full.bytesize.to_s, hdr['content-length']
+      JSON.parse(full) if hdr['content-type'].start_with?('application/json')
+      assert_equal [status, hdr, body], get.call(path), 'the same request again: the same answer'
+      assert_equal [200, hdr, []], get.call(path, {}, 'HEAD'), 'HEAD: the headers of GET, the length included'
+      [etag, "W/#{etag}", %("zz", #{etag}), %("zz" , W/#{etag} , "yy"), '*'].each do |inm|
+        %w[GET HEAD].each do |method|
+          st, h2, b2 = get.call(path, { 'HTTP_IF_NONE_MATCH' => inm }, method)
+          assert_equal [304, []], [st, b2], "#{method} #{inm}"
+          assert_equal [etag, hdr['last-modified'], nil, nil], [h2['etag'], h2['last-modified'], h2['content-type'], h2['content-length']]
+        end
+      end
+      ['"zz"', etag[0..-3], %(#{etag[0..-2]}0"), %("#{'z' * 2000}", #{etag})].each { |inm| assert_equal 200, get.call(path, { 'HTTP_IF_NONE_MATCH' => inm })[0], inm[0, 30] }
+      assert_equal 304, get.call(path, { 'HTTP_IF_MODIFIED_SINCE' => hdr['last-modified'] })[0]
+      assert_equal 200, get.call(path, { 'HTTP_IF_MODIFIED_SINCE' => 'Thu, 01 Jan 1970 00:00:00 GMT' })[0]
+      assert_equal 200, get.call(path, { 'HTTP_IF_MODIFIED_SINCE' => hdr['last-modified'], 'HTTP_IF_NONE_MATCH' => '"zz"' })[0], 'If-None-Match decides when both are sent'
+      assert_equal 200, get.call(path, { 'HTTP_IF_NONE_MATCH' => etag }, 'POST')[0], 'only GET and HEAD are conditional'
+      st, h3, b3 = get.call(path, { 'HTTP_RANGE' => 'bytes=0-9' })
+      assert_equal [200, full, nil, nil], [st, b3.join, h3['accept-ranges'], h3['content-range']], 'no ranges are offered, and a Range request gets the whole file'
+    end
+  end
 end

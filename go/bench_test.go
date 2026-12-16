@@ -84,7 +84,7 @@ func BenchmarkNormal(b *testing.B) {
 
 func BenchmarkNormalBigLists(b *testing.B) {
 	sh := New("https://redme.ai", "", "")
-	sh.lists = compile(benchBigLists())
+	sh.lists = compile(benchBigLists(), false)
 	benchRun(b, sh, func(i int) *http.Request { return benchReq(i, "/api/orders?id=1&page=2", "", benchUA) }, false)
 }
 
@@ -99,7 +99,7 @@ func BenchmarkNormalProxied(b *testing.B) {
 
 func BenchmarkBigHeaders8kBigLists(b *testing.B) {
 	sh := New("https://redme.ai", "", "")
-	sh.lists = compile(benchBigLists())
+	sh.lists = compile(benchBigLists(), false)
 	ua := "Mozilla/5.0 " + strings.Repeat("x", 8000)
 	q := "/search?q=" + strings.Repeat("a", 8000)
 	benchRun(b, sh, func(i int) *http.Request { return benchReq(i, q, "", ua) }, false)
@@ -107,7 +107,7 @@ func BenchmarkBigHeaders8kBigLists(b *testing.B) {
 
 func BenchmarkBigHeaders900kBigLists(b *testing.B) {
 	sh := New("https://redme.ai", "", "")
-	sh.lists = compile(benchBigLists())
+	sh.lists = compile(benchBigLists(), false)
 	ua := "Mozilla/5.0 " + strings.Repeat("x", 900000)
 	benchRun(b, sh, func(i int) *http.Request { return benchReq(i, "/search?q=1", "", ua) }, false)
 }

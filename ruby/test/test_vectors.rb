@@ -35,14 +35,14 @@ def mk_shield(cfg = {}, **extra)
   RedmeShield::Shield.new(**o)
 end
 
-def call_step(mw, step, bodies)
+def call_step(mw, step, bodies, shield = nil)
   headers = { 'host' => 'app.example.com' }
   (step['headers'] || {}).each { |k, v| headers[k.downcase] = v }
   pad = 'x' * (step['canary_pad'] || 0)
   query = step['query'].to_s
   path = step['path']
-  if step.key?('canary_from')
-    tok = TOKEN_RX.match(bodies[step['canary_from']])[0]
+  if step.key?('canary_from') || step['planted']
+    tok = step['planted'] ? shield.plant_canary(*step['planted']) : TOKEN_RX.match(bodies[step['canary_from']])[0]
     case step['canary_in']
     when 'basic' then headers['authorization'] = "Basic #{["ci:#{tok}"].pack('m0')}"
     when 'bearer_after_basic', 'bearer_after_basic_lines' then headers['authorization'] = "Basic #{['ci:pw'].pack('m0')}, Bearer #{tok}"
@@ -143,10 +143,16 @@ class SharedVectorsTest < Minitest::Test
       assert_equal true, s.refresh_now, 'lists fed through the real refresh path' if sc['lists'] && !(sc['config'] || {})['disabled']
       mw = RedmeShield::Middleware.new(APP, shield: s)
       bodies = []
+      # Bounded work, counted: the keyed hashes one request may cost, whatever it carries. (A time limit says more
+      # about how busy the machine is than about the engine.)
+      hmacs = 0
+      s.define_singleton_method(:h) do |label|
+        hmacs += 1
+        super(label)
+      end
       sc['steps'].each_with_index do |step, i|
-        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        r = call_step(mw, step, bodies)
-        ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000
+        before = hmacs
+        r = call_step(mw, step, bodies, s)
         bodies << r[:body]
         assert_equal step['want'], r[:got], "step #{i} #{step['peer']} #{step['path'].to_s[0, 40]}"
         if step['want'] == 200
@@ -162,7 +168,7 @@ class SharedVectorsTest < Minitest::Test
         end
         refute_includes r[:body], step['body_not_contains'] if step['body_not_contains']
         assert_includes r[:body], step['body_contains'] if step['body_contains']
-        assert_operator ms, :<, sc['max_ms_per_step'], "step #{i} took #{ms.round(1)}ms" if sc['max_ms_per_step']
+        assert_operator hmacs - before, :<=, 64, "step #{i} computed #{hmacs - before} keyed hashes" if sc['max_ms_per_step']
       end
       st = s.stats
       want = sc['stats'] || {}
@@ -189,6 +195,60 @@ class SharedVectorsTest < Minitest::Test
       assert_equal c['last_modified'], d.headers['last-modified']
     end
     assert_equal sv['mint_env_203_0_113_10'], mk_shield({}, seed: sv['seed']).mint_canary('203.0.113.10', 'env')
+  end
+
+  def test_what_a_reported_path_looks_like
+    V['shape_path'].each { |c| assert_equal c['out'], RedmeShield.shape_path(c['in'], c['words'] != false), c['in'] }
+  end
+
+  def test_one_client_finds_the_same_made_up_server_behind_every_decoy
+    sv = V['seeded']
+    oc = sv['one_client']
+    # observe: the client is not refused after its first decoy, so it can read them all
+    s = mk_shield({ 'mode' => 'observe' }, seed: sv['seed'])
+    get = ->(path, ip = oc['ip'], sh = s) { sh.decide_request(path: path, client_ip: ip) }
+    oc['files'].each do |f|
+      d = get.call(f['path'])
+      f['texts'].each { |t| assert_includes d.body, t, f['path'] }
+      assert_equal f['body_sha256'], Digest::SHA256.hexdigest(d.body), f['path']
+      assert_equal f['etag'], d.headers['etag']
+      assert_equal f['last_modified'], d.headers['last-modified']
+      # the same file again, and from another worker of the installation: the same bytes and validators
+      [get.call(f['path']), get.call(f['path'], oc['ip'], mk_shield({ 'mode' => 'observe' }, seed: sv['seed']))].each do |again|
+        assert_equal [d.body, d.headers], [again.body, again.headers], f['path']
+      end
+      assert_equal d.body.bytesize, d.headers['etag'].delete('"').split('-')[0].to_i(16), 'the validator names the size of the body'
+    end
+    oc['same_body'].each do |group|
+      assert_equal 1, group.map { |p| [get.call(p).body, get.call(p).headers['etag']] }.uniq.length, group.join(' ')
+    end
+    assert_equal 1, oc['same_date'].map { |p| get.call(p).headers['last-modified'] }.uniq.length, 'the files of a clone carry one date'
+    other = get.call('/.env', '198.51.100.45').body
+    refute_equal other, get.call('/.env').body
+    oc['files'][0]['texts'][1..].each { |t| assert_includes other, t }
+    %w[/.env /wp-config.php /.aws/credentials].each do |p|
+      toks = get.call(p).body.scan(TOKEN_RX)
+      assert_equal toks.uniq.length, toks.length, "#{p}: no secret stands twice"
+    end
+  end
+
+  def test_a_planted_canary_is_the_same_value_in_every_engine_and_says_which_one_it_is
+    sv = V['seeded']
+    s = mk_shield({}, seed: sv['seed'])
+    other = mk_shield({}, seed: 'another-installation-seed-000000')
+    sv['planted'].each do |c|
+      assert_equal c['value'], s.plant_canary(c['label'], c['kind'])
+      assert s.verify_canary(c['value'])
+      assert s.decoy_credential?(c['value'])
+      assert s.is_decoy_credential(c['value'])
+      core = c['value'].delete_prefix('sk_')
+      assert_equal "#{core[5, 12]}t#{c['label']}", s.canary_in(c['value'], [8])
+      refute other.decoy_credential?(c['value'])
+    end
+    (sv['planted_refused'] + [[nil, 'key'], [7, 'key'], ['ok', nil]]).each do |label, kind|
+      assert_raises(ArgumentError, "#{label.inspect}/#{kind.inspect}") { s.plant_canary(label, kind) }
+    end
+    assert_equal sv['planted'][0]['value'], s.plant_canary('crm-admin'), 'an API key is the default kind'
   end
 
   def test_one_snapshot_is_the_text_the_other_engines_embed

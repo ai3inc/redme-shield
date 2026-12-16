@@ -31,11 +31,16 @@ export const UNSUPPORTED_RUNTIME = false;
 // Decoy table. The same JSON text is embedded in the Node.js, Python and Go engines (one generated source), so the
 // three cannot drift: `paths` maps a request path to a kind, `kinds` holds the content type and one or more
 // bodies for that kind. Every path is one that public scanner wordlists probe and that an application
-// has no reason to serve. Placeholders: {T} canary, {B} base64("ci:" + canary), {H} 40 hex characters,
+// has no reason to serve. `world` holds the lists from which an installation takes the made-up names its decoys agree
+// on. Placeholders: {T} the canary of this kind of file, {T2} a second one, {P} the database password and {G} the
+// repository credential (canaries too, the same in every decoy that names them), {B} base64("<W5>:" + canary),
+// {H} 40 hex characters, {A} an access key id, {W0}…{W6} the names from `world` (database host, user and name,
+// repository host and path, deploy user, branch), {TS} the time of the clone, {DT} the date of the file,
 // {N} operator notice (empty unless `decoyNotice` is set).
-const DECOY_SPEC = JSON.parse("{\"kinds\":{\"actuator_env\":[\"application/json; charset=utf-8\",[\"{\\\"activeProfiles\\\":[\\\"prod\\\"],\\\"propertySources\\\":[{\\\"name\\\":\\\"server.ports\\\",\\\"properties\\\":{\\\"local.server.port\\\":{\\\"value\\\":8080}}},{\\\"name\\\":\\\"systemEnvironment\\\",\\\"properties\\\":{\\\"SPRING_DATASOURCE_PASSWORD\\\":{\\\"value\\\":\\\"{T}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\\"\\\"}}}]}\"]],\"aws_config\":[\"text/plain; charset=utf-8\",[\"[default]\\nregion = us-east-1\\noutput = json\\n\",\"[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n\"]],\"aws_credentials\":[\"text/plain; charset=utf-8\",[\"{N}[default]\\naws_access_key_id = {T}\\naws_secret_access_key = {T}\\n\",\"{N}[default]\\naws_access_key_id = {T}\\naws_secret_access_key = {T}\\nregion = us-east-1\\n\"]],\"ci\":[\"text/plain; charset=utf-8\",[\"stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\\"{T}\\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n\"]],\"docker\":[\"application/json; charset=utf-8\",[\"{\\n\\t\\\"auths\\\": {\\n\\t\\t\\\"registry.internal\\\": {\\n\\t\\t\\t\\\"auth\\\": \\\"{B}\\\"\\n\\t\\t}\\n\\t}\\n}\\n\"]],\"env\":[\"text/plain; charset=utf-8\",[\"{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://app:{T}@db.internal:5432/app\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n\",\"{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST=db.internal\\nDB_USER=app\\nDB_PASSWORD={T}\\nJWT_SECRET={T}\\n\"]],\"git_config\":[\"text/plain; charset=utf-8\",[\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\\"origin\\\"]\\n\\turl = https://ci:{T}@git.internal/platform/app.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"main\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/main\\n\",\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n[remote \\\"origin\\\"]\\n\\turl = https://deploy:{T}@scm.internal/web/site.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"master\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/master\\n\"]],\"git_head\":[\"text/plain; charset=utf-8\",[\"ref: refs/heads/main\\n\",\"ref: refs/heads/master\\n\"]],\"git_logs\":[\"text/plain; charset=utf-8\",[\"0000000000000000000000000000000000000000 {H} deploy <deploy@git.internal> 1718000000 +0000\\tclone: from https://ci:{T}@git.internal/platform/app.git\\n\"]],\"htpasswd\":[\"text/plain; charset=utf-8\",[\"admin:{T}\\n\"]],\"kube\":[\"text/plain; charset=utf-8\",[\"apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n\"]],\"npmrc\":[\"text/plain; charset=utf-8\",[\"registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n\"]],\"php\":[\"text/plain; charset=utf-8\",[\"<?php\\n{N}define( 'DB_NAME', 'wordpress' );\\ndefine( 'DB_USER', 'wp' );\\ndefine( 'DB_PASSWORD', '{T}' );\\ndefine( 'DB_HOST', 'db.internal' );\\ndefine( 'DB_CHARSET', 'utf8mb4' );\\ndefine( 'AUTH_KEY', '{T}' );\\n$table_prefix = 'wp_';\\ndefine( 'WP_DEBUG', false );\\nif ( ! defined( 'ABSPATH' ) ) {\\n\\tdefine( 'ABSPATH', __DIR__ . '/' );\\n}\\nrequire_once ABSPATH . 'wp-settings.php';\\n\"]],\"sftp\":[\"application/json; charset=utf-8\",[\"{\\n    \\\"name\\\": \\\"production\\\",\\n    \\\"host\\\": \\\"sftp.internal\\\",\\n    \\\"protocol\\\": \\\"sftp\\\",\\n    \\\"port\\\": 22,\\n    \\\"username\\\": \\\"deploy\\\",\\n    \\\"password\\\": \\\"{T}\\\",\\n    \\\"remotePath\\\": \\\"/var/www/app\\\",\\n    \\\"uploadOnSave\\\": false\\n}\\n\"]],\"sql\":[\"text/plain; charset=utf-8\",[\"-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)\\n--\\n-- Host: db.internal    Database: app\\n-- ------------------------------------------------------\\n{N}\\nDROP TABLE IF EXISTS `api_keys`;\\nCREATE TABLE `api_keys` (\\n  `id` int NOT NULL AUTO_INCREMENT,\\n  `token` varchar(64) NOT NULL,\\n  PRIMARY KEY (`id`)\\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\\n\\nLOCK TABLES `api_keys` WRITE;\\nINSERT INTO `api_keys` VALUES (1,'{T}');\\nUNLOCK TABLES;\\n\"]],\"ssh\":[\"text/plain; charset=utf-8\",[\"# moved to the deploy vault\\n# vault token: {T}\\n\"]],\"svn\":[\"text/plain; charset=utf-8\",[\"12\\n\"]]},\"paths\":{\"/.aws/config\":\"aws_config\",\"/.aws/credentials\":\"aws_credentials\",\"/.docker/config.json\":\"docker\",\"/.env\":\"env\",\"/.env.backup\":\"env\",\"/.env.bak\":\"env\",\"/.env.dev\":\"env\",\"/.env.local\":\"env\",\"/.env.prod\":\"env\",\"/.env.production\":\"env\",\"/.env.save\":\"env\",\"/.git/config\":\"git_config\",\"/.git/head\":\"git_head\",\"/.git/logs/head\":\"git_logs\",\"/.gitlab-ci.yml\":\"ci\",\"/.htpasswd\":\"htpasswd\",\"/.kube/config\":\"kube\",\"/.npmrc\":\"npmrc\",\"/.ssh/id_ed25519\":\"ssh\",\"/.ssh/id_rsa\":\"ssh\",\"/.svn/entries\":\"svn\",\"/.travis.yml\":\"ci\",\"/.vscode/sftp.json\":\"sftp\",\"/actuator/env\":\"actuator_env\",\"/backup.sql\":\"sql\",\"/database.sql\":\"sql\",\"/db.sql\":\"sql\",\"/dump.sql\":\"sql\",\"/id_rsa\":\"ssh\",\"/sftp-config.json\":\"sftp\",\"/wp-config.php\":\"php\",\"/wp-config.php.bak\":\"php\",\"/wp-config.php.old\":\"php\"}}");
+const DECOY_SPEC = JSON.parse("{\"kinds\":{\"actuator_env\":[\"application/json; charset=utf-8\",[\"{\\\"activeProfiles\\\":[\\\"prod\\\"],\\\"propertySources\\\":[{\\\"name\\\":\\\"server.ports\\\",\\\"properties\\\":{\\\"local.server.port\\\":{\\\"value\\\":8080}}},{\\\"name\\\":\\\"systemEnvironment\\\",\\\"properties\\\":{\\\"SPRING_DATASOURCE_URL\\\":{\\\"value\\\":\\\"jdbc:postgresql://{W0}:5432/{W2}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_URL\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_USERNAME\\\":{\\\"value\\\":\\\"{W1}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_USERNAME\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_PASSWORD\\\":{\\\"value\\\":\\\"{P}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\\"\\\"}}}]}\"]],\"aws_config\":[\"text/plain; charset=utf-8\",[\"[default]\\nregion = us-east-1\\noutput = json\\n\",\"[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n\"]],\"aws_credentials\":[\"text/plain; charset=utf-8\",[\"{N}[default]\\naws_access_key_id = {A}\\naws_secret_access_key = {T}\\n\"]],\"ci\":[\"text/plain; charset=utf-8\",[\"stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\\"{T}\\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n\"]],\"docker\":[\"application/json; charset=utf-8\",[\"{\\n\\t\\\"auths\\\": {\\n\\t\\t\\\"registry.internal\\\": {\\n\\t\\t\\t\\\"auth\\\": \\\"{B}\\\"\\n\\t\\t}\\n\\t}\\n}\\n\"]],\"env\":[\"text/plain; charset=utf-8\",[\"{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://{W1}:{P}@{W0}:5432/{W2}\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n\",\"{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST={W0}\\nDB_USER={W1}\\nDB_NAME={W2}\\nDB_PASSWORD={P}\\nJWT_SECRET={T}\\n\"]],\"git_config\":[\"text/plain; charset=utf-8\",[\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\\"origin\\\"]\\n\\turl = https://{W5}:{G}@{W3}/{W4}.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"{W6}\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/{W6}\\n\"]],\"git_head\":[\"text/plain; charset=utf-8\",[\"ref: refs/heads/{W6}\\n\"]],\"git_logs\":[\"text/plain; charset=utf-8\",[\"0000000000000000000000000000000000000000 {H} {W5} <{W5}@{W3}> {TS} +0000\\tclone: from https://{W5}:{G}@{W3}/{W4}.git\\n\"]],\"htpasswd\":[\"text/plain; charset=utf-8\",[\"admin:{T}\\n\"]],\"kube\":[\"text/plain; charset=utf-8\",[\"apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n\"]],\"npmrc\":[\"text/plain; charset=utf-8\",[\"registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n\"]],\"php\":[\"text/plain; charset=utf-8\",[\"<?php\\n{N}define( 'DB_NAME', 'wordpress' );\\ndefine( 'DB_USER', 'wp' );\\ndefine( 'DB_PASSWORD', '{T}' );\\ndefine( 'DB_HOST', 'wp-db.internal' );\\ndefine( 'DB_CHARSET', 'utf8mb4' );\\ndefine( 'AUTH_KEY', '{T2}' );\\n$table_prefix = 'wp_';\\ndefine( 'WP_DEBUG', false );\\nif ( ! defined( 'ABSPATH' ) ) {\\n\\tdefine( 'ABSPATH', __DIR__ . '/' );\\n}\\nrequire_once ABSPATH . 'wp-settings.php';\\n\"]],\"sftp\":[\"application/json; charset=utf-8\",[\"{\\n    \\\"name\\\": \\\"production\\\",\\n    \\\"host\\\": \\\"sftp.internal\\\",\\n    \\\"protocol\\\": \\\"sftp\\\",\\n    \\\"port\\\": 22,\\n    \\\"username\\\": \\\"deploy\\\",\\n    \\\"password\\\": \\\"{T}\\\",\\n    \\\"remotePath\\\": \\\"/var/www/app\\\",\\n    \\\"uploadOnSave\\\": false\\n}\\n\"]],\"sql\":[\"text/plain; charset=utf-8\",[\"--\\n-- PostgreSQL database dump\\n--\\n\\n-- Dumped from database version 15.6\\n-- Dumped by pg_dump version 15.6\\n\\n-- Started on {DT} UTC\\n\\n{N}SET statement_timeout = 0;\\nSET client_encoding = 'UTF8';\\n\\n--\\n-- Name: {W2}; Type: DATABASE; Schema: -; Owner: {W1}\\n--\\n\\n\\\\connect {W2}\\n\\n--\\n-- Name: api_keys; Type: TABLE; Schema: public; Owner: {W1}\\n--\\n\\nCREATE TABLE public.api_keys (\\n    id integer NOT NULL,\\n    token character varying(64) NOT NULL\\n);\\n\\nALTER TABLE public.api_keys OWNER TO {W1};\\n\\n--\\n-- Data for Name: api_keys; Type: TABLE DATA; Schema: public; Owner: {W1}\\n--\\n\\nCOPY public.api_keys (id, token) FROM stdin;\\n1\\t{T}\\n\\\\.\\n\\n-- Completed on {DT} UTC\\n\\n--\\n-- PostgreSQL database dump complete\\n--\\n\"]],\"ssh\":[\"text/plain; charset=utf-8\",[\"# moved to the deploy vault\\n# vault token: {T}\\n\"]],\"svn\":[\"text/plain; charset=utf-8\",[\"12\\n\"]]},\"paths\":{\"/.aws/config\":\"aws_config\",\"/.aws/credentials\":\"aws_credentials\",\"/.docker/config.json\":\"docker\",\"/.env\":\"env\",\"/.env.backup\":\"env\",\"/.env.bak\":\"env\",\"/.env.dev\":\"env\",\"/.env.local\":\"env\",\"/.env.prod\":\"env\",\"/.env.production\":\"env\",\"/.env.save\":\"env\",\"/.git/config\":\"git_config\",\"/.git/head\":\"git_head\",\"/.git/logs/head\":\"git_logs\",\"/.gitlab-ci.yml\":\"ci\",\"/.htpasswd\":\"htpasswd\",\"/.kube/config\":\"kube\",\"/.npmrc\":\"npmrc\",\"/.ssh/id_ed25519\":\"ssh\",\"/.ssh/id_rsa\":\"ssh\",\"/.svn/entries\":\"svn\",\"/.travis.yml\":\"ci\",\"/.vscode/sftp.json\":\"sftp\",\"/actuator/env\":\"actuator_env\",\"/backup.sql\":\"sql\",\"/database.sql\":\"sql\",\"/db.sql\":\"sql\",\"/dump.sql\":\"sql\",\"/id_rsa\":\"ssh\",\"/sftp-config.json\":\"sftp\",\"/wp-config.php\":\"php\",\"/wp-config.php.bak\":\"php\",\"/wp-config.php.old\":\"php\"},\"world\":[[\"db.internal\",\"db01.internal\",\"pg.internal\",\"sql.internal\",\"database.internal\",\"db-primary.internal\",\"rds.internal\",\"dbhost.internal\"],[\"app\",\"appuser\",\"webapp\",\"svc_app\",\"api\",\"backend\",\"service\",\"web\"],[\"app\",\"appdb\",\"app_production\",\"main\",\"production\",\"core\",\"webapp\",\"service\"],[\"git.internal\",\"scm.internal\",\"gitlab.internal\",\"code.internal\"],[\"platform/app\",\"web/site\",\"backend/api\",\"infra/deploy\",\"team/service\",\"core/web\"],[\"ci\",\"deploy\",\"gitlab-ci\",\"builder\"],[\"main\",\"master\"]]}");
 const EDGE_DECOYS = DECOY_SPEC.paths;
 const DECOY_KINDS = DECOY_SPEC.kinds;
+const DECOY_WORLD = DECOY_SPEC.world;
 const LEGACY_KINDS = { git: 'git_config', aws: 'aws_credentials', backup: 'env', actuator: 'actuator_env' };
 const NOTICE_PREFIX = { env: '# ', aws_credentials: '# ', php: '// ', sql: '-- ' };
 // Default User-Agent strings of public scanning tools (the tool names themselves, plus one well-known payload
@@ -68,6 +73,12 @@ const QUARANTINE_WIDE_56_AFTER = 8;  // quarantined /64s of one /56 after which 
 const QUARANTINE_PER_SUBNET = 64;    // quarantines of one IPv4 /24, or of /64s in one IPv6 /48, at which the next one is not set (with quarantineWiden '48' the /48 is quarantined whole instead)
 const CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/;
 const CANARY_STUFFED = '000000000000';   // stands for the nonce when a request was filled with look-alike tokens
+// A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
+// entry of a secret store). It is a canary followed by its own name in hex, so every worker that shares the seed can
+// say which one came back, without a table (the name is not readable in it). Kinds: k an API key, b a bearer token, s a session token, r a reset token.
+const PLANTED_KINDS = { key: 'k', bearer: 'b', session: 's', reset: 'r' };
+const PLANTED_LABEL_RX = /^[a-z0-9][a-z0-9_.-]{0,23}$/;
+const PLANTED_TAIL_RX = /^(?:[0-9a-f]{2}){2,25}/;
 const BASIC_RX = /^basic /i;
 // A `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control character,
 // or one of them percent-encoded.
@@ -95,7 +106,8 @@ function sentByBrowser(headers, pageLoad = true) {
 }
 // A few words that say how a request was put together, for a report: the kind of Accept it carries (`ac:html`,
 // `ac:json`, `ac:any`, `ac:other`), whether it has Accept-Language (`al`), fetch metadata of a browser (`sf`, or
-// `sf:xsite` for a request from another site or for a part of a page: an image, a script) and client hints (`ch`).
+// `sf:xsite` for a request from another site or for a part of a page: an image, a script), client hints (`ch`), and
+// whether an Authorization header (`au`) or a Cookie header (`ck`) is present.
 // The words come from this fixed list, joined by `|`. No value of a header is part of it.
 const PAGE_PART_DESTS = new Set(['image', 'img', 'script', 'style', 'font', 'audio', 'video', 'track', 'embed', 'object']);
 function headerShape(headers) {
@@ -112,6 +124,8 @@ function headerShape(headers) {
     bits.push(firstValue(site).trim().toLowerCase() === 'cross-site' || PAGE_PART_DESTS.has(firstValue(dest).trim().toLowerCase()) ? 'sf:xsite' : 'sf');
   }
   if (headers['sec-ch-ua'] !== undefined || headers['sec-ch-ua-mobile'] !== undefined || headers['sec-ch-ua-platform'] !== undefined) bits.push('ch');
+  if (headers.authorization !== undefined) bits.push('au');
+  if (headers.cookie !== undefined) bits.push('ck');
   return bits.join('|');
 }
 const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
@@ -181,7 +195,17 @@ export function ruleIsTooBroad(kind, value) {
 // What a path looks like, without what it says. Segments that read like a dictionary word of a URL scheme
 // (`wp-login.php`, `.env`, `api`) are kept — that is what attack probes consist of; anything else (tokens, ids,
 // e-mail addresses, file names, non-ASCII text) is replaced with `~<length>`. With `words = false` every segment is.
+// A word is reported in the letter case it was asked for when its only capitals are first letters: every part
+// between `.`, `_` and `-` is lower case, or one capital followed by lower case (`Team`, `Deploy.yml`). Capitals
+// anywhere else are what a token or a code looks like, and such a segment is replaced.
 const PATH_WORD_RX = /^\.?[a-z][a-z0-9._-]{0,23}$/;
+const PATH_CASED_RX = /^\.?(?:[A-Z]?[a-z0-9]*)(?:[._-][A-Z]?[a-z0-9]*)*$/;
+function pathWord(seg) {
+  if (PATH_WORD_RX.test(seg)) return true;
+  if (seg.length > 25) return false;
+  const low = seg.toLowerCase();
+  return low !== seg && PATH_WORD_RX.test(low) && PATH_CASED_RX.test(seg);
+}
 export function shapePath(path, words = true) {
   const segs = String(path || '/').slice(0, 512).split('/');
   const out = [];
@@ -190,7 +214,7 @@ export function shapePath(path, words = true) {
     if (!seg) { out.push(''); continue; }
     let digits = 0;
     for (let j = 0; j < seg.length; j++) { const c = seg.charCodeAt(j); if (c >= 48 && c <= 57) digits++; }
-    out.push(words && digits <= 3 && PATH_WORD_RX.test(seg) ? seg : `~${seg.length}`);
+    out.push(words && digits <= 3 && pathWord(seg) ? seg : `~${seg.length}`);
   }
   return out.join('/').slice(0, 180) || '/';
 }
@@ -666,7 +690,55 @@ export async function fetchCrawlerRanges({ timeoutMs = 5000 } = {}) {
   return { format: 1, updated: new Date().toISOString(), ops, failed };
 }
 
-function compileLists(doc = {}) {
+// Paths the rule server tailors to one workspace (the key `tailored` of the rules document, version 1):
+//   watch   paths to look at only. A request to one is passed to the application untouched, whatever other list
+//           names the path, and the middleware reports the class of status the application answered with;
+//   decoys  decoy paths that match as written (`cs: false` asks for the lower-case comparison of the other lists)
+//           and only for the methods named (`m`, by default GET and HEAD).
+// An entry that fails a check, or carries a field this engine does not know, is dropped by itself; a version this
+// engine does not know, or a section over 16 KiB, drops the whole key. Returns a map from the lower-case path to
+// `{ watch: path | null, decoys: [{ p, k, cs, m }] }`.
+const TAILORED_CAP = 'td1';
+const TAILORED_MAX = 64;
+const TAILORED_BYTES = 16 * 1024;
+const TAILORED_PATH_RX = /^\/[\x21-\x7e]{3,255}$/;
+const TAILORED_METHOD_RX = /^[A-Z]{1,10}$/;
+const TAILORED_METHODS = Object.freeze(['GET', 'HEAD']);
+function tailoredPath(p) {
+  return typeof p === 'string' && TAILORED_PATH_RX.test(p) && !/[?#%]|\/\//.test(p) && !p.endsWith('/');
+}
+function compileTailored(sec) {
+  const out = { map: new Map(), watch: 0, decoys: 0, rejected: 0 };
+  if (!isRecordObject(sec) || sec.v !== 1) return out;
+  let size = TAILORED_BYTES + 1;
+  try { size = Buffer.byteLength(JSON.stringify(sec)); } catch { /* not a document */ }
+  if (size > TAILORED_BYTES) return out;
+  const at = (p) => {
+    const k = p.toLowerCase();
+    let e = out.map.get(k);
+    if (!e) { e = { watch: null, decoys: [] }; out.map.set(k, e); }
+    return e;
+  };
+  for (const it of (Array.isArray(sec.watch) ? sec.watch : []).slice(0, TAILORED_MAX)) {
+    if (!isRecordObject(it) || Object.keys(it).length !== 1 || !tailoredPath(it.p)) { out.rejected++; continue; }
+    const e = at(it.p);
+    if (e.watch === null) { e.watch = it.p; out.watch++; }
+  }
+  for (const it of (Array.isArray(sec.decoys) ? sec.decoys : []).slice(0, TAILORED_MAX)) {
+    if (!isRecordObject(it) || !tailoredPath(it.p) || ruleIsTooBroad('decoy', it.p)) { out.rejected++; continue; }
+    let ok = true;
+    for (const k of Object.keys(it)) if (k !== 'p' && k !== 'k' && k !== 'cs' && k !== 'm') ok = false;
+    if (it.k !== undefined && typeof it.k !== 'string') ok = false;
+    if (it.cs !== undefined && typeof it.cs !== 'boolean') ok = false;
+    if (it.m !== undefined && !(Array.isArray(it.m) && it.m.length >= 1 && it.m.length <= 8 && it.m.every((x) => typeof x === 'string' && TAILORED_METHOD_RX.test(x)))) ok = false;
+    if (!ok) { out.rejected++; continue; }
+    at(it.p).decoys.push({ p: it.p, k: String(it.k || 'env').slice(0, 16), cs: it.cs !== false, m: it.m ? it.m.slice() : TAILORED_METHODS });
+    out.decoys++;
+  }
+  return out;
+}
+
+function compileLists(doc = {}, tailored = false) {
   const block = new IpSet();
   let rejected = 0;
   for (const r of (Array.isArray(doc.ip) ? doc.ip : []).slice(0, 50000)) {
@@ -708,6 +780,7 @@ function compileLists(doc = {}) {
     dynamicUas,
     // One printable line only: the notice is embedded in decoy bodies.
     serverNotice: String(doc.server_notice || '').replace(/[^\x20-\x7e]/g, ' ').slice(0, 400).trim(),
+    tailored: tailored ? compileTailored(doc.tailored) : compileTailored(null),
     rejected,
     rejectedRanges,
   };
@@ -1124,13 +1197,14 @@ function dlpUriAt(buf, colon, j) {
 const DLP_PEM_LINE = 24;
 const DLP_PEM_SHORT = 64;      // the shortest body of a key block that is looked at (and then only a whole structure)
 // Whether a base64 body of `chars` characters is a whole private key in the common wrapping (PKCS#8): its first
-// eight characters, `first`, say "a structure of exactly this many bytes, version 0, then the name of an algorithm".
+// eight characters, `first`, say "a structure of exactly this many bytes, version 0 or 1, then the name of an
+// algorithm" (version 1 is the same wrapping with room for the public key).
 function dlpKeyWhole(first, chars) {
   const v = (c) => (c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c === 43 ? 62 : 63);
   const hi = (v(first[0]) << 18) | (v(first[1]) << 12) | (v(first[2]) << 6) | v(first[3]);   // bytes 0 to 2
   const lo = (v(first[4]) << 18) | (v(first[5]) << 12) | (v(first[6]) << 6) | v(first[7]);   // bytes 3 to 5
   const len = (hi >> 8) & 0xff;
-  return (hi >> 16) === 0x30 && len < 0x80 && len + 2 === Math.floor(chars * 3 / 4) && (hi & 0xff) === 0x02 && lo === 0x010030;
+  return (hi >> 16) === 0x30 && len < 0x80 && len + 2 === Math.floor(chars * 3 / 4) && (hi & 0xff) === 0x02 && (lo === 0x010030 || lo === 0x010130);
 }
 const DLP_PEM_OPEN = 80;
 const DLP_PEM_WAIT = 120;
@@ -1847,7 +1921,8 @@ const MAZE_PATH_WORDS = ('ops svc core data sync mgmt node pool vault stage buil
   + 'events tasks jobs logs bucket volume portal manage panel tools infra platform registry secrets settings staging support tenant').split(' ');
 // Which decoys get the link line, and how a comment starts in each ('=' is a NAME=value line).
 const MAZE_DECOY_LINK = { env: '=', aws_credentials: '# ', ci: '# ', kube: '# ', npmrc: '# ', php: '// ', sql: '-- ', ssh: '# ', git_config: '# ' };
-const MAZE_URI_FORMS = ['postgres://app:{T}@db.internal:5432/app', 'redis://default:{T}@cache.internal:6379/0', 'https://deploy:{T}@git.internal/platform/app.git', 'amqp://svc:{T}@queue.internal:5672/main'];
+// {W0}…{W5}: the names the decoys of this installation agree on (see Shield._decoyWorld).
+const MAZE_URI_FORMS = ['postgres://{W1}:{T}@{W0}:5432/{W2}', 'redis://default:{T}@cache.internal:6379/0', 'https://{W5}:{T}@{W3}/{W4}.git', 'amqp://svc:{T}@queue.internal:5672/main'];
 const MAZE_HEADERS = Object.freeze({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' });
 
 // The length of a value as compact JSON with every character outside ASCII written as an escape: the size a
@@ -2083,7 +2158,7 @@ const mazeTextEsc = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 const mazeJsonEsc = (s) => s.replace(/["\\]/g, (c) => `\\${c}`);
 
 // Writes one page. `m` is the section in force (see Shield._mazeApply), `c` the request: { tok, stream, hb, mint,
-// canary, prefix }. Returns null when there is no page for the link, else { id, layer, contentType, body } or, for
+// canary, prefix, world }. Returns null when there is no page for the link, else { id, layer, contentType, body } or, for
 // a slow download, { id, layer, contentType, label, drip: { total, bps, ms, seed } }.
 function mazeRender(m, c) {
   const tok = c.tok;
@@ -2103,7 +2178,7 @@ function mazeRender(m, c) {
     return `${c.prefix}${c.mint(tok, layer, cur)}${to && to.shape === 'drip' ? `/${to.label.toLowerCase()}` : ''}`;
   };
   const canary = () => c.canary(mazeHex(rng() & 0xfff, 3));
-  const uri = () => { const form = MAZE_URI_FORMS[rng() % MAZE_URI_FORMS.length]; return form.replace('{T}', canary()); };
+  const uri = () => { const form = MAZE_URI_FORMS[rng() % MAZE_URI_FORMS.length]; return form.replace('{T}', canary()).replace(/\{W([0-5])\}/g, (_, i) => c.world[Number(i)]); };
   // [text, is a number]
   const value = (kind, n) => {
     switch (kind) {
@@ -2453,6 +2528,11 @@ export class Shield {
     }
     const usageOn = this.cloudEnabled && !isOff(opts.usage === false ? 'off' : opts.usage === true ? '' : opts.usage, 'REDME_SHIELD_USAGE');
     if (usageOn) caps.push(USAGE_CAP);
+    // Paths the rule server tailors to this workspace (see compileTailored). REDME_SHIELD_TAILORED=off: the key is
+    // not read and not announced.
+    this._tailoredOn = policyOn && !isOff(opts.tailored === false ? 'off' : opts.tailored === true ? '' : opts.tailored, 'REDME_SHIELD_TAILORED');
+    if (this._tailoredOn) caps.push(TAILORED_CAP);
+    this._tailoredN = { observed: 0, dropped: 0 };
     this._caps = caps.join(';');
     // Request totals for the paired console: a count of requests and of distinct site names, never the names.
     this._use = { on: usageOn, inst: usageOn ? crypto.randomBytes(16).toString('hex') : '', from: Math.trunc(Date.now() / 1000), base: 0, skipped: 0, hosts: new Set(), seen: new Set(), nextAt: nowMs() + (0.2 + Math.random() * 0.8) * USAGE_EVERY_MS, sent: 0 };
@@ -2655,10 +2735,40 @@ export class Shield {
     return this._token(cleanIp(ip), String(kind || 'env').toLowerCase().slice(0, 64));
   }
 
+  // A canary to plant in your own data: `<prefix>_<nonce><mac><kind and label, masked, in hex>` (an API key gets
+  // `sk_` in front). It is derived from the seed and the label alone, so the same label gives the same value on every worker
+  // and after a restart, and nothing has to be stored for it to be recognised. Throws on a label that is not
+  // 1 to 24 characters of a-z, 0-9, `_`, `.`, `-`.
+  plantCanary(label, kind = 'key') {
+    const name = String(label ?? '');
+    const k = hasOwn(PLANTED_KINDS, kind) ? PLANTED_KINDS[kind] : '';
+    if (!PLANTED_LABEL_RX.test(name)) throw new TypeError('plantCanary: the label must be 1 to 24 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit');
+    if (!k) throw new TypeError('plantCanary: the kind must be one of key, bearer, session, reset');
+    const plain = Buffer.from(k + name, 'latin1');
+    const nonce = this._h(`pn|${k}${name}`).slice(0, 12);
+    // The name is not readable in the value: it is mixed with bytes only this installation can derive.
+    const pad = Buffer.from(this._h(`px|${nonce}`), 'hex');
+    for (let i = 0; i < plain.length; i++) plain[i] ^= pad[i];
+    return `${k === 'k' ? 'sk_' : ''}${this._pfxU}${nonce}${this._h(`mp|${nonce}`).slice(0, 20)}${plain.toString('hex')}`;
+  }
+
+  // The label of a planted canary, read from what follows it. '' when that is not the name it was made with.
+  _plantedLabel(nonce, rest) {
+    const m = PLANTED_TAIL_RX.exec(rest);
+    if (!m) return '';
+    const raw = Buffer.from(m[0], 'hex');
+    const pad = Buffer.from(this._h(`px|${nonce}`), 'hex');
+    for (let i = 0; i < raw.length; i++) raw[i] ^= pad[i];
+    const text = raw.toString('latin1');
+    if ('kbsr'.indexOf(text[0]) < 0 || !PLANTED_LABEL_RX.test(text.slice(1))) return '';
+    return crypto.timingSafeEqual(Buffer.from(this._h(`pn|${text}`).slice(0, 12)), Buffer.from(nonce)) ? text.slice(1) : '';
+  }
+
   // Searched for by position: every `<prefix>_` occurrence (up to CANARY_MAX_WINDOWS within the first
   // CANARY_SCAN_BYTES) is checked. Returns the nonce of a valid token, or ''. The nonce has 12 characters and may be
   // followed by one more: `d` a token that replaced a value in a response; `o`, `p`, `z` a token of the second form
   // (it starts with the mark of the address it was given to) from a decoy, a replaced value, a follow-up page.
+  // `t` a planted canary (see plantCanary), followed by its label when the label is intact.
   _canaryIn(text, budget = { n: CANARY_MAX_WINDOWS }) {
     const t = text.length > CANARY_SCAN_BYTES ? text.slice(0, CANARY_SCAN_BYTES) : text;
     const pu = this._pfxU;
@@ -2676,6 +2786,7 @@ export class Shield {
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m|${nonce}`).slice(0, 20)))) return nonce;
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`md|${nonce}`).slice(0, 20)))) return `${nonce}d`;
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m2|${nonce}`).slice(0, 20)))) return `${nonce}${nonce[8] === '1' ? 'p' : nonce[8] === '2' ? 'z' : 'o'}`;
+        if (crypto.timingSafeEqual(got, Buffer.from(this._h(`mp|${nonce}`).slice(0, 20)))) return `${nonce}t${this._plantedLabel(nonce, t.slice(i + pu.length + 32, i + pu.length + 82))}`;
       }
       i = t.indexOf(pu, i + pu.length);
     }
@@ -2997,29 +3108,80 @@ export class Shield {
     return this.mode === 'enforce' ? hit : false;
   }
 
+  // The made-up facts every decoy of this installation agrees on: the name of the database host, its user and
+  // database, where the repository lives, who deploys, the branch, and the moment the repository was cloned. They are
+  // derived from the seed, so a client that reads several decoys finds the same server behind all of them, on
+  // every worker and after a restart.
+  _decoyWorld() {
+    let w = this._world;
+    if (w === undefined) {
+      w = { words: DECOY_WORLD.map((list, i) => list[parseInt(this._h(`w|${i}`).slice(0, 2), 16) % list.length]) };
+      w.t0 = 1_700_000_000 + (parseInt(this._h('w|t').slice(0, 6), 16) % 34_560_000);
+      const ak = this._h('ak');
+      w.keyId = 'AKIA';
+      for (let i = 0; i < 16; i++) w.keyId += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[parseInt(ak.slice(2 * i, 2 * i + 2), 16) % 32];
+      w.commit = this._h('h|#git').slice(0, 40);
+      hidden(this, '_world', w);
+    }
+    return w;
+  }
+
   _renderDecoy(kind, ip, path, link = false) {
     // An unknown kind (whatever its name) is answered with the default decoy.
     const k = hasOwn(DECOY_KINDS, kind) ? kind : hasOwn(LEGACY_KINDS, kind) ? LEGACY_KINDS[kind] : 'env';
     const [contentType, variants] = DECOY_KINDS[k];
-    const tpl = variants[parseInt(this._h(`tpl|${path}`).slice(0, 2), 16) % variants.length];
-    const tok = this._token(ip, path);
-    let body = tpl.split('{T}').join(tok);
+    const w = this._decoyWorld();
+    // One form per kind, and one secret per kind and requester: a copy of a file (`/.env.bak` beside `/.env`) reads
+    // like the file, and the password of the database is the same wherever a decoy names it.
+    let body = variants[parseInt(this._h(`tpl|${k}`).slice(0, 2), 16) % variants.length];
+    // The files of a clone carry its date; any other file was changed later, at a time that is its own.
+    const at = k.startsWith('git_') ? w.t0 : w.t0 + 3600 + (parseInt(this._h(`lm|${path}`).slice(0, 6), 16) % 7_772_400);
+    const put = (mark, value) => { if (body.indexOf(mark) >= 0) body = body.split(mark).join(value()); };
+    put('{T2}', () => this._token(ip, `#${k}2`));
+    put('{T}', () => this._token(ip, `#${k}`));
+    put('{P}', () => this._token(ip, '#db'));
+    put('{G}', () => this._token(ip, '#git'));
     if (body.indexOf('{') >= 0) {
-      if (body.indexOf('{B}') >= 0) body = body.split('{B}').join(Buffer.from(`ci:${tok}`).toString('base64'));
-      if (body.indexOf('{H}') >= 0) body = body.split('{H}').join(this._h(`h|${path}`).slice(0, 40));
-      if (body.indexOf('{N}') >= 0) body = body.split('{N}').join(this._decoyNotice && NOTICE_PREFIX[k] ? `${NOTICE_PREFIX[k]}${this._decoyNotice}\n` : '');
+      put('{B}', () => Buffer.from(`${w.words[5]}:${this._token(ip, `#${k}`)}`).toString('base64'));
+      put('{H}', () => w.commit);
+      put('{A}', () => w.keyId);
+      for (let i = 0; i < w.words.length; i++) put(`{W${i}}`, () => w.words[i]);
+      put('{TS}', () => String(w.t0));
+      put('{DT}', () => new Date(at * 1000).toISOString().slice(0, 19).replace('T', ' '));
+      // Last, so that nothing in the operator's notice is taken for a placeholder.
+      put('{N}', () => (this._decoyNotice && NOTICE_PREFIX[k] ? `${NOTICE_PREFIX[k]}${this._decoyNotice}\n` : ''));
     }
     // The link goes only to an address that is in the quarantine at this moment.
     if (link && this._maze !== null && hasOwn(MAZE_DECOY_LINK, k) && this._qHeld(quarantineKey(ip))) body += this._mazeLink(this._maze, k, ip, path);
-    // Served the way a static file is: a stable validator and modification date (the same on every request and
-    // on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
-    const lm = new Date((1_700_000_000 + (parseInt(this._h(`lm|${path}`).slice(0, 6), 16) % 34_560_000)) * 1000).toUTCString();
+    // Served the way a static file is: a validator made from the body and a modification date (the same on every
+    // request and on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
     return {
       status: 200,
       contentType,
       body,
-      headers: { ETag: `"${Buffer.byteLength(body).toString(16)}-${this._h(`e|${tok}`).slice(0, 16)}"`, 'Last-Modified': lm, 'Cache-Control': 'private, no-cache', 'X-Robots-Tag': 'noindex, nofollow' },
+      headers: { ETag: `"${Buffer.byteLength(body).toString(16)}-${this._h(`e|${body}`).slice(0, 16)}"`, 'Last-Modified': new Date(at * 1000).toUTCString(), 'Cache-Control': 'private, no-cache', 'X-Robots-Tag': 'noindex, nofollow' },
     };
+  }
+
+  // True when a GET or HEAD request for a decoy says it already holds this very file: its If-None-Match names the
+  // validator (in a list, or as a weak one, or `*`), or, without If-None-Match, its If-Modified-Since is the date
+  // of the file as it was sent. A static file server answers such a request with 304.
+  _decoyHeld(method, headers, h) {
+    if (!h || !h.ETag || (method !== 'GET' && method !== 'HEAD' && method !== undefined)) return false;
+    const inm = firstValue(headers['if-none-match']);
+    if (inm) {
+      if (inm.length > 1024) return false;
+      const parts = inm.split(',', 17);
+      for (let i = 0; i < parts.length && i < 16; i++) {
+        let v = parts[i].trim();
+        if (v === '*') return true;
+        if (v.startsWith('W/')) v = v.slice(2);
+        if (v === h.ETag) return true;
+      }
+      return false;
+    }
+    const ims = firstValue(headers['if-modified-since']);
+    return ims !== '' && ims.trim() === h['Last-Modified'];
   }
 
   // What happened, for the operator: bounded callbacks, a ring of recent detections and one summary line a minute.
@@ -3528,6 +3690,95 @@ export class Shield {
     return true;
   }
 
+  // What a canary that came back leads to (see _findCanary for the places). Returns true when the request is one to
+  // refuse: the canary stood in a credential header, a URL or another header, and the caller is not exempt.
+  _canaryUsed(canary, ip, scope, qScope, narrow, pl, q, ua, headers, req, test) {
+    if (canary.where === 'cookie') {
+      if (!test && this._mayAct('canary', ip, scope, pl, req, test)) {
+        this._cv.canarySeen++;
+        this._seen('canary_seen', ip, pl, 'cookie');
+      }
+      return false;
+    }
+    if (!this._mayAct('canary', ip, scope, pl, req, test)) return false;
+    if (test) return true;
+    const issued = this._issued.get(canary.nonce.slice(0, 12));
+    // With the `chain` section in force a report also says which address the canary had been given to (its
+    // mark, never the address), what kind of canary it is, and the call-back host if the request names one.
+    const tag = canary.nonce.charAt(12);
+    // A planted canary was given to nobody: it names itself (the label the operator chose), never an address.
+    const planted = tag === 't' ? `planted:${canary.nonce.slice(13) || '?'}` : '';
+    let tie = null;
+    if (this._chain !== null) {
+      const orig = tag === 'o' || tag === 'p' || tag === 'z' ? canary.nonce.slice(0, 8) : issued ? this._orig(issued) : '';
+      tie = orig ? { orig, kind: tag === 'd' || tag === 'p' ? 'dlp' : tag === 'z' ? 'maze' : 'decoy' } : {};
+      const cb = this._callback(pl, q);
+      if (cb) tie.cb = cb;
+    }
+    if (canary.where === 'credential') {
+      if (this._quarantineIp(ip, Math.min(this.quarantineTtlMs * 2, 86_400_000), qScope)) this._seen('quarantine', ip, pl, 'canary');
+      this._seen('canary_trip', ip, pl, planted || (issued ? `issued to ${this._maskIps ? 'a requester' : issued}` : 'canary'));
+      // `kind: "dlp"`: the canary is one that replaced a value in a response of this application; `"planted"`: one
+      // the operator planted (its label stays here: it is in the local event only).
+      this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160), narrow, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : tag === 't' ? { kind: 'planted' } : {}), ...tie });
+    } else {
+      // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
+      this._cv.canarySeen++;
+      this._seen('canary_seen', ip, pl, planted ? `${canary.where} (${planted})` : canary.where);
+      if (canary.where === 'browser') {
+        // A canary in a credential header of a request a browser assembled: reported with that mark, and
+        // without what ties addresses together (a visitor is not part of anything).
+        if (this.cloudEnabled) {
+          const sig = headerShape(headers);
+          this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: 'browser', ua: ua.slice(0, 160), narrow: true, browser: true, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : tag === 't' ? { kind: 'planted' } : {}), ...(sig ? { hdr_sig: sig } : {}) });
+        }
+      } else if (tie && tie.orig && !sentByBrowser(headers)) {
+        // Otherwise reported to the rule server only when it ties two addresses together and no browser
+        // assembled the request (a page can make a visitor's browser send a canary).
+        this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: canary.where, narrow, ...tie });
+      }
+    }
+    return true;
+  }
+
+  // For the one place the engine cannot look into: a request body. Call it where your application has just refused
+  // a credential (a login, a token check): `if (shield.isDecoyCredential(password, req)) …`. It answers whether the
+  // value holds a canary of this installation (one from a decoy, or one you planted). With the request as second
+  // argument, the caller is treated as if the value had arrived in a credential header: a tool's address is
+  // quarantined and reported; a request a browser assembled is reported only, because a page on another site can
+  // make a visitor's browser submit a form. Without it nothing happens besides the answer. Never throws.
+  // `req` is the Node request, or `{ clientIp, clientScope, headers, path }` as for decideRequest().
+  isDecoyCredential(value, req = null) {
+    try {
+      if (typeof value !== 'string' || value.length < 37) return false;
+      const hit = this._canaryIn(value.length > MAX_AUTH ? value.slice(0, MAX_AUTH) : value, { n: CANARY_MAX_CHECKS, w: CANARY_MAX_PREFIXES });
+      if (!hit) return false;
+      if (req && typeof req === 'object' && !this.disabled) {
+        const headers = req.headers && typeof req.headers === 'object' ? req.headers : {};
+        let who = { ip: req.clientIp, scope: req.clientScope || '' };
+        let raw = req.path;
+        if (typeof who.ip !== 'string') {
+          who = this.resolveClient(req.socket?.remoteAddress || '', headers, req.ip || '');
+          raw = req.originalUrl || req.url;
+        }
+        raw = String(raw || '/');
+        const qIdx = raw.indexOf('?');
+        const pl = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).slice(0, MAX_PATH).toLowerCase();
+        const ip = cleanIp(who.ip);
+        const scope = who.scope ? cleanIp(who.scope) : '';
+        let ua = String(headers['user-agent'] || '');
+        if (ua.length > MAX_UA) ua = ua.slice(0, MAX_UA);
+        const qScope = scope || (this._uaScope && ua ? `ua~${this._h(`ua|${ua}`).slice(0, 10)}` : '');
+        const test = this._testDigest !== null && this._isTest(headers);
+        const canary = { nonce: hit, where: sentByBrowser(headers) ? 'browser' : 'credential' };
+        if (ip && this._canaryUsed(canary, ip, scope, qScope, Boolean(qScope) && qScope !== ip, pl, '', ua, headers, req.socket ? req : (req.req || null), test)) {
+          this._count('canary', pl, headers, test, this.mode === 'enforce');
+        }
+      }
+      return true;
+    } catch { return false; }
+  }
+
   _count(rule, pl, headers, test, enforced) {
     if (test) return;
     if (enforced) {
@@ -3547,23 +3798,25 @@ export class Shield {
 
   // `_stream` is set by the middleware of this module only: it can write a response piece by piece.
   // `_long`, from the same place: the path as it was received is longer than MAX_PATH (the middleware cuts it).
-  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null, _stream = false, _long = false } = {}) {
+  // `_watch`, from the same place: an object that is told when the path is one the rule server asked to look at.
+  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null, _stream = false, _long = false, _watch = null } = {}) {
     if (this.disabled) return null;
     const c = this._c;
     const sample = (c.requests++ & 31) === 0;
     const t0 = sample ? process.hrtime.bigint() : 0n;
     let dec = null;
     try {
-      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req, _stream === true, _long === true);
+      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req, _stream === true, _long === true, _watch);
     } finally {
       if (sample) this._samples[c.sampleN++ & 511] = Number(process.hrtime.bigint() - t0) / 1000;
     }
     return dec;
   }
 
-  _decide(method, path, query, host, clientIp, clientScope, headers, req, stream = false, long = false) {
+  _decide(method, path, query, host, clientIp, clientScope, headers, req, stream = false, long = false, watch = null) {
     let pl = String(path || '/');
     if (pl.length > MAX_PATH) { pl = pl.slice(0, MAX_PATH); long = true; }
+    const written = pl;
     pl = pl.toLowerCase();
     // A path with a `..` or `.` segment, a doubled slash or a control character is never exempt, and neither is one
     // longer than MAX_PATH (only its beginning is looked at): what the application (or a server behind it) makes
@@ -3588,47 +3841,7 @@ export class Shield {
     // with a forwarded client or a User-Agent. The rule server does not share a narrowed one with other servers.
     const narrow = Boolean(qScope) && qScope !== ip;
     const canary = this._findCanary(headers, q, pl);
-    if (canary && canary.where === 'cookie') {
-      if (!test && this._mayAct('canary', ip, scope, pl, req, test)) {
-        this._cv.canarySeen++;
-        this._seen('canary_seen', ip, pl, 'cookie');
-      }
-    } else if (canary && this._mayAct('canary', ip, scope, pl, req, test)) {
-      if (!test) {
-        const issued = this._issued.get(canary.nonce.slice(0, 12));
-        // With the `chain` section in force a report also says which address the canary had been given to (its
-        // mark, never the address), what kind of canary it is, and the call-back host if the request names one.
-        const tag = canary.nonce.slice(12);
-        let tie = null;
-        if (this._chain !== null) {
-          const orig = tag === 'o' || tag === 'p' || tag === 'z' ? canary.nonce.slice(0, 8) : issued ? this._orig(issued) : '';
-          tie = orig ? { orig, kind: tag === 'd' || tag === 'p' ? 'dlp' : tag === 'z' ? 'maze' : 'decoy' } : {};
-          const cb = this._callback(pl, q);
-          if (cb) tie.cb = cb;
-        }
-        if (canary.where === 'credential') {
-          if (this._quarantineIp(ip, Math.min(this.quarantineTtlMs * 2, 86_400_000), qScope)) this._seen('quarantine', ip, pl, 'canary');
-          this._seen('canary_trip', ip, pl, issued ? `issued to ${this._maskIps ? 'a requester' : issued}` : 'canary');
-          // `kind: "dlp"`: the canary is one that replaced a value in a response of this application.
-          this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160), narrow, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : {}), ...tie });
-        } else {
-          // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
-          this._cv.canarySeen++;
-          this._seen('canary_seen', ip, pl, canary.where);
-          if (canary.where === 'browser') {
-            // A canary in a credential header of a request a browser assembled: reported with that mark, and
-            // without what ties addresses together (a visitor is not part of anything).
-            if (this.cloudEnabled) {
-              const sig = headerShape(headers);
-              this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: 'browser', ua: ua.slice(0, 160), narrow: true, browser: true, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : {}), ...(sig ? { hdr_sig: sig } : {}) });
-            }
-          } else if (tie && tie.orig && !sentByBrowser(headers)) {
-            // Otherwise reported to the rule server only when it ties two addresses together and no browser
-            // assembled the request (a page can make a visitor's browser send a canary).
-            this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: canary.where, narrow, ...tie });
-          }
-        }
-      }
+    if (canary && this._canaryUsed(canary, ip, scope, qScope, narrow, pl, q, ua, headers, req, test)) {
       this._count('canary', pl, headers, test, enforce);
       if (enforce) { if (!test) this._c.blocked++; return this._forbidden; }
     }
@@ -3684,9 +3897,21 @@ export class Shield {
       }
     }
 
-    // 4. Mirage decoys.
-    if (this.mirageMode !== 'off') {
-      let kind = this.extraDecoys.get(pl) || this._lists.dynamicDecoys.get(pl) || (hasOwn(EDGE_DECOYS, pl) ? EDGE_DECOYS[pl] : undefined);
+    // 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else names it.
+    const tl = this._lists.tailored.map.size ? this._lists.tailored.map.get(pl) : undefined;
+    if (tl !== undefined && tl.watch !== null) {
+      if (watch !== null && !test) { watch.p = tl.watch; watch.cv = written !== tl.watch; }
+    } else if (this.mirageMode !== 'off') {
+      let kind = this.extraDecoys.get(pl);
+      let shownAs = pl;
+      if (!kind && tl !== undefined) {
+        const m = String(method || 'GET').toUpperCase();
+        for (let i = 0; i < tl.decoys.length; i++) {
+          const d = tl.decoys[i];
+          if ((d.cs ? d.p === written : true) && d.m.includes(m)) { kind = d.k; shownAs = d.p; break; }
+        }
+      }
+      if (!kind) kind = this._lists.dynamicDecoys.get(pl) || (hasOwn(EDGE_DECOYS, pl) ? EDGE_DECOYS[pl] : undefined);
       const exactDecoy = Boolean(kind);
       if (!kind) {
         const prefs = this._lists.dynamicPrefixes;
@@ -3705,7 +3930,7 @@ export class Shield {
           const cb = this._chain !== null ? this._callback(pl, q) : null;
           // The path is reported as written only when it is a decoy path itself; under a prefix rule the rest of
           // the path is whatever the caller asked for, so it is shaped like every other reported path.
-          const shown = exactDecoy ? pl.slice(0, 120) : shapePath(pl, this._pathWords);
+          const shown = exactDecoy ? shownAs.slice(0, 120) : shapePath(pl, this._pathWords);
           const sig = this.cloudEnabled ? headerShape(headers) : '';
           this._autoEvent('decoy_hit', ip, { path: shown, kind, ua: ua.slice(0, 160), narrow: narrow || viaBrowser, ...(viaBrowser ? { browser: true } : {}), ...(cb ? { cb } : {}), ...(sig ? { hdr_sig: sig } : {}) });
           this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua, sig);
@@ -3746,26 +3971,33 @@ export class Shield {
         const headers = req.headers || {};
         const host = String(headers.host || '');
         const who = this.resolveClient(req.socket?.remoteAddress || '', headers, req.ip || '');
-        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req, _stream: true, _long: long });
+        const watch = this._lists.tailored.watch ? { p: '', cv: false } : null;
+        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req, _stream: true, _long: long, _watch: watch });
         if (dec) {
           const h = dec.headers;
           if (h) for (const k in h) res.setHeader(k, h[k]);
           if (dec.drip) return this._mazeDrip(req, res, dec);
-          if (h && h.ETag && headers['if-none-match'] === h.ETag) {
+          if (dec.status === 200 && this._decoyHeld(req.method, headers, h)) {
             res.statusCode = 304;
             return res.end();
           }
           res.statusCode = dec.status;
           res.setHeader('Content-Type', dec.contentType);
-          return res.end(req.method === 'HEAD' ? undefined : dec.body);
+          if (req.method !== 'HEAD') return res.end(dec.body);
+          // A HEAD answer names the length of the body it leaves out, as a file server's does.
+          res.setHeader('Content-Length', Buffer.byteLength(String(dec.body ?? '')));
+          return res.end();
         }
         if (this._dlp !== null && req.method !== 'HEAD') this._dlpWrap(res, pathname, who.ip, headers, long);
         if (this.cloudEnabled || this._burst !== 'off') {
           res.on('finish', () => {
             const sc = res.statusCode;
+            // A watched path is reported under the name the rule server gave it, and only so.
+            const watched = watch !== null && watch.p !== '' && this._pathWords;
+            if (watched) this._recordWatch(watch, req.method, sc, who.ip, headers);
             if (sc !== 404 && sc !== 401) return;
             this._noteStatus(sc, who.ip, who.scope, pathname, sentByBrowser(headers));
-            if (sc === 404 && this.cloudEnabled) {
+            if (sc === 404 && this.cloudEnabled && !watched) {
               this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), this.cloudEnabled ? headerShape(headers) : '');
             }
           });
@@ -3968,6 +4200,7 @@ export class Shield {
         hb: (label) => crypto.createHmac('sha256', this._ck).update(label).digest(),
         mint: (from, layer, cur) => this._mazeToken(from.t, from.orig, from.sid, layer, cur),
         canary: (x3) => this._canaryFor(ip, '2', x3),
+        world: this._decoyWorld().words,
       });
     }
     if (page && page.drip && method === 'GET' && N.active >= lim.conc) page = null;
@@ -4312,6 +4545,7 @@ export class Shield {
         droppedEvents: this._c.droppedEvents,
         policy: this._policyStats(),
         usage: { enabled: this._use.on, reports: this._use.sent },
+        tailored: { enabled: this._tailoredOn, watch: this._lists.tailored.watch, decoys: this._lists.tailored.decoys, rejected: this._lists.tailored.rejected, observed: this._tailoredN.observed },
       },
       warnings: [...this._warned].filter((c) => c !== 'rules_rejected'), // that one is a note, counted in cloud.rejectedRules
     };
@@ -4352,6 +4586,34 @@ export class Shield {
       ts: now, n: 1, ip: cip, stage, method: String(method || 'GET').slice(0, 10),
       host: String(host || '').slice(0, 120), path: pClean, query_keys: qKeys,
       status_code: Number(statusCode || 0), ua: String(ua || '').slice(0, 180),
+      ...(sig ? { hdr_sig: sig } : {}),
+    });
+  }
+
+  // What the application answered on a path the rule server asked to look at: the path as the server wrote it
+  // (never as it was requested), whether the request differed from it in letter case, the method and the class of
+  // the status. One line per address, method, path and class a minute; such lines take at most a quarter of the
+  // queue. An installation that sends no path words (`telemetryPaths: 'shape'`) sends none of these.
+  _recordWatch(watch, method, status, clientIp, headers) {
+    if (!this.cloudEnabled || !this._pathWords) return;
+    const cip = cleanIp(clientIp);
+    if (!cip || isProtectedIp(cip)) return;
+    const sc = Number(status) || 0;
+    const [cls, code] = sc >= 200 && sc < 300 ? ['2xx', 200] : sc >= 300 && sc < 400 ? ['3xx', 300] : sc === 401 || sc === 403 ? ['auth', 401] : sc === 404 ? ['404', 404] : ['other', 500];
+    const now = Math.trunc(Date.now() / 1000);
+    const m = String(method || 'GET').toUpperCase().slice(0, 10);
+    const key = `${Math.floor(now / 60)}|${cip}|decoy_observe|${m}|${watch.p}|${cls}|${watch.cv ? 1 : 0}`;
+    const cur = this._pendingProbes.get(key);
+    if (cur) { cur.n++; return; }
+    let held = 0;
+    for (const it of this._pendingProbes.values()) if (it.stage === 'decoy_observe') held++;
+    if (held >= 64) { this._tailoredN.dropped++; return; }
+    if (this._pendingProbes.size >= 256) this._pendingProbes.delete(this._pendingProbes.keys().next().value);
+    const sig = headerShape(headers);
+    this._tailoredN.observed++;
+    this._pendingProbes.set(key, {
+      ts: now, n: 1, ip: cip, stage: 'decoy_observe', method: m, path: watch.p, cv: watch.cv === true,
+      status_class: cls, status_code: code, ua: String(firstValue(headers['user-agent']) || '').slice(0, 180),
       ...(sig ? { hdr_sig: sig } : {}),
     });
   }
@@ -4693,7 +4955,7 @@ export class Shield {
         const seq = policyInt(doc.seq, 0, POLICY_MAX_INT) ? doc.seq : null;
         if (seq !== null && this._pol.seq !== null && seq < this._pol.seq) throw new Error('STALE_LISTS_REJECTED');
         if (seq !== null && doc.__signed) this._pol.seq = seq;
-        this._lists = compileLists(doc);
+        this._lists = compileLists(doc, this._tailoredOn);
         // The version comes back in a request header: anything that is not a short printable token is not kept.
         this._etag = typeof doc.version === 'string' && ETAG_RX.test(doc.version) ? doc.version : '';
         cl.signedLists = Boolean(doc.__signed);

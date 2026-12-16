@@ -1,0 +1,1161 @@
+{
+ "note": "Shared vectors for the paths a rule server tailors to one workspace (the key `tailored` of the rules document), read by the Node.js, Python and Go tests. Every path, host and address here is made up. `compile`: what the engine keeps of a `tailored` value (watch and decoys: how many entries are in force; rejected: how many were dropped one by one; `pad_bytes` adds a field `zz_pad` of that many characters to the value first). `scenarios`: the rules document in `lists` is in force (signed); every step is one request through the middleware, in front of an application that answers `app` (a status, 404 when left out) with the body 'app:<status>'. want: 'pass' = the application's answer reached the client unchanged, 200 = a decoy, 403 = refused. `reports`: the `decoy_observe` lines queued for the rule server afterwards, in order, compared field by field (ts and ua are not compared; a line has no other fields than these, ts and ua). `probes_have`: for every [stage, path, hdr_sig] one queued line of that stage and path carries exactly that hdr_sig. `quarantined`: the addresses in quarantine afterwards. `never_sent`: texts that stand nowhere in what is queued.",
+ "seed": "tailored-vector-seed-0123456789abcdef",
+ "compile": [
+  {
+   "name": "absent",
+   "tailored": null,
+   "watch": 0,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "not an object",
+   "tailored": [
+    1
+   ],
+   "watch": 0,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "version 1",
+   "tailored": {
+    "v": 1,
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     },
+     {
+      "p": "/.api/ingest"
+     }
+    ],
+    "decoys": [
+     {
+      "p": "/backup/site.sql",
+      "k": "sql"
+     },
+     {
+      "p": "/Old/Export.csv",
+      "k": "env",
+      "cs": true,
+      "m": [
+       "GET",
+       "HEAD"
+      ]
+     }
+    ]
+   },
+   "watch": 2,
+   "decoys": 2,
+   "rejected": 0
+  },
+  {
+   "name": "a newer version is not read at all",
+   "tailored": {
+    "v": 2,
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ],
+    "decoys": [
+     {
+      "p": "/backup/site.sql"
+     }
+    ]
+   },
+   "watch": 0,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "no version",
+   "tailored": {
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ]
+   },
+   "watch": 0,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "a version that is not the number 1",
+   "tailored": {
+    "v": "1",
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ]
+   },
+   "watch": 0,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "version 1.0 is not a whole-number 2",
+   "tailored": {
+    "v": true,
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ]
+   },
+   "watch": 0,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "unknown fields of the section are ignored",
+   "tailored": {
+    "v": 1,
+    "zz_new": {
+     "a": 1
+    },
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ]
+   },
+   "watch": 1,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "an entry with a field this engine does not know is dropped by itself",
+   "tailored": {
+    "v": 1,
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     },
+     {
+      "p": "/a/b.yml",
+      "rx": "x"
+     }
+    ],
+    "decoys": [
+     {
+      "p": "/a.sql",
+      "k": "sql",
+      "rx": ".*"
+     },
+     {
+      "p": "/b.sql",
+      "k": "sql"
+     }
+    ]
+   },
+   "watch": 1,
+   "decoys": 1,
+   "rejected": 2
+  },
+  {
+   "name": "paths that are not accepted",
+   "tailored": {
+    "v": 1,
+    "watch": [
+     {
+      "p": "/ab"
+     },
+     {
+      "p": "no-slash"
+     },
+     {
+      "p": "/a b.yml"
+     },
+     {
+      "p": "/a?b=1"
+     },
+     {
+      "p": "/a#b"
+     },
+     {
+      "p": "/a%2eb"
+     },
+     {
+      "p": "/a//b"
+     },
+     {
+      "p": "/dir/"
+     },
+     {
+      "p": "/caf\u00e9.yml"
+     },
+     {
+      "p": "/a\tb"
+     },
+     {
+      "p": 7
+     },
+     {},
+     "x",
+     null,
+     {
+      "p": "/abc"
+     }
+    ],
+    "decoys": [
+     {
+      "p": "/ab",
+      "k": "env"
+     },
+     {
+      "p": "/dir/",
+      "k": "env"
+     },
+     {
+      "p": "/a%2eb"
+     }
+    ]
+   },
+   "watch": 1,
+   "decoys": 0,
+   "rejected": 17
+  },
+  {
+   "name": "a path of 256 characters is accepted, one of 257 is not",
+   "gen": {
+    "long_paths": [
+     256,
+     257
+    ]
+   },
+   "tailored": {
+    "v": 1,
+    "watch": []
+   },
+   "watch": 1,
+   "decoys": 0,
+   "rejected": 1
+  },
+  {
+   "name": "fields of the wrong kind",
+   "tailored": {
+    "v": 1,
+    "decoys": [
+     {
+      "p": "/a.sql",
+      "k": 5
+     },
+     {
+      "p": "/b.sql",
+      "cs": "true"
+     },
+     {
+      "p": "/c.sql",
+      "cs": 1
+     },
+     {
+      "p": "/d.sql",
+      "m": "GET"
+     },
+     {
+      "p": "/e.sql",
+      "m": []
+     },
+     {
+      "p": "/f.sql",
+      "m": [
+       "get"
+      ]
+     },
+     {
+      "p": "/g.sql",
+      "m": [
+       "GET",
+       1
+      ]
+     },
+     {
+      "p": "/h.sql",
+      "m": [
+       "A",
+       "B",
+       "C",
+       "D",
+       "E",
+       "F",
+       "G",
+       "H",
+       "I"
+      ]
+     },
+     {
+      "p": "/i.sql",
+      "m": [
+       "TOOLONGMETHOD"
+      ]
+     },
+     {
+      "p": "/j.sql",
+      "m": [
+       "A",
+       "B",
+       "C",
+       "D",
+       "E",
+       "F",
+       "G",
+       "H"
+      ]
+     },
+     {
+      "p": "/k.sql"
+     },
+     {
+      "p": "/l.sql",
+      "k": "no-such-kind"
+     }
+    ]
+   },
+   "watch": 0,
+   "decoys": 3,
+   "rejected": 9
+  },
+  {
+   "name": "a decoy path that ordinary traffic asks for is not taken",
+   "tailored": {
+    "v": 1,
+    "decoys": [
+     {
+      "p": "/favicon.ico",
+      "k": "env"
+     },
+     {
+      "p": "/robots.txt"
+     },
+     {
+      "p": "/index.html"
+     },
+     {
+      "p": "/made-up/zz.bak"
+     }
+    ]
+   },
+   "watch": 0,
+   "decoys": 1,
+   "rejected": 3
+  },
+  {
+   "name": "at most 64 entries of each kind are read",
+   "gen": {
+    "watch_count": 70,
+    "decoy_count": 70
+   },
+   "tailored": {
+    "v": 1
+   },
+   "watch": 64,
+   "decoys": 64,
+   "rejected": 0
+  },
+  {
+   "name": "a section over 16 KiB is not read at all",
+   "gen": {
+    "pad_bytes": 16384
+   },
+   "tailored": {
+    "v": 1,
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ]
+   },
+   "watch": 0,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "a section just under 16 KiB is read",
+   "gen": {
+    "pad_bytes": 16000
+   },
+   "tailored": {
+    "v": 1,
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     }
+    ]
+   },
+   "watch": 1,
+   "decoys": 0,
+   "rejected": 0
+  },
+  {
+   "name": "the same watch path twice counts once; lists that are not lists are empty",
+   "tailored": {
+    "v": 1,
+    "watch": [
+     {
+      "p": "/Team/Deploy.yml"
+     },
+     {
+      "p": "/Team/Deploy.yml"
+     },
+     {
+      "p": "/team/deploy.yml"
+     }
+    ],
+    "decoys": {
+     "p": "/a.sql"
+    }
+   },
+   "watch": 1,
+   "decoys": 0,
+   "rejected": 0
+  }
+ ],
+ "scenarios": [
+  {
+   "name": "a tailored decoy matches as written and only for GET and HEAD",
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "decoys": [
+      {
+       "p": "/team/deploy.yml",
+       "k": "env"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.0.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.0.1",
+     "method": "POST",
+     "path": "/team/deploy.yml",
+     "app": 200,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.0.1",
+     "method": "PUT",
+     "path": "/team/deploy.yml",
+     "app": 204,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.0.1",
+     "method": "GET",
+     "path": "/team/deploy.yml",
+     "want": 200
+    },
+    {
+     "peer": "45.9.0.1",
+     "method": "GET",
+     "path": "/",
+     "want": 403
+    },
+    {
+     "peer": "45.9.0.2",
+     "method": "HEAD",
+     "path": "/team/deploy.yml",
+     "want": 200
+    },
+    {
+     "peer": "45.9.0.3",
+     "method": "GET",
+     "path": "/",
+     "app": 200,
+     "want": "pass"
+    }
+   ],
+   "reports": [],
+   "quarantined": [
+    "45.9.0.1",
+    "45.9.0.2"
+   ]
+  },
+  {
+   "name": "cs false and a list of methods: the lower-case comparison, for the methods named",
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "decoys": [
+      {
+       "p": "/x.sql",
+       "k": "sql",
+       "cs": false,
+       "m": [
+        "GET",
+        "HEAD",
+        "POST"
+       ]
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.1.1",
+     "method": "DELETE",
+     "path": "/X.SQL",
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.1.1",
+     "method": "POST",
+     "path": "/X.SQL",
+     "want": 200
+    },
+    {
+     "peer": "45.9.1.2",
+     "method": "GET",
+     "path": "/x.sql",
+     "want": 200
+    }
+   ],
+   "reports": [],
+   "quarantined": [
+    "45.9.1.1",
+    "45.9.1.2"
+   ]
+  },
+  {
+   "name": "two tailored decoys that differ in letter case only are told apart",
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "decoys": [
+      {
+       "p": "/Old/Export.csv",
+       "k": "env"
+      },
+      {
+       "p": "/old/export.csv",
+       "k": "sql",
+       "m": [
+        "POST"
+       ]
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.2.1",
+     "method": "GET",
+     "path": "/old/export.csv",
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.2.1",
+     "method": "POST",
+     "path": "/Old/Export.csv",
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.2.1",
+     "method": "GET",
+     "path": "/OLD/EXPORT.CSV",
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.2.1",
+     "method": "GET",
+     "path": "/Old/Export.csv",
+     "want": 200,
+     "body_contains": "=production"
+    },
+    {
+     "peer": "45.9.2.2",
+     "method": "POST",
+     "path": "/old/export.csv",
+     "want": 200,
+     "body_contains": "PostgreSQL"
+    }
+   ],
+   "reports": [],
+   "quarantined": [
+    "45.9.2.1",
+    "45.9.2.2"
+   ]
+  },
+  {
+   "name": "a watched path is passed on untouched whatever else names it, and what the application answered is reported",
+   "lists": {
+    "dynamic_decoys": {
+     "/team/deploy.yml": "env"
+    },
+    "tailored": {
+     "v": 1,
+     "watch": [
+      {
+       "p": "/Team/Deploy.yml"
+      }
+     ],
+     "decoys": [
+      {
+       "p": "/Team/Deploy.yml",
+       "k": "env"
+      },
+      {
+       "p": "/team/deploy.yml",
+       "k": "env",
+       "cs": false,
+       "m": [
+        "GET",
+        "POST"
+       ]
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.3.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 404,
+     "want": "pass",
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "made-up-tool/1.0"
+     }
+    },
+    {
+     "peer": "45.9.3.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 404,
+     "want": "pass",
+     "headers": {
+      "accept": "*/*",
+      "user-agent": "made-up-tool/1.0"
+     }
+    },
+    {
+     "peer": "45.9.3.1",
+     "method": "GET",
+     "path": "/team/deploy.yml",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.3.1",
+     "method": "POST",
+     "path": "/TEAM/DEPLOY.YML",
+     "app": 200,
+     "want": "pass",
+     "headers": {
+      "authorization": "Bearer zz-made-up-credential",
+      "cookie": "sid=zz-made-up-cookie"
+     }
+    },
+    {
+     "peer": "45.9.3.2",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 302,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.3.2",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 401,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.3.3",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 403,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.3.3",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 500,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.3.3",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 204,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.3.3",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 418,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.3.1",
+     "method": "GET",
+     "path": "/",
+     "app": 200,
+     "want": "pass"
+    }
+   ],
+   "reports": [
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": false,
+     "method": "GET",
+     "status_class": "404",
+     "status_code": 404,
+     "ip": "45.9.3.1",
+     "hdr_sig": "ac:any",
+     "n": 2
+    },
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": true,
+     "method": "GET",
+     "status_class": "404",
+     "status_code": 404,
+     "ip": "45.9.3.1",
+     "n": 1
+    },
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": true,
+     "method": "POST",
+     "status_class": "2xx",
+     "status_code": 200,
+     "ip": "45.9.3.1",
+     "hdr_sig": "au|ck",
+     "n": 1
+    },
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": false,
+     "method": "GET",
+     "status_class": "3xx",
+     "status_code": 300,
+     "ip": "45.9.3.2",
+     "n": 1
+    },
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": false,
+     "method": "GET",
+     "status_class": "auth",
+     "status_code": 401,
+     "ip": "45.9.3.2",
+     "n": 1
+    },
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": false,
+     "method": "GET",
+     "status_class": "auth",
+     "status_code": 401,
+     "ip": "45.9.3.3",
+     "n": 1
+    },
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": false,
+     "method": "GET",
+     "status_class": "other",
+     "status_code": 500,
+     "ip": "45.9.3.3",
+     "n": 2
+    },
+    {
+     "stage": "decoy_observe",
+     "path": "/Team/Deploy.yml",
+     "cv": false,
+     "method": "GET",
+     "status_class": "2xx",
+     "status_code": 200,
+     "ip": "45.9.3.3",
+     "n": 1
+    }
+   ],
+   "quarantined": [],
+   "never_sent": [
+    "zz-made-up-credential",
+    "zz-made-up-cookie",
+    "TEAM/DEPLOY",
+    "team/deploy"
+   ]
+  },
+  {
+   "name": "what the application answers on any other path is reported nowhere",
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "watch": [
+      {
+       "p": "/Team/Deploy.yml"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.4.1",
+     "method": "GET",
+     "path": "/Team/Other.yml",
+     "app": 200,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.4.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml/more",
+     "app": 200,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.4.1",
+     "method": "GET",
+     "path": "/accounts/zz-made-up-user",
+     "app": 200,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.4.1",
+     "method": "POST",
+     "path": "/login",
+     "app": 302,
+     "want": "pass"
+    }
+   ],
+   "reports": [],
+   "quarantined": [],
+   "never_sent": [
+    "zz-made-up-user",
+    "Other.yml",
+    "login"
+   ]
+  },
+  {
+   "name": "a private address and a request with the QA token are not reported; a watched built-in decoy path gets no decoy",
+   "config": {
+    "test_token": "zz-qa-token-0123456789"
+   },
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "watch": [
+      {
+       "p": "/.env"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "10.1.2.3",
+     "method": "GET",
+     "path": "/.env",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.5.1",
+     "method": "GET",
+     "path": "/.env",
+     "app": 404,
+     "want": "pass",
+     "headers": {
+      "x-redme-shield-test": "zz-qa-token-0123456789"
+     }
+    },
+    {
+     "peer": "45.9.5.2",
+     "method": "GET",
+     "path": "/.ENV",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.5.2",
+     "method": "GET",
+     "path": "/.env.bak",
+     "want": 200
+    }
+   ],
+   "reports": [
+    {
+     "stage": "decoy_observe",
+     "path": "/.env",
+     "cv": true,
+     "method": "GET",
+     "status_class": "404",
+     "status_code": 404,
+     "ip": "45.9.5.2",
+     "n": 1
+    }
+   ],
+   "quarantined": [
+    "45.9.5.2"
+   ]
+  },
+  {
+   "name": "a request the engine refuses is not the application's answer: nothing is reported for it",
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "watch": [
+      {
+       "p": "/Team/Deploy.yml"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.6.1",
+     "method": "GET",
+     "path": "/.env",
+     "want": 200
+    },
+    {
+     "peer": "45.9.6.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "want": 403
+    }
+   ],
+   "reports": [],
+   "quarantined": [
+    "45.9.6.1"
+   ]
+  },
+  {
+   "name": "an installation that sends no path words sends no such report, and still gives no decoy on a watched path",
+   "config": {
+    "telemetry_paths": "shape"
+   },
+   "lists": {
+    "dynamic_decoys": {
+     "/team/deploy.yml": "env"
+    },
+    "tailored": {
+     "v": 1,
+     "watch": [
+      {
+       "p": "/Team/Deploy.yml"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.7.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 404,
+     "want": "pass"
+    }
+   ],
+   "reports": [],
+   "quarantined": []
+  },
+  {
+   "name": "switched off locally: the key is not read",
+   "config": {
+    "tailored": "off"
+   },
+   "lists": {
+    "dynamic_decoys": {
+     "/team/deploy.yml": "env"
+    },
+    "tailored": {
+     "v": 1,
+     "watch": [
+      {
+       "p": "/Team/Deploy.yml"
+      }
+     ],
+     "decoys": [
+      {
+       "p": "/made-up/zz.bak",
+       "k": "env"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.8.1",
+     "method": "GET",
+     "path": "/made-up/zz.bak",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.8.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "want": 200
+    }
+   ],
+   "reports": [],
+   "quarantined": [
+    "45.9.8.1"
+   ]
+  },
+  {
+   "name": "a version this engine does not know: the key is ignored, the rest of the document is in force",
+   "lists": {
+    "ip": [
+     "45.9.9.9"
+    ],
+    "dynamic_decoys": {
+     "/team/deploy.yml": "env"
+    },
+    "tailored": {
+     "v": 2,
+     "watch": [
+      {
+       "p": "/Team/Deploy.yml"
+      }
+     ],
+     "decoys": [
+      {
+       "p": "/made-up/zz.bak",
+       "k": "env"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.9.9",
+     "method": "GET",
+     "path": "/",
+     "want": 403
+    },
+    {
+     "peer": "45.9.9.1",
+     "method": "GET",
+     "path": "/made-up/zz.bak",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.9.1",
+     "method": "GET",
+     "path": "/team/deploy.yml",
+     "want": 200
+    }
+   ],
+   "reports": [],
+   "quarantined": [
+    "45.9.9.1"
+   ]
+  },
+  {
+   "name": "a decoy hit says whether the request carried a credential, never the credential",
+   "lists": {
+    "tailored": {
+     "v": 1,
+     "decoys": [
+      {
+       "p": "/made-up/zz.bak",
+       "k": "env"
+      }
+     ]
+    }
+   },
+   "steps": [
+    {
+     "peer": "45.9.10.1",
+     "method": "GET",
+     "path": "/made-up/zz.bak",
+     "want": 200,
+     "headers": {
+      "accept": "*/*",
+      "authorization": "Bearer zz-made-up-credential"
+     }
+    }
+   ],
+   "reports": [],
+   "probes_have": [
+    [
+     "decoy_hit",
+     "/made-up/zz.bak",
+     "ac:any|au"
+    ]
+   ],
+   "quarantined": [
+    "45.9.10.1"
+   ],
+   "never_sent": [
+    "zz-made-up-credential"
+   ]
+  },
+  {
+   "name": "a 404 is reported in the letter case it was asked for, when the capitals are first letters only",
+   "lists": {},
+   "steps": [
+    {
+     "peer": "45.9.11.1",
+     "method": "GET",
+     "path": "/Team/Deploy.yml",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.11.1",
+     "method": "GET",
+     "path": "/invite/ZZAB-CDEF",
+     "app": 404,
+     "want": "pass"
+    },
+    {
+     "peer": "45.9.11.1",
+     "method": "GET",
+     "path": "/reset/zzAb3xYz9QwErT",
+     "app": 404,
+     "want": "pass"
+    }
+   ],
+   "reports": [],
+   "probes_have": [
+    [
+     "recon_404",
+     "/Team/Deploy.yml",
+     ""
+    ],
+    [
+     "recon_404",
+     "/invite/~9",
+     ""
+    ],
+    [
+     "recon_404",
+     "/reset/~14",
+     ""
+    ]
+   ],
+   "quarantined": [],
+   "never_sent": [
+    "ZZAB",
+    "zzAb3"
+   ]
+  }
+ ]
+}

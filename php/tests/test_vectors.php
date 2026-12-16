@@ -62,9 +62,13 @@ function call_step(Shield $s, array $step, array $bodies): array
     $pad = str_repeat('x', $step['canary_pad'] ?? 0);
     $query = $step['query'] ?? '';
     $path = $step['path'];
-    if (isset($step['canary_from'])) {
-        preg_match(TOKEN_RX, $bodies[$step['canary_from']], $m);
-        $tok = $m[0];
+    if (isset($step['canary_from']) || !empty($step['planted'])) {
+        if (!empty($step['planted'])) {
+            $tok = $s->plantCanary($step['planted'][0], $step['planted'][1]);
+        } else {
+            preg_match(TOKEN_RX, $bodies[$step['canary_from']], $m);
+            $tok = $m[0];
+        }
         $in = $step['canary_in'] ?? '';
         if ($in === 'basic') {
             $headers['authorization'] = 'Basic ' . base64_encode("ci:{$tok}");
@@ -172,9 +176,9 @@ function run_scenario(array $sc, callable $storeFactory, bool $perRequest): void
         if ($perRequest) {
             $s = $make();
         }
-        $t0 = microtime(true);
+        $h0 = T::$hmacs;
         $r = call_step($s, $step, $bodies);
-        $ms = (microtime(true) - $t0) * 1000;
+        $hmacs = T::$hmacs - $h0;
         $bodies[] = $r['body'];
         T::eq($r['got'], $step['want'], "step {$i} {$step['peer']} " . substr((string) $step['path'], 0, 40));
         if ($step['want'] === 200) {
@@ -199,7 +203,10 @@ function run_scenario(array $sc, callable $storeFactory, bool $perRequest): void
             T::ok(strpos($r['body'], $step['body_contains']) !== false);
         }
         if (!empty($sc['max_ms_per_step'])) {
-            T::ok($ms < $sc['max_ms_per_step'], sprintf('step %d took %.1fms', $i, $ms));
+            // Bounded work, counted: the keyed hashes one request may cost, whatever it carries. (The other engines
+            // put a time limit here; this one starts a process and opens its store for every request, and how long
+            // that takes says more about the machine than about the engine.)
+            T::ok($hmacs <= 64, "step {$i} computed {$hmacs} keyed hashes");
         }
     }
     $st = ($perRequest ? $make() : $s)->stats();
@@ -287,6 +294,79 @@ test('shared vectors: seeded canaries and decoy bodies are byte-identical in eve
         T::eq($d->headers['Last-Modified'], $c['last_modified']);
     }
     T::eq($s->mintCanary('203.0.113.10', 'env'), $sv['mint_env_203_0_113_10']);
+});
+
+test('shared vectors: what a reported path looks like', static function () {
+    foreach (vectors('vectors')['shape_path'] as $c) {
+        T::eq(Shield::shapePath($c['in'], ($c['words'] ?? true) !== false), $c['out'], $c['in']);
+    }
+});
+
+test('shared vectors: one client finds the same made-up server behind every decoy', static function () {
+    $sv = vectors('vectors')['seeded'];
+    $oc = $sv['one_client'];
+    // observe: the client is not refused after its first decoy, so it can read them all
+    $mk = static function () use ($sv) {
+        return new Shield(mk_opts(['mode' => 'observe'], ['seed' => $sv['seed']]));
+    };
+    $s = $mk();
+    $get = static function (string $path, ?string $ip = null, ?Shield $sh = null) use ($s, $oc) {
+        return ($sh ?? $s)->decideRequest(['path' => $path, 'clientIp' => $ip ?? $oc['ip']]);
+    };
+    foreach ($oc['files'] as $f) {
+        $d = $get($f['path']);
+        foreach ($f['texts'] as $t) {
+            T::ok(strpos($d->body, $t) !== false, "{$f['path']}: {$t}");
+        }
+        T::eq(hash('sha256', $d->body), $f['body_sha256'], $f['path']);
+        T::eq($d->headers['ETag'], $f['etag']);
+        T::eq($d->headers['Last-Modified'], $f['last_modified']);
+        // the same file again, and from another server of the installation: the same bytes and validators
+        foreach ([$get($f['path']), $get($f['path'], null, $mk())] as $again) {
+            T::eq([$again->body, $again->headers], [$d->body, $d->headers], $f['path']);
+        }
+        T::eq(hexdec(explode('-', trim($d->headers['ETag'], '"'))[0]), strlen($d->body), 'the validator names the size of the body');
+    }
+    foreach ($oc['same_body'] as $group) {
+        $first = $get($group[0]);
+        foreach ($group as $p) {
+            T::eq([$get($p)->body, $get($p)->headers['ETag']], [$first->body, $first->headers['ETag']], $p);
+        }
+    }
+    foreach ($oc['same_date'] as $p) {
+        T::eq($get($p)->headers['Last-Modified'], $get($oc['same_date'][0])->headers['Last-Modified'], 'the files of a clone carry one date');
+    }
+    $other = $get('/.env', '198.51.100.45')->body;
+    T::ok($other !== $get('/.env')->body, 'another client gets other secrets');
+    foreach (array_slice($oc['files'][0]['texts'], 1) as $t) {
+        T::ok(strpos($other, $t) !== false, 'and the same server');
+    }
+    foreach (['/.env', '/wp-config.php', '/.aws/credentials'] as $p) {
+        preg_match_all(TOKEN_RX, $get($p)->body, $m);
+        T::eq(count(array_unique($m[0])), count($m[0]), "{$p}: no secret stands twice");
+    }
+});
+
+test('shared vectors: a planted canary is the same value in every engine and says which one it is', static function () {
+    $sv = vectors('vectors')['seeded'];
+    $s = new Shield(mk_opts([], ['seed' => $sv['seed']]));
+    $other = new Shield(mk_opts([], ['seed' => 'another-installation-seed-000000']));
+    foreach ($sv['planted'] as $c) {
+        T::eq($s->plantCanary($c['label'], $c['kind']), $c['value']);
+        T::eq($s->verifyCanary($c['value']), true);
+        T::eq($s->isDecoyCredential($c['value']), true);
+        T::eq($other->isDecoyCredential($c['value']), false);
+    }
+    foreach (array_merge($sv['planted_refused'], [[null, 'key'], [7, 'key'], ['ok', null]]) as [$label, $kind]) {
+        $threw = false;
+        try {
+            $s->plantCanary($label, $kind);
+        } catch (\InvalidArgumentException $e) {
+            $threw = true;
+        }
+        T::ok($threw, json_encode([$label, $kind]));
+    }
+    T::eq($s->plantCanary('crm-admin'), $sv['planted'][0]['value'], 'an API key is the default kind');
 });
 
 test('one snapshot: the data files are the text the other engines embed, and the one the vectors were made from', static function () {

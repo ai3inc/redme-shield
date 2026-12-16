@@ -123,7 +123,7 @@ def with_lists(s, lists):
 TOKEN_RX = r"[a-z][a-z0-9]{3}_[0-9a-f]{32}"
 
 
-def call(wsgi, step, bodies):
+def call(wsgi, step, bodies, s=None):
     env = {"REQUEST_METHOD": "GET", "PATH_INFO": step["path"], "QUERY_STRING": step.get("query", ""),
            "HTTP_HOST": "app.example.com", "REMOTE_ADDR": step["peer"]}
     for k, v in (step.get("headers") or {}).items():
@@ -131,8 +131,8 @@ def call(wsgi, step, bodies):
     import base64
     import re
     pad = "x" * step.get("canary_pad", 0)
-    if "canary_from" in step:
-        tok = re.search(TOKEN_RX, bodies[step["canary_from"]]).group(0)
+    if "canary_from" in step or step.get("planted"):
+        tok = s.plant_canary(*step["planted"]) if step.get("planted") else re.search(TOKEN_RX, bodies[step["canary_from"]]).group(0)
         where = step.get("canary_in")
         # A request filled with look-alike tokens: the first 5 characters of the token and one hex digit repeated 32
         # times, joined by spaces. In X-Pad (read before Authorization, so the order of the headers matters) or in the
@@ -201,6 +201,10 @@ class TestSharedVectors(unittest.TestCase):
         for c in V["header_shape"]:
             self.assertEqual(rs._header_shape(c["headers"]), c["want"], c["headers"])
 
+    def test_what_a_reported_path_looks_like(self):
+        for c in V["shape_path"]:
+            self.assertEqual(rs.shape_path(c["in"], c.get("words") is not False), c["out"], c["in"])
+
     def test_rules_too_broad(self):
         for c in V["rules_too_broad"]:
             self.assertEqual(rule_is_too_broad(c["kind"], c["value"]), c["broad"], f"{c['kind']}:{c['value']}")
@@ -220,7 +224,7 @@ class TestSharedVectors(unittest.TestCase):
                 bodies = []
                 for i, step in enumerate(sc["steps"]):
                     t0 = time.perf_counter()
-                    got, body, hdrs = call(wsgi, step, bodies)
+                    got, body, hdrs = call(wsgi, step, bodies, s)
                     ms = (time.perf_counter() - t0) * 1000
                     bodies.append(body)
                     self.assertEqual(got, step["want"], f"step {i} {step['peer']} {step['path'][:40]}")
@@ -890,6 +894,60 @@ class TestEffectiveness(unittest.TestCase):
             self.assertEqual(dict(d.headers)["ETag"], c["etag"])
             self.assertEqual(dict(d.headers)["Last-Modified"], c["last_modified"])
         self.assertEqual(s.mint_canary("203.0.113.10", "env"), sv["mint_env_203_0_113_10"])
+
+    def test_one_client_finds_the_same_made_up_server_behind_every_decoy(self):
+        import re
+        sv = V["seeded"]
+        oc = sv["one_client"]
+        # observe: the client is not refused after its first decoy, so it can read them all
+        s = Shield(seed=sv["seed"], mode="observe")
+
+        def get(path, ip=oc["ip"], sh=s):
+            d = sh.decide_request("GET", path, client_ip=ip)
+            return d[2].decode(), dict(d.headers), tuple(d)
+
+        for f in oc["files"]:
+            body, hdr, whole = get(f["path"])
+            for t in f["texts"]:
+                self.assertIn(t, body, f["path"])
+            self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), f["body_sha256"], f["path"])
+            self.assertEqual(hdr["ETag"], f["etag"])
+            self.assertEqual(hdr["Last-Modified"], f["last_modified"])
+            # the same file again, and from another worker of the installation: the same bytes and validators
+            self.assertEqual(get(f["path"]), (body, hdr, whole))
+            self.assertEqual(get(f["path"], sh=Shield(seed=sv["seed"], mode="observe")), (body, hdr, whole))
+            # what the validator says about the body is true
+            self.assertEqual(int(hdr["ETag"][1:].split("-")[0], 16), len(body.encode()))
+        for group in oc["same_body"]:
+            got = [get(p) for p in group]
+            self.assertEqual(len({g[0] for g in got}), 1, group)
+            self.assertEqual(len({g[1]["ETag"] for g in got}), 1, "one body, one validator")
+        self.assertEqual(len({get(p)[1]["Last-Modified"] for p in oc["same_date"]}), 1, "the files of a clone carry one date")
+        other = get("/.env", "198.51.100.45")[0]
+        self.assertNotEqual(other, get("/.env")[0])
+        for t in oc["files"][0]["texts"][1:]:
+            self.assertIn(t, other)
+        for p in ("/.env", "/wp-config.php", "/.aws/credentials"):
+            toks = re.findall(TOKEN_RX, get(p)[0])
+            self.assertEqual(len(set(toks)), len(toks), p)
+
+    def test_a_planted_canary_is_the_same_value_in_every_engine_and_says_which_one_it_is(self):
+        sv = V["seeded"]
+        s = Shield(seed=sv["seed"])
+        for c in sv["planted"]:
+            self.assertEqual(s.plant_canary(c["label"], c["kind"]), c["value"])
+            self.assertTrue(s.verify_canary(c["value"]))
+            self.assertTrue(s.is_decoy_credential(c["value"]))
+            core = c["value"][3:] if c["kind"] == "key" else c["value"]
+            self.assertEqual(s._canary_in(c["value"]), core[5:17] + "t" + c["label"])
+            self.assertFalse(Shield(seed="another-installation-seed-000000").is_decoy_credential(c["value"]))
+        for label, kind in sv["planted_refused"]:
+            with self.assertRaises(ValueError, msg=f"{label}/{kind}"):
+                s.plant_canary(label, kind)
+        for bad in (None, 7, b"crm-admin"):
+            with self.assertRaises(ValueError):
+                s.plant_canary(bad)
+        self.assertEqual(s.plant_canary("crm-admin"), sv["planted"][0]["value"], "an API key is the default kind")
 
     def test_seed_survives_restart_and_workers(self):
         import re

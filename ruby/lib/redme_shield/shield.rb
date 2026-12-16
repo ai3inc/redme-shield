@@ -292,8 +292,40 @@ module RedmeShield
       token(Net.clean_ip(ip), (k.empty? ? 'env' : k).downcase[0, 64])
     end
 
+    # A canary to plant in your own data: `<prefix>_<nonce><mac><kind and label, masked, in hex>` (an API key gets
+    # `sk_` in front). The kind is 'key', 'bearer', 'session' or 'reset'. The value is derived from the seed and the
+    # label alone, so the same label gives the same value on every worker and after a restart, and nothing has to be
+    # stored for it to be recognised. Raises ArgumentError on a label that is not 1 to 24 characters of a-z, 0-9,
+    # `_`, `.`, `-`.
+    def plant_canary(label, kind = 'key')
+      name = label.is_a?(String) ? label : ''
+      k = kind.is_a?(String) ? PLANTED_KINDS[kind].to_s : ''
+      raise ArgumentError, 'plant_canary: the label must be 1 to 24 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit' unless PLANTED_LABEL_RX.match?(name)
+      raise ArgumentError, 'plant_canary: the kind must be one of key, bearer, session, reset' if k.empty?
+
+      plain = "#{k}#{name}".b
+      nonce = h("pn|#{plain}")[0, 12]
+      # The name is not readable in the value: it is mixed with bytes only this installation can derive.
+      pad = [h("px|#{nonce}")].pack('H*').bytes
+      tail = plain.bytes.each_with_index.map { |b, i| b ^ pad[i] }.pack('C*').unpack1('H*')
+      "#{k == 'k' ? 'sk_' : ''}#{@pfx_u}#{nonce}#{h("mp|#{nonce}")[0, 20]}#{tail}"
+    end
+
+    # The label of a planted canary, read from what follows it. '' when that is not the name it was made with.
+    def planted_label(nonce, rest)
+      m = PLANTED_TAIL_RX.match(rest.to_s)
+      return '' unless m
+
+      pad = [h("px|#{nonce}")].pack('H*').bytes
+      text = [m[0]].pack('H*').bytes.each_with_index.map { |b, i| b ^ pad[i] }.pack('C*')
+      return '' unless 'kbsr'.include?(text[0]) && text.ascii_only? && PLANTED_LABEL_RX.match?(text[1..])
+
+      OpenSSL.fixed_length_secure_compare(h("pn|#{text}")[0, 12], nonce) ? text[1..] : ''
+    end
+
     # Searched for by position: every `<prefix>_` occurrence (up to the budget, within the first CANARY_SCAN_BYTES)
-    # is checked. Returns the nonce of a valid token, or ''. `budget` is [candidates, prefixes]: a request has one
+    # is checked. Returns the nonce of a valid token, or ''. The nonce of a planted canary (see plant_canary) is
+    # followed by `t` and, when the label is intact, the label. `budget` is [candidates, prefixes]: a request has one
     # budget for candidates in the form of a canary (each costs keyed hashes) and one for places where only the prefix
     # stands (each costs a comparison). Without the second number (nil), every occurrence costs one candidate.
     def canary_in(text, budget)
@@ -312,6 +344,7 @@ module RedmeShield
         if shaped
           nonce = body[0, 12]
           return nonce if OpenSSL.fixed_length_secure_compare(body[12, 20], h("m|#{nonce}")[0, 20])
+          return "#{nonce}t#{planted_label(nonce, t[i + 37, 50])}" if OpenSSL.fixed_length_secure_compare(body[12, 20], h("mp|#{nonce}")[0, 20])
         end
         i = t.index(@pfx_u, i + 5)
       end
@@ -761,23 +794,49 @@ module RedmeShield
 
     # ---- decoys ----------------------------------------------------------------------------------------------------
 
+    # The made-up facts every decoy of this installation agrees on: the name of the database host, its user and
+    # database, where the repository lives, who deploys, the branch, and the moment the repository was cloned. They
+    # are derived from the seed, so a client that reads several decoys finds the same server behind all of them, on
+    # every worker and after a restart.
+    def decoy_world
+      @world ||= begin
+        ak = h('ak')
+        {
+          words: DECOY_WORLD.each_with_index.map { |list, i| list[h("w|#{i}")[0, 2].to_i(16) % list.length] }.freeze,
+          t0: 1_700_000_000 + (h('w|t')[0, 6].to_i(16) % 34_560_000),
+          key_id: "AKIA#{(0...16).map { |i| 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[ak[2 * i, 2].to_i(16) % 32] }.join}",
+          commit: h('h|#git')[0, 40]
+        }.freeze
+      end
+    end
+
     def render_decoy(kind, ip, path)
       k = DECOY_KINDS.key?(kind) ? kind : (LEGACY_KINDS[kind] || 'env')
       content_type, variants = DECOY_KINDS[k]
-      tpl = variants[h("tpl|#{path}")[0, 2].to_i(16) % variants.length]
-      tok = token(ip, path)
-      body = tpl.gsub('{T}', tok)
+      w = decoy_world
+      # One form per kind, and one secret per kind and requester: a copy of a file (`/.env.bak` beside `/.env`) reads
+      # like the file, and the password of the database is the same wherever a decoy names it.
+      body = variants[h("tpl|#{k}")[0, 2].to_i(16) % variants.length]
+      # The files of a clone carry its date; any other file was changed later, at a time that is its own.
+      at = k.start_with?('git_') ? w[:t0] : w[:t0] + 3600 + (h("lm|#{path}")[0, 6].to_i(16) % 7_772_400)
+      { '{T2}' => "##{k}2", '{T}' => "##{k}", '{P}' => '#db', '{G}' => '#git' }.each do |mark, slot|
+        body = body.gsub(mark) { token(ip, slot) } if body.include?(mark)
+      end
       if body.include?('{')
-        body = body.gsub('{B}') { ["ci:#{tok}"].pack('m0') } if body.include?('{B}')
-        body = body.gsub('{H}') { h("h|#{path}")[0, 40] } if body.include?('{H}')
+        body = body.gsub('{B}') { ["#{w[:words][5]}:#{token(ip, "##{k}")}"].pack('m0') } if body.include?('{B}')
+        body = body.gsub('{H}') { w[:commit] } if body.include?('{H}')
+        body = body.gsub('{A}') { w[:key_id] } if body.include?('{A}')
+        w[:words].each_with_index { |word, i| body = body.gsub("{W#{i}}") { word } if body.include?("{W#{i}}") }
+        body = body.gsub('{TS}') { w[:t0].to_s } if body.include?('{TS}')
+        body = body.gsub('{DT}') { Time.at(at).utc.strftime('%Y-%m-%d %H:%M:%S') } if body.include?('{DT}')
+        # Last, so that nothing in the operator's notice is taken for a placeholder.
         body = body.gsub('{N}') { !@decoy_notice.empty? && NOTICE_PREFIX[k] ? "#{NOTICE_PREFIX[k]}#{@decoy_notice}\n" : '' } if body.include?('{N}')
       end
-      # Served the way a static file is: a stable validator and modification date (the same on every request and
-      # on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
-      lm = Time.at(1_700_000_000 + (h("lm|#{path}")[0, 6].to_i(16) % 34_560_000)).utc.httpdate
+      # Served the way a static file is: a validator made from the body and a modification date (the same on every
+      # request and on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
       Decision.new(200, content_type, body, {
-                     'etag' => %("#{body.bytesize.to_s(16)}-#{h("e|#{tok}")[0, 16]}"),
-                     'last-modified' => lm,
+                     'etag' => %("#{body.bytesize.to_s(16)}-#{h("e|#{body}")[0, 16]}"),
+                     'last-modified' => Time.at(at).utc.httpdate,
                      'cache-control' => 'private, no-cache',
                      'x-robots-tag' => 'noindex, nofollow'
                    })
@@ -1221,6 +1280,94 @@ module RedmeShield
     # The verdict for one request: nil (let it through) or a Decision (answer with it and stop).
     # `headers`: a Hash with lower-case names. `req` is handed to the is_protected hook. Never raises.
     # `_long`, from the Rack middleware of this gem only: the path as it was received is longer than MAX_PATH.
+    # What a canary that came back leads to (see find_canary for the places). True when the request is one to refuse:
+    # the canary stood in a credential header, a URL or another header, and the caller is not exempt.
+    def canary_used?(canary, ip, q_scope, pl, ua, req, test)
+      if canary[1] == 'cookie'
+        if !test && may_act?('canary', ip, pl, req, test)
+          @lock.synchronize { @cv[:canary_seen] += 1 }
+          seen('canary_seen', ip, pl, 'cookie')
+        end
+        return false
+      end
+      return false unless may_act?('canary', ip, pl, req, test)
+      return true if test
+
+      # A planted canary was given to nobody: it names itself (the label the operator chose), never an address.
+      nonce = canary[0][0, 12]
+      planted = canary[0][12] == 't' ? "planted:#{canary[0].length > 13 ? canary[0][13..] : '?'}" : ''
+      if canary[1] == 'credential'
+        seen('quarantine', ip, pl, 'canary') if quarantine_ip(ip, [@quarantine_ttl_ms * 2, MAX_QUARANTINE_MS].min, q_scope)
+        issued = planted.empty? ? @lock.synchronize { @issued[nonce] } : nil
+        seen('canary_trip', ip, pl, planted.empty? ? (issued ? "issued to #{@mask_ips ? 'a requester' : issued}" : 'canary') : planted)
+        # `kind: "planted"`: the canary is one the operator planted (its label is in the local event only).
+        detail = { path: RedmeShield.shape_path(pl, @path_words), ua: ua[0, 160] }
+        detail[:kind] = 'planted' unless planted.empty?
+        auto_event('canary_trip', ip, detail)
+      else
+        # Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
+        @lock.synchronize { @cv[:canary_seen] += 1 }
+        seen('canary_seen', ip, pl, planted.empty? ? canary[1] : "#{canary[1]} (#{planted})")
+      end
+      true
+    end
+
+    # For the one place the engine cannot look into: a request body. Call it where your application has just refused
+    # a credential (a login, a token check): `if shield.decoy_credential?(params[:password], request.env) ...`. It
+    # answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With the
+    # request as second argument, the caller is treated as if the value had arrived in a credential header: a tool's
+    # address is quarantined and reported; a request a browser assembled is reported only, because a page on another
+    # site can make a visitor's browser submit a form. Without it nothing happens besides the answer. Never raises.
+    # `request` is a Rack env, a request object that answers `env`, or
+    # `{ client_ip: ..., headers: { ... }, path: ..., client_scope: ... }`.
+    def decoy_credential?(value, request = nil)
+      return false unless value.is_a?(String) && value.bytesize >= 37
+
+      hit = canary_in(value.bytesize > MAX_AUTH ? value.byteslice(0, MAX_AUTH) : value, [CANARY_MAX_CHECKS, CANARY_MAX_PREFIXES])
+      return false if hit.empty?
+      return true if request.nil? || @disabled
+
+      begin
+        request = request.env if !request.is_a?(Hash) && request.respond_to?(:env)
+        return true unless request.is_a?(Hash)
+
+        if request.key?('REQUEST_METHOD') || request.key?('REMOTE_ADDR')
+          headers = {}
+          request.each do |k, v|
+            headers[RedmeShield.bin(k)[5..].downcase.tr('_', '-')] = RedmeShield.bin(v) if k.is_a?(String) && v.is_a?(String) && k.start_with?('HTTP_')
+          end
+          ip, scope = resolve_client(request['REMOTE_ADDR'], headers)
+          raw = "#{request['SCRIPT_NAME']}#{request['PATH_INFO']}"
+          req = request
+        else
+          headers = {}
+          src = request[:headers] || request['headers']
+          src.each { |k, v| headers[k.to_s.downcase] = v.to_s } if src.is_a?(Hash)
+          ip = request[:client_ip] || request['client_ip']
+          scope = request[:client_scope] || request['client_scope']
+          raw = (request[:path] || request['path']).to_s
+          req = request[:req] || request['req']
+        end
+        ip = Net.clean_ip(ip)
+        return true if ip.empty?
+
+        scope = scope.to_s.empty? ? '' : Net.clean_ip(scope)
+        pl = RedmeShield.utf8(RedmeShield.bin(raw.empty? ? '/' : raw)).split('?', 2)[0].to_s[0, MAX_PATH].downcase
+        pl = '/' if pl.empty?
+        ua = RedmeShield.utf8(headers['user-agent'])[0, MAX_UA]
+        q_scope = scope.empty? ? (@ua_scope && !ua.empty? ? "ua~#{h("ua|#{ua}")[0, 10]}" : '') : scope
+        test = !@test_digest.nil? && test_request?(headers)
+        canary = [hit, sent_by_browser?(headers) ? 'browser' : 'credential']
+        count('canary', pl, headers, test, @mode == 'enforce') if canary_used?(canary, ip, q_scope, pl, ua, req, test)
+      rescue StandardError => e
+        @last_error = e.message.to_s[0, 120]
+      end
+      true
+    rescue StandardError
+      false
+    end
+    alias is_decoy_credential decoy_credential?
+
     def decide_request(method: 'GET', path: '/', query: '', host: '', client_ip: '', client_scope: '', headers: {}, req: nil, _long: false)
       return nil if @disabled
 
@@ -1269,24 +1416,7 @@ module RedmeShield
       # 1. A replayed canary token: the caller is using credentials that only ever existed inside a decoy.
       q_scope = scope.empty? ? (@ua_scope && !ua.empty? ? "ua~#{h("ua|#{ua}")[0, 10]}" : '') : scope
       canary = find_canary(headers, query, pl)
-      if canary && canary[1] == 'cookie'
-        if !test && may_act?('canary', ip, pl, req, test)
-          @lock.synchronize { @cv[:canary_seen] += 1 }
-          seen('canary_seen', ip, pl, 'cookie')
-        end
-      elsif canary && may_act?('canary', ip, pl, req, test)
-        unless test
-          if canary[1] == 'credential'
-            seen('quarantine', ip, pl, 'canary') if quarantine_ip(ip, [@quarantine_ttl_ms * 2, MAX_QUARANTINE_MS].min, q_scope)
-            issued = @lock.synchronize { @issued[canary[0]] }
-            seen('canary_trip', ip, pl, issued ? "issued to #{@mask_ips ? 'a requester' : issued}" : 'canary')
-            auto_event('canary_trip', ip, { path: RedmeShield.shape_path(pl, @path_words), ua: ua[0, 160] })
-          else
-            # Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
-            @lock.synchronize { @cv[:canary_seen] += 1 }
-            seen('canary_seen', ip, pl, canary[1])
-          end
-        end
+      if canary && canary_used?(canary, ip, q_scope, pl, ua, req, test)
         count('canary', pl, headers, test, enforce)
         if enforce
           @lock.synchronize { @c[:blocked] += 1 } unless test

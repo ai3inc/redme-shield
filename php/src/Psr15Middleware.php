@@ -59,7 +59,7 @@ final class Psr15Middleware implements MiddlewareInterface
             $dec = $this->shield->decideRequest(['method' => $ctx['method'], 'path' => $path, 'query' => $ctx['query'], 'host' => $ctx['host'], 'clientIp' => $ctx['who']['ip'], 'clientScope' => $ctx['who']['scope'], 'headers' => $headers, 'req' => $request]);
             if ($dec !== null) {
                 $this->afterResponse();
-                $fresh = $dec->notModified((string) ($headers['if-none-match'] ?? ''));
+                $fresh = $dec->notModified((string) ($headers['if-none-match'] ?? ''), (string) ($headers['if-modified-since'] ?? ''), (string) $ctx['method']);
                 $res = $this->responses->createResponse($fresh ? 304 : $dec->status);
                 foreach ($dec->headers as $k => $v) {
                     $res = $res->withHeader($k, $v);
@@ -68,6 +68,9 @@ final class Psr15Middleware implements MiddlewareInterface
                     $res = $res->withHeader('Content-Type', $dec->contentType);
                     if (strtoupper($ctx['method']) !== 'HEAD') {
                         $res->getBody()->write($dec->body);
+                    } else {
+                        // A HEAD answer names the length of the body it leaves out, as a file server's does.
+                        $res = $res->withHeader('Content-Length', (string) strlen($dec->body));
                     }
                 }
                 return $res;

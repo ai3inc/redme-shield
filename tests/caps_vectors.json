@@ -485,6 +485,35 @@
    "text": "\\xff",
    "v2": false,
    "zones": []
+  },
+  {
+   "hex": "70323b646c70313b6d617a65313b636861696e313b666c656574313b7573616765313b746431",
+   "text": "p2;dlp1;maze1;chain1;fleet1;usage1;td1",
+   "v2": true,
+   "zones": [
+    "dlp",
+    "maze",
+    "chain",
+    "fleet"
+   ]
+  },
+  {
+   "hex": "70323b746431",
+   "text": "p2;td1",
+   "v2": true,
+   "zones": []
+  },
+  {
+   "hex": "746431",
+   "text": "td1",
+   "v2": false,
+   "zones": []
+  },
+  {
+   "hex": "7573616765313b746431",
+   "text": "usage1;td1",
+   "v2": false,
+   "zones": []
   }
  ]
 }

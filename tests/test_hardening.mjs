@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { Shield, canonicalEmail, emailHash, ruleIsTooBroad, SDK_VERSION, VERSION, collectRuntimeSbom, collectRuntimeSbomAsync } from '../node/redme-shield.mjs';
+import { Shield, canonicalEmail, emailHash, ruleIsTooBroad, shapePath, SDK_VERSION, VERSION, collectRuntimeSbom, collectRuntimeSbomAsync } from '../node/redme-shield.mjs';
 import { scanProjectSbom } from '../cli/redme-shield.mjs';
 import os from 'node:os';
 import path from 'node:path';
@@ -49,12 +49,12 @@ async function withLists(s, lists) {
 }
 
 const TOKEN_RX = /[a-z][a-z0-9]{3}_[0-9a-f]{32}/;
-function call(mw, step, bodies) {
+function call(mw, step, bodies, s = null) {
   const headers = { host: 'app.example.com', ...(step.headers || {}) };
   const pad = 'x'.repeat(step.canary_pad || 0);
   let query = step.query;
-  if (step.canary_from !== undefined) {
-    const tok = TOKEN_RX.exec(bodies[step.canary_from])[0];
+  if (step.canary_from !== undefined || step.planted) {
+    const tok = step.planted ? s.plantCanary(step.planted[0], step.planted[1]) : TOKEN_RX.exec(bodies[step.canary_from])[0];
     if (step.canary_in === 'basic') headers.authorization = `Basic ${Buffer.from(`ci:${tok}`).toString('base64')}`;
     else if (step.canary_in === 'bearer_after_basic') headers.authorization = `Basic ${Buffer.from('ci:pw').toString('base64')}, Bearer ${tok}`;
     else if (step.canary_in === 'bearer_after_basic_lines') headers.authorization = [`Basic ${Buffer.from('ci:pw').toString('base64')}`, `Bearer ${tok}`];
@@ -98,6 +98,10 @@ test('shared vectors: the words that say how a request was put together', () => 
   assert.equal(s._headerShape({ accept: ['text/html', 'x'], 'sec-fetch-site': ['cross-site'] }), 'ac:html|sf:xsite');
 });
 
+test('shared vectors: what a reported path looks like', () => {
+  for (const c of V.shape_path) assert.equal(shapePath(c.in, c.words !== false), c.out, c.in);
+});
+
 test('shared vectors: over-broad server rules are recognised', () => {
   for (const c of V.rules_too_broad) assert.equal(ruleIsTooBroad(c.kind, c.value), c.broad, `${c.kind}:${c.value}`);
 });
@@ -117,7 +121,7 @@ for (const sc of V.scenarios) {
     const bodies = [];
     sc.steps.forEach((step, i) => {
       const t0 = cpuMs();
-      const r = call(mw, step, bodies);
+      const r = call(mw, step, bodies, s);
       const ms = cpuMs() - t0;
       bodies.push(r.body);
       assert.equal(r.got, step.want, `step ${i} ${step.peer} ${String(step.path).slice(0, 40)}`);
@@ -622,6 +626,58 @@ test('shared vectors: seeded canaries and decoy bodies are byte-identical in eve
     assert.equal(d.headers['Last-Modified'], c.last_modified);
   }
   assert.equal(s.mintCanary('203.0.113.10', 'env'), sv.mint_env_203_0_113_10);
+});
+
+test('shared vectors: one client finds the same made-up server behind every decoy', () => {
+  const sv = V.seeded;
+  const oc = sv.one_client;
+  // observe: the client is not refused after its first decoy, so it can read them all
+  const s = new Shield({ seed: sv.seed, mode: 'observe' });
+  const get = (path, ip = oc.ip) => s.decideRequest({ path, clientIp: ip });
+  for (const f of oc.files) {
+    const d = get(f.path);
+    for (const t of f.texts) assert.ok(d.body.includes(t), `${f.path}: ${t}`);
+    assert.equal(crypto.createHash('sha256').update(d.body).digest('hex'), f.body_sha256, f.path);
+    assert.equal(d.headers.ETag, f.etag);
+    assert.equal(d.headers['Last-Modified'], f.last_modified);
+    // the same file again, and from another worker of the installation: the same bytes and validators
+    assert.deepEqual(get(f.path), d);
+    assert.deepEqual(new Shield({ seed: sv.seed, mode: 'observe' }).decideRequest({ path: f.path, clientIp: oc.ip }), d);
+    // what the validator says about the body is true
+    assert.equal(parseInt(d.headers.ETag.slice(1), 16), Buffer.byteLength(d.body));
+  }
+  for (const group of oc.same_body) {
+    const bodies = group.map((p) => get(p).body);
+    assert.ok(bodies.every((b) => b === bodies[0]), group.join(' '));
+    assert.equal(new Set(group.map((p) => get(p).headers.ETag)).size, 1, 'one body, one validator');
+  }
+  assert.equal(new Set(oc.same_date.map((p) => get(p).headers['Last-Modified'])).size, 1, 'the files of a clone carry one date');
+  // Another client gets other secrets, and the same server.
+  const other = get('/.env', '198.51.100.45').body;
+  assert.notEqual(other, get('/.env').body);
+  assert.ok(oc.files[0].texts.slice(1).every((t) => other.includes(t)));
+  // No secret stands twice in one file under two names.
+  for (const p of ['/.env', '/wp-config.php', '/.aws/credentials']) {
+    const toks = get(p).body.match(new RegExp(TOKEN_RX.source, 'g')) || [];
+    assert.equal(new Set(toks).size, toks.length, p);
+  }
+  s.close();
+});
+
+test('shared vectors: a planted canary is the same value in every engine and says which one it is', () => {
+  const sv = V.seeded;
+  const s = new Shield({ seed: sv.seed });
+  for (const c of sv.planted) {
+    assert.equal(s.plantCanary(c.label, c.kind), c.value);
+    assert.equal(s.verifyCanary(c.value), true);
+    assert.equal(s.isDecoyCredential(c.value), true);
+    assert.equal(s._canaryIn(c.value), `${c.value.slice(c.value.indexOf('_', c.kind === 'key' ? 3 : 0) + 1).slice(0, 12)}t${c.label}`);
+    assert.ok(!c.value.includes(Buffer.from(c.label).toString('hex')) || c.label.length < 2, 'the label is not readable in the value');
+    assert.equal(new Shield({ seed: 'another-installation-seed-000000' }).isDecoyCredential(c.value), false);
+  }
+  for (const [label, kind] of sv.planted_refused) assert.throws(() => s.plantCanary(label, kind), TypeError, `${label}/${kind}`);
+  assert.throws(() => s.plantCanary(undefined), TypeError);
+  assert.equal(s.plantCanary('crm-admin'), sv.planted[0].value, 'an API key is the default kind');
 });
 
 test('R5: with a seed a canary survives restarts and is recognised by every worker; without one it is not', () => {

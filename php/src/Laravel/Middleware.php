@@ -20,11 +20,12 @@ final class Middleware
         try {
             [$dec, $ctx] = $this->shield->handle($request->server->all());
             if ($dec !== null) {
-                if ($dec->notModified((string) ($ctx['inm'] ?? ''))) {
+                if ($dec->notModified((string) ($ctx['inm'] ?? ''), (string) ($ctx['ims'] ?? ''), (string) $ctx['method'])) {
                     return new \Illuminate\Http\Response('', 304, $dec->headers);
                 }
-                $body = strtoupper((string) $ctx['method']) === 'HEAD' ? '' : $dec->body;
-                return new \Illuminate\Http\Response($body, $dec->status, $dec->headers + ['Content-Type' => $dec->contentType]);
+                $head = strtoupper((string) $ctx['method']) === 'HEAD';
+                // A HEAD answer names the length of the body it leaves out, as a file server's does.
+                return new \Illuminate\Http\Response($head ? '' : $dec->body, $dec->status, $dec->headers + ['Content-Type' => $dec->contentType] + ($head ? ['Content-Length' => (string) strlen($dec->body)] : []));
             }
         } catch (\Throwable $e) {
             $ctx = null; // strict fail-open

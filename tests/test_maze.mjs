@@ -816,7 +816,7 @@ test('a signed policy puts it in force and takes it away; an unsigned one never 
     const { s } = h;
     s._mzWall = () => V.wall;
     await settle();
-    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;maze1;chain1;usage1');
+    assert.equal(h.listHeaders[0]['x-shield-caps'], 'p2;fleet1;maze1;chain1;usage1;td1');
     assert.equal(s.stats().maze.mode, 'off');
     h.doc = policyDoc({ maze: V.section, chain: V.chain });
     assert.equal(await s.refreshNow(), true);

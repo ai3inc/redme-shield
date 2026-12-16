@@ -148,7 +148,7 @@ final class Runtime
         foreach ($dec->headers as $k => $v) {
             header($k . ': ' . $v);
         }
-        if ($dec->notModified((string) ($ctx['inm'] ?? ''))) {
+        if ($dec->notModified((string) ($ctx['inm'] ?? ''), (string) ($ctx['ims'] ?? ''), (string) ($ctx['method'] ?? 'GET'))) {
             http_response_code(304);
             return;
         }
