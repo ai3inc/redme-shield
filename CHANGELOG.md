@@ -1,5 +1,112 @@
 # Changelog
 
+## 6.4.3 — decoys that agree with each other, canaries you plant yourself, paths tailored to a workspace
+
+Attack tools now read what a server answers and check it with their next request, and some attacks never ask for a
+decoy path at all. This release answers both. Ordinary requests are answered as in 6.4.2: the tests of every engine
+compare the responses byte for byte with and without the new rules in force.
+
+### When you upgrade
+
+- Nothing has to be configured. A canary handed out by 6.4.2 is still recognised.
+- **The files a decoy path serves are new.** The paths and kinds are the same; the made-up names in them now come from
+  your seed, and the dump (`/backup.sql` and the other three) is a PostgreSQL dump, like the database the other decoys
+  name. If you compare decoy bodies in your own tests, they changed.
+- A connected engine sends a few more things, all listed in SECURITY.md: `kind: planted` in the report of a planted
+  canary that came back (all five engines; never the label, never the value); the words `au` and `ck` in `hdr_sig`
+  (an `Authorization` or a `Cookie` header was present; Node.js, Python, Go); a reported path keeps a first capital
+  (`/Team/Deploy.yml`; all five); and, when the rule server asks for it, what class of status your application
+  answered on a path it named (Node.js, Python, Go). `REDME_SHIELD_TAILORED=off` switches the last one off.
+- PHP: `Decision::notModified()` takes two more arguments (the `If-Modified-Since` value and the method); the old
+  call with one argument still works.
+
+### Added (all five engines)
+
+- **Canaries you plant in your own data.** `redme-shield canary <label>` (all five command lines; `--kind key`,
+  `bearer`, `session` or `reset`) prints a value that looks like a credential. Store it where no honest client reads
+  one from: a made-up admin row, an unused entry of a secret store. The value is derived from `REDME_SHIELD_SEED` and
+  the label, so every worker recognises it, also after a restart, and nothing is stored or sent. When it arrives in a
+  credential header the sender is blocked exactly as for a canary from a decoy, and the event says which one it was
+  (`canary_trip`, `rule: "planted:<label>"`). In a URL, another header, a cookie or a request a browser assembled the
+  rules of 6.4.1 hold unchanged: reported, nobody blocked. The value is never logged or reported, and the label is not
+  readable in the value. In code: `plantCanary(label, kind)` (Python and Ruby `plant_canary`, Go `PlantCanary`).
+- **`isDecoyCredential(value, request)`** for the place the engine cannot look into: a request body. Call it where
+  your code has just refused a password or a token (Python `is_decoy_credential`, Go `IsDecoyCredential`, PHP
+  `isDecoyCredential`, Ruby `decoy_credential?`). It answers whether the value holds a canary of this installation, a
+  planted one or one from a decoy. With the request, a tool's address is blocked and reported; a form a browser
+  submitted is reported only; protected callers, your allow-list and private addresses are never blocked. Without the
+  request it only answers. It is optional and never throws. A value without the canary prefix costs no keyed hash.
+
+### Changed (all five engines)
+
+- **Decoys agree with each other.** The made-up facts in the decoys are derived from the seed and are the same
+  wherever a decoy names them: the database host, user and name (`/.env`, `/actuator/env`, the dump), the repository
+  address, the deploy user, the branch and the time of the clone (`/.git/config`, `/.git/HEAD`, `/.git/logs/HEAD`).
+  For one client the database password is the same in every decoy that holds it, the repository credential is the
+  same in the two files that hold it, and no secret stands twice in one file under two names (before, the two values
+  of `/.aws/credentials`, of `/.env` and of `wp-config.php` were one and the same canary). A copy (`/.env.bak` beside
+  `/.env`, `wp-config.php.bak`) reads like the file. The three files of a clone carry one date, and no file is older
+  than the clone. The dump names the date its headers give.
+- **Headers that match the body.** A decoy's validator is made from its body and names its size. A `GET` or `HEAD`
+  with `If-None-Match` (one validator, a list, a weak one, `*`) or, without it, `If-Modified-Since` with the date of
+  the file gets `304`, as from a file server; before, only an `If-None-Match` that was exactly the validator did.
+  Node.js: a `HEAD` answer names the length `GET` sends. No ranges are offered, and a `Range` request gets the whole
+  file. `decideRequest()` itself always returns the file: the caller writes the response.
+- **What is not covered:** two clients get different secrets, so a tool that fetches one decoy from two addresses and
+  compares them can tell. That is what lets a returned canary say who took it.
+
+### Added (connected workspaces: Node.js, Python, Go)
+
+- **Paths tailored to your workspace.** The rule server can make a path that scanners asked your service for, and
+  that your service does not have, a decoy of your workspace. Such a decoy matches exactly as written, upper and lower
+  case included, and only for `GET` and `HEAD` unless the entry names other methods. Before a path becomes a decoy the
+  rule server can ask the engine to look at it: the request goes to your application untouched, and the engine reports
+  the class of status your application answered with (`2xx`, `3xx`, `auth`, `404`, `other`), so that a path your
+  application really serves does not become a decoy. The engine answers only for the paths it was asked about; what
+  your application answers on any other path is reported nowhere. A watched path gets no decoy, whatever else names
+  it. The paths arrive in the signed rules document and go when it goes; an entry with a field the engine does not
+  know is dropped by itself. An engine of 6.4.2 or earlier ignores them, and a rule server that does not send them
+  changes nothing. `REDME_SHIELD_TAILORED=off` (`tailored: false`) switches it off; `REDME_SHIELD_POLICY=off` does too.
+  The decoy paths the rule server sent before, and the 33 built-in ones, match as they did.
+- The engine announces this with `td1` in `x-shield-caps`. The Go engine sends `POST /v1/probes` for the first time,
+  and only for these reports.
+
+### Fixed
+
+- **`init` shows the plan the rule server reported.** After pairing, a workspace that had not paid was shown as
+  "Active Plan: Redme Shield Pro". The line now says Free, Pro or Ultra as reported, and the heading no longer names a
+  plan (all five command lines).
+- **Response check (Node.js, Python, Go):** a short private key whose wrapping says version 1 (the same wrapping with
+  room for the public key) is taken for a key, as version 0 already was. With `swap`, exclude the paths on which your
+  service hands such keys to its users (`REDME_SHIELD_DLP_ALLOW_PATHS`), as for the other short keys.
+- The guide's list of what the free version does not see had an entry without its sentence ("Canaries inside request
+  bodies"). It is written out now.
+
+### Cost
+
+Measured on one 8-vCPU Linux machine, alternating 6.4.2 and 6.4.3 three times (median). An ordinary request:
+Node.js 1.28 → 1.28 µs (p50), Python 10.4 → 10.3 µs (p50), Go 0.79 → 0.83 µs (mean). A request from a blocked address:
+1.59 → 1.62, 12.0 → 11.5, 1.21 → 1.23. A new decoy hit costs more, because a decoy now holds several secrets and its
+validator is made from its body: 20.4 → 29.1 µs, 57.7 → 70.0 µs, 8.4 → 11.8 µs. The performance gate (`bench/check.py`)
+passes unchanged.
+
+### Limits (also in the README and the guide)
+
+- A planted canary catches the use of a value, not the reading of it, and only where you planted one.
+- Request bodies are still never read: a canary in a form or a JSON body is seen only where your code asks.
+- Nothing here stops an attack that ends before a request reaches your application, such as a memory-safety flaw in
+  the web server or the language runtime. Patching is the answer to those.
+
+### Tests
+
+- The PHP and Ruby tests of bounded work count the keyed hashes one request costs. They put a time limit on a step
+  before, which failed on a busy machine.
+- A rule update is asked for by the version the document names, not by a validator from the response headers; a
+  signed "not modified" answer to that request confirms the rules in use (Node.js, Python, Go).
+- `tests/tailored_vectors.json` (Node.js, Python, Go) and new parts of `tests/vectors.json` (all five): what one
+  client finds in several decoys, planted canaries, what a reported path looks like. `tools/gen_seeded_vectors.mjs`
+  rewrites the parts that are derived from a seed.
+
 ## 6.4.2 — fixes
 
 Upgrade is recommended for every install. Nothing has to be configured. Ordinary requests are answered as in 6.4.1.
