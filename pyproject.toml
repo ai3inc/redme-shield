@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "redme-shield"
-version = "6.4.2"
+version = "6.4.3"
 description = "The world's first open-source AI hacking shield. Free middleware for Python web apps (FastAPI, Flask, Django and any ASGI or WSGI app) that puts decoys on the paths hackers look for and blocks whoever touches one."
 dynamic = ["readme"]
 license = "MIT"

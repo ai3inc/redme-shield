@@ -31,7 +31,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
 
-const VERSION = '6.4.2';
+const VERSION = '6.4.3';
 const DEFAULT_BASE = 'https://redme.ai';
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 
