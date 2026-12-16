@@ -124,7 +124,8 @@ A visitor is not blocked for a decoy path that a web page made their browser ask
 
 ## What the free version does not do
 
-- It cannot spot an attacker who never touches a decoy path.
+- It cannot spot an attacker who never touches a decoy path, unless that attacker uses a canary you planted in your own data ([how](docs/guide.md#plant-a-canary-in-your-own-data), from 6.4.3).
+- It cannot stop an attack that ends before a request reaches your app, such as a memory-safety flaw in the web server or the language runtime. Patching is the answer to those.
 - It does not detect password guessing or bulk data collection.
 - It does not check your responses for API keys that are leaking.
 - Each server blocks on its own. A block on one server does not reach the others.

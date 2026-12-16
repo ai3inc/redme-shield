@@ -148,6 +148,19 @@ Known search, link-preview and AI crawlers are recognised by address and let thr
 writes a file for `REDME_SHIELD_CRAWLERS_FILE`. DNS verification (`REDME_SHIELD_CRAWLER_DNS=on`) is opt-in and runs
 on a thread of its own with a 300 ms limit; until a lookup has answered, the address is treated like any other.
 
+## Planted canaries
+
+```ruby
+shield.plant_canary('crm-admin', 'key')              # also: bundle exec redme-shield canary crm-admin
+if shield.decoy_credential?(params[:password], request.env) then head :forbidden end
+```
+
+A planted canary is a value you store where no honest client reads a credential from (a made-up admin row, an unused
+entry of a secret store). The engine recognises it in a credential header without any table, because it is derived
+from `REDME_SHIELD_SEED` and the label; the sender is quarantined and the event carries `rule: "planted:<label>"`.
+Request bodies are not read, so for a login form call `decoy_credential?` where your code has just refused the
+credential. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
+
 ## Limits
 
 - Quarantine is per process unless `REDME_SHIELD_STATE_DIR` is set, and per server in any case.

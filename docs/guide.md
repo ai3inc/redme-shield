@@ -212,11 +212,29 @@ Redme Shield watches for requests to 33 paths that common scanner wordlists incl
 
 - **Decoys.** The first request to one of these paths gets a decoy: a fake file that holds a signed fake value (a "canary"). After that, requests from the same address are refused for the block period (called quarantine in the settings and logs). From 6.4.2 an IPv6 client is blocked together with its /64, the network one client usually holds, and with its /56 or /48 when many of its neighbours probe too ([limits](#3-never-block-the-wrong-caller)); reports still show the address itself. One case is different since 6.4.1: a request that a browser assembled. It carries `Sec-Fetch-Site`, `Origin` or `Upgrade-Insecure-Requests: 1` in the form a browser writes them, and a page on another site can make a visitor's browser ask for any path (a link or an image is enough). Such a request gets the decoy and is reported (marked `browser`), and nobody is blocked for it. Where that ends: a browser request that carries none of these headers is handled like a tool's, and its address is blocked. That is an old browser, some in-app views, an image on a plain-http page, and an image that a mail client loads.
 - **Canary replay.** If a tool sends a canary back in a credential header (Bearer or Basic credentials, `X-Api-Key` …), its address is blocked. A canary that comes back in the URL, in another header or in a browser request is refused for that one request and reported as `canary_seen`. Nobody is blocked, because a page on another site can make a visitor's browser send such a request. A canary in a cookie is only reported. When an `Authorization` header holds several credentials (several lines, or one line divided by commas), the request counts as a page load only if every one of them is a Basic credential; all five engines decide this the same way from 6.4.2. Node.js's `http` module passes on only the first `Authorization` line of a request, so a second line is not seen there. Canaries are signed with a key derived from your seed (`REDME_SHIELD_SEED`), so every worker recognises them, also after a restart. Request bodies are never read, so a canary inside a body is not seen.
+- **Decoys agree with each other (6.4.3).** An attack tool now reads what a server answers and checks it with its next request. The made-up facts in the decoys are derived from your seed, so they are the same wherever a decoy names them: the database host, user and name in `/.env`, in `/actuator/env` and in the dump; the repository address, branch and clone time in `/.git/config`, `/.git/HEAD` and `/.git/logs/HEAD`; and for one client, the same database password in every file that holds it. A copy (`/.env.bak` beside `/.env`) reads like the file. The headers match the body: the validator names its size, `HEAD` names the length `GET` sends, and `If-None-Match` or `If-Modified-Since` get the 304 a file server gives. A decoy is not offered in ranges; a `Range` request gets the whole file. Two clients get different secrets, so a tool that fetches the same decoy from two addresses and compares them can tell.
+- **Planted canaries (6.4.3).** A canary you store in your own data catches an attack that never asks for a decoy path. See [Plant a canary in your own data](#plant-a-canary-in-your-own-data).
 - **Known crawlers pass.** Search engines, link-preview fetchers and AI crawlers are recognised by the address they come from (the ranges their operators publish; a reverse-DNS check is opt-in). They are never refused, blocked or given a decoy. A crawler `User-Agent` alone earns nothing. Details and limits: [section 4](#4-search-engines-link-previews-and-ai-crawlers-are-let-through).
 - **Safe by design.** Loopback and private (RFC 1918) addresses are never blocked, and any internal error falls straight through to your app. The extra time per request is measured in microseconds ([measured](#measured-overhead)).
 - **Local scan.** `npx redme-shield scan` checks your lockfiles and Dockerfile on your machine, including whether a container runs as `root` (`UID 0`).
 
 On its own, the free version finds clients that request a decoy path or replay a canary, blocks them locally and tells you (`onEvent`, `stats().recent`, one summary log line a minute). It only reports, and by default does not refuse, the default User-Agents of public scanning tools and 404/401 bursts from one address. It has no learned rules and does not detect credential stuffing, enumeration or scraping. A scanner that never touches one of the 33 paths is not detected by the open-source engine on its own.
+
+### Plant a canary in your own data
+
+Some attacks never touch a decoy path. They chain ordinary mistakes: an injection that reads a table, then the reset token or the admin key found in it. A planted canary is for that: a value that looks like a credential, stored where no honest client ever reads one from. When someone uses it, you know your data was read.
+
+```bash
+npx redme-shield canary crm-admin               # an API key; also: --kind bearer | session | reset
+python -m redme_shield canary crm-admin         # Go, PHP and Ruby: the same command of their command line
+```
+
+The command prints the value and writes nothing. It is derived from `REDME_SHIELD_SEED` and the label, so every worker recognises it, also after a restart, without a table. In code: `shield.plantCanary('crm-admin', 'key')` (Python and Ruby `plant_canary`, Go `PlantCanary`).
+
+- **Where to put it.** A made-up admin row, an unused entry of your secret store, a settings value nothing reads, a made-up reset token of a made-up account. **Not** in a place your sign-in or your API hands out to real users: whoever sends the value is treated as an attacker.
+- **What happens when it comes back.** In a credential header (Bearer or Basic credentials, `X-Api-Key` …) it is handled like a canary from a decoy: the sender's address is blocked and you get `canary_trip` with `rule: "planted:crm-admin"`. In a URL, another header or a request a browser assembled, that one request is refused and reported, and nobody is blocked; in a cookie it is only reported (the rules of [Canary replay](#what-the-free-version-does) are unchanged). The value itself is never logged or reported. A connected engine reports the kind `planted`, not the label.
+- **Request bodies are not read.** A value typed into a login form or sent in a JSON body does not pass a header. Where your code has just refused a credential, ask the engine: `if (shield.isDecoyCredential(password, req)) …` (Python `is_decoy_credential(value, request)`, Go `IsDecoyCredential(value, r)`, PHP `isDecoyCredential($value, $_SERVER)`, Ruby `decoy_credential?(value, request.env)`). With the request, a tool's address is blocked and reported; a form a browser submitted is reported only, because a page on another site can make a visitor's browser submit a form. Without the request it only answers. Calling it is optional and it never throws.
+- **Limits.** It catches the use of a value, not the reading of it. An attacker who reads the row and never uses the value is not seen. A new seed turns every planted value into an ordinary string: plant them again. Without a seed (and without a paired key) there is nothing to derive a value from, and the command says so.
 
 ---
 
@@ -320,7 +338,9 @@ What the free version does not see, as measured:
 - **A crawler that only follows links, and slow guessing** that stays below 120 not-found answers a minute from one address.
 - **Template scanners are stopped late by default.** They can send many requests before they reach a decoy path. Two observe-only signals stop them earlier if you turn them into enforcement: `scannerUa: 'block'` refuses the default User-Agents of public tools, and `burst: 'quarantine'` blocks an address after 120 not-found answers in a minute. Decide on the two separately, because `burst: 'quarantine'` also catches a real user whose client produces many 404s. From 6.4.2 a request that a browser assembled is still counted and reported but no longer moves an address towards that block: a page can make a browser ask for any number of missing paths.
 - **Blocks are per process.** With several workers, each keeps its own list, so a blocked address is refused only by the workers that saw the scan. The seed lets every worker recognise a canary, but it does not share the block list (sharing it needs a connected engine).
-- **Canaries inside request bodies.**
+- **Canaries inside request bodies.** The engine reads no request body, so a canary sent in a form field or a JSON body is not seen unless your code asks (`isDecoyCredential`, [above](#plant-a-canary-in-your-own-data)).
+- **Attacks that end before your application runs.** A memory-safety flaw in the web server, the TLS library or the language runtime is used up by the time a request would reach the middleware, or never becomes a request at all. Nothing in this package can stop that. Keeping the web server, the runtime and their libraries patched is the answer.
+- **An attacker who touches no decoy and uses no canary.** Chained mistakes of the application itself (an injection, a broken access check) look like ordinary requests. They are seen only where a planted canary lies in what was read, and only when that value is used.
 
 ### 4. Search engines, link previews and AI crawlers are let through
 
@@ -449,6 +469,8 @@ It never prints a secret, opens no port, and sends no telemetry. For QA traffic,
 
 A request from a blocked address costs a little more because the address is checked against the crawler table before it is refused. `node bench/facts.mjs` reproduces the behaviour figures in the picture above (ordinary requests refused, crawler addresses passed).
 
+6.4.3 costs about the same as 6.4.2 on ordinary requests (the Go engine 0.04 µs more), measured the same way on one 8-vCPU Linux machine, alternating the two versions three times (median of the three): Node.js 1.28 → **1.28** µs (p50), Python 10.4 → **10.3** µs (p50), Go 0.79 → **0.83** µs (mean). A request from a blocked address: 1.59 → **1.62**, 12.0 → **11.5**, 1.21 → **1.23**. A new decoy hit costs more than before, because a decoy now holds several secrets and its validator is made from its body: 20.4 → **29.1** µs (Node.js), 57.7 → **70.0** µs (Python), 8.4 → **11.8** µs (Go). A value checked with `isDecoyCredential` that does not hold the canary prefix costs no keyed hash.
+
 The table below is the 6.0.4 → 6.1.0 comparison on another machine. It shows the time added by the middleware itself to one request, measured in-process (no network), on a 4-vCPU Linux x86-64 cloud instance with Node.js 22.24, Python 3.11.2 (WSGI middleware) and Go 1.22.10, best of two runs, with 6.0.4 and 6.1.0 measured on the same instance in the same session:
 
 | Request (6.0.4 → **6.1.0**) | Node.js p50 (p99) µs | Python p50 (p99) µs | Go mean µs |
@@ -510,6 +532,7 @@ These need a connected workspace, and each needs a plan that includes it ([plan 
 | Environment values in the response check | **off** | `REDME_SHIELD_DLP_ENV=NAME1,NAME2` |
 | Follow-up pages | **off** | `REDME_SHIELD_MAZE=observe` or `on` |
 | Everything the rule server sends besides block lists | on | `REDME_SHIELD_POLICY=off` |
+| Paths tailored to your workspace (6.4.3) | on | `REDME_SHIELD_TAILORED=off` |
 
 What to look for comes from the rule server as plain data (fixed kinds, numbers, short literal text), is accepted only with a valid response signature, and is checked before use. The rule server can lower a setting of yours, never raise it.
 
@@ -552,6 +575,12 @@ Over a limit the answer is the ordinary refusal. The slow download is written on
 ### Who a returned canary was given to
 
 When a canary comes back from another address, the report says which address it had been given to (as a keyed mark, not the address) and what kind of canary it is. If the attacker's tool touches one of the traps directly, the console can show the real server behind the changing addresses. When a request that a rule already acted on names a call-back host in a known attack form, that host name is reported.
+
+### Paths tailored to your workspace (6.4.3)
+
+The rule server can turn a path that scanners asked your service for, and that your service does not have, into a decoy for your workspace. Before it does, it can ask the engine to look at the path first: a request to a watched path is passed to your application untouched (no decoy, nobody blocked, nothing added to the response), and the engine reports which class of status your application answered with (`2xx`, `3xx`, `auth` for 401 and 403, `404`, `other`), the method, whether the request differed from the path in letter case, and the client address. A path your application really serves, for any caller, therefore does not become a decoy. The engine answers only for the paths it was asked about and reports nothing about any other path, so the rule server never receives a list of your routes. A tailored decoy matches exactly as written, upper and lower case included, and only for `GET` and `HEAD` unless the entry names other methods. Decoy paths from the rule server that are not tailored, and the 33 built-in ones, match as before.
+
+Where you call `decideRequest()` yourself the engine does not see the response, so a watched path is passed on and nothing is reported. `REDME_SHIELD_TELEMETRY_PATHS=shape` sends no such report either. `REDME_SHIELD_TAILORED=off` switches all of it off, and so does `REDME_SHIELD_POLICY=off`.
 
 Everything a connected engine sends is listed in [SECURITY.md](../SECURITY.md#what-leaves-your-server).
 
