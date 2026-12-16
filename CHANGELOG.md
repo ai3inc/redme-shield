@@ -38,8 +38,9 @@ compare the responses byte for byte with and without the new rules in force.
   and reported; a form a browser submitted is reported only; protected callers (the `isProtected` hook is handed
   what you handed in), your allow-list and private addresses are never blocked. Headers are read in the form the
   application holds them (any letter case, a list of values per name, a Fetch `Headers`, a `Map`, pairs, any Python
-  mapping, PSR-7); when no headers are given, or they are empty or cannot be read, the use is reported and nobody
-  is blocked. Without the request it only answers. It is optional and never throws, also in the stand-in that edge
+  mapping, PSR-7). A request object is judged as it was received: without a browser's markers it was sent by a tool,
+  however few headers it carries. Only in the plain form (an address, headers and a path the application put
+  together), when no headers are given or they are empty or cannot be read, is the use reported and nobody blocked. Without the request it only answers. It is optional and never throws, also in the stand-in that edge
   runtimes load in place of the Node.js engine (it recognises nothing there). A value without the canary prefix
   costs no keyed hash.
 

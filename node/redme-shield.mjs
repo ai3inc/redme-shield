@@ -3761,9 +3761,10 @@ export class Shield {
   // value holds a canary of this installation (one from a decoy, or one you planted). With the request as second
   // argument, the caller is treated as if the value had arrived in a credential header: a tool's address is
   // quarantined and reported; a request a browser assembled is reported only, because a page on another site can
-  // make a visitor's browser submit a form. Nobody is quarantined unless the headers of the request could be read
-  // and say that no browser sent it: without headers (none given, an empty set, a form this engine cannot read)
-  // the use is reported and that is all. Without a request nothing happens besides the answer. Never throws.
+  // make a visitor's browser submit a form. In the plain form (`{ clientIp, headers, path }`) nobody is quarantined
+  // unless headers were handed in and could be read: without them (none given, an empty set, a form this engine
+  // cannot read) the use is reported and that is all. Without a request nothing happens besides the answer. Never
+  // throws.
   // `req` is the request object of the framework (pass it as it is), or `{ clientIp, clientScope, headers, path }`
   // as for decideRequest(); `headers` may be a plain object, a Fetch `Headers`, a `Map` or a list of pairs.
   isDecoyCredential(value, req = null) {
@@ -3777,7 +3778,9 @@ export class Shield {
           const headers = read || {};
           let who = { ip: req.clientIp, scope: req.clientScope || '' };
           let raw = req.path;
-          if (typeof who.ip !== 'string') {
+          // The plain form is what the application put together; anything else is the request as it was received.
+          const plain = typeof who.ip === 'string';
+          if (!plain) {
             who = this.resolveClient(req.socket?.remoteAddress || '', headers, typeof req.ip === 'string' ? req.ip : '');
             raw = req.originalUrl || req.url;
           }
@@ -3790,8 +3793,10 @@ export class Shield {
           if (ua.length > MAX_UA) ua = ua.slice(0, MAX_UA);
           const qScope = scope || (this._uaScope && ua ? `ua~${this._h(`ua|${ua}`).slice(0, 10)}` : '');
           const test = this._testDigest !== null && this._isTest(headers);
-          // 'body': the headers were not there to be read, so nothing says who sent the request.
-          const where = read === null || Object.keys(read).length === 0 ? 'body' : sentByBrowser(headers) ? 'browser' : 'credential';
+          // 'body': in the plain form the headers were not handed in (or could not be read), so nothing says who sent
+          // the request. A request object is the request as it was received: one without a browser's markers was
+          // sent by a tool, however few headers it carries.
+          const where = plain && (read === null || Object.keys(read).length === 0) ? 'body' : sentByBrowser(headers) ? 'browser' : 'credential';
           if (ip && this._canaryUsed({ nonce: hit, where }, ip, scope, qScope, Boolean(qScope) && qScope !== ip, pl, '', ua, headers, req.req || req, test)) {
             this._count('canary', pl, headers, test, this.mode === 'enforce');
           }

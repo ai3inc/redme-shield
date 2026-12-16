@@ -373,9 +373,9 @@ export class Shield {
    * For a value that arrived in a request body (a login form, a token check): true when it holds a canary of this
    * installation, one from a decoy or one you planted. With the request as second argument the caller is treated as
    * if the value had arrived in a credential header: a tool's address is quarantined and reported; a request a
-   * browser assembled is reported only. Pass the request object as it is: when no headers are given, or they are
-   * empty or cannot be read, the use is reported and nobody is quarantined. Without a request nothing happens
-   * besides the answer. Never throws.
+   * browser assembled is reported only. Pass the request object as it is. In the plain form
+   * (`{ clientIp, headers, path }`), when no headers are given, or they are empty or cannot be read, the use is
+   * reported and nobody is quarantined. Without a request nothing happens besides the answer. Never throws.
    */
   isDecoyCredential(value: unknown, req?: object | { clientIp: string; clientScope?: string; headers?: Record<string, string | string[] | undefined> | Headers | Map<string, string> | [string, string][]; path?: string; req?: unknown } | null): boolean;
   blocked(input: { ip?: string; email?: string; scope?: string }): boolean;

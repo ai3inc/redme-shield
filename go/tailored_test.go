@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"sort"
@@ -468,15 +469,34 @@ func TestIsDecoyCredential(t *testing.T) {
 		t.Fatal("a canary of a decoy")
 	}
 
-	// A request without any header (put together by hand, not received) says nothing about its sender: reported only.
+	// A request the server received is judged as it is, however few headers it carries: what a tool can send to stay
+	// under the count of headers (a host and a transfer encoding, or a length) is still a tool's request.
+	chunked := &http.Request{Method: http.MethodPost, URL: &url.URL{Path: "/login"}, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{},
+		Host: "app.example.com", TransferEncoding: []string{"chunked"}, ContentLength: -1, RemoteAddr: "45.9.76.1:40000"}
+	onlyLength := &http.Request{Method: http.MethodPost, URL: &url.URL{Path: "/login"}, Proto: "HTTP/1.0", ProtoMajor: 1, Header: http.Header{}, ContentLength: 25, RemoteAddr: "45.9.76.2:40000"}
+	onlyHost := &http.Request{Method: http.MethodPost, URL: &url.URL{Path: "/login"}, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Host: "app.example.com", RemoteAddr: "45.9.76.3:40000"}
+	bareLine := &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/login"}, Proto: "HTTP/1.0", ProtoMajor: 1, RequestURI: "/login", RemoteAddr: "45.9.76.4:40000"}
+	for i, r := range []*http.Request{chunked, onlyLength, onlyHost, bareLine} {
+		events = nil
+		tool := NewWithOptions(Options{Seed: v.Seed, OnEvent: func(e Event) {
+			if e.Type != "log" {
+				events = append(events, e)
+			}
+		}})
+		ip := strings.Split(r.RemoteAddr, ":")[0]
+		if !tool.IsDecoyCredential(value, r) || !tool.BlockedIP(ip) || len(events) != 2 || events[1].Type != "canary_trip" || events[1].Rule != "planted:crm-admin" {
+			t.Fatalf("request %d (no header in r.Header): quarantined %v, events %+v", i, tool.BlockedIP(ip), events)
+		}
+	}
+	// Only a request value put together by hand, with nothing of a received one in it, is reported and no more.
 	events = nil
 	bare := NewWithOptions(Options{Seed: v.Seed, OnEvent: func(e Event) {
 		if e.Type != "log" {
 			events = append(events, e)
 		}
 	}})
-	if !bare.IsDecoyCredential(value, mkReq("45.9.74.1", "/login", "", nil)) || bare.BlockedIP("45.9.74.1") || len(events) != 1 || events[0].Type != "canary_seen" || events[0].Rule != "body (planted:crm-admin)" {
-		t.Fatalf("a request without headers: %+v", events)
+	if !bare.IsDecoyCredential(value, &http.Request{Method: http.MethodPost, URL: &url.URL{Path: "/login"}, RemoteAddr: "45.9.74.1:40000"}) || bare.BlockedIP("45.9.74.1") || len(events) != 1 || events[0].Type != "canary_seen" || events[0].Rule != "body (planted:crm-admin)" {
+		t.Fatalf("a request value put together by hand: %+v", events)
 	}
 
 	// Nobody is quarantined for a form a browser submitted, for a protected caller, or when no request is given.

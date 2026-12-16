@@ -4783,9 +4783,10 @@ func (s *Shield) canaryUsed(nonce, where string, ip, scope netip.Addr, ipStr, ua
 // It answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With the
 // request as second argument, the caller is treated as if the value had arrived in a credential header: a tool's
 // address is quarantined and reported; a request a browser assembled is reported only, because a page on another site
-// can make a visitor's browser submit a form. Nobody is quarantined for a request that carries no header at all (one
-// put together by hand, not received): the use is reported and that is all. With a nil request nothing happens
-// besides the answer. It never panics.
+// can make a visitor's browser submit a form. A request the server received is judged as it is, however few headers
+// it carries; only for a request value put together by hand (no header, no request line, no host, no length)
+// the use is reported and nobody is quarantined. With a nil request nothing happens besides the answer. It never
+// panics.
 func (s *Shield) IsDecoyCredential(value string, r *http.Request) (found bool) {
 	defer func() {
 		if recover() != nil {
@@ -4820,8 +4821,10 @@ func (s *Shield) IsDecoyCredential(value string, r *http.Request) (found bool) {
 	}
 	test := s.testDigest != nil && s.isTest(r)
 	where := "credential"
-	if len(r.Header) == 0 {
-		// "body": no headers were there to be read, so nothing says who sent the request.
+	if len(r.Header) == 0 && r.RequestURI == "" && r.Host == "" && r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		// "body": a request put together by hand, with nothing of a received one in it, says nothing about its sender.
+		// A request the server received carries its request line (and a host, a length or a transfer encoding) even
+		// when no header came with it, and without a browser's markers it was sent by a tool.
 		where = "body"
 	} else if sentByBrowser(r, true) {
 		where = "browser"

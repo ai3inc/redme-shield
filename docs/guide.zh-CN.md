@@ -233,7 +233,7 @@ python -m redme_shield canary crm-admin         # Go、PHP 和 Ruby 在各自的
 
 - **放在哪里。** 虚构的管理员行、密钥库里不用的条目、没有任何东西读取的配置值、虚构账户的虚构重置令牌。**不要**放在登录或 API 会发给真实用户的地方：谁发送这个值，谁就被当作攻击者。
 - **值回来时会怎样。** 出现在凭据请求头(Bearer 或 Basic 凭据、`X-Api-Key` 等)里时，和诱饵里的金丝雀一样处理：拦截发送方的地址，并通知带有 `rule: "planted:crm-admin"` 的 `canary_trip`。出现在 URL、其他请求头或浏览器组装的请求里时，只拒绝这一个请求并上报，不拦截任何人；出现在 Cookie 里时只上报([金丝雀回传](#免费版能做什么)的规则不变)。值本身不会写入日志，也不会上报。已连接的引擎只上报种类 `planted`，不发送标签。
-- **不读取请求体。** 在登录表单里输入的值或放在 JSON 正文里的值不经过请求头。在你的代码刚拒绝一个凭据的地方问一下引擎：`if (shield.isDecoyCredential(password, req)) …`(Python `is_decoy_credential(value, request)`，Go `IsDecoyCredential(value, r)`，PHP `isDecoyCredential($value, $_SERVER)`，Ruby `decoy_credential?(value, request.env)`)。请把请求对象原样传入。带上请求时，工具的地址会被拦截并上报；浏览器提交的表单只上报，因为其他网站的页面可以让访客的浏览器提交表单。如果没有传入请求头，或者引擎读不了请求头，就只上报，不拦截任何人。不带请求时只回答。调用是可选的，而且不会抛出异常。
+- **不读取请求体。** 在登录表单里输入的值或放在 JSON 正文里的值不经过请求头。在你的代码刚拒绝一个凭据的地方问一下引擎：`if (shield.isDecoyCredential(password, req)) …`(Python `is_decoy_credential(value, request)`，Go `IsDecoyCredential(value, r)`，PHP `isDecoyCredential($value, $_SERVER)`，Ruby `decoy_credential?(value, request.env)`)。请把请求对象原样传入。带上请求时，工具的地址会被拦截并上报；浏览器提交的表单只上报，因为其他网站的页面可以让访客的浏览器提交表单。请求对象按收到的样子判断：没有浏览器标记的请求，不管请求头多么少，都视为工具发送的。只有在字典形式(`{ clientIp, headers, path }`)下没有传入请求头，或者引擎读不了请求头时，才只上报，不拦截任何人。不带请求时只回答。调用是可选的，而且不会抛出异常。
 - **验证一次。** 埋设之后，把这个值放进 `Authorization` 请求头，连同 QA 令牌(`x-redme-shield-test`，见 [`REDME_SHIELD_TEST_TOKEN`](#5-一条命令完成检查))发送一次：运行中的应用会回答 403，而且不拦截任何人。如果不是这样，说明应用使用的种子与命令读取的种子不同(命令会说明它是从哪里读取种子的)。
 - **局限。** 它抓住的是使用这个值，而不是读取它。只读取这一行而从不使用该值的攻击者不会被发现。更换种子后，所有埋设的值都变成普通字符串：请重新埋设。没有种子(也没有已配对的密钥)时，没有可用来生成值的材料：命令会这样告诉你，`plantCanary` 会抛出异常。
 

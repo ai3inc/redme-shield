@@ -307,7 +307,7 @@ class TestIsDecoyCredential(unittest.TestCase):
             self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"client_ip": "45.9.73.2", "headers": headers, "path": "/login"}), name)
             self.assertTrue(s.blocked(ip="45.9.73.2"), f"{name}: a tool is quarantined")
 
-    def test_without_headers_that_could_be_read_the_use_is_reported_and_nobody_is_quarantined(self):
+    def test_in_the_plain_form_without_headers_that_could_be_read_the_use_is_reported_and_nobody_is_quarantined(self):
         cases = {"no headers given": None, "an empty dict": {}, "an empty mapping": _Mapping({}), "an empty list": [], "a number": 7, "text": "origin: x",
                  "an object": object(), "a list that holds no pairs": ["origin", "x"], "values that are no text": {"origin": {}, "host": None}}
         for name, headers in cases.items():
@@ -320,10 +320,24 @@ class TestIsDecoyCredential(unittest.TestCase):
             self.assertEqual(len(s._local_quarantine), 0, f"{name}: nobody is quarantined")
             self.assertEqual([(e["type"], e["ip"], e["rule"]) for e in events if e["type"] != "log"], [("canary_seen", "45.9.74.1", "body (planted:a)")], name)
             self.assertIsNone(s.decide_request("GET", "/", client_ip="45.9.74.1"), name)
-        # A WSGI environ and an ASGI scope without any header are no different.
+
+    def test_a_request_object_is_the_request_as_it_was_received_and_a_tool_is_quarantined_however_few_headers_it_sent(self):
+        # What a tool can send to stay under the count of headers: nothing but a length (HTTP/1.0), or nothing at all.
+        cases = {
+            "WSGI, only a length": {"REQUEST_METHOD": "POST", "PATH_INFO": "/login", "SERVER_PROTOCOL": "HTTP/1.0", "CONTENT_LENGTH": "25", "CONTENT_TYPE": "", "REMOTE_ADDR": "45.9.76.1"},
+            "WSGI, nothing at all": {"REQUEST_METHOD": "POST", "PATH_INFO": "/login", "REMOTE_ADDR": "45.9.76.1"},
+            "ASGI, only a length": {"type": "http", "http_version": "1.0", "method": "POST", "path": "/login", "headers": [(b"content-length", b"25")], "client": ("45.9.76.1", 1)},
+            "ASGI, nothing at all": {"type": "http", "method": "POST", "path": "/login", "headers": [], "client": ("45.9.76.1", 1)},
+        }
+        for name, req in cases.items():
+            events = []
+            s = Shield(seed=V["seed"], on_event=events.append)
+            self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), req), name)
+            self.assertTrue(s.blocked(ip="45.9.76.1"), f"{name}: quarantined")
+            self.assertEqual([(e["type"], e["rule"]) for e in events if e["type"] != "log"], [("quarantine", "canary"), ("canary_trip", "planted:a")], name)
+        # A browser's form through the same kind of object is still reported only.
         s = Shield(seed=V["seed"])
-        self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"REQUEST_METHOD": "POST", "PATH_INFO": "/login", "REMOTE_ADDR": "45.9.74.2"}))
-        self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"type": "http", "path": "/login", "headers": [], "client": ("45.9.74.3", 1)}))
+        self.assertTrue(s.is_decoy_credential(s.plant_canary("a"), {"REQUEST_METHOD": "POST", "PATH_INFO": "/login", "REMOTE_ADDR": "45.9.76.2", "HTTP_ORIGIN": "https://other.example"}))
         self.assertEqual(len(s._local_quarantine), 0)
 
     def test_the_hook_for_protected_callers_is_asked_in_the_plain_form_too(self):

@@ -3390,10 +3390,18 @@ test('isDecoyCredential: headers in the form the application holds them are read
         T::eq($s->blocked(['ip' => '45.9.74.1']), false, "{$name}: nobody is quarantined");
         T::eq($events, [['canary_seen', 'body (planted:a)']], $name);
     }
-    // A $_SERVER array without any header is no different.
+    // A $_SERVER array is the request as it was received: a tool is quarantined however few headers it sent (what
+    // it can send to stay under the count of headers: nothing but a length, or nothing at all).
+    foreach (['only a length' => ['SERVER_PROTOCOL' => 'HTTP/1.0', 'CONTENT_LENGTH' => '25'], 'nothing at all' => []] as $name => $more) {
+        $events = [];
+        $s = $mk([], $events);
+        T::eq($s->isDecoyCredential($s->plantCanary('a'), $more + ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/login', 'REMOTE_ADDR' => '45.9.76.1']), true, $name);
+        T::eq($s->blocked(['ip' => '45.9.76.1']), true, "{$name}: quarantined");
+        T::eq($events, [['quarantine', 'canary'], ['canary_trip', 'planted:a']], $name);
+    }
     $s = $mk();
-    T::eq($s->isDecoyCredential($s->plantCanary('a'), ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/login', 'REMOTE_ADDR' => '45.9.74.2']), true);
-    T::eq($s->blocked(['ip' => '45.9.74.2']), false);
+    T::eq($s->isDecoyCredential($s->plantCanary('a'), ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/login', 'REMOTE_ADDR' => '45.9.76.2', 'HTTP_ORIGIN' => 'https://other.example']), true);
+    T::eq($s->blocked(['ip' => '45.9.76.2']), false, 'a form a browser submitted, through the same array');
     // The hook for protected callers is asked in the plain form too.
     $p = $mk(['isProtected' => static function ($req) {
         return is_array($req) && !empty($req['headers']['X-Session']);

@@ -159,7 +159,8 @@ A planted canary is a value you store where no honest client reads a credential 
 entry of a secret store). The engine recognises it in a credential header without any table, because it is derived
 from `REDME_SHIELD_SEED` and the label; the sender is quarantined and the event carries `rule: "planted:<label>"`.
 Request bodies are not read, so for a login form call `decoy_credential?` where your code has just refused the
-credential. Pass the Rack env as it is: without headers the use is reported and nobody is blocked. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
+credential. Pass the Rack env as it is. Only in the plain form (`{ client_ip: ... }`) without headers is the use reported and
+nobody blocked. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
 
 ## Limits
 

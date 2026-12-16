@@ -1317,9 +1317,10 @@ module RedmeShield
     # answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With the
     # request as second argument, the caller is treated as if the value had arrived in a credential header: a tool's
     # address is quarantined and reported; a request a browser assembled is reported only, because a page on another
-    # site can make a visitor's browser submit a form. Nobody is quarantined unless the headers of the request could
-    # be read and say that no browser sent it: without headers (none given, an empty set, a form this engine cannot
-    # read) the use is reported and that is all. Without a request nothing happens besides the answer. Never raises.
+    # site can make a visitor's browser submit a form. In the plain form (`{ client_ip: ... }`) nobody is quarantined
+    # unless headers were handed in and could be read: without them (none given, an empty set, a form this engine
+    # cannot read) the use is reported and that is all. Without a request nothing happens besides the answer. Never
+    # raises.
     # `request` is a Rack env (pass it as it is), a request object that answers `env`, or
     # `{ client_ip: ..., headers: ..., path: ..., client_scope: ... }` with headers as a Hash or as pairs.
     def decoy_credential?(value, request = nil)
@@ -1335,6 +1336,7 @@ module RedmeShield
         return true unless request.is_a?(Hash)
 
         hook_req = request
+        received = true # a Rack env is the request as it was received
         if request.key?('REQUEST_METHOD') || request.key?('REMOTE_ADDR')
           headers = {}
           request.each do |k, v|
@@ -1343,6 +1345,7 @@ module RedmeShield
           ip, scope = resolve_client(request['REMOTE_ADDR'], headers)
           raw = "#{request['SCRIPT_NAME']}#{request['PATH_INFO']}"
         else
+          received = false # the plain form is what the application put together
           headers = RedmeShield.plain_headers(request[:headers] || request['headers'])
           ip = request[:client_ip] || request['client_ip']
           scope = request[:client_scope] || request['client_scope']
@@ -1352,8 +1355,10 @@ module RedmeShield
         ip = Net.clean_ip(ip)
         return true if ip.empty?
 
-        # 'body': the headers were not there to be read, so nothing says who sent the request.
-        where = headers.nil? || headers.empty? ? 'body' : nil
+        # 'body': in the plain form the headers were not handed in (or could not be read), so nothing says who sent
+        # the request. A request as it was received and without a browser's markers was sent by a tool, however few
+        # headers it carries.
+        where = !received && (headers.nil? || headers.empty?) ? 'body' : nil
         headers ||= {}
         where ||= sent_by_browser?(headers) ? 'browser' : 'credential'
         scope = scope.to_s.empty? ? '' : Net.clean_ip(scope)

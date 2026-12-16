@@ -310,13 +310,14 @@ test('isDecoyCredential: headers in whatever form the application holds them are
   assert.equal(s._quarantine.size, 0);
 });
 
-test('isDecoyCredential: without headers that could be read the use is reported and nobody is quarantined', () => {
+test('isDecoyCredential: in the plain form, without headers that could be read the use is reported and nobody is quarantined', () => {
   class Opaque { constructor() { this.origin = 'x'; } }
   const cases = { 'no headers given': undefined, 'null': null, 'an empty object': {}, 'empty Headers': new Headers(), 'an empty Map': new Map(), 'an empty list': [], 'a number': 7, 'text': 'origin: x',
     'an object of a class': new Opaque(), 'a list that holds no pairs': ['origin', 'x'], 'values that are no text': { origin: {}, host: null } };
   for (const [name, headers] of Object.entries(cases)) {
     const events = [];
     const s = new Shield({ seed: V.seed, onEvent: (e) => events.push(e) });
+    // (the plain form: what the application put together, not the request as it was received)
     const req = { clientIp: '45.9.74.1', path: '/login' };
     if (name !== 'no headers given') req.headers = headers;
     assert.equal(s.isDecoyCredential(s.plantCanary('a'), req), true, name);
@@ -324,10 +325,37 @@ test('isDecoyCredential: without headers that could be read the use is reported 
     assert.deepEqual(events.filter((e) => e.type !== 'log').map((e) => [e.type, e.ip, e.rule]), [['canary_seen', '45.9.74.1', 'body (planted:a)']], name);
     assert.equal(s.decideRequest({ path: '/', clientIp: '45.9.74.1', headers: {} }), null, name);
   }
-  // A framework request whose headers are missing is no different.
+});
+
+test('isDecoyCredential: a request object is the request as it was received, and a tool is quarantined however few headers it sent', () => {
+  // What a tool can send to stay under the count of headers: nothing but a length, or nothing at all.
+  for (const [name, headers] of [['only a length (HTTP/1.0)', { 'content-length': '25' }], ['only a host and a transfer encoding', { host: 'app.example.com', 'transfer-encoding': 'chunked' }], ['no header at all', {}], ['headers missing from the object', undefined]]) {
+    const events = [];
+    const s = new Shield({ seed: V.seed, onEvent: (e) => events.push(e) });
+    const req = { method: 'POST', url: '/login', httpVersion: '1.0', socket: { remoteAddress: '45.9.76.1' } };
+    if (headers !== undefined) req.headers = headers;
+    assert.equal(s.isDecoyCredential(s.plantCanary('a'), req), true, name);
+    assert.equal(s.blocked({ ip: '45.9.76.1' }), true, `${name}: quarantined`);
+    assert.deepEqual(events.filter((e) => e.type !== 'log').map((e) => [e.type, e.rule]), [['quarantine', 'canary'], ['canary_trip', 'planted:a']], name);
+  }
+  // A browser's form through the same request object is still reported only.
   const s = new Shield({ seed: V.seed });
-  assert.equal(s.isDecoyCredential(s.plantCanary('a'), { method: 'POST', url: '/login', socket: { remoteAddress: '45.9.74.2' } }), true);
+  assert.equal(s.isDecoyCredential(s.plantCanary('a'), { method: 'POST', url: '/login', headers: { origin: 'https://other.example' }, socket: { remoteAddress: '45.9.76.2' } }), true);
   assert.equal(s._quarantine.size, 0);
+});
+
+test('tailored paths: a failure while the report about a watched path is made never leaves the handler that runs when the response is finished', async () => {
+  const h = await connected({ tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }] } });
+  try {
+    let called = 0;
+    h.s._recordWatch = () => { called++; throw new Error('made-up failure'); };
+    const mw = h.s.expressMiddleware();
+    let r;
+    assert.doesNotThrow(() => { r = request(mw, { peer: '45.9.77.1', path: '/Team/Deploy.yml', app: 200 }); });
+    assert.deepEqual([called, r.passed, r.status, r.body], [1, true, 200, 'app:200'], 'the report was tried, and the response is the application\'s');
+    assert.doesNotThrow(() => { r = request(mw, { peer: '45.9.77.1', path: '/Team/Deploy.yml', app: 404 }); });
+    assert.equal(called, 2);
+  } finally { h.restore(); }
 });
 
 test('isDecoyCredential: never throws, costs nothing for a value that holds no prefix, and does nothing on a disabled engine', () => {

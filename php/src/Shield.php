@@ -1718,9 +1718,9 @@ final class Shield
      * It answers whether the value holds a canary of this installation (one from a decoy, or one you planted). With
      * the request as second argument, the caller is treated as if the value had arrived in a credential header: a
      * tool's address is quarantined and reported; a request a browser assembled is reported only, because a page on
-     * another site can make a visitor's browser submit a form. Nobody is quarantined unless the headers of the
-     * request could be read and say that no browser sent it: without headers (none given, an empty set, a form this
-     * engine cannot read) the use is reported and that is all. Without a request nothing happens besides the answer.
+     * another site can make a visitor's browser submit a form. In the plain form (`['clientIp' => ...]`) nobody is
+     * quarantined unless headers were handed in and could be read: without them (none given, an empty set, a form
+     * this engine cannot read) the use is reported and that is all. Without a request nothing happens besides the answer.
      * Never throws. `$request` is a `$_SERVER`-style array (pass it as it is), a PSR-7 server request, or
      * `['clientIp' => ..., 'headers' => [...], 'path' => ...]` with headers as name => text or name => list of texts.
      */
@@ -1741,6 +1741,7 @@ final class Shield
             }
             try {
                 $hookReq = $request;
+                $received = true; // a $_SERVER array or a PSR-7 request is the request as it was received
                 if (is_object($request) && method_exists($request, 'getHeaders') && method_exists($request, 'getServerParams')) {
                     // A PSR-7 server request.
                     $server = $request->getServerParams();
@@ -1750,6 +1751,7 @@ final class Shield
                 } elseif (!is_array($request)) {
                     return true;
                 } elseif (isset($request['clientIp']) || array_key_exists('headers', $request)) {
+                    $received = false; // the plain form is what the application put together
                     $read = self::plainHeaders($request['headers'] ?? null);
                     $who = ['ip' => $request['clientIp'] ?? '', 'scope' => $request['clientScope'] ?? ''];
                     $raw = (string) ($request['path'] ?? '/');
@@ -1771,8 +1773,10 @@ final class Shield
                 $ua = isset($headers['user-agent']) ? substr($headers['user-agent'], 0, self::MAX_UA) : '';
                 $qScope = $scope !== '' ? $scope : ($this->uaScope && $ua !== '' ? 'ua~' . substr($this->h("ua|{$ua}"), 0, 10) : '');
                 $test = $this->testDigest !== null && $this->isTest($headers);
-                // 'body': the headers were not there to be read, so nothing says who sent the request.
-                $where = !$headers ? 'body' : (self::sentByBrowser($headers) ? 'browser' : 'credential');
+                // 'body': in the plain form the headers were not handed in (or could not be read), so nothing says who
+                // sent the request. A request as it was received and without a browser's markers was sent by a tool,
+                // however few headers it carries.
+                $where = !$headers && !$received ? 'body' : (self::sentByBrowser($headers) ? 'browser' : 'credential');
                 if ($this->canaryUsed([$hit, $where], $ip, $qScope, $pl, $ua, $hookReq, $test)) {
                     $this->count('canary', $pl, $headers, $test, $this->mode === 'enforce');
                 }

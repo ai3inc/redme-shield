@@ -2028,10 +2028,18 @@ class EngineTest < Minitest::Test
       refute s.blocked(ip: '45.9.74.1'), "#{name}: nobody is quarantined"
       assert_equal [['canary_seen', 'body (planted:a)']], events, name
     end
-    # A Rack env without any header is no different.
+    # A Rack env is the request as it was received: a tool is quarantined however few headers it sent (what it can
+    # send to stay under the count of headers: nothing but a length, or nothing at all).
+    { 'only a length' => { 'SERVER_PROTOCOL' => 'HTTP/1.0', 'CONTENT_LENGTH' => '25' }, 'nothing at all' => {} }.each do |name, more|
+      events = []
+      s = shield(on_event: ->(e) { events << [e[:type], e[:rule]] unless e[:type] == 'log' })
+      assert s.decoy_credential?(s.plant_canary('a'), { 'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/login', 'REMOTE_ADDR' => '45.9.76.1' }.merge(more)), name
+      assert s.blocked(ip: '45.9.76.1'), "#{name}: quarantined"
+      assert_equal [%w[quarantine canary], ['canary_trip', 'planted:a']], events, name
+    end
     s = shield
-    assert s.decoy_credential?(s.plant_canary('a'), { 'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/login', 'REMOTE_ADDR' => '45.9.74.2' })
-    refute s.blocked(ip: '45.9.74.2')
+    assert s.decoy_credential?(s.plant_canary('a'), { 'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/login', 'REMOTE_ADDR' => '45.9.76.2', 'HTTP_ORIGIN' => 'https://other.example' })
+    refute s.blocked(ip: '45.9.76.2'), 'a form a browser submitted, through the same env'
     # The hook for protected callers is asked in the plain form too.
     p = shield(is_protected: ->(req) { req.is_a?(Hash) && !req[:headers].to_h['X-Session'].to_s.empty? })
     assert p.decoy_credential?(p.plant_canary('a'), { client_ip: '45.9.71.3', headers: TOOL_HEADERS.merge('X-Session' => '1'), path: '/login' })
