@@ -24,7 +24,7 @@ final class Cli
     private $err;
 
     /** The commands this CLI knows. Anything else is refused before a file is written or a connection is made. */
-    private const COMMANDS = ['init', 'doctor', 'tick', 'crawlers', 'wordpress-install'];
+    private const COMMANDS = ['init', 'doctor', 'tick', 'crawlers', 'canary', 'wordpress-install'];
 
     public function __construct(?callable $out = null, ?callable $transport = null, ?callable $sleep = null, ?callable $err = null)
     {
@@ -69,7 +69,7 @@ final class Cli
                 $o['json'] = true;
             } elseif ($a === '--dns') {
                 $o['dns'] = true;
-            } elseif ($a === '--app' || $a === '--url' || $a === '--out' || $a === '--config') {
+            } elseif ($a === '--app' || $a === '--url' || $a === '--out' || $a === '--config' || $a === '--kind') {
                 $v = (string) ($args[$i + 1] ?? '');
                 $i++;
                 if ($v === '') {
@@ -81,6 +81,8 @@ final class Cli
                     $o['urlExplicit'] = true;
                 } elseif ($a === '--out') {
                     $o['out'] = $v;
+                } elseif ($a === '--kind') {
+                    $o['kind'] = $v;
                 } else {
                     $o['config'] = $v;
                 }
@@ -126,6 +128,7 @@ final class Cli
         $this->say('  vendor/bin/redme-shield doctor           Check the install, the state store, client-address settings and the cloud link');
         $this->say('  vendor/bin/redme-shield tick             Periodic work for a cron entry (rule refresh, queued reports, clean-up)');
         $this->say('  vendor/bin/redme-shield crawlers list | check <ip> [--dns] | update [--out file]');
+        $this->say('  vendor/bin/redme-shield canary <label> [--kind key|bearer|session|reset]   A canary to plant in your own data');
         $this->say('  vendor/bin/redme-shield wordpress-install [path]   Install the must-use plugin into a WordPress site');
         $this->say('');
         $this->say('  --config <file>   the settings file for WordPress / plain PHP (default: one level above this directory)');
@@ -162,6 +165,8 @@ final class Cli
                     return $this->tick($o, $cwd);
                 case 'crawlers':
                     return $this->crawlers($o, $cwd);
+                case 'canary':
+                    return $this->canary($o, $cwd);
                 case 'wordpress-install':
                     return $this->wordpressInstall($o, $cwd);
                 default:
@@ -171,6 +176,55 @@ final class Cli
             $this->say('redme-shield: ' . $e->getMessage());
             return 1;
         }
+    }
+
+    private const CANARY_KINDS = ['key' => 'an API key', 'bearer' => 'a bearer token', 'session' => 'a session token', 'reset' => 'a reset token'];
+
+    /**
+     * `canary`: a canary to plant in your own data (a made-up admin row, an unused entry of a secret store). It is
+     * derived from the installation seed and the label, so nothing is stored, written or sent: the servers of this
+     * installation recognise it because they hold the same seed. The value goes to standard output, the notes to
+     * standard error.
+     */
+    private function canary(array $o, string $cwd): int
+    {
+        $label = count($o['rest']) === 1 ? (string) $o['rest'][0] : '';
+        $kind = (string) ($o['kind'] ?? '') !== '' ? (string) $o['kind'] : 'key';
+        if (preg_match('/^[a-z0-9][a-z0-9_.-]{0,23}$/D', $label) !== 1 || !isset(self::CANARY_KINDS[$kind])) {
+            ($this->err)('Usage: redme-shield canary <label> [--kind key|bearer|session|reset] [--json]');
+            ($this->err)('  <label>: the name you will see when it comes back, 1 to 24 characters of a-z, 0-9, "_", "." and "-".');
+            return 2;
+        }
+        [$known] = self::readSettings($cwd, $o);
+        $seed = isset($known['REDME_SHIELD_SEED']) && strlen(trim($known['REDME_SHIELD_SEED'][0])) >= 16 ? $known['REDME_SHIELD_SEED'] : null;
+        // Without a seed the engine derives its canary key from the pairing secret.
+        $secret = $seed === null && isset($known['REDME_SHIELD_SECRET']) && trim($known['REDME_SHIELD_SECRET'][0]) !== '' ? $known['REDME_SHIELD_SECRET'] : null;
+        if ($seed === null && $secret === null) {
+            ($this->err)('No REDME_SHIELD_SEED in the environment, in .env or in the settings file: without it the engine would not recognise the value on another server.');
+            ($this->err)('Run `vendor/bin/redme-shield init --offline` first (it writes the seed), or set REDME_SHIELD_SEED (32 or more random characters).');
+            return 1;
+        }
+        $derived = $seed !== null ? 'REDME_SHIELD_SEED' : 'REDME_SHIELD_SECRET';
+        $from = ($seed ?? $secret)[1];
+        $from = $from === 'environment' ? 'the environment' : $from;
+        $shield = new Shield(['seed' => $seed !== null ? trim($seed[0]) : '', 'secret' => $secret !== null ? trim($secret[0]) : '', 'store' => new Store\MemoryStore(), 'background' => 'off', 'logger' => static function (): void {
+        }]);
+        $value = $shield->plantCanary($label, $kind);
+        if ($o['json']) {
+            $this->say((string) json_encode(['label' => $label, 'kind' => $kind, 'value' => $value, 'derived_from' => $derived, 'read_from' => $from], JSON_UNESCAPED_SLASHES));
+            return 0;
+        }
+        $this->say($value);
+        $note = function (string $line): void {
+            ($this->err)(self::printable($line));
+        };
+        $note('');
+        $note("A canary to plant: \"{$label}\" (" . self::CANARY_KINDS[$kind] . "), derived from {$derived} ({$from}). Nothing was stored or sent.");
+        $note('  • Put it where no honest client reads a credential from: a made-up admin row, an unused entry of your secret store, a config value nothing uses.');
+        $note('  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.');
+        $note("  • When it comes back you are told `planted:{$label}` (onEvent, stats()['recent'], the log). The value itself is never logged or reported.");
+        $note('  • Every server must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.');
+        return 0;
     }
 
     // ---- project ----------------------------------------------------------------------------------------------------
@@ -664,7 +718,7 @@ final class Cli
             $this->say("  ! {$n}");
         }
         $this->say('');
-        $this->say('[Redme] Paired with Redme Shield Pro / Ultra');
+        $this->say('[Redme] Paired with Redme Cloud');
         $this->say('  • Active Plan : ' . self::tier($paired['brain_tier'] ?? ''));
         $this->say('  • Key ID      : ' . self::cleanVal($paired['key_id']));
         $this->say("  • Secret      : written to {$shown} (not shown)");
@@ -676,10 +730,17 @@ final class Cli
     private static function tier($raw): string
     {
         $t = strtolower(is_string($raw) ? $raw : '');
-        if (strpos($t, 'ultra') !== false) {
+        if (strpos($t, 'ultra') !== false || strpos($t, 'plus') !== false || strpos($t, 'enterprise') !== false) {
             return 'Shield Ultra';
         }
-        return 'Shield Pro';
+        if (strpos($t, 'pro') !== false || strpos($t, 'cloud') !== false) {
+            return 'Shield Pro';
+        }
+        // Any other plan is shown as the rule server names it: a workspace that has not paid is not called Pro.
+        if ($t === 'free') {
+            return 'Free (connected; Shield Pro and Shield Ultra add the paid features)';
+        }
+        return $t !== '' ? self::cleanVal(substr((string) $raw, 0, 40)) : 'not reported by the rule server';
     }
 
     /** https://host[:port][/path], or http:// for this machine only; no credentials in the address. */

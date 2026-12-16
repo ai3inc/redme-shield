@@ -519,8 +519,13 @@ func formatCloudTier(raw string) string {
 		return "Redme Shield Ultra / Enterprise"
 	case strings.Contains(t, "pro"), strings.Contains(t, "cloud"):
 		return "Redme Shield Pro (live rule updates and leak protection)"
+	case t == "free":
+		return "Free (connected; Shield Pro and Shield Ultra add the paid features)"
+	case t == "":
+		return "not reported by the rule server"
 	}
-	return "Redme Shield Pro"
+	// Any other plan is shown as the rule server names it: a workspace that has not paid is not called Pro.
+	return raw
 }
 
 func readSmall(path string, limit int64) (string, bool) {
@@ -579,7 +584,7 @@ func mountGuide(kind string) (where string, lines []string) {
 // ---- command line -----------------------------------------------------------------------------------------------------
 
 type options struct {
-	cmd, app, url, out         string
+	cmd, app, url, out, kind   string
 	urlExplicit, offline, json bool
 	openBrowser, dns           bool
 	help, version              bool
@@ -589,7 +594,7 @@ type options struct {
 }
 
 // commands are the commands this CLI knows. Anything else is refused before a file is written or a connection is made.
-var commands = map[string]bool{"init": true, "status": true, "doctor": true, "selfcheck": true, "selftest": true, "crawlers": true}
+var commands = map[string]bool{"init": true, "status": true, "doctor": true, "selfcheck": true, "selftest": true, "crawlers": true, "canary": true}
 
 func parseArgs(args []string) options {
 	o := options{url: os.Getenv("REDME_SHIELD_URL"), openBrowser: true, argc: len(args)}
@@ -618,9 +623,11 @@ func parseArgs(args []string) options {
 			o.json = true
 		case a == "--dns":
 			o.dns = true
-		case a == "--app" || a == "--url" || a == "--out":
+		case a == "--app" || a == "--url" || a == "--out" || a == "--kind":
 			if next == "" {
 				bad("Option " + a + " needs a value.")
+			} else if a == "--kind" {
+				o.kind = next
 			} else if a == "--app" {
 				o.app = strings.ToLower(next)
 			} else if a == "--url" {
@@ -808,6 +815,7 @@ func cmdHelp(e *env) int {
 	e.say("  selftest                    Show decoy, quarantine and crawler pass-through on the engine, in-process")
 	e.say("  crawlers                    List the known-crawler operators built into the engine (offline)")
 	e.say("  crawlers check <ip> [--dns] Which known crawler an address belongs to (--dns: also reverse DNS)")
+	e.say("  canary <label> [--kind k]   A canary to plant in your own data: key (default), bearer, session or reset")
 	e.say("\nCloud connection: see https://redme.ai")
 	return 0
 }
@@ -949,7 +957,7 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 			e.say("  ! %s", n)
 		}
 	}
-	e.say("\n[Redme] Paired with Redme Shield Pro / Ultra — Zero Copy-Paste")
+	e.say("\n[Redme] Paired with Redme Cloud — Zero Copy-Paste")
 	e.say("  • Active Plan : %s", formatCloudTier(printable(str(paired, "brain_tier"), 40)))
 	e.say("  • Key ID     : %s", printable(str(paired, "key_id"), 80))
 	e.say("  • Secret     : written to .env (not shown)")
@@ -1817,9 +1825,73 @@ func run(e *env, args []string, cwd string) (int, error) {
 		return cmdSelftest(e), nil
 	case "crawlers":
 		return cmdCrawlers(e, o), nil
+	case "canary":
+		return cmdCanary(e, o, cwd), nil
 	}
 	fmt.Fprintf(e.errw, "Unknown command: %s. Run `%s --help`.\n", printable(o.cmd, 40), self)
 	return 2, nil
+}
+
+var canaryKinds = map[string]string{"key": "an API key", "bearer": "a bearer token", "session": "a session token", "reset": "a reset token"}
+
+var canaryLabelRx = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,23}$`)
+
+// cmdCanary prints a canary to plant in your own data (a made-up admin row, an unused entry of a secret store). It is
+// derived from the installation seed and the label, so nothing is stored, written or sent: the engines of this
+// installation recognise it because they hold the same seed. The value goes to standard output, the notes to standard
+// error.
+func cmdCanary(e *env, o options, cwd string) int {
+	label, kind := "", o.kind
+	if len(o.rest) == 1 {
+		label = o.rest[0]
+	}
+	if kind == "" {
+		kind = "key"
+	}
+	if !canaryLabelRx.MatchString(label) || canaryKinds[kind] == "" {
+		fmt.Fprintln(e.errw, "Usage: redme-shield canary <label> [--kind key|bearer|session|reset] [--json]\n"+
+			`  <label>: the name you will see when it comes back, 1 to 24 characters of a-z, 0-9, "_", "." and "-".`)
+		return 2
+	}
+	settings, _, _ := readSettings(cwd)
+	seed, secret, derived := settings["REDME_SHIELD_SEED"], setting{}, "REDME_SHIELD_SEED"
+	seed.value = strings.TrimSpace(seed.value)
+	if len(seed.value) < 16 {
+		// Without a seed the engines derive their canary key from the pairing secret.
+		seed, secret, derived = setting{}, settings["REDME_SHIELD_SECRET"], "REDME_SHIELD_SECRET"
+		secret.value = strings.TrimSpace(secret.value)
+	}
+	if seed.value == "" && secret.value == "" {
+		fmt.Fprintf(e.errw, "No REDME_SHIELD_SEED in the environment or in .env: without it an engine would not recognise the value after a restart.\nRun `%s init --offline` first (it writes the seed), or set REDME_SHIELD_SEED (32 or more random characters).\n", self)
+		return 1
+	}
+	place := seed.from + secret.from
+	if place == "environment" {
+		place = "the environment"
+	}
+	value, err := redmeshield.NewWithOptions(redmeshield.Options{Seed: seed.value, Secret: secret.value, Logger: func(string, string) {}, KnownCrawlers: "off"}).PlantCanary(label, kind)
+	if err != nil {
+		fmt.Fprintln(e.errw, printable(err.Error(), 300))
+		return 1
+	}
+	if o.json {
+		js, _ := json.Marshal(struct {
+			Label   string `json:"label"`
+			Kind    string `json:"kind"`
+			Value   string `json:"value"`
+			Derived string `json:"derived_from"`
+			Read    string `json:"read_from"`
+		}{label, kind, value, derived, place})
+		e.say("%s", js)
+		return 0
+	}
+	e.say("%s", value)
+	fmt.Fprintf(e.errw, "\nA canary to plant: %q (%s), derived from %s (%s). Nothing was stored or sent.\n", label, canaryKinds[kind], derived, place)
+	fmt.Fprintln(e.errw, "  • Put it where no honest client reads a credential from: a made-up admin row, an unused entry of your secret store, a config value nothing uses.")
+	fmt.Fprintln(e.errw, "  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.")
+	fmt.Fprintf(e.errw, "  • When it comes back you are told `planted:%s` (OnEvent, Stats().Recent, the log). The value itself is never logged or reported.\n", label)
+	fmt.Fprintln(e.errw, "  • The engines must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.")
+	return 0
 }
 
 func main() {

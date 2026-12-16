@@ -10,6 +10,7 @@
 //   npx redme-shield doctor | selftest           # Checks the installation | shows decoy, quarantine and crawler pass-through in-process
 //   npx redme-shield crawlers [list|check <ip>]  # Known-crawler ranges built into the engine (offline)
 //   npx redme-shield crawlers update [--out f]   # Opt-in: download the ranges the operators publish, write a file
+//   npx redme-shield canary <label> [--kind k]   # A canary to plant in your own data (offline; nothing is written)
 //   npx redme-shield --version | --help         # The version | the help: no file is written, no connection is made
 //   With no arguments the help is printed. An unknown command or option ends with exit code 2 and does nothing.
 //
@@ -51,7 +52,7 @@ const C = {
 };
 
 // The commands this CLI knows. Anything else is refused before a file is written or a connection is made.
-const COMMANDS = Object.freeze(['init', 'status', 'scan', 'sbom', 'check', 'doctor', 'selfcheck', 'selftest', 'crawlers']);
+const COMMANDS = Object.freeze(['init', 'status', 'scan', 'sbom', 'check', 'doctor', 'selfcheck', 'selftest', 'crawlers', 'canary']);
 const SELF = 'npx redme-shield';
 
 function parseArgs(argv) {
@@ -70,6 +71,7 @@ function parseArgs(argv) {
     json: false,
     rest: [],
     out: '',
+    kind: '',
     dns: false,
     yes: false,
     noInstall: false,
@@ -92,6 +94,7 @@ function parseArgs(argv) {
     else if (a === '--app') { const v = value(a, i); i++; out.app = v.toLowerCase(); }
     else if (a === '--url') { const v = value(a, i); i++; out.url = v; out.urlExplicit = true; }
     else if (a === '--out') { const v = value(a, i); i++; out.out = v; }
+    else if (a === '--kind') { const v = value(a, i); i++; out.kind = v; }
     else if (a === '--dns') out.dns = true;
     else if (a === '--yes' || a === '-y') out.yes = true;
     else if (a === '--no-install') out.noInstall = true;
@@ -749,7 +752,9 @@ function formatCloudTier(rawTier) {
   if (t.includes('ultra') || t.includes('plus') || t === 'shield_plus') return 'Redme Shield Ultra (traces attackers and sends takedown reports)';
   if (t.includes('enterprise')) return 'Redme Shield Ultra / Enterprise';
   if (t.includes('pro') || t.includes('cloud')) return 'Redme Shield Pro (live rule updates and leak protection)';
-  return 'Redme Shield Pro';
+  // Any other plan is shown as the rule server names it: a workspace that has not paid is not called Pro.
+  if (t === 'free') return 'Free (connected; Shield Pro and Shield Ultra add the paid features)';
+  return t ? String(rawTier) : 'not reported by the rule server';
 }
 
 // The line to add, and where. Nothing in the project is edited: the snippet and the place are printed.
@@ -824,11 +829,13 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
     console.log('  npx redme-shield crawlers                    List the known-crawler operators built into the engine (offline)');
     console.log('  npx redme-shield crawlers check <ip> [--dns] Which known crawler an address belongs to (--dns: also reverse DNS)');
     console.log('  npx redme-shield crawlers update [--out f]   Download the published ranges now and write a ranges file (opt-in)');
+    console.log('  npx redme-shield canary <label> [--kind k]   A canary to plant in your own data: key (default), bearer, session or reset');
     console.log('\nCloud connection: see https://redme.ai');
     return 0;
   }
 
   if (opts.cmd === 'crawlers') return runCrawlers(opts, cwd);
+  if (opts.cmd === 'canary') return runCanary(opts, cwd);
 
   if (opts.cmd === 'doctor' || opts.cmd === 'selfcheck') {
     let mod;
@@ -1068,12 +1075,62 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   }
   for (const n of written.notes.filter((x) => !envNotes.includes(x))) console.log(`  ${C.yellow}!${C.reset} ${n}`);
 
-  console.log(`\n${C.green}${C.bold}[Redme] Paired with Redme Shield Pro / Ultra — Zero Copy-Paste${C.reset}`);
+  console.log(`\n${C.green}${C.bold}[Redme] Paired with Redme Cloud — Zero Copy-Paste${C.reset}`);
   console.log(`  • Active Plan : ${C.bold}${formatCloudTier(printable(paired.brain_tier, 40))}${C.reset}`);
   console.log(`  • Key ID     : ${C.cyan}${printable(paired.key_id, 80)}${C.reset}`);
   console.log(`  • Secret     : ${C.dim}written to .env (not shown)${C.reset}`);
   console.log(`  • Live SOC   : ${C.cyan}${safePairedUrl}/app?tab=shield${C.reset}`);
   printMountGuide(detected, finalUseNpmImport);
+  return 0;
+}
+
+// One REDME_SHIELD_* value: from the environment, or else from .env in the project folder. Returns [value, place].
+function settingFrom(cwd, name) {
+  if (process.env[name]) return [String(process.env[name]).trim(), 'the environment'];
+  const txt = readProjectFileSafe(cwd, '.env', 256 * 1024);
+  if (txt !== null) {
+    for (const ln of txt.split(/\r?\n/)) {
+      const m = /^\s*(?:export\s+)?([A-Z_]+)\s*=\s*(.+?)\s*$/.exec(ln);
+      if (m && m[1] === name) return [m[2].replace(/^['"]|['"]$/g, '').trim(), '.env'];
+    }
+  }
+  return ['', ''];
+}
+
+// `canary`: a canary to plant in your own data (a made-up admin row, an unused entry of a secret store). It is
+// derived from the installation seed and the label, so nothing is stored, written or sent: the engines of this
+// installation recognise it because they hold the same seed. The value goes to standard output, the notes to
+// standard error.
+export const CANARY_KINDS = Object.freeze({ key: 'an API key', bearer: 'a bearer token', session: 'a session token', reset: 'a reset token' });
+async function runCanary(opts, cwd) {
+  const usage = 'Usage: redme-shield canary <label> [--kind key|bearer|session|reset] [--json]\n  <label>: the name you will see when it comes back, 1 to 24 characters of a-z, 0-9, "_", "." and "-".';
+  const label = opts.rest[0] || '';
+  const kind = opts.kind || 'key';
+  if (opts.rest.length !== 1 || !/^[a-z0-9][a-z0-9_.-]{0,23}$/.test(label) || !Object.prototype.hasOwnProperty.call(CANARY_KINDS, kind)) { console.error(usage); return 2; }
+  let [seed, from] = settingFrom(cwd, 'REDME_SHIELD_SEED');
+  let secret = '';
+  let derived = 'REDME_SHIELD_SEED';
+  if (seed.length < 16) {
+    // Without a seed the engines derive their canary key from the pairing secret.
+    [secret, from] = settingFrom(cwd, 'REDME_SHIELD_SECRET');
+    seed = '';
+    derived = 'REDME_SHIELD_SECRET';
+  }
+  if (!seed && !secret) {
+    console.error(`No REDME_SHIELD_SEED in the environment or in .env: without it an engine would not recognise the value after a restart.\nRun \`${SELF} init --offline\` first (it writes the seed), or set REDME_SHIELD_SEED (32 or more random characters).`);
+    return 1;
+  }
+  const eng = await import(pathToFileURL(BUNDLED_SDKS['redme-shield.mjs']).href);
+  const shield = new eng.Shield({ seed, secret, logger: () => {}, knownCrawlers: 'off' });
+  let value = '';
+  try { value = shield.plantCanary(label, kind); } finally { shield.close(); }
+  if (opts.json) { console.log(JSON.stringify({ label, kind, value, derived_from: derived, read_from: from })); return 0; }
+  console.log(value);
+  console.error(`\nA canary to plant: "${label}" (${CANARY_KINDS[kind]}), derived from ${derived} (${from}). Nothing was stored or sent.`);
+  console.error('  • Put it where no honest client reads a credential from: a made-up admin row, an unused entry of your secret store, a config value nothing uses.');
+  console.error('  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.');
+  console.error(`  • When it comes back you are told \`planted:${label}\` (onEvent, stats().recent, the log). The value itself is never logged or reported.`);
+  console.error('  • The engines must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.');
   return 0;
 }
 

@@ -13,7 +13,8 @@ module RedmeShield
     SYMLINK_NOTE = '.env is a symbolic link and was left untouched. Set the values in the file it points to.'
 
     # The commands this CLI knows. Anything else is refused before a file is written or a connection is made.
-    COMMANDS = %w[init doctor crawlers].freeze
+    COMMANDS = %w[init doctor crawlers canary].freeze
+    CANARY_KINDS = { 'key' => 'an API key', 'bearer' => 'a bearer token', 'session' => 'a session token', 'reset' => 'a reset token' }.freeze
 
     def initialize(out: $stdout, transport: nil, sleeper: nil, err: $stderr)
       @out = out
@@ -65,13 +66,14 @@ module RedmeShield
         elsif a == '--no-browser' then o[:browser] = false
         elsif a == '--json' then o[:json] = true
         elsif a == '--dns' then o[:dns] = true
-        elsif %w[--app --url --out].include?(a)
+        elsif %w[--app --url --out --kind].include?(a)
           v = argv[i += 1].to_s
           if v.empty? then o[:bad] = o[:bad].empty? ? "Option #{a} needs a value." : o[:bad]
           elsif a == '--app' then o[:app] = v.downcase
           elsif a == '--url'
             o[:url] = v
             o[:url_explicit] = true
+          elsif a == '--kind' then o[:kind] = v
           else o[:out] = v
           end
         elsif %w[-h --help].include?(a) then o[:help] = true
@@ -107,6 +109,7 @@ module RedmeShield
       say '  bundle exec redme-shield init --offline   Seed only: the open-source engine, no account, no network'
       say '  bundle exec redme-shield doctor           Check the install, client-address settings and the cloud link'
       say '  bundle exec redme-shield crawlers list | check <ip> [--dns] | update [--out file]'
+      say '  bundle exec redme-shield canary <label> [--kind key|bearer|session|reset]   A canary to plant in your own data'
       say
       say 'Cloud connection: see https://redme.ai'
       0
@@ -131,6 +134,7 @@ module RedmeShield
       when 'init' then init(o, cwd)
       when 'doctor' then doctor(o, cwd)
       when 'crawlers' then crawlers(o, cwd)
+      when 'canary' then canary(o, cwd)
       else help
       end
     rescue StandardError => e
@@ -159,6 +163,18 @@ module RedmeShield
     def self.sanitize_slug(raw)
       s = (raw.to_s.empty? ? 'web-app' : raw.to_s).downcase.sub(%r{\A[^/]+/}, '').gsub(/[^a-z0-9-]+/, '-').gsub(/\A-+|-+\z/, '')[0, 38].to_s
       /\A[a-z0-9][a-z0-9-]{1,38}\z/.match?(s) && !s.start_with?('e2e') ? s : 'web-app'
+    end
+
+    # The plan as `init` shows it. One that is neither Pro nor Ultra is shown as the rule server names it: a workspace
+    # that has not paid is not called Pro.
+    def self.plan_name(raw)
+      tier = raw.to_s.downcase
+      if tier.include?('ultra') || tier.include?('plus') || tier.include?('enterprise') then 'Shield Ultra'
+      elsif tier.include?('pro') || tier.include?('cloud') then 'Shield Pro'
+      elsif tier == 'free' then 'Free (connected; Shield Pro and Shield Ultra add the paid features)'
+      elsif tier.empty? then 'not reported by the rule server'
+      else clean_val(raw.to_s[0, 40])
+      end
     end
 
     def self.clean_val(value)
@@ -326,6 +342,48 @@ module RedmeShield
     end
 
     # REDME_SHIELD_* settings from the environment and .env: name => [value, from].
+    # `canary`: a canary to plant in your own data (a made-up admin row, an unused entry of a secret store). It is
+    # derived from the installation seed and the label, so nothing is stored, written or sent: the workers of this
+    # installation recognise it because they hold the same seed. The value goes to standard output, the notes to
+    # standard error.
+    def canary(o, cwd)
+      label = o[:rest].length == 1 ? o[:rest][0].to_s : ''
+      kind = o[:kind].to_s.empty? ? 'key' : o[:kind].to_s
+      unless /\A[a-z0-9][a-z0-9_.-]{0,23}\z/.match?(label) && CANARY_KINDS.key?(kind)
+        @err.puts('Usage: redme-shield canary <label> [--kind key|bearer|session|reset] [--json]')
+        @err.puts('  <label>: the name you will see when it comes back, 1 to 24 characters of a-z, 0-9, "_", "." and "-".')
+        return 2
+      end
+      settings, = self.class.read_settings(cwd)
+      seed = settings['REDME_SHIELD_SEED']
+      seed = nil unless seed && seed[0].to_s.strip.length >= 16
+      # Without a seed the engine derives its canary key from the pairing secret.
+      secret = seed ? nil : settings['REDME_SHIELD_SECRET']
+      secret = nil if secret && secret[0].to_s.strip.empty?
+      if seed.nil? && secret.nil?
+        @err.puts('No REDME_SHIELD_SEED in the environment or in .env: without it an engine would not recognise the value after a restart.')
+        @err.puts('Run `bundle exec redme-shield init --offline` first (it writes the seed), or set REDME_SHIELD_SEED (32 or more random characters).')
+        return 1
+      end
+      derived = seed ? 'REDME_SHIELD_SEED' : 'REDME_SHIELD_SECRET'
+      from = (seed || secret)[1] == 'environment' ? 'the environment' : (seed || secret)[1]
+      shield = Shield.new(seed: seed ? seed[0].strip : '', secret: secret ? secret[0].strip : '', background: false, logger: ->(*) {})
+      value = shield.plant_canary(label, kind)
+      if o[:json]
+        say JSON.generate({ label: label, kind: kind, value: value, derived_from: derived, read_from: from })
+        return 0
+      end
+      say value
+      note = ->(line) { @err.puts(self.class.printable(line)) }
+      note.call('')
+      note.call(%(A canary to plant: "#{label}" (#{CANARY_KINDS[kind]}), derived from #{derived} (#{from}). Nothing was stored or sent.))
+      note.call('  • Put it where no honest client reads a credential from: a made-up admin row, an unused entry of your secret store, a config value nothing uses.')
+      note.call('  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.')
+      note.call("  • When it comes back you are told `planted:#{label}` (on_event, stats[:recent], the log). The value itself is never logged or reported.")
+      note.call('  • The workers must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.')
+      0
+    end
+
     def self.read_settings(cwd)
       out = {}
       env_file = nil
@@ -456,10 +514,9 @@ module RedmeShield
         return 1
       end
       (w[:notes] - notes).each { |n| say "  ! #{n}" }
-      tier = paired['brain_tier'].to_s.downcase
       say
-      say '[Redme] Paired with Redme Shield Pro / Ultra'
-      say "  • Active Plan : #{tier.include?('ultra') ? 'Shield Ultra' : 'Shield Pro'}"
+      say '[Redme] Paired with Redme Cloud'
+      say "  • Active Plan : #{self.class.plan_name(paired['brain_tier'])}"
       say "  • Key ID      : #{self.class.clean_val(paired['key_id'])}"
       say '  • Secret      : written to .env (not shown)'
       say "  • Live SOC    : #{paired_url}/app?tab=shield"

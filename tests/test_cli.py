@@ -228,6 +228,58 @@ class CliInit(unittest.TestCase):
             self.assertIn("Verification Code : AB[31mCD", out)
             self.assertIn("Active Plan : Redme Shield Ultra", out)
 
+    def test_canary_is_derived_from_the_seed_of_the_project_and_written_nowhere(self):
+        with open(os.path.join(HERE, "vectors.json"), encoding="utf-8") as fh:
+            seeded = json.load(fh)["seeded"]
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, ".env"), "w", encoding="utf-8") as f:
+                f.write(f'REDME_SHIELD_SEED="{seeded["seed"]}"\n')
+            before = sorted(os.listdir(d))
+            for c in seeded["planted"]:
+                code, out = run(["canary", c["label"], "--kind", c["kind"]], d)
+                self.assertEqual((code, out.split("\n")[0]), (0, c["value"]), f'{c["label"]}/{c["kind"]}')
+                self.assertIn("planted:" + c["label"], out)
+                self.assertNotIn(seeded["seed"], out, "the notes never show the seed")
+                code, out = run(["canary", c["label"], "--kind", c["kind"], "--json"], d)
+                self.assertEqual(json.loads(out), {"label": c["label"], "kind": c["kind"], "value": c["value"], "derived_from": "REDME_SHIELD_SEED", "read_from": ".env"})
+            self.assertEqual(run(["canary", "crm-admin"], d)[1].split("\n")[0], seeded["planted"][0]["value"], "an API key is the default kind")
+            self.assertEqual(sorted(os.listdir(d)), before, "nothing is written")
+            for bad in (["canary"], ["canary", "Bad"], ["canary", "a", "b"], ["canary", "ok", "--kind", "password"], ["canary", "x" * 25]):
+                code, out = run(bad, d)
+                self.assertEqual(code, 2, bad)
+                self.assertTrue(out.startswith("Usage: "), bad)
+            # the environment wins over .env, as it does for the engine
+            os.environ["REDME_SHIELD_SEED"] = "another-installation-seed-000000"
+            try:
+                other = run(["canary", "crm-admin"], d)[1].split("\n")[0]
+            finally:
+                del os.environ["REDME_SHIELD_SEED"]
+            self.assertTrue(other.startswith("sk_") and other != seeded["planted"][0]["value"])
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, ".env"), "w", encoding="utf-8") as f:
+                f.write('REDME_SHIELD_SEED="short"\n')
+            code, out = run(["canary", "crm-admin"], d)
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("No REDME_SHIELD_SEED"), "a short seed is no seed, and without one there is no value")
+            with open(os.path.join(d, ".env"), "w", encoding="utf-8") as f:
+                f.write('REDME_SHIELD_SECRET="shs_made_up_pairing_secret_0123456789"\n')
+            code, out = run(["canary", "crm-admin", "--json"], d)
+            self.assertEqual((code, json.loads(out)["derived_from"]), (0, "REDME_SHIELD_SECRET"), "without a seed the engines derive the key from the pairing secret")
+            self.assertNotIn("shs_made_up", out)
+
+    def test_the_plan_shown_is_the_one_the_rule_server_reported(self):
+        for tier, want in (("free", "Active Plan : Free (connected"), ("pro", "Active Plan : Redme Shield Pro ("), ("ultra", "Active Plan : Redme Shield Ultra ("),
+                           ("enterprise", "Active Plan : Redme Shield Ultra / Enterprise"), ("starter\x07", "Active Plan : starter"), ("", "Active Plan : not reported by the rule server"),
+                           (None, "Active Plan : not reported by the rule server")):
+            with tempfile.TemporaryDirectory() as d:
+                code, out = run(["init", "--no-browser", "--url", "http://127.0.0.1:8787"], d, FakeServer(paired={"brain_tier": tier}))
+                self.assertEqual(code, 0, out)
+                self.assertIn(want, out, repr(tier))
+                self.assertIn("[Redme] Paired with Redme Cloud", out)
+                if tier != "pro":
+                    self.assertNotIn("Active Plan : Redme Shield Pro", out, "a workspace that has not paid is not called Pro")
+                self.assertNotIn("\x07", out)
+
     def test_expired_session_and_start_failure_write_no_key(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(RuntimeError, "pairing session expired"):

@@ -1876,6 +1876,48 @@ class EngineTest < Minitest::Test
 
   # ---- 6.4.3: planted canaries, and decoys that agree with each other ----------------------------------------------
 
+  def test_canary_is_derived_from_the_seed_of_the_project_and_written_nowhere
+    sv = JSON.parse(File.read(File.expand_path('../../tests/vectors.json', __dir__), encoding: 'UTF-8'))['seeded']
+    Dir.mktmpdir('rms-canary') do |dir|
+      File.write(File.join(dir, '.env'), %(REDME_SHIELD_SEED="#{sv['seed']}"\n))
+      run = lambda do |*args|
+        out = StringIO.new
+        err = StringIO.new
+        code = RedmeShield::CLI.new(out: out, err: err, transport: ->(*) { raise 'no network expected' }, sleeper: ->(_s) {}).run(args, dir)
+        [code, out.string, err.string]
+      end
+      before = Dir.children(dir).sort
+      sv['planted'].each do |c|
+        code, out, err = run.call('canary', c['label'], '--kind', c['kind'])
+        assert_equal [0, "#{c['value']}\n"], [code, out], "#{c['label']}/#{c['kind']}: the value alone on standard output"
+        assert_includes err, "planted:#{c['label']}"
+        refute_includes err, sv['seed'], 'the notes never show the seed'
+        code, out, = run.call('canary', c['label'], '--kind', c['kind'], '--json')
+        assert_equal [0, { 'label' => c['label'], 'kind' => c['kind'], 'value' => c['value'], 'derived_from' => 'REDME_SHIELD_SEED', 'read_from' => '.env' }], [code, JSON.parse(out)]
+      end
+      assert_equal "#{sv['planted'][0]['value']}\n", run.call('canary', 'crm-admin')[1], 'an API key is the default kind'
+      assert_equal before, Dir.children(dir).sort, 'nothing is written'
+      [%w[canary], %w[canary Bad], %w[canary a b], %w[canary ok --kind password], ['canary', 'x' * 25]].each do |bad|
+        code, out, err = run.call(*bad)
+        assert_equal [2, ''], [code, out], bad.join(' ')
+        assert err.start_with?('Usage: ')
+      end
+      File.write(File.join(dir, '.env'), %(REDME_SHIELD_SEED="short"\n))
+      assert_equal [1, ''], run.call('canary', 'crm-admin')[0, 2], 'a short seed is no seed, and without one there is no value'
+      File.write(File.join(dir, '.env'), %(REDME_SHIELD_SECRET="shs_made_up_pairing_secret_0123456789"\n))
+      code, out, err = run.call('canary', 'crm-admin', '--json')
+      assert_equal [0, 'REDME_SHIELD_SECRET'], [code, JSON.parse(out)['derived_from']], 'without a seed the engine derives the key from the pairing secret'
+      refute_includes out + err, 'shs_made_up'
+    end
+  end
+
+  def test_init_shows_the_plan_the_rule_server_reported
+    { 'free' => 'Free (connected; Shield Pro and Shield Ultra add the paid features)', 'pro' => 'Shield Pro', 'ultra' => 'Shield Ultra', 'enterprise' => 'Shield Ultra',
+      "starter\a" => 'starter', '' => 'not reported by the rule server', nil => 'not reported by the rule server' }.each do |tier, want|
+      assert_equal want, RedmeShield::CLI.plan_name(tier), tier.inspect
+    end
+  end
+
   def test_a_tool_that_submits_a_planted_canary_is_quarantined_and_reported_with_the_label_never_with_the_value
     events = []
     s = shield(on_event: ->(e) { events << e unless e[:type] == 'log' })

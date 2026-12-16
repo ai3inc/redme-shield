@@ -430,6 +430,59 @@ test('init: the server URL must be https (http for localhost only); a foreign pa
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('canary: a planted canary is derived from the seed of the project, written nowhere, and the engines recognise it', async () => {
+  const SEEDED = JSON.parse(fs.readFileSync(new URL('./vectors.json', import.meta.url), 'utf8')).seeded;
+  const dir = tmp({ '.env': `REDME_SHIELD_SEED="${SEEDED.seed}"\n` });
+  const run = (args, cwd = dir) => capture(() => runCli(['node', 'redme-shield', ...args], cwd, IO));
+  const first = (out) => out.split('\n')[0];
+  try {
+    const before = fs.readdirSync(dir);
+    for (const c of SEEDED.planted) {
+      const { code, out } = await run(['canary', c.label, '--kind', c.kind]);
+      assert.deepEqual([code, first(out)], [0, c.value], `${c.label}/${c.kind}`);
+      assert.ok(out.includes(`planted:${c.label}`) && !out.includes(SEEDED.seed), 'the notes name the label, never the seed');
+      assert.deepEqual(JSON.parse((await run(['canary', c.label, '--kind', c.kind, '--json'])).out), { label: c.label, kind: c.kind, value: c.value, derived_from: 'REDME_SHIELD_SEED', read_from: '.env' });
+    }
+    assert.equal(first((await run(['canary', 'crm-admin'])).out), SEEDED.planted[0].value, 'an API key is the default kind');
+    assert.deepEqual(fs.readdirSync(dir), before, 'nothing is written');
+    for (const bad of [['canary'], ['canary', 'Bad'], ['canary', 'a', 'b'], ['canary', 'ok', '--kind', 'password'], ['canary', 'x'.repeat(25)]]) {
+      const r = await run(bad);
+      assert.equal(r.code, 2, bad.join(' '));
+      assert.ok(r.out.startsWith('Usage: '), bad.join(' '));
+    }
+    // the environment wins over .env, as it does for the engine
+    process.env.REDME_SHIELD_SEED = 'another-installation-seed-000000';
+    const other = first((await run(['canary', 'crm-admin'])).out);
+    assert.ok(other.startsWith('sk_') && other !== SEEDED.planted[0].value);
+    delete process.env.REDME_SHIELD_SEED;
+    const empty = tmp({ '.env': 'REDME_SHIELD_SEED="short"\n' });
+    try {
+      const r = await run(['canary', 'crm-admin'], empty);
+      assert.equal(r.code, 1);
+      assert.ok(r.out.startsWith('No REDME_SHIELD_SEED'), 'a short seed is no seed, and without one there is no value');
+      fs.writeFileSync(path.join(empty, '.env'), 'REDME_SHIELD_SECRET="shs_made_up_pairing_secret_0123456789"\n');
+      const s = await run(['canary', 'crm-admin', '--json'], empty);
+      assert.equal(JSON.parse(s.out).derived_from, 'REDME_SHIELD_SECRET', 'without a seed the engines derive the key from the pairing secret');
+      assert.ok(!s.out.includes('shs_made_up'));
+    } finally { fs.rmSync(empty, { recursive: true, force: true }); }
+  } finally { delete process.env.REDME_SHIELD_SEED; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('init: the plan shown is the one the rule server reported; a workspace that has not paid is not called Pro', async () => {
+  for (const [tier, want] of [['free', /Active Plan : .*Free \(connected/], ['pro', /Active Plan : .*Redme Shield Pro \(/], ['ultra', /Active Plan : .*Redme Shield Ultra \(/],
+    ['enterprise', /Active Plan : .*Redme Shield Ultra \/ Enterprise/], ['starter\u0007', /Active Plan : .*starter\u001b?/], ['', /Active Plan : .*not reported by the rule server/], [undefined, /Active Plan : .*not reported/]]) {
+    const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.2.1"}}' });
+    try {
+      const { code, out } = await withFetch(fakeFetch([], { paired: { brain_tier: tier } }), () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787'], dir, IO)));
+      assert.equal(code, 0, out);
+      assert.match(out, want, String(tier));
+      assert.match(out, /\[Redme\] Paired with Redme Cloud/);
+      if (tier !== 'pro') assert.ok(!/Active Plan : .*Shield Pro \(/.test(out), `${tier}: not called Pro`);
+      assert.ok(!out.includes('\u0007'));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test('init: an expired session and a start failure end with one line and write no key', async () => {
   const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.2.1"}}' });
   try {

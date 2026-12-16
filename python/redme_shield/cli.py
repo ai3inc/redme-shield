@@ -6,6 +6,7 @@
     python -m redme_shield status
     python -m redme_shield doctor [--json] [--offline]
     python -m redme_shield crawlers [list | check <ip> [--dns] | update [--out <file>]]
+    python -m redme_shield canary <label> [--kind key|bearer|session|reset]   # a canary to plant in your own data
 
 Standard library only. The pairing protocol, the way .env is written and the messages are the same as in the
 Node.js CLI (`npx redme-shield`). Secrets are written to .env and never printed. The code that touches .env, the
@@ -84,7 +85,10 @@ def format_cloud_tier(raw) -> str:
         return "Redme Shield Ultra / Enterprise"
     if "pro" in t or "cloud" in t:
         return "Redme Shield Pro (live rule updates and leak protection)"
-    return "Redme Shield Pro"
+    # Any other plan is shown as the rule server names it: a workspace that has not paid is not called Pro.
+    if t == "free":
+        return "Free (connected; Shield Pro and Shield Ultra add the paid features)"
+    return str(raw) if t else "not reported by the rule server"
 
 
 def _text(raw: bytes) -> str:
@@ -143,12 +147,12 @@ _open_browser = _eng._cli_open_browser
 # ---- arguments --------------------------------------------------------------------------------------------------------
 
 # The commands this CLI knows. Anything else is refused before a file is written or a connection is made.
-COMMANDS = ("init", "status", "doctor", "selfcheck", "selftest", "crawlers")
+COMMANDS = ("init", "status", "doctor", "selfcheck", "selftest", "crawlers", "canary")
 
 
 def parse_args(argv: list) -> dict:
     o = {"cmd": "", "argc": len(argv), "help": False, "version": False, "bad": "", "app": "", "url": os.environ.get("REDME_SHIELD_URL") or DEFAULT_BASE,
-         "url_explicit": False, "offline": False, "open_browser": True, "json": False, "rest": [], "out": "", "dns": False}
+         "url_explicit": False, "offline": False, "open_browser": True, "json": False, "rest": [], "out": "", "kind": "", "dns": False}
 
     def bad(msg: str) -> None:
         if not o["bad"]:
@@ -166,9 +170,11 @@ def parse_args(argv: list) -> dict:
             o["open_browser"] = False
         elif a == "--json":
             o["json"] = True
-        elif a in ("--app", "--url", "--out"):
+        elif a in ("--app", "--url", "--out", "--kind"):
             if not nxt:
                 bad(f"Option {a} needs a value.")
+            elif a == "--kind":
+                o["kind"] = nxt
             elif a == "--app":
                 o["app"] = nxt.lower()
             elif a == "--url":
@@ -214,6 +220,7 @@ def _help(out) -> int:
     out(f"  {SELF} crawlers                    List the known-crawler operators built into the engine (offline)")
     out(f"  {SELF} crawlers check <ip> [--dns] Which known crawler an address belongs to (--dns: also reverse DNS)")
     out(f"  {SELF} crawlers update [--out f]   Download the published ranges now and write a ranges file (opt-in)")
+    out(f"  {SELF} canary <label> [--kind k]   A canary to plant in your own data: key (default), bearer, session or reset")
     out("\nCloud connection: see https://redme.ai")
     return 0
 
@@ -317,7 +324,7 @@ def _init(o: dict, cwd: str, io: dict) -> int:
         if n not in env_notes:
             out(f"  ! {n}")
 
-    out("\n[Redme] Paired with Redme Shield Pro / Ultra — Zero Copy-Paste")
+    out("\n[Redme] Paired with Redme Cloud — Zero Copy-Paste")
     out(f"  • Active Plan : {format_cloud_tier(printable(paired.get('brain_tier'), 40))}")
     out(f"  • Key ID     : {printable(paired['key_id'], 80)}")
     out("  • Secret     : written to .env (not shown)")
@@ -870,6 +877,8 @@ def run(argv=None, cwd=None, io=None) -> int:
         return _help(full["out"])
     if o["cmd"] == "crawlers":
         return _crawlers(o, cwd, full)
+    if o["cmd"] == "canary":
+        return _canary(o, cwd, full)
     if o["cmd"] in ("doctor", "selfcheck"):
         return _doctor(o, cwd, full)
     if o["cmd"] == "status":
@@ -880,6 +889,54 @@ def run(argv=None, cwd=None, io=None) -> int:
         return _init(o, cwd, full)
     full["err"](f"Unknown command: {printable(o['cmd'], 40)}. Run `{SELF} --help`.")
     return 2
+
+
+CANARY_KINDS = {"key": "an API key", "bearer": "a bearer token", "session": "a session token", "reset": "a reset token"}
+
+
+def _canary(o: dict, cwd: str, io: dict) -> int:
+    """`canary`: a canary to plant in your own data (a made-up admin row, an unused entry of a secret store). It is
+    derived from the installation seed and the label, so nothing is stored, written or sent: the engines of this
+    installation recognise it because they hold the same seed. The value goes to standard output, the notes to
+    standard error."""
+    out, err = io["out"], io["err"]
+    label = o["rest"][0] if len(o["rest"]) == 1 else ""
+    kind = o["kind"] or "key"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,23}", label) or kind not in CANARY_KINDS:
+        err("Usage: redme-shield canary <label> [--kind key|bearer|session|reset] [--json]\n"
+            '  <label>: the name you will see when it comes back, 1 to 24 characters of a-z, 0-9, "_", "." and "-".')
+        return 2
+    settings, _ = _read_settings(cwd)
+    seed = settings.get("REDME_SHIELD_SEED", {"value": "", "from": ""})
+    secret = {"value": "", "from": ""}
+    derived = "REDME_SHIELD_SEED"
+    if len(seed["value"].strip()) < 16:
+        # Without a seed the engines derive their canary key from the pairing secret.
+        seed = {"value": "", "from": ""}
+        secret = settings.get("REDME_SHIELD_SECRET", secret)
+        derived = "REDME_SHIELD_SECRET"
+    if not seed["value"] and not secret["value"]:
+        err("No REDME_SHIELD_SEED in the environment or in .env: without it an engine would not recognise the value after a restart.\n"
+            f"Run `{SELF} init --offline` first (it writes the seed), or set REDME_SHIELD_SEED (32 or more random characters).")
+        return 1
+    place = (seed["from"] or secret["from"]).replace("environment", "the environment")
+    saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("REDME_SHIELD_")}
+    os.environ["REDME_SHIELD_QUIET"] = "1"
+    try:
+        value = _eng.Shield(seed=seed["value"].strip(), secret=secret["value"].strip()).plant_canary(label, kind)
+    finally:
+        os.environ.pop("REDME_SHIELD_QUIET", None)
+        os.environ.update(saved)
+    if o["json"]:
+        out(json.dumps({"label": label, "kind": kind, "value": value, "derived_from": derived, "read_from": place}, separators=(",", ":")))
+        return 0
+    out(value)
+    err(f'\nA canary to plant: "{label}" ({CANARY_KINDS[kind]}), derived from {derived} ({place}). Nothing was stored or sent.')
+    err("  • Put it where no honest client reads a credential from: a made-up admin row, an unused entry of your secret store, a config value nothing uses.")
+    err("  • Not where your sign-in could hand it to a real user: whoever sends it in a credential header is quarantined.")
+    err(f"  • When it comes back you are told `planted:{label}` (on_event, stats()[\"recent\"], the log). The value itself is never logged or reported.")
+    err("  • The engines must run with the same seed. A new seed makes every planted value an ordinary string: plant them again.")
+    return 0
 
 
 def main(argv=None) -> None:

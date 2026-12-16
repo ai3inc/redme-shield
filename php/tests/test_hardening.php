@@ -3266,6 +3266,17 @@ test('CLI doctor: says as a warning that ext-intl, or ext-mbstring, is missing a
 
 // ---- 6.4.3: planted canaries, and decoys that agree with each other ----------------------------------------------
 
+test('init shows the plan the rule server reported: a workspace that has not paid is not called Pro', static function () {
+    $tier = new ReflectionMethod(\RedmeShield\Cli::class, 'tier');
+    if (PHP_VERSION_ID < 80100) {
+        $tier->setAccessible(true);
+    }
+    foreach ([['free', 'Free (connected; Shield Pro and Shield Ultra add the paid features)'], ['pro', 'Shield Pro'], ['ultra', 'Shield Ultra'], ['enterprise', 'Shield Ultra'],
+        ["starter\x07", 'starter'], ['', 'not reported by the rule server'], [null, 'not reported by the rule server'], [[], 'not reported by the rule server']] as [$raw, $want]) {
+        T::eq($tier->invoke(null, $raw), $want, json_encode($raw));
+    }
+});
+
 test('isDecoyCredential: a tool that submits a planted canary is quarantined and reported with the label, never with the value', static function () {
     $events = [];
     $mk = static function (array $extra = []) use (&$events) {
@@ -3368,3 +3379,47 @@ test('a decoy and its headers agree: If-None-Match in its forms, If-Modified-Sin
     $refusal->decideRequest(['path' => '/.env', 'clientIp' => '45.9.80.2']);
     T::eq($refusal->decideRequest(['path' => '/', 'clientIp' => '45.9.80.2'])->notModified('*'), false);
 });
+
+test('canary: a planted canary is derived from the seed of the project and written nowhere', static function () {
+    $sv = json_decode((string) file_get_contents(repo_file('tests/vectors.json')), true)['seeded'];
+    $dir = tmp_dir('canary');
+    try {
+        file_put_contents($dir . '/.env', "REDME_SHIELD_SEED=\"{$sv['seed']}\"\n");
+        $out = [];
+        $err = [];
+        $cli = new \RedmeShield\Cli(static function ($l) use (&$out) {
+            $out[] = $l;
+        }, static function () {
+            throw new RuntimeException('no network expected');
+        }, static function () {
+        }, static function ($l) use (&$err) {
+            $err[] = $l;
+        });
+        $run = static function (array $args) use ($cli, $dir, &$out, &$err) {
+            $out = [];
+            $err = [];
+            return $cli->run(array_merge(['redme-shield'], $args), $dir);
+        };
+        $before = scandir($dir);
+        foreach ($sv['planted'] as $c) {
+            T::eq([$run(['canary', $c['label'], '--kind', $c['kind']]), $out], [0, [$c['value']]], "{$c['label']}/{$c['kind']}: the value alone on standard output");
+            T::ok(strpos(implode("\n", $err), "planted:{$c['label']}") !== false && strpos(implode("\n", $err), $sv['seed']) === false, 'the notes name the label, never the seed');
+            T::eq($run(['canary', $c['label'], '--kind', $c['kind'], '--json']), 0);
+            T::eq(json_decode($out[0], true), ['label' => $c['label'], 'kind' => $c['kind'], 'value' => $c['value'], 'derived_from' => 'REDME_SHIELD_SEED', 'read_from' => '.env']);
+        }
+        T::eq([$run(['canary', 'crm-admin']), $out[0]], [0, $sv['planted'][0]['value']], 'an API key is the default kind');
+        T::eq(scandir($dir), $before, 'nothing is written');
+        foreach ([['canary'], ['canary', 'Bad'], ['canary', 'a', 'b'], ['canary', 'ok', '--kind', 'password'], ['canary', str_repeat('x', 25)]] as $bad) {
+            T::eq([$run($bad), $out, strncmp($err[0], 'Usage: ', 7)], [2, [], 0], implode(' ', $bad));
+        }
+        file_put_contents($dir . '/.env', "REDME_SHIELD_SEED=\"short\"\n");
+        T::eq([$run(['canary', 'crm-admin']), $out], [1, []], 'a short seed is no seed, and without one there is no value');
+        file_put_contents($dir . '/.env', "REDME_SHIELD_SECRET=\"shs_made_up_pairing_secret_0123456789\"\n");
+        T::eq($run(['canary', 'crm-admin', '--json']), 0);
+        T::eq(json_decode($out[0], true)['derived_from'], 'REDME_SHIELD_SECRET', 'without a seed the engine derives the key from the pairing secret');
+        T::ok(strpos(implode("\n", array_merge($out, $err)), 'shs_made_up') === false);
+    } finally {
+        rm_rf($dir);
+    }
+});
+

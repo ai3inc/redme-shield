@@ -358,6 +358,24 @@ func TestServerURLMustBeHTTPSAndHostileAnswersAreNotTaken(t *testing.T) {
 	}
 }
 
+func TestInitShowsThePlanTheRuleServerReported(t *testing.T) {
+	for _, c := range []struct {
+		tier any
+		want string
+	}{{"free", "Active Plan : Free (connected"}, {"pro", "Active Plan : Redme Shield Pro ("}, {"ultra", "Active Plan : Redme Shield Ultra ("},
+		{"enterprise", "Active Plan : Redme Shield Ultra / Enterprise"}, {"starter\x07", "Active Plan : starter"}, {"", "Active Plan : not reported by the rule server"},
+		{nil, "Active Plan : not reported by the rule server"}} {
+		clearShieldEnv(t)
+		code, out, err := runCLI(t, &fakeServer{paired: map[string]any{"brain_tier": c.tier}}, t.TempDir(), "init", "--no-browser", "--url", "http://127.0.0.1:8787")
+		if code != 0 || err != nil || !strings.Contains(out, c.want) || !strings.Contains(out, "[Redme] Paired with Redme Cloud") || strings.Contains(out, "\x07") {
+			t.Fatalf("%v: %d %v %q", c.tier, code, err, out)
+		}
+		if c.tier != "pro" && strings.Contains(out, "Active Plan : Redme Shield Pro") {
+			t.Fatalf("%v: a workspace that has not paid is called Pro: %q", c.tier, out)
+		}
+	}
+}
+
 func TestExpiredSessionAndStartFailureWriteNoKey(t *testing.T) {
 	clearShieldEnv(t)
 	dir := t.TempDir()
@@ -1159,5 +1177,64 @@ func TestTheVersionIsTheOneOfTheOtherPackages(t *testing.T) {
 	m := regexp.MustCompile(`"version":\s*"([0-9.]+)"`).FindSubmatch(raw)
 	if m == nil || string(m[1]) != version {
 		t.Errorf("the Go command line says %q, package.json says %q", version, m)
+	}
+}
+
+func TestCanaryIsDerivedFromTheSeedOfTheProjectAndWrittenNowhere(t *testing.T) {
+	clearShieldEnv(t)
+	raw, err := os.ReadFile("../../../tests/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Seeded struct {
+			Seed    string                                `json:"seed"`
+			Planted []struct{ Label, Kind, Value string } `json:"planted"`
+		} `json:"seeded"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil || len(v.Seeded.Planted) < 5 {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(`REDME_SHIELD_SEED="`+v.Seeded.Seed+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := func(out string) string { return strings.SplitN(out, "\n", 2)[0] }
+	for _, c := range v.Seeded.Planted {
+		code, out, err := runCLI(t, nil, dir, "canary", c.Label, "--kind", c.Kind)
+		if code != 0 || err != nil || first(out) != c.Value || !strings.Contains(out, "planted:"+c.Label) || strings.Contains(out, v.Seeded.Seed) {
+			t.Fatalf("%s/%s: %d %v %q", c.Label, c.Kind, code, err, out)
+		}
+		code, out, _ = runCLI(t, nil, dir, "canary", c.Label, "--kind", c.Kind, "--json")
+		var doc map[string]string
+		if json.Unmarshal([]byte(out), &doc) != nil || code != 0 || doc["value"] != c.Value || doc["label"] != c.Label || doc["kind"] != c.Kind || doc["derived_from"] != "REDME_SHIELD_SEED" || doc["read_from"] != ".env" || len(doc) != 5 {
+			t.Fatalf("%s/%s --json: %d %q", c.Label, c.Kind, code, out)
+		}
+	}
+	if _, out, _ := runCLI(t, nil, dir, "canary", "crm-admin"); first(out) != v.Seeded.Planted[0].Value {
+		t.Fatalf("an API key is the default kind: %q", out)
+	}
+	if names, _ := os.ReadDir(dir); len(names) != 1 {
+		t.Fatalf("something was written: %v", names)
+	}
+	for _, bad := range [][]string{{"canary"}, {"canary", "Bad"}, {"canary", "a", "b"}, {"canary", "ok", "--kind", "password"}, {"canary", strings.Repeat("x", 25)}} {
+		if code, out, _ := runCLI(t, nil, dir, bad...); code != 2 || !strings.HasPrefix(out, "Usage: ") {
+			t.Fatalf("%v: %d %q", bad, code, out)
+		}
+	}
+	// the environment wins over .env, as it does for the engine
+	t.Setenv("REDME_SHIELD_SEED", "another-installation-seed-000000")
+	if _, out, _ := runCLI(t, nil, dir, "canary", "crm-admin"); !strings.HasPrefix(out, "sk_") || first(out) == v.Seeded.Planted[0].Value {
+		t.Fatalf("%q", out)
+	}
+	t.Setenv("REDME_SHIELD_SEED", "")
+	empty := t.TempDir()
+	_ = os.WriteFile(filepath.Join(empty, ".env"), []byte("REDME_SHIELD_SEED=\"short\"\n"), 0o600)
+	if code, out, _ := runCLI(t, nil, empty, "canary", "crm-admin"); code != 1 || !strings.HasPrefix(out, "No REDME_SHIELD_SEED") {
+		t.Fatalf("a short seed is no seed, and without one there is no value: %d %q", code, out)
+	}
+	_ = os.WriteFile(filepath.Join(empty, ".env"), []byte("REDME_SHIELD_SECRET=\"shs_made_up_pairing_secret_0123456789\"\n"), 0o600)
+	if code, out, _ := runCLI(t, nil, empty, "canary", "crm-admin", "--json"); code != 0 || !strings.Contains(out, `"derived_from":"REDME_SHIELD_SECRET"`) || strings.Contains(out, "shs_made_up") {
+		t.Fatalf("without a seed the engines derive the key from the pairing secret: %d %q", code, out)
 	}
 }
