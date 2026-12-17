@@ -145,12 +145,12 @@ Shield Pro and Shield Ultra cover the new attacks, data leaks and shared blockin
 | **Best for** | Stopping common scans | Live services that handle customer data | Attacks that keep coming back |
 | **Coverage** | Unlimited, on your own servers | 5 domains, 5M requests/mo | 15 domains, 20M requests/mo |
 | **Blocking rules** | Built-in rules only | Updated every 60 seconds as new attacks appear | Same as Pro |
-| **Keys leaking in responses** | No | Found and reported; the kinds you choose can be replaced before they leave (off until you switch it on; Node.js, Python, Go) | Pro, plus tracing attackers who use a replaced value |
-| **Blocking across servers** | Each server on its own | Block once, applied to every server | Same as Pro |
-| **Decoys** | 33 common paths | Decoys that adapt to your service | A 4-layer maze that runs up the attacking AI's costs |
+| **Keys leaking in responses** | No | Found and reported; the kinds you choose can be replaced before they leave (reporting: switch it on in the engine; replacing: switch it on in the console and the engine; Node.js, Python, Go) | Pro, plus tracing attackers who use a replaced value |
+| **Blocking across servers** | Each server on its own | A block on one server is shared with your other servers (hosting and rented-server addresses only; Node.js, Python, Go) | Same as Pro |
+| **Decoys** | 33 common paths | Decoys that adapt to your service | A 4-layer maze that runs up the attacking AI's costs (off until you switch it on; Node.js, Python, Go) |
 | **New vulnerability alerts** | Run the `scan` command yourself | Email when a package you use is affected | Same as Pro |
 | **Tracing attackers** | No | No | Finds the real server when an attack tool touches a trap |
-| **Reporting attackers** | No | No | Signed evidence reports for AWS, Cloudflare and ISPs |
+| **Reporting attackers** | No | No | Evidence reports for AWS, Cloudflare and ISPs (only for addresses the Shield server saw itself, not from engine reports alone) |
 | | [Install](#install) | [**Get Shield Pro**](https://redme.ai/en/open-source#brain-upgrade) | [**Get Shield Ultra**](https://redme.ai/en/open-source#brain-upgrade) |
 
 You can connect Shield for free before you pay (up to 2 domains). Run `init` without `--offline` and approve it once in the browser. Your code stays the same. A connected engine applies a rule update only when the rule server signed it (the default since 6.4.1).
