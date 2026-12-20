@@ -5055,6 +5055,11 @@ func signupNet(ip string) string {
 	}
 	if strings.Contains(ip, ":") {
 		ip, _, _ = strings.Cut(ip, "%") // a zone identifier exists only on IPv6 addresses
+		for _, g := range strings.Split(ip, ":") {
+			if len(g) > 4 && !strings.Contains(g, ".") {
+				return "" // netip of older Go versions takes a group of five digits (02001:db8::1)
+			}
+		}
 	}
 	a, err := netip.ParseAddr(ip)
 	if a = a.Unmap(); err != nil || isProtected(a) {
