@@ -237,6 +237,35 @@ python -m redme_shield canary crm-admin         # Go、PHP 和 Ruby 在各自的
 - **验证一次。** 埋设之后，把这个值放进 `Authorization` 请求头，连同 QA 令牌(`x-redme-shield-test`，见 [`REDME_SHIELD_TEST_TOKEN`](#5-一条命令完成检查))发送一次：运行中的应用会回答 403，而且不拦截任何人。如果不是这样，说明应用使用的种子与命令读取的种子不同(命令会说明它是从哪里读取种子的)。
 - **局限。** 它抓住的是使用这个值，而不是读取它。只读取这一行而从不使用该值的攻击者不会被发现。更换种子后，所有埋设的值都变成普通字符串：请重新埋设。没有种子(也没有已配对的密钥)时，没有可用来生成值的材料：命令会这样告诉你，`plantCanary` 会抛出异常。
 
+### 检查一次注册
+
+上面的规则看的是请求。用脚本测试你的应用的人也得反复注册账户，而这类注册彼此相似：邮箱名里带着当前时间，同一个任务编号出现在邮箱、姓名和组织里，姓名写明了在测试什么。`signupRisk()` 回答一次注册是否像这样。由你自己的注册处理代码调用；中间件从不调用它。
+
+```javascript
+const risk = shield.signupRisk({ email, name, org, ip }); // 在创建账户之前
+// { level: 'none' | 'review' | 'high', reasons: ['timestamped_mailbox', …] }
+if (risk.level === 'high') requireExtraVerification();
+```
+
+Python `signup_risk(email=…, name=…, org=…, ip=…)`，Go `SignupRisk(redmeshield.Signup{…})`，PHP `signupRisk(['email' => …])`，Ruby `signup_risk(email: …)`。
+
+| 原因 | 含义 | 类别 |
+| :--- | :--- | :--- |
+| `timestamped_mailbox` | 邮箱名里有前后 6 小时以内的 Unix 时间(秒或毫秒) | 单独即为 `high` |
+| `timestamped_mailbox_old` | 同上，但在 30 天以内 | 邮箱 |
+| `counter_echo` | 邮箱名里的 5 到 8 位数字又出现在姓名或组织里。日期、年份、连续数字和重复数字不算，姓名与邮箱名完全相同也不算 | 邮箱 |
+| `counter_shared` | 24 小时内另一个邮箱用过这个数字 | 邮箱 |
+| `test_wording` | 安全测试用语作为完整单词出现("IDOR Tester"、"Victim41550")。"Test"、"QA"、"Tester"、"demo" 不算 | 用语 |
+| `address_burst` | 24 小时内同一 IPv4 /24 或 IPv6 /64 有至少两个其他邮箱注册 | 网络 |
+
+两个不同类别的原因同时出现为 `high`，只有一个类别为 `review`。
+
+- **它只是建议。** 不拦截任何人，也不记录、不上报、不发送。遇到 `high` 时，在账户能做任何事之前要求更多验证：确认邮箱、电话号码、人工查看。被拒绝的客户不会再回来，所以是否拒绝注册由你自己决定。`review` 是给自己看的备注：办公室、活动现场或移动网络里的普通人也会得到 `address_burst`。不要把原因告诉访客。
+- **谁可能被误判为 `high`。** 把自己的编号(例如工号)同时写进邮箱和姓名、又从同一网络注册的人，以及名称里带有 "Pentest" 的安全公司里先后注册的几个人。
+- **传入你的应用所掌握的客户端地址**，不要直接传 `X-Forwarded-For`。没有地址时其他规则仍然有效。
+- **它记住什么。** 只保存邮箱、网络和数字的带密钥哈希，从不保存原文，保留 24 小时，最多 4,096 个网络和 4,096 个数字。它们保存在进程内，因此每个 worker 各自计数，重启后即清空。PHP 则保存在引擎的存储中，由同一台服务器的 worker 共享。
+- **局限。** 它识别的是粗糙的脚本。用普通姓名和邮箱注册的人，无论意图如何，都不会产生任何原因。
+
 ---
 
 ## 在生产环境中安全使用

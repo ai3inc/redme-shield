@@ -162,6 +162,17 @@ Request bodies are not read, so for a login form call `decoy_credential?` where 
 credential. Pass the Rack env as it is. Only in the plain form (`{ client_ip: ... }`) without headers is the use reported and
 nobody blocked. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
 
+## Check a sign-up
+
+`signup_risk` says whether a registration looks like a script that is testing the application. Call it in your own
+sign-up handler, before the account is made. It only answers; nobody is blocked. What the reasons mean, and who can get
+`high` by mistake: [the guide](guide.md#check-a-sign-up). Every worker process counts for itself.
+
+```ruby
+risk = shield.signup_risk(email: params[:email], name: params[:name], org: params[:company], ip: request.remote_ip)
+require_extra_verification if risk[:level] == 'high' # risk[:reasons] => ["counter_echo", "test_wording"]
+```
+
 ## Limits
 
 - Quarantine is per process unless `REDME_SHIELD_STATE_DIR` is set, and per server in any case.

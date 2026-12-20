@@ -54,6 +54,7 @@ export class Shield {
   plantCanary() { return need(); }
   verifyCanary() { return false; }
   isDecoyCredential() { return false; }
+  signupRisk() { return { level: 'none', reasons: [] }; }
   upgradeMiddleware() { return (req, socket, head, next) => (typeof next === 'function' ? next(req, socket, head) : undefined); }
   async refreshNow() { return false; }
   async flushProbes() { return 0; }

@@ -362,6 +362,16 @@ Request bodies are not read, so for a login form call `isDecoyCredential()` wher
 credential. Pass `$_SERVER` (or a PSR-7 server request) as it is. Only in the plain form (`['clientIp' => ...]`) without headers
 is the use reported and nobody blocked. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
 
+For your own sign-up handler, `signupRisk()` says whether a registration looks like a script that is testing the
+application. It only answers; nobody is blocked. Unlike the other engines, which remember the last 24 hours in the
+process, PHP keeps the keyed hashes it compares in the state store. What the reasons mean:
+[the guide](guide.md#check-a-sign-up).
+
+```php
+$risk = $shield->signupRisk(['email' => $email, 'name' => $name, 'org' => $org, 'ip' => $clientIp]);
+if ($risk['level'] === 'high') { /* ask for more before the account can do anything */ }
+```
+
 Options have the names of the Node.js engine (`trustedProxies`, `allowPaths`, `isProtected`, `onEvent`, …) plus
 `store`, `storeKind`, `stateDir`, `stateMax`, `preset`, `realPath`, `deferRoutedDecoys` and `background`. One-line rollback: `REDME_SHIELD_MODE=observe` stops
 refusing, `REDME_SHIELD_DISABLED=1` passes everything through. PHP reads settings on every request, so no restart is

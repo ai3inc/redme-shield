@@ -27,8 +27,8 @@ final class FileStore implements StoreInterface
 {
     public const DEFAULT_MAX = 10000;
     private const FOREVER = 315360000; // "no expiry": ten years ahead
-    /** Kinds of entry that only serve reporting; they are given up first when the store is full. */
-    private const EXPENDABLE = ['is' => true, 'sc' => true, 'cs' => true, 'b' => true, 'dns' => true, 'doctor' => true];
+    /** Kinds of entry that only serve reporting, or advice (gn, gc: see Shield::signupRisk); they are given up first when the store is full. */
+    private const EXPENDABLE = ['is' => true, 'sc' => true, 'cs' => true, 'b' => true, 'dns' => true, 'doctor' => true, 'gn' => true, 'gc' => true];
     /** Kinds of entry that hold quarantines (a document of address => expiry in milliseconds). */
     private const QUARANTINE = ['q' => true, 'qs' => true];
 

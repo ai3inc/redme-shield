@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added (all five engines)
+
+- **`signupRisk({ email, name, org, ip })`** for your own sign-up handler (Python and Ruby `signup_risk`, Go
+  `SignupRisk`, PHP `signupRisk`). It answers whether a registration looks like a script that is testing the
+  application: `{ level: 'none' | 'review' | 'high', reasons }`. A mailbox stamped with the current Unix time is `high`
+  on its own; otherwise two reasons of different families are needed: the mailbox (a number that stands again in the
+  name or the organisation, or that another mailbox used), the wording ("IDOR Tester"; "Test", "QA" and "demo" do not
+  count) and the network (several mailboxes from one IPv4 /24 or IPv6 /64). It is advice: nobody is blocked, nothing is
+  logged, reported or sent, and the middleware does not call it. Use `high` to ask for more verification. What it
+  compares is kept for 24 hours as keyed hashes, in the process (PHP: in the state store), with a fixed upper limit. It
+  never throws, and the stand-in for edge runtimes always answers `none`. Who can get `high` by mistake is in the
+  [guide](docs/guide.md#check-a-sign-up).
+
 ## 6.4.3 — decoys that agree with each other, canaries you plant yourself, paths tailored to a workspace
 
 Attack tools now read what a server answers and check it with their next request, and some attacks never ask for a

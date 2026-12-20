@@ -237,6 +237,35 @@ The command prints the value and writes nothing. It is derived from `REDME_SHIEL
 - **Check it once.** After planting, send the value once in an `Authorization` header together with your QA token (`x-redme-shield-test`, see [`REDME_SHIELD_TEST_TOKEN`](#5-check-everything-with-one-command)): the running application answers 403 and nobody is blocked. If it does not, the application runs with another seed than the one the command read (the command says where it read the seed).
 - **Limits.** It catches the use of a value, not the reading of it. An attacker who reads the row and never uses the value is not seen. A new seed turns every planted value into an ordinary string: plant them again. Without a seed (and without a paired key) there is nothing to derive a value from: the command says so and `plantCanary` throws.
 
+### Check a sign-up
+
+The rules above look at requests. Someone who tests your application with a script also has to register, again and again, and such registrations look alike: the mailbox carries the current time, one task number stands in the mailbox, the name and the organisation, the name says what is being tested. `signupRisk()` answers whether a registration looks like that. Your own sign-up handler calls it; the middleware never does.
+
+```javascript
+const risk = shield.signupRisk({ email, name, org, ip }); // before the account is made
+// { level: 'none' | 'review' | 'high', reasons: ['timestamped_mailbox', …] }
+if (risk.level === 'high') requireExtraVerification();
+```
+
+Python `signup_risk(email=…, name=…, org=…, ip=…)`, Go `SignupRisk(redmeshield.Signup{…})`, PHP `signupRisk(['email' => …])`, Ruby `signup_risk(email: …)`.
+
+| Reason | What it means | Family |
+| :--- | :--- | :--- |
+| `timestamped_mailbox` | the mailbox holds the Unix time (seconds or milliseconds) of the last or next 6 hours | `high` on its own |
+| `timestamped_mailbox_old` | the same, within 30 days | mailbox |
+| `counter_echo` | a number of 5 to 8 digits in the mailbox stands again in the name or the organisation. Dates, years, sequences and repeated digits do not count, nor does a name that is simply the mailbox's own | mailbox |
+| `counter_shared` | another mailbox used that number within 24 hours | mailbox |
+| `test_wording` | a word of security testing as a whole word ("IDOR Tester", "Victim41550"). "Test", "QA", "Tester" and "demo" do not count | wording |
+| `address_burst` | at least two other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours | network |
+
+Reasons of two families make `high`, reasons of one family make `review`.
+
+- **It is advice.** Nobody is blocked, and nothing is logged, reported or sent. Use `high` to ask for more before the account can do anything: a confirmed mailbox, a phone number, a person who looks. Refuse a sign-up only if you decide to, because a refused customer does not come back. `review` is a note for yourself: an office, an event or a mobile network gives `address_burst` for ordinary people. Do not tell the visitor the reason.
+- **Who can get `high` by mistake.** People who write their own number (a staff number) in both the mailbox and the name and register from one network, and several people of a security company that has "Pentest" in its name.
+- **Pass the client's address as your application knows it**, not a raw `X-Forwarded-For`. Without an address the other rules still work.
+- **What it remembers.** Keyed hashes of mailboxes, networks and numbers, never the text, for 24 hours and at most 4,096 networks and 4,096 numbers. They are kept in the process, so each worker counts for itself and a restart forgets them. PHP keeps them in the engine's store instead, where the workers of one server share them.
+- **Limits.** It recognises careless scripts. A person who registers with an ordinary name and mailbox gives no reason, whatever they intend.
+
 ---
 
 ## Running It Safely in Production

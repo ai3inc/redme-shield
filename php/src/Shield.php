@@ -1790,6 +1790,123 @@ final class Shield
         }
     }
 
+    /**
+     * For your own sign-up handler: does this registration look like a script that is testing the application?
+     *
+     *     $risk = $shield->signupRisk(['email' => $email, 'name' => $name, 'org' => $org, 'ip' => $ip]);
+     *     if ($risk['level'] === 'high') { ... }   // ask for more before the account can do anything
+     *
+     * It is advice and nothing else: nobody is blocked, nothing is logged, reported or sent, and the request path never
+     * calls it. Use `high` to ask for more (a confirmed address, a phone number, a person who looks) and `review` as a
+     * note for yourself; refuse a sign-up only if you decide to. Call it once for every sign-up, before the account is
+     * made, with the address of the client as your application knows it (not a raw X-Forwarded-For).
+     *
+     * Reasons: `timestamped_mailbox` (the mailbox holds the current Unix time; `high` on its own),
+     * `timestamped_mailbox_old` (a time of the last or next 30 days), `counter_echo` (a number of the mailbox stands
+     * again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
+     * `test_wording` (a word of security testing, "IDOR Tester"), `address_burst` (at least two other mailboxes from
+     * the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the mailbox, the wording, the
+     * network) make `high`, one family makes `review`.
+     *
+     * PHP forgets everything at the end of a request, so what it remembers is kept in the engine's store for 24 hours:
+     * keyed hashes only. `now` is a Unix time in seconds (for tests). Never throws: what cannot be read counts as
+     * absent.
+     *
+     * @param array $signup
+     * @return array{level:string,reasons:string[]}
+     */
+    public function signupRisk($signup): array
+    {
+        try {
+            if ($this->disabled || !is_array($signup)) {
+                return ['level' => 'none', 'reasons' => []];
+            }
+            $now = $signup['now'] ?? null;
+            $now = (is_int($now) || is_float($now)) && is_finite((float) $now) ? (float) $now : $this->nowMs() / 1000.0;
+            $ip = $signup['ip'] ?? '';
+            return $this->signupJudge($signup['email'] ?? '', [Signup::text($signup['name'] ?? '', Signup::MAX_TEXT), Signup::text($signup['org'] ?? '', Signup::MAX_TEXT)], is_string($ip) ? Ip::clean($ip) : '', (int) floor($now));
+        } catch (\Throwable $e) {
+            return ['level' => 'none', 'reasons' => []];
+        }
+    }
+
+    private function signupJudge($email, array $fields, string $ip, int $now): array
+    {
+        $typed = '';
+        $mail = Signup::text($email, self::MAX_EMAIL, $typed);
+        $local = substr($mail, 0, (int) strrpos($mail, '@'));
+        $base = explode('+', $local, 2)[0];
+        $fresh = false;
+        $old = false;
+        $counters = [];
+        foreach (Signup::runs($local) as $run) {
+            $len = strlen($run);
+            if ($len === 10 || $len === 13) {
+                $away = abs($now - (int) substr($run, 0, 10));
+                $fresh = $fresh || $away <= Signup::STAMP_S;
+                $old = $old || $away <= Signup::OLD_STAMP_S;
+            } elseif ($len >= 5 && $len <= 8 && count($counters) < Signup::MAX_COUNTERS && !in_array($run, $counters, true) && !Signup::ordinary($run)) {
+                $counters[] = $run;
+            }
+        }
+        $old = $old && !$fresh;
+        // A name that is simply the mailbox's own name (a nickname, or a form that fills it in) repeats nothing.
+        $own = [Signup::plain($local), Signup::plain($base)];
+        $echo = false;
+        foreach ($fields as $f) {
+            if (!in_array(Signup::plain($f), $own, true)) {
+                foreach (Signup::runs($f) as $run) {
+                    $echo = $echo || in_array($run, $counters, true);
+                }
+            }
+        }
+        $shared = false;
+        $burst = false;
+        if ($local !== '') {
+            // One person's spellings of one mailbox (letter case, dots, +tag) are one mailbox here.
+            $typed = trim($typed);
+            $at = (int) strrpos($typed, '@');
+            $me = substr($this->h('su|m|' . strtolower(str_replace('.', '', explode('+', substr($typed, 0, $at), 2)[0]) . substr($typed, $at))), 0, 24);
+            foreach ($counters as $c) {
+                $shared = $this->signupOthers('gc/' . substr($this->h("su|c|{$c}"), 0, 24), $me, $now, 2) >= 1 || $shared;
+            }
+            if (!Ip::isProtected($ip)) {
+                $bin = (string) Ip::bin($ip);
+                $net = bin2hex(substr($bin, 0, strlen($bin) === 4 ? 3 : 8));
+                $burst = $this->signupOthers('gn/' . substr($this->h("su|n|{$net}"), 0, 24), $me, $now, 3) >= 2;
+            }
+        }
+        $wording = Signup::wording($fields[0]) || Signup::wording($fields[1]) || Signup::wording($local);
+        $families = (int) ($old || $echo || $shared) + (int) $wording + (int) $burst;
+        return [
+            'level' => $fresh || $families > 1 ? 'high' : ($families ? 'review' : 'none'),
+            'reasons' => array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'test_wording' => $wording, 'address_burst' => $burst])),
+        ];
+    }
+
+    /**
+     * Notes that the mailbox $me was seen under $key, and returns how many other mailboxes were within the window
+     * (counted up to $keep, the number of latest mailboxes that are kept).
+     */
+    private function signupOthers(string $key, string $me, int $now, int $keep): int
+    {
+        $n = 0;
+        $this->supd($key, static function ($seen) use ($me, $now, $keep, &$n) {
+            $out = [[$me, $now]];
+            $n = 0;
+            foreach (is_array($seen) ? $seen : [] as $e) {
+                if (is_array($e) && ($e[0] ?? $me) !== $me && abs($now - (int) ($e[1] ?? 0)) < Signup::WINDOW_S) {
+                    $n++;
+                    if (count($out) < $keep) {
+                        $out[] = $e;
+                    }
+                }
+            }
+            return $out;
+        }, Signup::WINDOW_S);
+        return $n;
+    }
+
     public function decideRequest(array $r = []): ?Decision
     {
         if ($this->disabled) {

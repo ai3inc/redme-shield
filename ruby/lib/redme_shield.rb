@@ -347,6 +347,130 @@ module RedmeShield
     d = p.b.gsub(/%([0-9a-fA-F]{2})/) { Regexp.last_match(1).hex.chr }.force_encoding(Encoding::UTF_8)
     d.valid_encoding? ? d : pathname
   end
+
+  # The text rules of Shield#signup_risk. The same rules, in the same order, in every engine: tests/signup_vectors.json
+  # is run by all five. Text is looked at as ASCII characters, one at a time and without a pattern that can backtrack,
+  # so the work is bounded by the lengths below.
+  module Signup
+    MAX_TEXT = 200 # characters of a name or an organisation that are looked at (an e-mail: MAX_EMAIL)
+    MAX_ENTRIES = 4096 # networks, and counters, remembered at a time; the oldest goes first
+    WINDOW_S = 86_400 # how long a sign-up is remembered
+    STAMP_S = 6 * 3600 # a time this close to now is a stamp made for this sign-up
+    OLD_STAMP_S = 30 * 86_400 # further away than this a number of 10 or 13 digits is not read as a time
+    MAX_COUNTERS = 4 # counters of one mailbox that are looked at
+    # Words that say what is being tested. Left out on purpose, because people and companies are called so or write
+    # so: test, tester, qa, demo, hacker, and the short forms that are also initials (xss, sqli, rce, lfi).
+    WORDS = %w[idor ssrf csrf privesc pentest pentester pentesting exploit masstest].to_h { |w| [w, true] }.freeze
+    ROLES = { 'victim' => true, 'attacker' => true }.freeze # count only with a number after them
+    DIGIT = (0x30..0x39).freeze
+    UPPER = (0x41..0x5a).freeze
+    LOWER = (0x61..0x7a).freeze
+
+    module_function
+
+    # The first `limit` characters as ASCII: a Latin letter with a mark (U+00C0 to U+023F) becomes "z", so that it
+    # still belongs to its word, and any other character a space. '' for anything that is not a string. The second
+    # value is the text those characters take up (as bytes).
+    def text(value, limit)
+      return ['', ''] unless value.is_a?(String)
+
+      raw = value.byteslice(0, limit * 4).b
+      out = []
+      raw.each_byte.with_index do |c, i|
+        next if c >= 0x80 && c < 0xc0 # belongs to the character before it
+        return [out.pack('C*'), raw.byteslice(0, i)] if out.length == limit
+
+        out << (if c < 0x80 then c
+                elsif c.between?(0xc3, 0xc8) then 0x7a
+                else 0x20
+                end)
+      end
+      [out.pack('C*'), raw]
+    end
+
+    # Every run of digits in `str`, whole.
+    def runs(str)
+      str.scan(/[0-9]+/)
+    end
+
+    # True for a run of 5 to 8 digits that people write for other reasons than counting: a repeated group (77777,
+    # 4848, 123123), a sequence (12345, 98765, 67890), a date in any common order, or a number that starts with a year
+    # (a student number).
+    def ordinary?(run)
+      n = run.length
+      return true if (1..(n / 2)).any? { |p| run[p..] == run[0, n - p] }
+
+      steps = run.bytes.each_cons(2).map { |a, b| (b - a) % 10 }.uniq
+      return true if [[1], [9]].include?(steps)
+
+      month = ->(x) { x.between?('01', '12') }
+      day = ->(x) { x.between?('01', '31') }
+      year = ->(x) { %w[19 20].include?(x) }
+      a = run[0, 2]
+      b = run[2, 2]
+      c = run[4, 2]
+      if n == 6
+        return (month.call(b) && (day.call(c) || day.call(a))) || (month.call(a) && day.call(b)) || (year.call(a) && month.call(c))
+      end
+      return true if n >= 7 && year.call(a)
+
+      n == 8 && year.call(c) && ((month.call(a) && day.call(b)) || (day.call(a) && month.call(b)))
+    end
+
+    # Letters and digits only, lower case.
+    def plain(str)
+      str.delete('^0-9A-Za-z').downcase
+    end
+
+    # True when `str` holds one of the words above as a whole word. A word ends where the letters end, or where a new
+    # one starts inside them (IDORTestCo is IDOR, Test, Co); two such parts are also read together (MassTest).
+    def wording?(str)
+      b = str.bytes
+      n = b.length
+      i = 0
+      while i < n
+        unless UPPER.cover?(b[i]) || LOWER.cover?(b[i])
+          i += 1
+          next
+        end
+        cuts = [i]
+        e = i + 1
+        while e < n && (UPPER.cover?(b[e]) || LOWER.cover?(b[e]))
+          cuts << e if UPPER.cover?(b[e]) && (LOWER.cover?(b[e - 1]) || (e + 1 < n && LOWER.cover?(b[e + 1])))
+          e += 1
+        end
+        cuts << e
+        numbered = (e < n && DIGIT.cover?(b[e])) || (e + 1 < n && DIGIT.cover?(b[e + 1]))
+        word = str[i...e].downcase
+        hit = lambda do |from, to|
+          part = word[(from - i)...(to - i)]
+          WORDS.key?(part) || (numbered && to == e && ROLES.key?(part))
+        end
+        return true if hit.call(i, e)
+
+        cuts.each_index do |k|
+          return true if k + 1 < cuts.length && hit.call(cuts[k], cuts[k + 1])
+          return true if k + 2 < cuts.length && hit.call(cuts[k], cuts[k + 2])
+        end
+        i = e
+      end
+      false
+    end
+
+    # Notes that the mailbox `me` was seen under `key` in `table` (newest last), and returns how many other mailboxes
+    # were within the window (counted up to `keep`, the number of latest mailboxes that are kept).
+    def others(table, key, me, now, keep)
+      seen = (table.delete(key) || []).select { |who, at| who != me && (now - at).abs < WINDOW_S }
+      until table.empty?
+        oldest, latest = table.first
+        break if table.size < MAX_ENTRIES && (now - latest[0][1]).abs < WINDOW_S
+
+        table.delete(oldest)
+      end
+      table[key] = [[me, now], *seen.first(keep - 1)]
+      seen.length
+    end
+  end
 end
 
 require_relative 'redme_shield/shield'

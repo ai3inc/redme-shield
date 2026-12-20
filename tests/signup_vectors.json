@@ -1,0 +1,424 @@
+{
+ "about": "Sign-up checks (signup_risk): run by the Node.js, Python, Go, PHP and Ruby suites. Every scenario starts with a new engine; `dt` is added to `now` (Unix seconds). All names and addresses are made up.",
+ "now": 1797000000,
+ "scenarios": [
+  {"name": "a mailbox stamped with the current time", "steps": [
+    {"email": "j41550qa1797000000@mail.example", "name": "Kim Minsu", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]},
+  {"name": "the stamp in milliseconds", "steps": [
+    {"email": "signup1797000000123@mail.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]},
+  {"name": "a stamp made six hours ago, to the second", "steps": [
+    {"dt": 21600, "email": "u1797000000@mail.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]},
+  {"name": "a stamp made six hours and one second ago is old", "steps": [
+    {"dt": 21601, "email": "u1797000000@mail.example", "want": {"level": "review", "reasons": ["timestamped_mailbox_old"]}}
+  ]},
+  {"name": "a stamp six hours ahead (a clock that runs fast)", "steps": [
+    {"dt": -21600, "email": "u1797000000@mail.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]},
+  {"name": "a stamp six hours and one second ahead", "steps": [
+    {"dt": -21601, "email": "u1797000000@mail.example", "want": {"level": "review", "reasons": ["timestamped_mailbox_old"]}}
+  ]},
+  {"name": "a stamp of 30 days ago is still old", "steps": [
+    {"dt": 2592000, "email": "u1797000000@mail.example", "want": {"level": "review", "reasons": ["timestamped_mailbox_old"]}}
+  ]},
+  {"name": "further away a number is not read as a time", "steps": [
+    {"dt": 2592001, "email": "u1797000000@mail.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "the same for milliseconds", "steps": [
+    {"email": "u1790000000123@mail.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a stamp behind a plus sign", "steps": [
+    {"email": "someone+1797000000@mail.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]},
+  {"name": "a stamp that is part of a longer run of digits is none", "steps": [
+    {"email": "u17970000001@mail.example", "want": {"level": "none", "reasons": []}},
+    {"email": "u91797000000@mail.example", "want": {"level": "none", "reasons": []}},
+    {"email": "u179700000012@mail.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a stamp in the domain is none", "steps": [
+    {"email": "info@1797000000.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a stamp in the name or the organisation is none", "steps": [
+    {"email": "info@corp.example", "name": "Order 1797000000", "org": "Batch 1797000000", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "an old and a current stamp together give the current one only", "steps": [
+    {"email": "a1796900000b1797000000@mail.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]},
+  {"name": "a stamped mailbox with everything else", "steps": [
+    {"email": "j41550victim1797000500@mail.example", "name": "Victim41550", "org": "J41550 Test Co", "want": {"level": "high", "reasons": ["timestamped_mailbox", "counter_echo", "test_wording"]}}
+  ]},
+  {"name": "an old stamp and a counter are one family", "steps": [
+    {"email": "j41550x1796900000@mail.example", "name": "J41550", "want": {"level": "review", "reasons": ["timestamped_mailbox_old", "counter_echo"]}}
+  ]},
+  {"name": "an old stamp and a test word are two", "steps": [
+    {"email": "x1796900000@mail.example", "name": "IDOR Tester", "want": {"level": "high", "reasons": ["timestamped_mailbox_old", "test_wording"]}}
+  ]},
+  {"name": "a 10-digit business number is not near now", "steps": [
+    {"email": "1248100998@mail.example", "name": "Hong Gildong", "org": "Hong Trading", "want": {"level": "none", "reasons": []}},
+    {"email": "biz2208162517@mail.example", "name": "\uae40\ubbfc\uc218", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a 10-digit and an 11-digit phone number", "steps": [
+    {"email": "1012345678@mail.example", "want": {"level": "none", "reasons": []}},
+    {"email": "kim01087654321@mail.example", "name": "Kim Minsu", "want": {"level": "none", "reasons": []}},
+    {"email": "821087654321@mail.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "one counter in the mailbox, the name and the organisation", "steps": [
+    {"email": "bj41637x@mail.example", "name": "J41637 Tester", "org": "J41637 Test Co", "want": {"level": "review", "reasons": ["counter_echo"]}}
+  ]},
+  {"name": "in the organisation only", "steps": [
+    {"email": "bj41637x@mail.example", "name": "Kim Minsu", "org": "J41637 Co", "want": {"level": "review", "reasons": ["counter_echo"]}}
+  ]},
+  {"name": "8 digits", "steps": [
+    {"email": "a41637285@mail.example", "name": "Run 41637285", "want": {"level": "review", "reasons": ["counter_echo"]}}
+  ]},
+  {"name": "4 digits are no counter", "steps": [
+    {"email": "bj4163x@mail.example", "name": "J4163 Tester", "org": "J4163 Test Co", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "9 digits are no counter", "steps": [
+    {"email": "bj416372851x@mail.example", "name": "J416372851", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "only whole runs are compared", "steps": [
+    {"email": "bj41637x@mail.example", "name": "J416378", "org": "J4163", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a counter in the name and the organisation but not in the mailbox", "steps": [
+    {"email": "minsu@studio.example", "name": "Studio 48213", "org": "Studio 48213", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a number in the domain is not in the mailbox", "steps": [
+    {"email": "info@studio48213.example", "name": "Kim", "org": "Studio 48213", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a company with a number, its number in the mailbox: at most review", "steps": [
+    {"email": "hello48213@studio.example", "name": "Kim Minsu", "org": "Studio 48213", "want": {"level": "review", "reasons": ["counter_echo"]}}
+  ]},
+  {"name": "the same with a sequence: nothing", "steps": [
+    {"email": "studio12345@mail.example", "name": "Kim Minsu", "org": "Studio 12345", "want": {"level": "none", "reasons": []}},
+    {"email": "hello54321@mail.example", "name": "Kim", "org": "54321 Media", "want": {"level": "none", "reasons": []}},
+    {"email": "hello67890@mail.example", "name": "Kim", "org": "67890 Media", "want": {"level": "none", "reasons": []}},
+    {"email": "hello89012@mail.example", "name": "Kim", "org": "89012 Media", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "repeated digits: nothing", "steps": [
+    {"email": "lucky77777@mail.example", "name": "Club 77777", "want": {"level": "none", "reasons": []}},
+    {"email": "a121212@mail.example", "name": "Club 121212", "want": {"level": "none", "reasons": []}},
+    {"email": "a123123@mail.example", "name": "Club 123123", "want": {"level": "none", "reasons": []}},
+    {"email": "a48484@mail.example", "name": "Club 48484", "want": {"level": "none", "reasons": []}},
+    {"email": "a48214821@mail.example", "name": "Club 48214821", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a company named after a year", "steps": [
+    {"email": "info1990@mail.example", "name": "Kim Minsu", "org": "1990 Company", "want": {"level": "none", "reasons": []}},
+    {"email": "company1990@mail.example", "name": "Lee", "org": "1990 Company", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a name that is the mailbox's own name repeats nothing", "steps": [
+    {"email": "minsu48213@mail.example", "name": "minsu48213", "want": {"level": "none", "reasons": []}},
+    {"email": "Minsu.48213@mail.example", "name": "Minsu 48213", "org": "minsu48213", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu48213+shop@mail.example", "name": "minsu48213", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a name that says more than the mailbox does", "steps": [
+    {"email": "minsu48213@mail.example", "name": "minsu48213 kim", "want": {"level": "review", "reasons": ["counter_echo"]}}
+  ]},
+  {"name": "birthdays, in any common order", "steps": [
+    {"email": "minsu900512@mail.example", "name": "\ubbfc\uc218 900512", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu19900512@mail.example", "name": "\ubbfc\uc218 19900512", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu051290@mail.example", "name": "\ubbfc\uc218 051290", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu051290@mail.example", "name": "\ubbfc\uc218 051290", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu12051990@mail.example", "name": "\ubbfc\uc218 12051990", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu05121990@mail.example", "name": "\ubbfc\uc218 05121990", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu25121990@mail.example", "name": "\ubbfc\uc218 25121990", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu12251990@mail.example", "name": "\ubbfc\uc218 12251990", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu202612@mail.example", "name": "\ubbfc\uc218 202612", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu199005@mail.example", "name": "\ubbfc\uc218 199005", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a student number that starts with a year", "steps": [
+    {"email": "20231234@univ.example", "name": "Hong 20231234", "want": {"level": "none", "reasons": []}},
+    {"email": "s2023417@univ.example", "name": "\ud64d\uae38\ub3d9 2023417", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "numbers that only look like dates are counters", "steps": [
+    {"email": "a901399@mail.example", "name": "901399", "want": {"level": "review", "reasons": ["counter_echo"]}},
+    {"email": "a34871562@mail.example", "name": "34871562", "want": {"level": "review", "reasons": ["counter_echo"]}}
+  ]},
+  {"name": "the fifth counter of a mailbox is not looked at", "steps": [
+    {"email": "a41637b52748c63859d74961e85172@mail.example", "name": "85172", "want": {"level": "none", "reasons": []}},
+    {"email": "a41637b52748c63859d74961x@mail.example", "name": "74961", "want": {"level": "review", "reasons": ["counter_echo", "counter_shared"]}}
+  ]},
+  {"name": "test wording: IDOR Tester", "steps": [
+    {"email": "minsu@mail.example", "name": "IDOR Tester", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: idor", "steps": [
+    {"email": "minsu@mail.example", "name": "idor", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: IDORTestCo", "steps": [
+    {"email": "minsu@mail.example", "org": "IDORTestCo", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: IDOR2", "steps": [
+    {"email": "minsu@mail.example", "name": "IDOR2", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: Mr SSRF", "steps": [
+    {"email": "minsu@mail.example", "name": "Mr SSRF", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: SSRF-Lab", "steps": [
+    {"email": "minsu@mail.example", "org": "SSRF-Lab", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: Pentest Corp", "steps": [
+    {"email": "minsu@mail.example", "org": "Pentest Corp", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: PenTest User", "steps": [
+    {"email": "minsu@mail.example", "name": "PenTest User", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: Pentester Kim", "steps": [
+    {"email": "minsu@mail.example", "name": "Pentester Kim", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: PrivEsc Two", "steps": [
+    {"email": "minsu@mail.example", "name": "PrivEsc Two", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: exploit", "steps": [
+    {"email": "minsu@mail.example", "name": "exploit", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: MassTest Co", "steps": [
+    {"email": "minsu@mail.example", "org": "MassTest Co", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: MassTestCo", "steps": [
+    {"email": "minsu@mail.example", "org": "MassTestCo", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: ACMEPenTest", "steps": [
+    {"email": "minsu@mail.example", "name": "ACMEPenTest", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: Victim41550", "steps": [
+    {"email": "minsu@mail.example", "name": "Victim41550", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: victim 2", "steps": [
+    {"email": "minsu@mail.example", "name": "victim 2", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: attacker_7", "steps": [
+    {"email": "minsu@mail.example", "name": "attacker_7", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: ACMEPentest", "steps": [
+    {"email": "minsu@mail.example", "org": "ACMEPentest", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: CSRF41", "steps": [
+    {"email": "minsu@mail.example", "name": "CSRF41", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording: IDOR테스트", "steps": [
+    {"email": "minsu@mail.example", "org": "IDOR\ud14c\uc2a4\ud2b8", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "test wording in the mailbox", "steps": [
+    {"email": "victim41550@mail.example", "name": "Kim", "want": {"level": "review", "reasons": ["test_wording"]}},
+    {"email": "j7idor@mail.example", "name": "Kim", "want": {"level": "review", "reasons": ["test_wording"]}},
+    {"email": "my.pentest@mail.example", "name": "Kim", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "ordinary wording is nothing", "steps": [
+    {"email": "qa@corp.example", "name": "QA team", "org": "Test Co", "want": {"level": "none", "reasons": []}},
+    {"email": "test@corp.example", "name": "Test", "org": "Test", "want": {"level": "none", "reasons": []}},
+    {"email": "tester@corp.example", "name": "Tester", "org": "Demo", "want": {"level": "none", "reasons": []}},
+    {"email": "demo01@corp.example", "name": "Demo User", "org": "Testing Ltd", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu@mail.example", "name": "Mass Test", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu@mail.example", "name": "Victim Support", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu@mail.example", "name": "Victim", "want": {"level": "none", "reasons": []}},
+    {"email": "minsu@mail.example", "name": "Attacker", "want": {"level": "none", "reasons": []}},
+    {"email": "hacker99@mail.example", "name": "Hacker99", "want": {"level": "none", "reasons": []}},
+    {"email": "isidor@mail.example", "name": "Isidor Kaufmann", "org": "Corridor Design", "want": {"level": "none", "reasons": []}},
+    {"email": "j@mail.example", "name": "Humidor Club", "org": "Matador GmbH", "want": {"level": "none", "reasons": []}},
+    {"email": "sqli@univ.example", "name": "S. Q. Li", "want": {"level": "none", "reasons": []}},
+    {"email": "xss@mail.example", "name": "Xu Shanshan", "org": "XSS", "want": {"level": "none", "reasons": []}},
+    {"email": "a@mail.example", "name": "Exploitation Mini\u00e8re", "want": {"level": "none", "reasons": []}},
+    {"email": "a@mail.example", "name": "\u00c9idor", "org": "Pr\u00eaidor", "want": {"level": "none", "reasons": []}},
+    {"email": "a@mail.example", "name": "idor\u00e9", "want": {"level": "none", "reasons": []}},
+    {"email": "a@mail.example", "name": "Victims 24", "want": {"level": "none", "reasons": []}},
+    {"email": "a@mail.example", "name": "Invictim7", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a test word and a counter", "steps": [
+    {"email": "j41550x@mail.example", "name": "IDOR 41550", "want": {"level": "high", "reasons": ["counter_echo", "test_wording"]}}
+  ]},
+  {"name": "a test word in two places is one family", "steps": [
+    {"email": "idor@mail.example", "name": "IDOR Tester", "org": "SSRF Co", "want": {"level": "review", "reasons": ["test_wording"]}}
+  ]},
+  {"name": "the third mailbox from one IPv4 /24", "steps": [
+    {"email": "a@one.example", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "b@two.example", "name": "Ben", "ip": "203.0.113.8", "want": {"level": "none", "reasons": []}},
+    {"email": "c@three.example", "name": "Cho", "ip": "203.0.113.250", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "d@four.example", "name": "Dan", "ip": "203.0.114.7", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "review", "reasons": ["address_burst"]}}
+  ]},
+  {"name": "one mailbox asked again and again is one mailbox", "steps": [
+    {"email": "a.nn@one.example", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "ann@one.example", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "Ann@one.example", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "ann+x@one.example", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": " ann@ONE.example ", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "ben@one.example", "name": "Ben", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "ann@one.example", "name": "Ann", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "an IPv6 /64", "steps": [
+    {"email": "a@one.example", "ip": "2001:db8:1:2::1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "2001:db8:1:2:ffff::9", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "2001:db8:1:3::1", "want": {"level": "none", "reasons": []}},
+    {"email": "d@one.example", "ip": "2001:DB8:1:2:0:0:0:7", "want": {"level": "review", "reasons": ["address_burst"]}}
+  ]},
+  {"name": "an IPv4 address written as IPv6", "steps": [
+    {"email": "a@one.example", "ip": "198.51.100.1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "::ffff:198.51.100.2", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "198.51.100.3", "want": {"level": "review", "reasons": ["address_burst"]}}
+  ]},
+  {"name": "private and loopback addresses are ignored", "steps": [
+    {"email": "a@one.example", "ip": "10.0.0.1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "10.0.0.1", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "10.0.0.1", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "127.0.0.1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "127.0.0.1", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "127.0.0.1", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "192.168.1.5", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "192.168.1.5", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "192.168.1.5", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "172.16.3.4", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "172.16.3.4", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "172.16.3.4", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "100.64.0.9", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "100.64.0.9", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "100.64.0.9", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "169.254.1.1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "169.254.1.1", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "169.254.1.1", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "::1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "::1", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "::1", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "fd00::5", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "fd00::5", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "fd00::5", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "fe80::1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "fe80::1", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "fe80::1", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "what is not an address is ignored", "steps": [
+    {"email": "a@one.example", "ip": "not an address", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "not an address", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "not an address", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "203.0.113", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "203.0.113", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "203.0.113", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "999.1.1.1", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "999.1.1.1", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "999.1.1.1", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "ip": "203.0.113.0/24", "want": {"level": "none", "reasons": []}},
+    {"email": "b@one.example", "ip": "203.0.113.0/24", "want": {"level": "none", "reasons": []}},
+    {"email": "c@one.example", "ip": "203.0.113.0/24", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "mailboxes of a day ago no longer count", "steps": [
+    {"email": "a@one.example", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"dt": 10, "email": "b@one.example", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"dt": 86399, "email": "c@one.example", "ip": "203.0.113.7", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"dt": 172789, "email": "d@one.example", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "30 people with ordinary names at one venue: at most review", "steps": [
+    {"email": "minsu@mail.example", "name": "Minsu Park", "ip": "203.0.113.10", "want": {"level": "none", "reasons": []}},
+    {"email": "jiwoo900512@mail.example", "name": "Jiwoo Park", "ip": "203.0.113.11", "want": {"level": "none", "reasons": []}},
+    {"email": "seojun88@mail.example", "name": "Seojun Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "hayun19951103@mail.example", "name": "Hayun Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "doyun7@mail.example", "name": "Doyun Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "jiho01@mail.example", "name": "Jiho Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "sua2001@mail.example", "name": "Sua Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "yejun@mail.example", "name": "Yejun Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "haeun1234@mail.example", "name": "Haeun Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "siwoo0101@mail.example", "name": "Siwoo Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "jia@mail.example", "name": "Jia Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "eunwoo900512@mail.example", "name": "Eunwoo Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "arin88@mail.example", "name": "Arin Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "hajun19951103@mail.example", "name": "Hajun Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "nari7@mail.example", "name": "Nari Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "junho01@mail.example", "name": "Junho Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "soyeon2001@mail.example", "name": "Soyeon Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "minji@mail.example", "name": "Minji Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "taeho1234@mail.example", "name": "Taeho Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "yuna0101@mail.example", "name": "Yuna Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "kenji@mail.example", "name": "Kenji Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "haruto900512@mail.example", "name": "Haruto Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "yui88@mail.example", "name": "Yui Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "sora19951103@mail.example", "name": "Sora Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "ren7@mail.example", "name": "Ren Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "emma01@mail.example", "name": "Emma Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "liam2001@mail.example", "name": "Liam Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "noah@mail.example", "name": "Noah Park", "ip": "203.0.113.10", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "ava1234@mail.example", "name": "Ava Park", "ip": "203.0.113.11", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "mia0101@mail.example", "name": "Mia Park", "ip": "203.0.113.12", "want": {"level": "review", "reasons": ["address_burst"]}}
+  ]},
+  {"name": "a class with student numbers in one room: at most review", "steps": [
+    {"email": "20231201@univ.example", "name": "20231201 \ud64d\uae38\ub3d9", "ip": "203.0.113.5", "want": {"level": "none", "reasons": []}},
+    {"email": "20231202@univ.example", "name": "20231202 \ud64d\uae38\ub3d9", "ip": "203.0.113.5", "want": {"level": "none", "reasons": []}},
+    {"email": "20231203@univ.example", "name": "20231203 \ud64d\uae38\ub3d9", "ip": "203.0.113.5", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "20231204@univ.example", "name": "20231204 \ud64d\uae38\ub3d9", "ip": "203.0.113.5", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "20231205@univ.example", "name": "20231205 \ud64d\uae38\ub3d9", "ip": "203.0.113.5", "want": {"level": "review", "reasons": ["address_burst"]}},
+    {"email": "20231206@univ.example", "name": "20231206 \ud64d\uae38\ub3d9", "ip": "203.0.113.5", "want": {"level": "review", "reasons": ["address_burst"]}}
+  ]},
+  {"name": "a burst and a counter", "steps": [
+    {"email": "a@one.example", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "b@two.example", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "j41637@three.example", "name": "J41637 Tester", "ip": "203.0.113.7", "want": {"level": "high", "reasons": ["counter_echo", "address_burst"]}}
+  ]},
+  {"name": "a burst and a test word", "steps": [
+    {"email": "a@one.example", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "b@two.example", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}},
+    {"email": "c@three.example", "name": "IDOR Tester", "ip": "203.0.113.7", "want": {"level": "high", "reasons": ["test_wording", "address_burst"]}}
+  ]},
+  {"name": "one counter, two mailboxes", "steps": [
+    {"email": "j41550a@one.example", "name": "Kim", "want": {"level": "none", "reasons": []}},
+    {"email": "j41550b@two.example", "name": "Lee", "want": {"level": "review", "reasons": ["counter_shared"]}},
+    {"email": "j41550a@one.example", "name": "Kim", "want": {"level": "review", "reasons": ["counter_shared"]}},
+    {"email": "j41551b@two.example", "name": "Lee", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "the mailbox that asked before does not share with itself", "steps": [
+    {"email": "j41550a@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "J41550a@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "j4.1550.a+1@one.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a shared counter is forgotten after a day", "steps": [
+    {"email": "j41550a@one.example", "want": {"level": "none", "reasons": []}},
+    {"dt": 86399, "email": "j41550b@one.example", "want": {"level": "review", "reasons": ["counter_shared"]}},
+    {"dt": 172799, "email": "j41550c@one.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "after a block: a new address and a new mailbox on the same mail domain", "steps": [
+    {"email": "j41550qa@relay.example", "name": "J41550 IDOR", "ip": "203.0.113.7", "want": {"level": "high", "reasons": ["counter_echo", "test_wording"]}},
+    {"email": "j41550victim@relay.example", "name": "Victim2", "ip": "198.51.100.7", "want": {"level": "high", "reasons": ["counter_shared", "test_wording"]}}
+  ]},
+  {"name": "birthdays and year numbers shared by two people", "steps": [
+    {"email": "minsu900512@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "jiwoo900512@two.example", "want": {"level": "none", "reasons": []}},
+    {"email": "a20231234@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "b20231234@two.example", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "attacker and victim of one task", "steps": [
+    {"email": "attacker41550@one.example", "name": "Kim", "want": {"level": "review", "reasons": ["test_wording"]}},
+    {"email": "victim41550@two.example", "name": "Lee", "want": {"level": "high", "reasons": ["counter_shared", "test_wording"]}}
+  ]},
+  {"name": "nothing given", "steps": [
+    {"want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "no usable mailbox: the words are still looked at, nothing is remembered", "steps": [
+    {"email": "j41550", "want": {"level": "none", "reasons": []}},
+    {"email": "j41550", "want": {"level": "none", "reasons": []}},
+    {"email": "@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "nobody", "name": "IDOR Tester", "ip": "203.0.113.7", "want": {"level": "review", "reasons": ["test_wording"]}},
+    {"email": "x41550", "name": "J41550", "ip": "203.0.113.7", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "the mailbox ends at the last at sign", "steps": [
+    {"email": "\"a@1797000000\"@one.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]},
+  {"name": "control characters, spaces and other scripts", "steps": [
+    {"email": "a\u0000b@one.example", "name": "IDOR\u0000Tester", "want": {"level": "review", "reasons": ["test_wording"]}},
+    {"email": "\uac00\ub098\ub2e4@\ud55c\uad6d.example", "name": "\ud64d\uae38\ub3d9\r\n", "org": "\u682a\u5f0f\u4f1a\u793e\u3000\u30c6\u30b9\u30c8", "want": {"level": "none", "reasons": []}},
+    {"email": "\u3000j41637\u00a0@one.example", "name": "\ud83d\ude00 J41637 x", "want": {"level": "review", "reasons": ["counter_echo"]}}
+  ]},
+  {"name": "digits of other scripts are not read", "steps": [
+    {"email": "a\uff11\uff17\uff19\uff17\uff10\uff10\uff10\uff10\uff10\uff10@one.example", "name": "\u0664\u0661\u0666\u0663\u0667", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "a name is looked at up to 200 characters", "steps": [
+    {"email": "a@one.example", "name": "\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00 idor x", "want": {"level": "review", "reasons": ["test_wording"]}},
+    {"email": "a@one.example", "name": "\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00 idorx", "want": {"level": "none", "reasons": []}},
+    {"email": "a@one.example", "name": "\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00 idor", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "an e-mail longer than 320 characters has no mailbox", "steps": [
+    {"email": "1797000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@one.example", "want": {"level": "none", "reasons": []}},
+    {"email": "1797000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@one.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
+  ]}
+ ]
+}

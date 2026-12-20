@@ -2088,4 +2088,80 @@ class EngineTest < Minitest::Test
       assert_equal [200, full, nil, nil], [st, b3.join, h3['accept-ranges'], h3['content-range']], 'no ranges are offered, and a Range request gets the whole file'
     end
   end
+
+  # ---- signup_risk (the shared vectors are in test_vectors.rb) -----------------------------------------------------
+
+  SIGNUP_NOW = 1_797_000_000
+  SIGNUP_NONE = { level: 'none', reasons: [] }.freeze
+
+  def signup_shield(**opts)
+    RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789abcdef', background: false, **opts)
+  end
+
+  def test_signup_risk_odd_input_never_raises_and_is_bounded
+    s = signup_shield
+    m = 1_000_000
+    hostile = Object.new
+    def hostile.to_s = raise('no')
+    big = ['a1' * (m / 2), '1' * m, 'A' * m, 'aB' * (m / 2), '@' * m, "\0" * m, "\xff" * m, "\x80" * m, 'victim ' * 150_000]
+    [nil, 0, 1.5, Float::NAN, true, :idor, [], {}, ['IDOR'], hostile, "\0", "\xed\xa0\x80@\xff", "\xff\xfe".b, 'a@b'.encode('UTF-16LE'), '', '@', *big].each_with_index do |v, k|
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      [{ email: v }, { name: v }, { org: v }, { ip: v }, { email: v, name: v, org: v, ip: v, now: v }].each { |a| assert_equal 'none', s.signup_risk(**a)[:level], "input #{k}" }
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0, :<, 0.5, "input #{k}"
+    end
+    rnd = Random.new(7)
+    alphabet = ['a', 'Z', '0', '9', '@', '+', '.', '_', '-', ' ', "\0", 'é', '가', "\xff", '😀']
+    text = -> { Array.new(rnd.rand(40)) { alphabet[rnd.rand(alphabet.length)] }.join }
+    3000.times { assert_includes %w[none review high], s.signup_risk(email: text.call, name: text.call, org: text.call, ip: '203.0.113.1')[:level] }
+    assert_nil s.instance_variable_get(:@last_error)
+  end
+
+  def test_signup_risk_without_now_uses_the_clock_and_takes_a_time
+    [nil, 'x', Float::INFINITY, true].each do |now|
+      assert_equal ['timestamped_mailbox'], signup_shield.signup_risk(email: "u#{Time.now.to_i}@one.example", now: now)[:reasons]
+    end
+    assert_equal 'high', signup_shield.signup_risk(email: "u#{SIGNUP_NOW}@one.example", now: Time.at(SIGNUP_NOW))[:level]
+  end
+
+  def test_signup_risk_memory_is_bounded_and_holds_keyed_hashes_only
+    s = signup_shield
+    n = 4096 + 200
+    n.times { |i| s.signup_risk(email: "box#{30_000_000 + (i * 7)}x@one.example", name: 'Person Example', ip: "198.#{i >> 8 & 255}.#{i & 255}.9", now: SIGNUP_NOW) }
+    tables = %i[@signup_nets @signup_counters].map { |v| s.instance_variable_get(v) }
+    assert_equal [4096, 4096], tables.map(&:size)
+    tables.each do |t|
+      t.each do |key, seen|
+        assert_match(/\A[0-9a-f]{24}\z/, key)
+        seen.each { |who, at| assert_match(/\A[0-9a-f]{24}\z/, who) && assert_equal(SIGNUP_NOW, at) }
+      end
+    end
+    # The oldest went first, and a day later everything that is looked at is gone.
+    assert_equal SIGNUP_NONE, s.signup_risk(email: 'other30000000@one.example', now: SIGNUP_NOW)
+    assert_equal ['counter_shared'], s.signup_risk(email: "other#{30_000_000 + ((n - 1) * 7)}@one.example", now: SIGNUP_NOW)[:reasons]
+    later = SIGNUP_NOW + 86_400
+    s.signup_risk(email: 'late41637@one.example', ip: '203.0.113.9', now: later)
+    assert_equal [1, 1], tables.map(&:size)
+    # One network keeps the latest three mailboxes, however many ask.
+    500.times { |i| s.signup_risk(email: "p#{i}@one.example", ip: '203.0.113.9', now: later) }
+    assert_equal [3], tables[0].values.map(&:length)
+  end
+
+  def test_signup_risk_only_answers
+    events = []
+    s = signup_shield(on_event: ->(e) { events << e })
+    a = { email: "j41550x#{SIGNUP_NOW}@one.example", name: 'IDOR 41550', ip: '203.0.113.7', now: SIGNUP_NOW }
+    5.times { assert_equal 'high', s.signup_risk(**a)[:level] }
+    assert_empty events
+    assert_equal false, s.blocked(ip: '203.0.113.7')
+    assert_empty s.stats[:recent]
+    assert_equal SIGNUP_NONE, signup_shield(disabled: true).signup_risk(**a)
+    assert_equal 'high', signup_shield(mode: 'observe').signup_risk(**a)[:level]
+  end
+
+  def test_signup_risk_from_many_threads
+    s = signup_shield
+    ths = Array.new(8) { |k| Thread.new { 300.times { |i| s.signup_risk(email: "t#{k}x#{41_000 + i}@one.example", ip: "203.0.#{i % 9}.1", now: SIGNUP_NOW) } } }
+    ths.each(&:join)
+    assert_equal ['address_burst'], s.signup_risk(email: 'last@one.example', ip: '203.0.1.7', now: SIGNUP_NOW)[:reasons]
+  end
 end

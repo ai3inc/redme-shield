@@ -34,6 +34,8 @@ class HardeningTest < Minitest::Test
     node = NODE.scan(/^const ([A-Z][A-Z0-9_]+) = ([0-9][0-9_ *]*);/).to_h { |name, expr| [name, value.call(expr)] }
     c = RedmeShield::Crawlers
     map = {
+      'SIGNUP_MAX_TEXT' => RedmeShield::Signup::MAX_TEXT, 'SIGNUP_MAX_ENTRIES' => RedmeShield::Signup::MAX_ENTRIES, 'SIGNUP_WINDOW_S' => RedmeShield::Signup::WINDOW_S,
+      'SIGNUP_STAMP_S' => RedmeShield::Signup::STAMP_S, 'SIGNUP_OLD_STAMP_S' => RedmeShield::Signup::OLD_STAMP_S, 'SIGNUP_MAX_COUNTERS' => RedmeShield::Signup::MAX_COUNTERS,
       'MAX_PATH' => RedmeShield::MAX_PATH, 'MAX_UA' => RedmeShield::MAX_UA, 'MAX_AUTH' => RedmeShield::MAX_AUTH, 'MAX_EMAIL' => RedmeShield::MAX_EMAIL, 'MAX_XFF' => RedmeShield::MAX_XFF,
       'MAX_RESP_BYTES' => RedmeShield::MAX_RESP_BYTES, 'CANARY_SCAN_BYTES' => RedmeShield::CANARY_SCAN_BYTES, 'CANARY_MAX_WINDOWS' => RedmeShield::CANARY_MAX_WINDOWS,
       'CANARY_MAX_CHECKS' => RedmeShield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => RedmeShield::CANARY_MAX_HEADERS, 'CANARY_MAX_PREFIXES' => RedmeShield::CANARY_MAX_PREFIXES,

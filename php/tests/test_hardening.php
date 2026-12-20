@@ -11,6 +11,7 @@ use RedmeShield\Cli;
 use RedmeShield\Crawlers;
 use RedmeShield\Runtime;
 use RedmeShield\Shield;
+use RedmeShield\Signup;
 use RedmeShield\Store\FileStore;
 use RedmeShield\Store\MemoryStore;
 
@@ -763,6 +764,7 @@ test('one set of numbers: every limit of the Node.js engine has the same value h
         'CRAWLER_DNS_CACHE' => MemoryStore::LIMITS['dns'], 'CRAWLER_DNS_FLYING' => Crawlers::DNS_QUEUE, 'CRAWLER_DNS_OK_MS' => Crawlers::DNS_OK_MS, 'CRAWLER_DNS_NO_MS' => Crawlers::DNS_NO_MS,
         'CRAWLER_DNS_ERR_MS' => Crawlers::DNS_ERR_MS, 'CRAWLER_GROW' => Crawlers::GROW, 'CRAWLER_GROW_ENTRIES' => Crawlers::GROW_ENTRIES, 'CRAWLER_GROW_V4' => Crawlers::GROW_V4,
         'CRAWLER_GROW_V6' => Crawlers::GROW_V6, 'CRAWLER_MAX_V4' => Crawlers::MAX_V4, 'CRAWLER_MAX_V6' => Crawlers::MAX_V6, 'CRAWLER_TOTAL_V4' => Crawlers::TOTAL_V4, 'CRAWLER_TOTAL_V6' => Crawlers::TOTAL_V6,
+        'SIGNUP_MAX_TEXT' => Signup::MAX_TEXT, 'SIGNUP_MAX_ENTRIES' => MemoryStore::LIMITS['gn'], 'SIGNUP_WINDOW_S' => Signup::WINDOW_S, 'SIGNUP_STAMP_S' => Signup::STAMP_S, 'SIGNUP_OLD_STAMP_S' => Signup::OLD_STAMP_S, 'SIGNUP_MAX_COUNTERS' => Signup::MAX_COUNTERS,
         'INVENTORY_MAX' => 600, 'QUARANTINE_WIDE_56_AFTER' => Shield::QUARANTINE_WIDE_56_AFTER, 'QUARANTINE_PER_SUBNET' => Shield::QUARANTINE_PER_SUBNET,
     ];
     foreach ($map as $name => $mine) {

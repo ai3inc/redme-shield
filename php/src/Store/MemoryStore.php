@@ -20,7 +20,7 @@ if (!interface_exists(StoreInterface::class)) {
 final class MemoryStore implements StoreInterface
 {
     /** Entries per kind (the limits of the Node.js, Python and Go engines). */
-    public const LIMITS = ['q' => 4096, 'qs' => 2048, 'is' => 4096, 'st' => 4096, 'b' => 4096, 'dns' => 4096, 'sc' => 1024, 'cs' => 1024];
+    public const LIMITS = ['q' => 4096, 'qs' => 2048, 'is' => 4096, 'st' => 4096, 'b' => 4096, 'dns' => 4096, 'sc' => 1024, 'cs' => 1024, 'gn' => 4096, 'gc' => 4096];
     /** Entries of any other kind (lists, counters, tables). */
     public const LIMIT_OTHER = 4096;
 

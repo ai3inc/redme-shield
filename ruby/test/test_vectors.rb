@@ -357,4 +357,17 @@ class SharedVectorsTest < Minitest::Test
     s = mk_shield
     CP['ips'].each { |c| assert_equal c['id'], s.crawler_of(c['ip']), c['ip'] }
   end
+
+  # signup_risk: what an application can ask about a registration (tests/signup_vectors.json).
+  def test_signup_risk_answers_as_the_other_engines_do
+    sv = JSON.parse(File.read(File.join(REPO, 'tests/signup_vectors.json'), encoding: 'UTF-8'))
+    refute_empty sv['scenarios']
+    sv['scenarios'].each do |sc|
+      s = mk_shield({ 'seed' => 'unit-test-seed-0123456789abcdef' })
+      sc['steps'].each_with_index do |st, i|
+        got = s.signup_risk(email: st['email'], name: st['name'], org: st['org'], ip: st['ip'], now: sv['now'] + st['dt'].to_i)
+        assert_equal st['want'], { 'level' => got[:level], 'reasons' => got[:reasons] }, "#{sc['name']} [#{i}]"
+      end
+    end
+  end
 end

@@ -32,6 +32,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import queue
 import random
@@ -380,6 +381,103 @@ def canonical_email(address: str) -> str:
 def email_hash(address: str) -> str:
     """SHA-256 of the canonical spelling, lower-case hex: the form in which addresses appear in a blocklist."""
     return hashlib.sha256(canonical_email(address).encode()).hexdigest()
+
+
+# ---- sign-up risk (see Shield.signup_risk) -----------------------------------------------------------------------------
+# The same rules, in the same order, in every engine: tests/signup_vectors.json is run by all five. Text is looked at
+# as ASCII characters, one at a time and without a pattern, so the work is bounded by the lengths below.
+_SIGNUP_MAX_TEXT = 200          # characters of a name or an organisation that are looked at (an e-mail: _MAX_EMAIL)
+_SIGNUP_MAX_ENTRIES = 4096      # networks, and counters, remembered at a time; the oldest goes first
+_SIGNUP_WINDOW_S = 86400        # how long a sign-up is remembered
+_SIGNUP_STAMP_S = 6 * 3600      # a time this close to now is a stamp made for this sign-up
+_SIGNUP_OLD_STAMP_S = 30 * 86400  # further away than this a number of 10 or 13 digits is not read as a time
+_SIGNUP_MAX_COUNTERS = 4        # counters of one mailbox that are looked at
+# Words that say what is being tested. Left out on purpose, because people and companies are called so or write so:
+# test, tester, qa, demo, hacker, and the short forms that are also initials (xss, sqli, rce, lfi).
+_SIGNUP_WORDS = frozenset(("idor", "ssrf", "csrf", "privesc", "pentest", "pentester", "pentesting", "exploit", "masstest"))
+_SIGNUP_ROLES = frozenset(("victim", "attacker"))   # count only with a number after them
+
+
+def _signup_text(value, limit: int) -> str:
+    """The first `limit` characters as ASCII: a Latin letter with a mark (U+00C0 to U+023F) becomes "z", so that it
+    still belongs to its word, and any other character a space. "" for anything that is not a string."""
+    if not isinstance(value, str):
+        return ""
+    return "".join([c if c < "\x80" else "z" if "\u00c0" <= c <= "\u023f" else " " for c in value[:limit]])
+
+
+def _signup_runs(text: str) -> list:
+    """Every run of digits in `text`, whole."""
+    out = []
+    start = -1
+    for i, c in enumerate(text + " "):
+        if "0" <= c <= "9":
+            if start < 0:
+                start = i
+        elif start >= 0:
+            out.append(text[start:i])
+            start = -1
+    return out
+
+
+def _signup_ordinary(d: str) -> bool:
+    """True for a run of 5 to 8 digits that people write for other reasons than counting: a repeated group (77777,
+    4848, 123123), a sequence (12345, 98765, 67890), a date in any common order, or a number that starts with a year
+    (a student number)."""
+    n = len(d)
+    if any(d[p:] == d[:-p] for p in range(1, n // 2 + 1)):
+        return True
+    steps = {(int(d[i]) - int(d[i - 1])) % 10 for i in range(1, n)}
+    if steps == {1} or steps == {9}:
+        return True
+
+    def month(x):
+        return "01" <= x <= "12"
+
+    def day(x):
+        return "01" <= x <= "31"
+    if n == 6:
+        a, b, c = d[:2], d[2:4], d[4:]
+        return (month(b) and (day(c) or day(a))) or (month(a) and day(b)) or (a in ("19", "20") and month(c))
+    if n >= 7 and d[:2] in ("19", "20"):
+        return True
+    if n == 8 and d[4:6] in ("19", "20"):
+        return (month(d[:2]) and day(d[2:4])) or (day(d[:2]) and month(d[2:4]))
+    return False
+
+
+def _signup_plain(text: str) -> str:
+    """Letters and digits only, lower case."""
+    return "".join([c for c in text if c.isalnum()]).lower()
+
+
+def _signup_wording(text: str) -> bool:
+    """True when `text` holds one of the words above as a whole word. A word ends where the letters end, or where a
+    new one starts inside them (IDORTestCo is IDOR, Test, Co); two such parts are also read together (MassTest)."""
+    n = len(text)
+    i = 0
+    while i < n:
+        if not text[i].isalpha():
+            i += 1
+            continue
+        e = i
+        starts = [i]
+        while e < n and text[e].isalpha():
+            if e > i and text[e].isupper() and (text[e - 1].islower() or (e + 1 < n and text[e + 1].islower())):
+                starts.append(e)
+            e += 1
+        word = text[i:e].lower()
+        numbered = (e < n and text[e].isdigit()) or (e + 1 < n and text[e + 1].isdigit())
+        ends = starts[1:] + [e]
+        for k, at in enumerate(starts):
+            for end in ends[k:k + 2]:
+                part = word[at - i:end - i]
+                if part in _SIGNUP_WORDS or (numbered and end == e and part in _SIGNUP_ROLES):
+                    return True
+        if word in _SIGNUP_WORDS or (numbered and word in _SIGNUP_ROLES):
+            return True
+        i = e
+    return False
 
 
 def collect_runtime_sbom() -> dict[str, object]:
@@ -3447,6 +3545,10 @@ class Shield:
         self._mz: dict = {"active": 0, "served": 0, "bytes": 0, "refused": 0, "observed": 0, "rotated": 0, "sess": {}, "per_ip": {},
                           "minute": [0.0, 0], "second": [0.0, 0], "told": {}, "tokens": 10.0, "refill": 0.0,
                           "win": {"served": 0, "bytes": 0, "refused_cap": 0}}
+        # What signup_risk() remembers: keyed hashes, newest last.
+        self._signup_lock = threading.Lock()
+        self._signup_nets: dict[str, list] = {}
+        self._signup_counters: dict[str, list] = {}
         self._mz_clock = time.monotonic   # seconds, monotonic
         self._mz_wall = time.time         # Unix seconds
         self._mz_stack = "python"
@@ -5131,6 +5233,86 @@ class Shield:
         where = "body" if not read and not received else "browser" if _sent_by_browser(hdr) else "credential"
         if self._canary_used((hit, where), a, sa, sc, ssc, q_scope, bool(q_scope) and q_scope != sa, pl, "", ua, hdr, hook_req, test):
             self._count("canary", pl, hdr, test, self.mode == "enforce")
+
+    def signup_risk(self, *, email=None, name=None, org=None, ip=None, now=None) -> dict:
+        """For your own sign-up handler: does this registration look like a script that is testing the application?
+
+            risk = shield.signup_risk(email=email, name=name, org=org, ip=client_ip)
+            if risk["level"] == "high": ...   # ask for more before the account can do anything
+
+        Returns `{"level": "none" | "review" | "high", "reasons": [...]}`. It is advice and nothing else: nobody is
+        blocked, nothing is logged, reported or sent, and the middleware never calls it. Use `high` to ask for more
+        (a confirmed address, a phone number, a person who looks) and `review` as a note for yourself; refuse a
+        sign-up only if you decide to. Call it once for every sign-up, before the account is made, with the address
+        of the client as your application knows it (not a raw X-Forwarded-For).
+
+        Reasons: `timestamped_mailbox` (the mailbox holds the current Unix time; `high` on its own),
+        `timestamped_mailbox_old` (a time of the last or next 30 days), `counter_echo` (a number of the mailbox stands
+        again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
+        `test_wording` (a word of security testing, "IDOR Tester"), `address_burst` (at least two other mailboxes from
+        the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the mailbox, the wording,
+        the network) make `high`, one family makes `review`.
+
+        What it remembers is kept in this process for 24 hours, at most 4,096 networks and 4,096 numbers, as keyed
+        hashes only. `now` is a Unix time in seconds (for tests). Never raises: what cannot be read counts as absent."""
+        try:
+            if self.disabled:
+                return {"level": "none", "reasons": []}
+            if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+                now = time.time()
+            return self._signup_judge(_signup_text(email, _MAX_EMAIL), (_signup_text(name, _SIGNUP_MAX_TEXT), _signup_text(org, _SIGNUP_MAX_TEXT)),
+                                      email, ip if isinstance(ip, str) else "", math.floor(now))
+        except Exception:
+            return {"level": "none", "reasons": []}
+
+    def _signup_judge(self, mail: str, fields: tuple, email, ip: str, now: int) -> dict:
+        cut = mail.rfind("@")
+        local = mail[:cut] if cut > 0 else ""
+        base = local.partition("+")[0]
+        fresh = old = False
+        counters: list = []
+        for run in _signup_runs(local):
+            if len(run) in (10, 13):
+                away = abs(now - int(run[:10]))
+                fresh = fresh or away <= _SIGNUP_STAMP_S
+                old = old or away <= _SIGNUP_OLD_STAMP_S
+            elif 5 <= len(run) <= 8 and len(counters) < _SIGNUP_MAX_COUNTERS and run not in counters and not _signup_ordinary(run):
+                counters.append(run)
+        # A name that is simply the mailbox's own name (a nickname, or a form that fills it in) repeats nothing.
+        own = (_signup_plain(local), _signup_plain(base))
+        echo = any(run in counters for f in fields if _signup_plain(f) not in own for run in _signup_runs(f))
+        shared = burst = False
+        if local:
+            # One person's spellings of one mailbox (letter case, dots, +tag) are one mailbox here.
+            typed = email[:_MAX_EMAIL].strip()
+            at = typed.rfind("@")
+            me = self._h("su|m|" + (typed[:at].partition("+")[0].replace(".", "") + typed[at:]).lower())[:24]
+            a = _parse_ip(ip)
+            net = "" if _is_protected_ip(a) else "4|%d" % (int(a) >> 8) if a.version == 4 else "6|%d" % (int(a) >> 64)
+            keys = [self._h("su|c|" + c)[:24] for c in counters]
+            net = net and self._h("su|n|" + net)[:24]
+            with self._signup_lock:
+                for k in keys:
+                    shared = self._signup_others(self._signup_counters, k, me, now, 2) >= 1 or shared
+                burst = bool(net) and self._signup_others(self._signup_nets, net, me, now, 3) >= 2
+        wording = any(_signup_wording(f) for f in (*fields, local))
+        found = (("timestamped_mailbox", fresh), ("timestamped_mailbox_old", old and not fresh), ("counter_echo", echo),
+                 ("counter_shared", shared), ("test_wording", wording), ("address_burst", burst))
+        families = int((old and not fresh) or echo or shared) + int(wording) + int(burst)
+        return {"level": "high" if fresh or families > 1 else "review" if families else "none", "reasons": [r for r, hit in found if hit]}
+
+    @staticmethod
+    def _signup_others(table: dict, key: str, me: str, now: int, keep: int) -> int:
+        """Notes that the mailbox `me` was seen under `key`, and returns how many other mailboxes were within the
+        window (counted up to `keep`, the number of latest mailboxes that are kept). Called under the lock."""
+        others = [e for e in table.pop(key, ()) if e[0] != me and abs(now - e[1]) < _SIGNUP_WINDOW_S]
+        while table:
+            oldest = next(iter(table))
+            if len(table) < _SIGNUP_MAX_ENTRIES and abs(now - table[oldest][0][1]) < _SIGNUP_WINDOW_S:
+                break
+            del table[oldest]
+        table[key] = [(me, now), *others[:keep - 1]]
+        return len(others)
 
     def _q_wide_stats(self, now_m: float) -> dict:
         """How many whole networks are quarantined at this moment, by size."""
