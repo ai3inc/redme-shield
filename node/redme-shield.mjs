@@ -394,6 +394,145 @@ function ipv6ToBig(ip) {
   return out;
 }
 
+// ---- sign-up risk (see Shield.signupRisk) ---------------------------------------------------------------------------
+// The same rules, in the same order, in every engine: tests/signup_vectors.json is run by all five. Text is looked at
+// as ASCII characters, one at a time and without a pattern, so the work is bounded by the lengths below.
+const SIGNUP_MAX_TEXT = 200; // characters of a name or an organisation that are looked at (an e-mail: MAX_EMAIL)
+const SIGNUP_MAX_ENTRIES = 4096; // networks, and counters, remembered at a time; the oldest goes first
+const SIGNUP_WINDOW_S = 86400; // how long a sign-up is remembered
+const SIGNUP_STAMP_S = 6 * 3600; // a time this close to now is a stamp made for this sign-up
+const SIGNUP_OLD_STAMP_S = 30 * 86400; // further away than this a number of 10 or 13 digits is not read as a time
+const SIGNUP_MAX_COUNTERS = 4; // counters of one mailbox that are looked at
+// Words that say what is being tested. Left out on purpose, because people and organisations are called so or write so:
+// test, tester, qa, demo, hacker, exploit, pentest and its forms, and every short form that is also somebody's initials.
+const SIGNUP_WORDS = new Set(['privesc']);
+const SIGNUP_ROLES = new Set(['victim', 'attacker']); // count only with a number after them
+const isDigit = (c) => c >= '0' && c <= '9';
+const isUpper = (c) => c >= 'A' && c <= 'Z';
+const isLower = (c) => c >= 'a' && c <= 'z';
+const isLetter = (c) => isUpper(c) || isLower(c);
+
+// The first `limit` characters as ASCII: a Latin letter with a mark (U+00C0 to U+023F) becomes "z", so that it still
+// belongs to its word, and any other character a space. '' for anything that is not a string.
+function signupText(value, limit) {
+  if (typeof value !== 'string') return '';
+  let out = '';
+  for (const ch of value.slice(0, limit * 2)) {
+    const c = ch.codePointAt(0);
+    out += c < 0x80 ? ch : c >= 0xc0 && c <= 0x23f ? 'z' : ' ';
+    if (out.length === limit) break;
+  }
+  return out;
+}
+
+// Every run of digits in `text`, whole.
+function signupRuns(text) {
+  const out = [];
+  let start = -1;
+  for (let i = 0; i <= text.length; i++) {
+    if (i < text.length && isDigit(text[i])) { if (start < 0) start = i; } else if (start >= 0) { out.push(text.slice(start, i)); start = -1; }
+  }
+  return out;
+}
+
+// True for a run of 5 to 8 digits that people write for other reasons than counting: a repeated group (88888, 2525,
+// 606606), a sequence (23456, 87654, 90123), a date in any common order, or a number that starts with a year (a
+// student number).
+function signupOrdinary(d) {
+  const n = d.length;
+  for (let p = 1; p <= n >> 1; p++) if (d.slice(p) === d.slice(0, n - p)) return true;
+  const step = (i) => (d.charCodeAt(i) - d.charCodeAt(i - 1) + 10) % 10;
+  if (step(1) === 1 || step(1) === 9) {
+    let i = 2;
+    while (i < n && step(i) === step(1)) i++;
+    if (i === n) return true;
+  }
+  const month = (x) => x >= '01' && x <= '12';
+  const day = (x) => x >= '01' && x <= '31';
+  const year = (x) => x === '19' || x === '20';
+  const a = d.slice(0, 2);
+  const b = d.slice(2, 4);
+  const c = d.slice(4, 6);
+  if (n === 6) return (month(b) && (day(c) || day(a))) || (month(a) && day(b)) || (year(a) && month(c));
+  if (n >= 7 && year(a)) return true;
+  return n === 8 && year(c) && ((month(a) && day(b)) || (day(a) && month(b)));
+}
+
+// Letters and digits only, lower case.
+function signupPlain(text) {
+  let out = '';
+  for (const c of text) if (isLetter(c) || isDigit(c)) out += c;
+  return out.toLowerCase();
+}
+
+// What in `text` is test wording: '' for one of the words above, the number for a role with a number (added to `out`).
+// A whole word counts. A word ends where the letters end, or where a new
+// one starts inside them (MOSSPrivEsc is MOSS, Priv, Esc); two such parts are also read together (PrivEsc).
+function signupWording(text, out) {
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    if (!isLetter(text[i])) { i++; continue; }
+    const cuts = [i];
+    let e = i + 1;
+    while (e < n && isLetter(text[e])) {
+      if (isUpper(text[e]) && (isLower(text[e - 1]) || (e + 1 < n && isLower(text[e + 1])))) cuts.push(e);
+      e++;
+    }
+    cuts.push(e);
+    const at = e < n && isDigit(text[e]) ? e : e + 1;
+    const number = at < n && isDigit(text[at]) ? signupRuns(text.slice(at))[0] : '';
+    const hit = (from, to) => {
+      const part = text.slice(from, to).toLowerCase();
+      if (SIGNUP_WORDS.has(part)) out.add('');
+      else if (number && to === e && SIGNUP_ROLES.has(part)) out.add(number);
+    };
+    hit(i, e);
+    for (let k = 0; k + 1 < cuts.length; k++) {
+      hit(cuts[k], cuts[k + 1]);
+      if (k + 2 < cuts.length) hit(cuts[k], cuts[k + 2]);
+    }
+    i = e;
+  }
+  return out;
+}
+
+// `text` without the characters U+0000 to U+0020 at both ends.
+function signupTrim(text) {
+  let a = 0;
+  let b = text.length;
+  while (a < b && text[a] <= ' ') a++;
+  while (b > a && text[b - 1] <= ' ') b--;
+  return text.slice(a, b);
+}
+
+// One person's spellings of one mailbox (A to Z in either case, dots, +tag, spaces around it) as one text. Letters
+// outside ASCII stay as they are: that is the same in every engine.
+function signupMailbox(email) {
+  const typed = signupTrim(Array.from(email.slice(0, MAX_EMAIL * 2)).slice(0, MAX_EMAIL).join(''));
+  const at = typed.lastIndexOf('@');
+  return (typed.slice(0, at).split('+', 1)[0].split('.').join('') + typed.slice(at)).replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+// The address as text for the parser. '' when it holds anything but printable ASCII.
+function signupIp(ip) {
+  const s = typeof ip === 'string' ? signupTrim(ip.slice(0, 256)) : '';
+  return /^[ -~]*$/.test(s) ? s : '';
+}
+
+// Notes that the mailbox `me` was seen under `key`, and returns how many other mailboxes were within the window
+// (counted up to `keep`, the number of latest mailboxes that are kept).
+function signupOthers(table, key, me, now, keep) {
+  const others = (table.get(key) || []).filter((e) => e[0] !== me && Math.abs(now - e[1]) < SIGNUP_WINDOW_S);
+  table.delete(key);
+  for (const [k, seen] of table) {
+    if (table.size < SIGNUP_MAX_ENTRIES && Math.abs(now - seen[0][1]) < SIGNUP_WINDOW_S) break;
+    table.delete(k);
+  }
+  table.set(key, [[me, now], ...others.slice(0, keep - 1)]);
+  return others.length;
+}
+
 // O(1)-per-prefix-length address set: exact addresses in a Set, IPv4 CIDRs bucketed by prefix length (at most
 // 33 hash lookups per query however many ranges are loaded), IPv6 CIDRs in a short list.
 class IpSet {
@@ -2386,6 +2525,9 @@ export class Shield {
     this.base = String(opts.url || 'https://redme.ai').replace(/\/+$/, '');
     this.keyId = String(opts.keyId || '').trim();
     hidden(this, '_sec', String(opts.secret || '').trim());
+    // What signupRisk() remembers: keyed hashes, newest last.
+    hidden(this, '_signupNets', new Map());
+    hidden(this, '_signupCounters', new Map());
     // Canary key. With REDME_SHIELD_SEED (or a pairing secret) every process of the installation derives the same
     // key, so a canary handed out by one worker is recognised by all of them and after a restart. Without either,
     // the key is random per process. The seed itself is never logged, reported or exposed through stats().
@@ -3804,6 +3946,80 @@ export class Shield {
       }
       return true;
     } catch { return false; }
+  }
+
+  // For your own sign-up handler: does this registration look like a script that is testing the application?
+  //   const risk = shield.signupRisk({ email, name, org, ip });
+  //   if (risk.level === 'high') …   // ask for more before the account can do anything
+  // It is advice and nothing else: nobody is blocked, nothing is logged, reported or sent, and the middleware never
+  // calls it. Use `high` to ask for more (a confirmed address, a phone number, a person who looks) and `review` as a
+  // note for yourself; refuse a sign-up only if you decide to. Call it once for every sign-up, after you have validated
+  // the input and before the account is made, with the address of the client as your application knows it (not a raw
+  // X-Forwarded-For).
+  // Reasons: `timestamped_mailbox` (the mailbox holds the current Unix time; `high` on its own),
+  // `timestamped_mailbox_old` (a time of the last or next 30 days), `counter_echo` (a number of the mailbox stands
+  // again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
+  // `test_wording` (a word of security testing, "PrivEsc", or "Victim" with a number), `address_burst` (at least two
+  // other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the
+  // mailbox, the wording, the network) make `high`, one family makes `review`; `counter_shared` with nothing but
+  // `address_burst` stays `review`. On a shared network one more reason is enough, so `high` also meets ordinary
+  // people: do not refuse anybody on it alone.
+  // What it remembers is kept in this process for 24 hours, at most 4,096 networks and 4,096 numbers, as keyed hashes
+  // only. For tests the time can be set with a second argument, { now } (a Date, or milliseconds); a `now` among the
+  // sign-up's own fields is not read. Never throws: what cannot be read counts as absent.
+  signupRisk(signup, opts) {
+    try {
+      if (this.disabled || !signup) return { level: 'none', reasons: [] };
+      const { email, name, org, ip } = signup;
+      const now = opts ? opts.now : undefined;
+      const ms = now instanceof Date ? now.getTime() : now;
+      return this._signupJudge(email, [signupText(name, SIGNUP_MAX_TEXT), signupText(org, SIGNUP_MAX_TEXT)], cleanIp(signupIp(ip)),
+        Math.floor((typeof ms === 'number' && Number.isFinite(ms) ? ms : Date.now()) / 1000));
+    } catch { return { level: 'none', reasons: [] }; }
+  }
+
+  _signupJudge(email, fields, ip, now) {
+    const mail = signupText(email, MAX_EMAIL);
+    const local = mail.slice(0, Math.max(0, mail.lastIndexOf('@')));
+    const base = local.split('+', 1)[0];
+    let fresh = false;
+    const stamps = new Set(); // the runs that are an old time
+    const counters = new Set();
+    for (const run of signupRuns(local)) {
+      if (run.length === 10 || run.length === 13) {
+        const away = Math.abs(now - Number(run.slice(0, 10)));
+        fresh ||= away <= SIGNUP_STAMP_S;
+        if (away <= SIGNUP_OLD_STAMP_S) stamps.add(run);
+      } else if (run.length >= 5 && run.length <= 8 && counters.size < SIGNUP_MAX_COUNTERS && !signupOrdinary(run)) counters.add(run);
+    }
+    const old = !fresh && stamps.size > 0;
+    const box = new Set(old ? stamps : []); // the numbers behind the reasons of the mailbox
+    // A name that is simply the mailbox's own name (a nickname, or a form that fills it in) repeats nothing.
+    const own = [signupPlain(local), signupPlain(base)];
+    let echo = false;
+    for (const f of fields) {
+      if (!own.includes(signupPlain(f))) for (const run of signupRuns(f)) if (counters.has(run)) { echo = true; box.add(run); }
+    }
+    let shared = false;
+    let burst = false;
+    if (local) {
+      const me = this._h(`su|m|${signupMailbox(email)}`).slice(0, 24);
+      for (const c of counters) if (signupOthers(this._signupCounters, this._h(`su|c|${c}`).slice(0, 24), me, now, 2) >= 1) { shared = true; box.add(c); }
+      if (!isProtectedIp(ip)) {
+        const net64 = ip.includes(':') ? (ipv6ToBig(ip) >> 64n).toString(16) : ip.slice(0, ip.lastIndexOf('.'));
+        burst = signupOthers(this._signupNets, this._h(`su|n|${net64}`).slice(0, 24), me, now, 3) >= 2;
+      }
+    }
+    const words = new Set();
+    for (const text of [...fields, local]) signupWording(text, words);
+    const wording = words.size > 0;
+    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['test_wording', wording], ['address_burst', burst]];
+    const reasons = found.filter((r) => r[1]).map((r) => r[0]);
+    // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a role
+    // and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
+    const two = wording && box.size > 0 && new Set([...words, ...box]).size > 1;
+    const high = fresh || two || (burst && (wording || old || echo));
+    return { level: high ? 'high' : reasons.length ? 'review' : 'none', reasons };
   }
 
   _count(rule, pl, headers, test, enforced) {

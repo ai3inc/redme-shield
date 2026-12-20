@@ -1790,6 +1790,133 @@ final class Shield
         }
     }
 
+    /**
+     * For your own sign-up handler: does this registration look like a script that is testing the application?
+     *
+     *     $risk = $shield->signupRisk(['email' => $email, 'name' => $name, 'org' => $org, 'ip' => $ip]);
+     *     if ($risk['level'] === 'high') { ... }   // ask for more before the account can do anything
+     *
+     * It is advice and nothing else: nobody is blocked, nothing is logged, reported or sent, and the request path never
+     * calls it. Use `high` to ask for more (a confirmed address, a phone number, a person who looks) and `review` as a
+     * note for yourself; refuse a sign-up only if you decide to. Call it once for every sign-up, after you have
+     * validated the input and before the account is made, with the address of the client as your application knows it
+     * (not a raw X-Forwarded-For).
+     *
+     * Reasons: `timestamped_mailbox` (the mailbox holds the current Unix time; `high` on its own),
+     * `timestamped_mailbox_old` (a time of the last or next 30 days), `counter_echo` (a number of the mailbox stands
+     * again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
+     * `test_wording` (a word of security testing, "PrivEsc", or "Victim" with a number), `address_burst` (at least two
+     * other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the
+     * mailbox, the wording, the network) make `high`, one family makes `review`; `counter_shared` with nothing but
+     * `address_burst` stays `review`. On a shared network one more reason is enough, so `high` also meets ordinary
+     * people: do not refuse anybody on it alone.
+     *
+     * PHP forgets everything at the end of a request, so what it compares is kept in the engine's store, as keyed
+     * hashes only, and counts for 24 hours. In files there is no limit of its own: an entry that has expired stays on
+     * the disk until the store is cleaned up (over REDME_SHIELD_STATE_MAX, or by `tick`). Without REDME_SHIELD_SEED or a
+     * pairing secret the key of the hashes is in the same store. Never throws: what cannot be read counts as absent.
+     *
+     * @param array $signup email, name, org, ip; a `now` in it is not read
+     * @param int|float|null $now a Unix time in seconds, for tests
+     * @return array{level:string,reasons:string[]}
+     */
+    public function signupRisk($signup, $now = null): array
+    {
+        try {
+            if ($this->disabled || !is_array($signup)) {
+                return ['level' => 'none', 'reasons' => []];
+            }
+            $now = (is_int($now) || is_float($now)) && is_finite((float) $now) ? (float) $now : $this->nowMs() / 1000.0;
+            return $this->signupJudge($signup['email'] ?? '', [Signup::text($signup['name'] ?? '', Signup::MAX_TEXT), Signup::text($signup['org'] ?? '', Signup::MAX_TEXT)], Ip::clean(Signup::ip($signup['ip'] ?? '')), (int) floor($now));
+        } catch (\Throwable $e) {
+            return ['level' => 'none', 'reasons' => []];
+        }
+    }
+
+    private function signupJudge($email, array $fields, string $ip, int $now): array
+    {
+        $typed = '';
+        $mail = Signup::text($email, self::MAX_EMAIL, $typed);
+        $local = substr($mail, 0, (int) strrpos($mail, '@'));
+        $base = explode('+', $local, 2)[0];
+        $fresh = false;
+        $box = []; // the numbers behind the reasons of the mailbox
+        $counters = [];
+        foreach (Signup::runs($local) as $run) {
+            $len = strlen($run);
+            if ($len === 10 || $len === 13) {
+                $away = abs($now - (int) substr($run, 0, 10));
+                $fresh = $fresh || $away <= Signup::STAMP_S;
+                if ($away <= Signup::OLD_STAMP_S) {
+                    $box[] = $run;
+                }
+            } elseif ($len >= 5 && $len <= 8 && count($counters) < Signup::MAX_COUNTERS && !in_array($run, $counters, true) && !Signup::ordinary($run)) {
+                $counters[] = $run;
+            }
+        }
+        $old = $box !== [] && !$fresh;
+        // A name that is simply the mailbox's own name (a nickname, or a form that fills it in) repeats nothing.
+        $own = [Signup::plain($local), Signup::plain($base)];
+        $echo = false;
+        foreach ($fields as $f) {
+            if (!in_array(Signup::plain($f), $own, true)) {
+                foreach (Signup::runs($f) as $run) {
+                    if (in_array($run, $counters, true)) {
+                        $echo = true;
+                        $box[] = $run;
+                    }
+                }
+            }
+        }
+        $shared = false;
+        $burst = false;
+        if ($local !== '') {
+            $me = substr($this->h('su|m|' . Signup::mailbox($typed)), 0, 24);
+            foreach ($counters as $c) {
+                if ($this->signupOthers('gc/' . substr($this->h("su|c|{$c}"), 0, 24), $me, $now, 2) >= 1) {
+                    $shared = true;
+                    $box[] = $c;
+                }
+            }
+            if (!Ip::isProtected($ip)) {
+                $bin = (string) Ip::bin($ip);
+                $net = bin2hex(substr($bin, 0, strlen($bin) === 4 ? 3 : 8));
+                $burst = $this->signupOthers('gn/' . substr($this->h("su|n|{$net}"), 0, 24), $me, $now, 3) >= 2;
+            }
+        }
+        $words = array_merge(Signup::wording($fields[0]), Signup::wording($fields[1]), Signup::wording($local));
+        $wording = $words !== [];
+        $reasons = array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'test_wording' => $wording, 'address_burst' => $burst]));
+        // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
+        // role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
+        $two = $wording && $box !== [] && count(array_unique(array_merge($words, $box))) > 1;
+        $high = $fresh || $two || ($burst && ($wording || $old || $echo));
+        return ['level' => $high ? 'high' : ($reasons ? 'review' : 'none'), 'reasons' => $reasons];
+    }
+
+    /**
+     * Notes that the mailbox $me was seen under $key, and returns how many other mailboxes were within the window
+     * (counted up to $keep, the number of latest mailboxes that are kept).
+     */
+    private function signupOthers(string $key, string $me, int $now, int $keep): int
+    {
+        $n = 0;
+        $this->supd($key, static function ($seen) use ($me, $now, $keep, &$n) {
+            $out = [[$me, $now]];
+            $n = 0;
+            foreach (is_array($seen) ? $seen : [] as $e) {
+                if (is_array($e) && ($e[0] ?? $me) !== $me && abs($now - (int) ($e[1] ?? 0)) < Signup::WINDOW_S) {
+                    $n++;
+                    if (count($out) < $keep) {
+                        $out[] = $e;
+                    }
+                }
+            }
+            return $out;
+        }, Signup::WINDOW_S);
+        return $n;
+    }
+
     public function decideRequest(array $r = []): ?Decision
     {
         if ($this->disabled) {

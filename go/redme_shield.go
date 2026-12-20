@@ -15,6 +15,7 @@ package redmeshield
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -2011,6 +2012,7 @@ type Shield struct {
 	caps      string
 	pol       policyState
 	use       usageState
+	signup    signupState // what SignupRisk remembers
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -4833,6 +4835,420 @@ func (s *Shield) IsDecoyCredential(value string, r *http.Request) (found bool) {
 		s.count("canary", pl, r, test, s.Mode == "enforce")
 	}
 	return true
+}
+
+// ---- sign-up risk (see SignupRisk) ------------------------------------------------------------------------------------
+//
+// The same rules, in the same order, in every engine: tests/signup_vectors.json is run by all five. Text is looked at
+// as ASCII characters, one at a time and without a pattern, so the work is bounded by the lengths below.
+const (
+	signupMaxEmail    = 320        // characters of an e-mail address that are looked at
+	signupMaxText     = 200        // characters of a name or an organisation that are looked at
+	signupMaxEntries  = 4096       // networks, and counters, remembered at a time; the oldest goes first
+	signupWindowS     = 86400      // how long a sign-up is remembered
+	signupStampS      = 6 * 3600   // a time this close to now is a stamp made for this sign-up
+	signupOldStampS   = 30 * 86400 // further away than this a number of 10 or 13 digits is not read as a time
+	signupMaxCounters = 4          // counters of one mailbox that are looked at
+)
+
+// Words that say what is being tested. Left out on purpose, because people and organisations are called so or write so:
+// test, tester, qa, demo, hacker, exploit, pentest and its forms, and every short form that is also somebody's initials.
+var signupWords = map[string]bool{"privesc": true}
+
+// These count only with a number after them.
+var signupRoles = map[string]bool{"victim": true, "attacker": true}
+
+// Signup is what an application knows about a registration when it asks SignupRisk. Everything may be left empty.
+type Signup struct {
+	Email string
+	Name  string
+	Org   string
+	IP    string // the address of the client as your application knows it (not a raw X-Forwarded-For)
+}
+
+// SignupRisk is the answer of Shield.SignupRisk.
+type SignupRisk struct {
+	Level   string   `json:"level"`   // "none", "review" or "high"
+	Reasons []string `json:"reasons"` // never nil
+}
+
+type signupSeen struct {
+	who string
+	at  int64
+}
+
+type signupEntry struct {
+	key  string
+	seen []signupSeen // newest first
+}
+
+// signupTable remembers the latest mailboxes by network, or by counter, as keyed hashes. Guarded by signupState.mu.
+type signupTable struct {
+	at    map[string]*list.Element
+	order list.List // of *signupEntry, newest last
+}
+
+type signupState struct {
+	mu             sync.Mutex
+	nets, counters signupTable
+	clock          func() time.Time // nil is time.Now; the tests set it
+}
+
+// others notes that the mailbox `me` was seen under `key`, and returns how many other mailboxes were within the window
+// (counted up to `keep`, the number of latest mailboxes that are kept).
+func (t *signupTable) others(key, me string, now int64, keep int) int {
+	if t.at == nil {
+		t.at = make(map[string]*list.Element)
+	}
+	live := func(at int64) bool { return now-at < signupWindowS && at-now < signupWindowS }
+	seen := append(make([]signupSeen, 0, keep), signupSeen{me, now})
+	n := 0
+	if el := t.at[key]; el != nil {
+		for _, e := range el.Value.(*signupEntry).seen {
+			if e.who != me && live(e.at) {
+				if n++; len(seen) < keep {
+					seen = append(seen, e)
+				}
+			}
+		}
+		t.order.Remove(el)
+		delete(t.at, key)
+	}
+	for el := t.order.Front(); el != nil; el = t.order.Front() {
+		old := el.Value.(*signupEntry)
+		if len(t.at) < signupMaxEntries && live(old.seen[0].at) {
+			break
+		}
+		t.order.Remove(el)
+		delete(t.at, old.key)
+	}
+	t.at[key] = t.order.PushBack(&signupEntry{key, seen})
+	return n
+}
+
+func asciiDigit(c byte) bool  { return c >= '0' && c <= '9' }
+func asciiUpper(c byte) bool  { return c >= 'A' && c <= 'Z' }
+func asciiLower(c byte) bool  { return c >= 'a' && c <= 'z' }
+func asciiLetter(c byte) bool { return asciiUpper(c) || asciiLower(c) }
+
+// signupText is the first `limit` characters as ASCII: a Latin letter with a mark (U+00C0 to U+023F) becomes "z", so
+// that it still belongs to its word, and any other character a space. `cut` is the text those characters take up in v.
+func signupText(v string, limit int) (text, cut string) {
+	out := make([]byte, 0, minInt(len(v), limit))
+	for i, c := range v {
+		if len(out) == limit {
+			return string(out), v[:i]
+		}
+		switch {
+		case c < 0x80:
+			out = append(out, byte(c))
+		case c >= 0xc0 && c <= 0x23f:
+			out = append(out, 'z')
+		default:
+			out = append(out, ' ')
+		}
+	}
+	return string(out), v
+}
+
+// signupRuns returns every run of digits in text, whole.
+func signupRuns(text string) (out []string) {
+	start := -1
+	for i := 0; i <= len(text); i++ {
+		if i < len(text) && asciiDigit(text[i]) {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			out = append(out, text[start:i])
+			start = -1
+		}
+	}
+	return out
+}
+
+// signupOrdinary is true for a run of 5 to 8 digits that people write for other reasons than counting: a repeated group
+// (88888, 2525, 606606), a sequence (23456, 87654, 90123), a date in any common order, or a number that starts with a
+// year (a student number).
+func signupOrdinary(d string) bool {
+	n := len(d)
+	for p := 1; p <= n/2; p++ {
+		if d[p:] == d[:n-p] {
+			return true
+		}
+	}
+	step := func(i int) int { return (int(d[i]) - int(d[i-1]) + 10) % 10 }
+	if first := step(1); first == 1 || first == 9 {
+		i := 2
+		for i < n && step(i) == first {
+			i++
+		}
+		if i == n {
+			return true
+		}
+	}
+	month := func(x string) bool { return x >= "01" && x <= "12" }
+	day := func(x string) bool { return x >= "01" && x <= "31" }
+	year := func(x string) bool { return x == "19" || x == "20" }
+	if n == 6 {
+		a, b, c := d[:2], d[2:4], d[4:]
+		return month(b) && (day(c) || day(a)) || month(a) && day(b) || year(a) && month(c)
+	}
+	if n >= 7 && year(d[:2]) {
+		return true
+	}
+	return n == 8 && year(d[4:6]) && (month(d[:2]) && day(d[2:4]) || day(d[:2]) && month(d[2:4]))
+}
+
+// signupPlain is the letters and digits of text only, in lower case.
+func signupPlain(text string) string {
+	out := make([]byte, 0, len(text))
+	for i := 0; i < len(text); i++ {
+		if asciiLetter(text[i]) || asciiDigit(text[i]) {
+			out = append(out, text[i])
+		}
+	}
+	return asciiToLower(string(out))
+}
+
+// asciiToLower changes A to Z only: the same in every engine.
+func asciiToLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if asciiUpper(c) {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// signupEdge is what is cut off at both ends of an address: the characters U+0000 to U+0020.
+func signupEdge(r rune) bool { return r <= ' ' }
+
+// signupMailbox is one person's spellings of one mailbox (A to Z in either case, dots, +tag, spaces around it) as one
+// text.
+func signupMailbox(typed string) string {
+	typed = strings.TrimFunc(typed, signupEdge)
+	at := strings.LastIndexByte(typed, '@')
+	box, _, _ := strings.Cut(typed[:at], "+")
+	return asciiToLower(strings.ReplaceAll(box, ".", "") + typed[at:])
+}
+
+// signupNet is the network of an address (IPv4 /24, IPv6 /64), or "" when there is none to count by. The text may hold
+// printable ASCII only, and is taken apart as in the other engines: parseIP is more lenient about brackets.
+func signupNet(ip string) string {
+	if len(ip) > 256 {
+		ip = ip[:256]
+	}
+	ip = strings.TrimFunc(ip, signupEdge)
+	for i := 0; i < len(ip); i++ {
+		if ip[i] < ' ' || ip[i] > '~' {
+			return ""
+		}
+	}
+	ip, _, _ = strings.Cut(ip, ",")
+	ip = strings.Trim(ip, " ")
+	if end := strings.IndexByte(ip, ']'); end > 0 && ip[0] == '[' {
+		ip = ip[1:end]
+	} else if strings.Count(ip, ":") == 1 && strings.Contains(ip, ".") {
+		ip, _, _ = strings.Cut(ip, ":")
+	}
+	if strings.Contains(ip, ":") {
+		ip, _, _ = strings.Cut(ip, "%") // a zone identifier exists only on IPv6 addresses
+	}
+	a, err := netip.ParseAddr(ip)
+	if a = a.Unmap(); err != nil || isProtected(a) {
+		return ""
+	}
+	bits := 64
+	if a.Is4() {
+		bits = 24
+	}
+	p, _ := a.Prefix(bits)
+	return p.String()
+}
+
+// signupWording adds to out what in text is test wording: "" for one of the words above, the number for a role with a
+// number. A whole word counts. A word ends where the letters end, or
+// where a new one starts inside them (MOSSPrivEsc is MOSS, Priv, Esc); two such parts are also read together (PrivEsc).
+func signupWording(text string, out map[string]bool) {
+	n := len(text)
+	for i := 0; i < n; {
+		if !asciiLetter(text[i]) {
+			i++
+			continue
+		}
+		cuts := []int{i}
+		e := i + 1
+		for ; e < n && asciiLetter(text[e]); e++ {
+			if asciiUpper(text[e]) && (asciiLower(text[e-1]) || e+1 < n && asciiLower(text[e+1])) {
+				cuts = append(cuts, e)
+			}
+		}
+		cuts = append(cuts, e)
+		at, number := e, ""
+		if e < n && !asciiDigit(text[e]) {
+			at++
+		}
+		if at < n && asciiDigit(text[at]) {
+			number = signupRuns(text[at:])[0]
+		}
+		hit := func(from, to int) {
+			part := asciiToLower(text[from:to])
+			if signupWords[part] {
+				out[""] = true
+			} else if number != "" && to == e && signupRoles[part] {
+				out[number] = true
+			}
+		}
+		hit(i, e)
+		for k := 0; k+1 < len(cuts); k++ {
+			hit(cuts[k], cuts[k+1])
+			if k+2 < len(cuts) {
+				hit(cuts[k], cuts[k+2])
+			}
+		}
+		i = e
+	}
+}
+
+// SignupRisk is for your own sign-up handler: does this registration look like a script that is testing the
+// application?
+//
+//	risk := shield.SignupRisk(redmeshield.Signup{Email: email, Name: name, Org: org, IP: ip})
+//	if risk.Level == "high" { ... } // ask for more before the account can do anything
+//
+// It is advice and nothing else: nobody is blocked, nothing is logged, reported or sent, and the middleware never calls
+// it. Use "high" to ask for more (a confirmed address, a phone number, a person who looks) and "review" as a note for
+// yourself; refuse a sign-up only if you decide to. Call it once for every sign-up, after you have validated the input
+// and before the account is made, with the address of the client as your application knows it (not a raw
+// X-Forwarded-For).
+//
+// Reasons: timestamped_mailbox (the mailbox holds the current Unix time; "high" on its own), timestamped_mailbox_old (a
+// time of the last or next 30 days), counter_echo (a number of the mailbox stands again in the name or the
+// organisation), counter_shared (another mailbox used that number within 24 hours), test_wording (a word of security
+// testing, "PrivEsc", or "Victim" with a number), address_burst (at least two other mailboxes from the same IPv4 /24 or
+// IPv6 /64 within 24 hours). Two reasons of different families (the mailbox, the wording, the network) make "high", one
+// family makes "review"; counter_shared with nothing but address_burst stays "review". On a shared network one more
+// reason is enough, so "high" also meets ordinary people: do not refuse anybody on it alone.
+//
+// What it remembers is kept in this process for 24 hours, at most 4,096 networks and 4,096 numbers, as keyed hashes
+// only. It never panics and is safe for concurrent use; what cannot be read counts as absent.
+func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
+	defer func() {
+		if recover() != nil {
+			risk = SignupRisk{Level: "none", Reasons: []string{}}
+		}
+	}()
+	risk = SignupRisk{Level: "none", Reasons: []string{}}
+	if s.Disabled {
+		return risk
+	}
+	clock := s.signup.clock
+	if clock == nil {
+		clock = time.Now
+	}
+	now := clock().Unix()
+	mail, typed := signupText(in.Email, signupMaxEmail)
+	name, _ := signupText(in.Name, signupMaxText)
+	org, _ := signupText(in.Org, signupMaxText)
+	local := ""
+	if at := strings.LastIndexByte(mail, '@'); at > 0 {
+		local = mail[:at]
+	}
+	base, _, _ := strings.Cut(local, "+")
+
+	fresh, old := false, false
+	var counters []string
+	box := map[string]bool{} // the numbers behind the reasons of the mailbox
+	has := func(run string) bool {
+		for _, c := range counters {
+			if c == run {
+				return true
+			}
+		}
+		return false
+	}
+	for _, run := range signupRuns(local) {
+		if len(run) == 10 || len(run) == 13 {
+			at, _ := strconv.ParseInt(run[:10], 10, 64)
+			away := now - at
+			if away < 0 {
+				away = -away
+			}
+			fresh = fresh || away <= signupStampS
+			if away <= signupOldStampS {
+				old = true
+				box[run] = true
+			}
+		} else if len(run) >= 5 && len(run) <= 8 && len(counters) < signupMaxCounters && !has(run) && !signupOrdinary(run) {
+			counters = append(counters, run)
+		}
+	}
+	old = old && !fresh
+
+	// A name that is simply the mailbox's own name (a nickname, or a form that fills it in) repeats nothing.
+	ownLocal, ownBase := signupPlain(local), signupPlain(base)
+	echo := false
+	for _, f := range []string{name, org} {
+		if p := signupPlain(f); p != ownLocal && p != ownBase {
+			for _, run := range signupRuns(f) {
+				if has(run) {
+					echo = true
+					box[run] = true
+				}
+			}
+		}
+	}
+
+	shared, burst := false, false
+	if local != "" {
+		me := s.h("su|m|" + signupMailbox(typed))[:24]
+		netKey := signupNet(in.IP)
+		if netKey != "" {
+			netKey = s.h("su|n|" + netKey)[:24]
+		}
+		keys := make([]string, len(counters))
+		for i, c := range counters {
+			keys[i] = s.h("su|c|" + c)[:24]
+		}
+		func() {
+			s.signup.mu.Lock()
+			defer s.signup.mu.Unlock()
+			for i, k := range keys {
+				if s.signup.counters.others(k, me, now, 2) >= 1 {
+					shared = true
+					box[counters[i]] = true
+				}
+			}
+			burst = netKey != "" && s.signup.nets.others(netKey, me, now, 3) >= 2
+		}()
+	}
+	words := map[string]bool{}
+	for _, text := range []string{name, org, local} {
+		signupWording(text, words)
+	}
+	wording := len(words) > 0
+
+	for _, r := range []struct {
+		name string
+		hit  bool
+	}{{"timestamped_mailbox", fresh}, {"timestamped_mailbox_old", old}, {"counter_echo", echo}, {"counter_shared", shared}, {"test_wording", wording}, {"address_burst", burst}} {
+		if r.hit {
+			risk.Reasons = append(risk.Reasons, r.name)
+			risk.Level = "review"
+		}
+	}
+	// Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a role
+	// and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
+	two := false
+	for w := range words {
+		two = two || len(box) > 1 || len(box) == 1 && !box[w]
+	}
+	if fresh || two || burst && (wording || old || echo) {
+		risk.Level = "high"
+	}
+	return risk
 }
 
 func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {

@@ -342,6 +342,12 @@ export interface ShieldDecision {
   headers?: Record<string, string>;
 }
 
+/** The answer of `signupRisk()`. */
+export interface SignupRisk {
+  level: 'none' | 'review' | 'high';
+  reasons: ('timestamped_mailbox' | 'timestamped_mailbox_old' | 'counter_echo' | 'counter_shared' | 'test_wording' | 'address_burst')[];
+}
+
 export type ShieldExpressMiddleware = ((
   req: IncomingMessage & { originalUrl?: string; ip?: string },
   res: ServerResponse,
@@ -378,6 +384,16 @@ export class Shield {
    * reported and nobody is quarantined. Without a request nothing happens besides the answer. Never throws.
    */
   isDecoyCredential(value: unknown, req?: object | { clientIp: string; clientScope?: string; headers?: Record<string, string | string[] | undefined> | Headers | Map<string, string> | [string, string][]; path?: string; req?: unknown } | null): boolean;
+  /**
+   * For your own sign-up handler: does this registration look like a script that is testing the application? Advice
+   * only: nobody is blocked, nothing is logged or sent, and the middleware never calls it. Use `high` to ask for more
+   * before the account can do anything, and `review` as a note for yourself. `ip` is the address of the client as your
+   * application knows it. Call it once for every sign-up, after you have validated the input. Ordinary people can get
+   * `high` as well, above all on a shared network: do not refuse anybody on it alone. What it remembers stays in this
+   * process for 24 hours, as keyed hashes only. `opts.now` is for tests (a Date, or milliseconds). Never throws; on an
+   * edge runtime the level is always `none`.
+   */
+  signupRisk(signup: { email?: string | null; name?: string | null; org?: string | null; ip?: string | null }, opts?: { now?: number | Date }): SignupRisk;
   blocked(input: { ip?: string; email?: string; scope?: string }): boolean;
   /** Applies the proxy trust boundary. `scope` is set when `ip` may be a shared intermediary. */
   resolveClient(peerAddress: string, headers?: Record<string, string | string[] | undefined>, frameworkIp?: string): { ip: string; scope: string };

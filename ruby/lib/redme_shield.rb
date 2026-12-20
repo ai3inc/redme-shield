@@ -347,6 +347,155 @@ module RedmeShield
     d = p.b.gsub(/%([0-9a-fA-F]{2})/) { Regexp.last_match(1).hex.chr }.force_encoding(Encoding::UTF_8)
     d.valid_encoding? ? d : pathname
   end
+
+  # The text rules of Shield#signup_risk. The same rules, in the same order, in every engine: tests/signup_vectors.json
+  # is run by all five. Text is looked at as ASCII characters, one at a time and without a pattern that can backtrack,
+  # so the work is bounded by the lengths below.
+  module Signup
+    MAX_TEXT = 200 # characters of a name or an organisation that are looked at (an e-mail: MAX_EMAIL)
+    MAX_ENTRIES = 4096 # networks, and counters, remembered at a time; the oldest goes first
+    WINDOW_S = 86_400 # how long a sign-up is remembered
+    STAMP_S = 6 * 3600 # a time this close to now is a stamp made for this sign-up
+    OLD_STAMP_S = 30 * 86_400 # further away than this a number of 10 or 13 digits is not read as a time
+    MAX_COUNTERS = 4 # counters of one mailbox that are looked at
+    # Words that say what is being tested. Left out on purpose, because people and organisations are called so or write
+    # so: test, tester, qa, demo, hacker, exploit, pentest and its forms, and every short form that is also somebody's
+    # initials.
+    WORDS = { 'privesc' => true }.freeze
+    ROLES = { 'victim' => true, 'attacker' => true }.freeze # count only with a number after them
+    UPPER = (0x41..0x5a).freeze
+    LOWER = (0x61..0x7a).freeze
+
+    module_function
+
+    # The first `limit` characters as ASCII: a Latin letter with a mark (U+00C0 to U+023F) becomes "z", so that it
+    # still belongs to its word, and any other character a space. '' for anything that is not a string. The second
+    # value is the text those characters take up (as bytes).
+    def text(value, limit)
+      return ['', ''] unless value.is_a?(String)
+
+      raw = value.byteslice(0, limit * 4).b
+      out = []
+      raw.each_byte.with_index do |c, i|
+        next if c >= 0x80 && c < 0xc0 # belongs to the character before it
+        return [out.pack('C*'), raw.byteslice(0, i)] if out.length == limit
+
+        out << (if c < 0x80 then c
+                elsif c.between?(0xc3, 0xc8) then 0x7a
+                else 0x20
+                end)
+      end
+      [out.pack('C*'), raw]
+    end
+
+    # Every run of digits in `str`, whole.
+    def runs(str)
+      str.scan(/[0-9]+/)
+    end
+
+    # True for a run of 5 to 8 digits that people write for other reasons than counting: a repeated group (88888,
+    # 2525, 606606), a sequence (23456, 87654, 90123), a date in any common order, or a number that starts with a year
+    # (a student number).
+    def ordinary?(run)
+      n = run.length
+      return true if (1..(n / 2)).any? { |p| run[p..] == run[0, n - p] }
+
+      steps = run.bytes.each_cons(2).map { |a, b| (b - a) % 10 }.uniq
+      return true if [[1], [9]].include?(steps)
+
+      month = ->(x) { x.between?('01', '12') }
+      day = ->(x) { x.between?('01', '31') }
+      year = ->(x) { %w[19 20].include?(x) }
+      a = run[0, 2]
+      b = run[2, 2]
+      c = run[4, 2]
+      if n == 6
+        return (month.call(b) && (day.call(c) || day.call(a))) || (month.call(a) && day.call(b)) || (year.call(a) && month.call(c))
+      end
+      return true if n >= 7 && year.call(a)
+
+      n == 8 && year.call(c) && ((month.call(a) && day.call(b)) || (day.call(a) && month.call(b)))
+    end
+
+    # Letters and digits only, lower case.
+    def plain(str)
+      str.delete('^0-9A-Za-z').downcase(:ascii)
+    end
+
+    # `str` (bytes) without the characters U+0000 to U+0020 at both ends.
+    def trim(str)
+      a = 0
+      b = str.bytesize
+      a += 1 while a < b && str.getbyte(a) <= 0x20
+      b -= 1 while b > a && str.getbyte(b - 1) <= 0x20
+      str.byteslice(a, b - a)
+    end
+
+    # One person's spellings of one mailbox (A to Z in either case, dots, +tag, spaces around it) as one text (bytes).
+    def mailbox(typed)
+      typed = trim(typed)
+      at = typed.rindex('@') || 0
+      (typed[0, at].split('+', 2)[0].to_s.delete('.') + typed[at..]).downcase(:ascii)
+    end
+
+    # The address as text for the parser. '' when it holds anything but printable ASCII.
+    def ip(value)
+      s = value.is_a?(String) ? trim(value.byteslice(0, 256).b) : ''
+      s.each_byte.all? { |c| c.between?(0x20, 0x7e) } ? s : ''
+    end
+
+    # What in `str` is test wording: '' for one of the words above, the number for a role with a number. A whole word
+    # counts. A word ends where the letters end, or where a new
+    # one starts inside them (MOSSPrivEsc is MOSS, Priv, Esc); two such parts are also read together (PrivEsc).
+    def wording(str)
+      out = []
+      b = str.bytes
+      n = b.length
+      i = 0
+      while i < n
+        unless UPPER.cover?(b[i]) || LOWER.cover?(b[i])
+          i += 1
+          next
+        end
+        cuts = [i]
+        e = i + 1
+        while e < n && (UPPER.cover?(b[e]) || LOWER.cover?(b[e]))
+          cuts << e if UPPER.cover?(b[e]) && (LOWER.cover?(b[e - 1]) || (e + 1 < n && LOWER.cover?(b[e + 1])))
+          e += 1
+        end
+        cuts << e
+        number = str[e..][/\A[^0-9]?([0-9]+)/mn, 1]
+        word = str[i...e].downcase(:ascii)
+        hit = lambda do |from, to|
+          part = word[(from - i)...(to - i)]
+          if WORDS.key?(part) then out << ''
+          elsif number && to == e && ROLES.key?(part) then out << number
+          end
+        end
+        hit.call(i, e)
+        cuts.each_index do |k|
+          hit.call(cuts[k], cuts[k + 1]) if k + 1 < cuts.length
+          hit.call(cuts[k], cuts[k + 2]) if k + 2 < cuts.length
+        end
+        i = e
+      end
+      out
+    end
+
+    # Notes that the mailbox `me` was seen under `key` in `table` (newest last), and returns how many other mailboxes
+    # were within the window (counted up to `keep`, the number of latest mailboxes that are kept).
+    def others(table, key, me, now, keep)
+      seen = (table.delete(key) || []).select { |who, at| who != me && (now - at).abs < WINDOW_S }
+      until table.empty?
+        oldest, latest = table.first
+        break if table.size < MAX_ENTRIES && (now - latest[0][1]).abs < WINDOW_S
+
+        table.delete(oldest)
+      end
+      table[key] = [[me, now], *seen.first(keep - 1)]
+      seen.length
+    end
+  end
 end
 
 require_relative 'redme_shield/shield'

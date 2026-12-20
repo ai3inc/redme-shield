@@ -362,6 +362,29 @@ Request bodies are not read, so for a login form call `isDecoyCredential()` wher
 credential. Pass `$_SERVER` (or a PSR-7 server request) as it is. Only in the plain form (`['clientIp' => ...]`) without headers
 is the use reported and nobody blocked. How to use it safely: [the guide](guide.md#plant-a-canary-in-your-own-data).
 
+### Check a sign-up
+
+For your own sign-up handler, `signupRisk()` says whether a registration looks like a script that is testing the
+application. Call it once per sign-up, after the input is validated. It only answers; nobody is blocked. What the
+reasons mean, and who gets `high` by mistake: [the guide](guide.md#check-a-sign-up).
+
+```php
+$risk = $shield->signupRisk(['email' => $email, 'name' => $name, 'org' => $org, 'ip' => $clientIp]);
+if ($risk['level'] === 'high') { /* ask for more before the account can do anything */ }
+```
+
+The other engines remember the last 24 hours in the process. PHP keeps what it compares in the state store:
+
+- Only keyed hashes are written, one small file for each network and one for each number. An entry counts for 24 hours.
+- The limit of 4,096 networks and 4,096 numbers applies to engines that keep state in memory. In files only the limit of
+  the whole store applies (`REDME_SHIELD_STATE_MAX`, 10,000 entries). Over it, these entries go before quarantines.
+- An expired entry is not read any more, but its file stays on the disk until the store is cleaned up: when the store
+  passes its limit, or by `vendor/bin/redme-shield tick`. Run `tick` on a schedule if you have to keep to a retention time.
+- Without `REDME_SHIELD_SEED` or a pairing secret, the key of the hashes is kept in the same store. Whoever can read the
+  directory can then test guesses (a mail address, a network) against the hashes. `init` writes a seed to the settings file.
+
+### Options
+
 Options have the names of the Node.js engine (`trustedProxies`, `allowPaths`, `isProtected`, `onEvent`, …) plus
 `store`, `storeKind`, `stateDir`, `stateMax`, `preset`, `realPath`, `deferRoutedDecoys` and `background`. One-line rollback: `REDME_SHIELD_MODE=observe` stops
 refusing, `REDME_SHIELD_DISABLED=1` passes everything through. PHP reads settings on every request, so no restart is

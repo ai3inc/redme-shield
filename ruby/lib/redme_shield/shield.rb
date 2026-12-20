@@ -48,6 +48,11 @@ module RedmeShield
       # A canary in the form this installation writes them (the prefix, `_` or an encoded one, 32 hex digits), whether or not it is one.
       @look_alike = Regexp.new("#{Regexp.escape(@pfx)}(?:_|%5[fF])[0-9a-f]{32}", Regexp::NOENCODING)
       @issued = {}
+      # What signup_risk remembers: keyed hashes, newest last.
+      @signup_lock = Mutex.new
+      @signup_clock = -> { Time.now } # the tests set it
+      @signup_nets = {}
+      @signup_counters = {}
       # Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
       @disabled = opts[:disabled] == true || RedmeShield.env_flag(env['REDME_SHIELD_DISABLED'])
       @cloud_enabled = !@base.empty? && !@key_id.empty? && !@sec.empty? && !@disabled
@@ -1376,6 +1381,89 @@ module RedmeShield
       false
     end
     alias is_decoy_credential decoy_credential?
+
+    # For your own sign-up handler: does this registration look like a script that is testing the application?
+    #
+    #   risk = shield.signup_risk(email: email, name: name, org: org, ip: request.remote_ip)
+    #   if risk[:level] == 'high' then ... end   # ask for more before the account can do anything
+    #
+    # It is advice and nothing else: nobody is blocked, nothing is logged, reported or sent, and the middleware never
+    # calls it. Use 'high' to ask for more (a confirmed address, a phone number, a person who looks) and 'review' as a
+    # note for yourself; refuse a sign-up only if you decide to. Call it once for every sign-up, after you have validated
+    # the input and before the account is made, with the address of the client as your application knows it (not a raw
+    # X-Forwarded-For).
+    #
+    # Reasons: timestamped_mailbox (the mailbox holds the current Unix time; 'high' on its own),
+    # timestamped_mailbox_old (a time of the last or next 30 days), counter_echo (a number of the mailbox stands again
+    # in the name or the organisation), counter_shared (another mailbox used that number within 24 hours), test_wording
+    # (a word of security testing, "PrivEsc", or "Victim" with a number), address_burst (at least two other mailboxes
+    # from the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the mailbox, the wording,
+    # the network) make 'high', one family makes 'review'; counter_shared with nothing but address_burst stays 'review'.
+    # On a shared network one more reason is enough, so 'high' also meets ordinary people: do not refuse anybody on it
+    # alone.
+    #
+    # What it remembers is kept in this process for 24 hours, at most 4,096 networks and 4,096 numbers, as keyed hashes
+    # only. Never raises: what cannot be read counts as absent.
+    def signup_risk(email: nil, name: nil, org: nil, ip: nil)
+      return { level: 'none', reasons: [] } if @disabled
+
+      signup_judge(email, [Signup.text(name, Signup::MAX_TEXT)[0], Signup.text(org, Signup::MAX_TEXT)[0]], Net.clean_ip(Signup.ip(ip)), @signup_clock.call.to_i)
+    rescue StandardError
+      { level: 'none', reasons: [] }
+    end
+
+    def signup_judge(email, fields, ip, now)
+      mail, typed = Signup.text(email, MAX_EMAIL)
+      local = mail[0, mail.rindex('@') || 0]
+      base = local.split('+', 2)[0].to_s
+      fresh = false
+      box = [] # the numbers behind the reasons of the mailbox
+      counters = []
+      Signup.runs(local).each do |run|
+        case run.length
+        when 10, 13
+          away = (now - run[0, 10].to_i).abs
+          fresh ||= away <= Signup::STAMP_S
+          box << run if away <= Signup::OLD_STAMP_S
+        when 5..8
+          counters << run if counters.length < Signup::MAX_COUNTERS && !counters.include?(run) && !Signup.ordinary?(run)
+        end
+      end
+      old = !fresh && !box.empty?
+      # A name that is simply the mailbox's own name (a nickname, or a form that fills it in) repeats nothing.
+      own = [Signup.plain(local), Signup.plain(base)]
+      echoed = fields.reject { |f| own.include?(Signup.plain(f)) }.flat_map { |f| Signup.runs(f) & counters }
+      echo = !echoed.empty?
+      shared = burst = false
+      unless local.empty?
+        me = h("su|m|#{Signup.mailbox(typed)}")[0, 24]
+        keys = counters.map { |c| h("su|c|#{c}")[0, 24] }
+        unless Net.protected_ip?(ip)
+          net = ip.include?(':') ? (Net.ipv6_to_big(ip) >> 64).to_s(16) : ip[0, ip.rindex('.')]
+          net = h("su|n|#{net}")[0, 24]
+        end
+        @signup_lock.synchronize do
+          keys.each_with_index do |k, i|
+            next unless Signup.others(@signup_counters, k, me, now, 2) >= 1
+
+            shared = true
+            box << counters[i]
+          end
+          burst = Signup.others(@signup_nets, net, me, now, 3) >= 2 if net
+        end
+      end
+      words = [*fields, local].flat_map { |t| Signup.wording(t) }
+      wording = !words.empty?
+      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'test_wording' => wording, 'address_burst' => burst }
+      reasons = found.select { |_, hit| hit }.keys
+      # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
+      # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
+      box |= echoed
+      two = wording && !box.empty? && (words | box).length > 1
+      high = fresh || two || (burst && (wording || old || echo))
+      { level: high ? 'high' : (reasons.empty? ? 'none' : 'review'), reasons: reasons }
+    end
+    private :signup_judge
 
     def decide_request(method: 'GET', path: '/', query: '', host: '', client_ip: '', client_scope: '', headers: {}, req: nil, _long: false)
       return nil if @disabled
