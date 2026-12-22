@@ -133,7 +133,13 @@ def _climbs_out(pl: str) -> bool:
     return False
 
 
+# Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
+_NEVER_HINT_RX = re.compile(r"/\.|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini$|/run/|169\.254\.|metadata\.")
+
+
 def _never_path(pl: str) -> str:
+    if not _NEVER_HINT_RX.search(pl):
+        return ""
     if _climbs_out(pl) or _NEVER_ANYWHERE_RX.search(pl):
         return "env"
     for kind, rx in _NEVER_FILES:

@@ -70,7 +70,10 @@ function climbsOut(pl) {
   }
   return false;
 }
+// Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
+const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\./;
 function neverPath(pl) {
+  if (!NEVER_HINT_RX.test(pl)) return '';
   if (climbsOut(pl) || NEVER_ANYWHERE_RX.test(pl)) return 'env';
   for (let i = 0; i < NEVER_FILES.length; i++) {
     if (NEVER_FILES[i][1].test(pl)) return NEVER_SHOWN_RX.test(pl) ? '' : NEVER_FILES[i][0];
