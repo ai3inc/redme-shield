@@ -20,7 +20,7 @@ TOKEN_RX = /[a-z][a-z0-9]{3}_[0-9a-f]{32}/
 def mk_shield(cfg = {}, **extra)
   o = { background: false }.merge(extra)
   { 'mode' => :mode, 'mirage_mode' => :mirage_mode, 'trust_proxy_hops' => :trust_proxy_hops, 'trusted_proxies' => :trusted_proxies, 'client_ip_header' => :client_ip_header,
-    'allow_paths' => :allow_paths, 'allow_ips' => :allow_ips, 'test_token' => :test_token, 'seed' => :seed, 'decoy_notice' => :decoy_notice, 'scanner_ua' => :scanner_ua,
+    'allow_paths' => :allow_paths, 'allow_ips' => :allow_ips, 'test_token' => :test_token, 'seed' => :seed, 'decoy_notice' => :decoy_notice, 'scanner_ua' => :scanner_ua, 'never_paths' => :never_paths,
     'quarantine_scope' => :quarantine_scope }.each { |from, to| o[to] = cfg[from] if cfg[from] }
   o[:trust_proxy] = false if cfg['trust_proxy'] == false
   o[:disabled] = true if cfg['disabled']

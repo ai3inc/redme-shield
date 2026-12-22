@@ -39,6 +39,34 @@ export const UNSUPPORTED_RUNTIME = false;
 // {N} operator notice (empty unless `decoyNotice` is set).
 const DECOY_SPEC = JSON.parse("{\"kinds\":{\"actuator_env\":[\"application/json; charset=utf-8\",[\"{\\\"activeProfiles\\\":[\\\"prod\\\"],\\\"propertySources\\\":[{\\\"name\\\":\\\"server.ports\\\",\\\"properties\\\":{\\\"local.server.port\\\":{\\\"value\\\":8080}}},{\\\"name\\\":\\\"systemEnvironment\\\",\\\"properties\\\":{\\\"SPRING_DATASOURCE_URL\\\":{\\\"value\\\":\\\"jdbc:postgresql://{W0}:5432/{W2}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_URL\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_USERNAME\\\":{\\\"value\\\":\\\"{W1}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_USERNAME\\\\\\\"\\\"},\\\"SPRING_DATASOURCE_PASSWORD\\\":{\\\"value\\\":\\\"{P}\\\",\\\"origin\\\":\\\"System Environment Property \\\\\\\"SPRING_DATASOURCE_PASSWORD\\\\\\\"\\\"}}}]}\"]],\"aws_config\":[\"text/plain; charset=utf-8\",[\"[default]\\nregion = us-east-1\\noutput = json\\n\",\"[default]\\nregion = ap-northeast-2\\noutput = json\\n[profile deploy]\\nregion = ap-northeast-2\\n\"]],\"aws_credentials\":[\"text/plain; charset=utf-8\",[\"{N}[default]\\naws_access_key_id = {T2}\\naws_secret_access_key = {T}\\n\"]],\"ci\":[\"text/plain; charset=utf-8\",[\"stages:\\n  - build\\n  - deploy\\n\\nvariables:\\n  DEPLOY_TOKEN: \\\"{T}\\\"\\n\\nbuild:\\n  stage: build\\n  script:\\n    - npm ci\\n    - npm run build\\n\\ndeploy:\\n  stage: deploy\\n  script:\\n    - ./deploy.sh\\n  only:\\n    - main\\n\"]],\"docker\":[\"application/json; charset=utf-8\",[\"{\\n\\t\\\"auths\\\": {\\n\\t\\t\\\"registry.internal\\\": {\\n\\t\\t\\t\\\"auth\\\": \\\"{B}\\\"\\n\\t\\t}\\n\\t}\\n}\\n\"]],\"env\":[\"text/plain; charset=utf-8\",[\"{N}APP_ENV=production\\nAPP_DEBUG=false\\nDATABASE_URL=postgres://{W1}:{P}@{W0}:5432/{W2}\\nREDIS_URL=redis://cache.internal:6379/0\\nSERVICE_API_KEY={T}\\n\",\"{N}NODE_ENV=production\\nPORT=8080\\nDB_HOST={W0}\\nDB_USER={W1}\\nDB_NAME={W2}\\nDB_PASSWORD={P}\\nJWT_SECRET={T}\\n\"]],\"git_config\":[\"text/plain; charset=utf-8\",[\"[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n[remote \\\"origin\\\"]\\n\\turl = https://{W5}:{G}@{W3}/{W4}.git\\n\\tfetch = +refs/heads/*:refs/remotes/origin/*\\n[branch \\\"{W6}\\\"]\\n\\tremote = origin\\n\\tmerge = refs/heads/{W6}\\n\"]],\"git_head\":[\"text/plain; charset=utf-8\",[\"ref: refs/heads/{W6}\\n\"]],\"git_logs\":[\"text/plain; charset=utf-8\",[\"0000000000000000000000000000000000000000 {H} {W5} <{W5}@{W3}> {TS} +0000\\tclone: from https://{W5}:{G}@{W3}/{W4}.git\\n\"]],\"htpasswd\":[\"text/plain; charset=utf-8\",[\"admin:{T}\\n\"]],\"kube\":[\"text/plain; charset=utf-8\",[\"apiVersion: v1\\nkind: Config\\nclusters:\\n- cluster:\\n    server: https://k8s.internal:6443\\n  name: prod\\ncontexts:\\n- context:\\n    cluster: prod\\n    user: deploy\\n  name: prod\\ncurrent-context: prod\\nusers:\\n- name: deploy\\n  user:\\n    token: {T}\\n\"]],\"npmrc\":[\"text/plain; charset=utf-8\",[\"registry=https://registry.internal/\\n//registry.internal/:_authToken={T}\\nalways-auth=true\\n\"]],\"php\":[\"text/plain; charset=utf-8\",[\"<?php\\n{N}define( 'DB_NAME', 'wordpress' );\\ndefine( 'DB_USER', 'wp' );\\ndefine( 'DB_PASSWORD', '{T}' );\\ndefine( 'DB_HOST', 'wp-db.internal' );\\ndefine( 'DB_CHARSET', 'utf8mb4' );\\ndefine( 'AUTH_KEY', '{T2}' );\\n$table_prefix = 'wp_';\\ndefine( 'WP_DEBUG', false );\\nif ( ! defined( 'ABSPATH' ) ) {\\n\\tdefine( 'ABSPATH', __DIR__ . '/' );\\n}\\nrequire_once ABSPATH . 'wp-settings.php';\\n\"]],\"sftp\":[\"application/json; charset=utf-8\",[\"{\\n    \\\"name\\\": \\\"production\\\",\\n    \\\"host\\\": \\\"sftp.internal\\\",\\n    \\\"protocol\\\": \\\"sftp\\\",\\n    \\\"port\\\": 22,\\n    \\\"username\\\": \\\"deploy\\\",\\n    \\\"password\\\": \\\"{T}\\\",\\n    \\\"remotePath\\\": \\\"/var/www/app\\\",\\n    \\\"uploadOnSave\\\": false\\n}\\n\"]],\"sql\":[\"text/plain; charset=utf-8\",[\"--\\n-- PostgreSQL database dump\\n--\\n\\n-- Dumped from database version 15.6\\n-- Dumped by pg_dump version 15.6\\n\\n-- Started on {DT} UTC\\n\\n{N}SET statement_timeout = 0;\\nSET client_encoding = 'UTF8';\\n\\n--\\n-- Name: {W2}; Type: DATABASE; Schema: -; Owner: {W1}\\n--\\n\\n\\\\connect {W2}\\n\\n--\\n-- Name: api_keys; Type: TABLE; Schema: public; Owner: {W1}\\n--\\n\\nCREATE TABLE public.api_keys (\\n    id integer NOT NULL,\\n    token character varying(64) NOT NULL\\n);\\n\\nALTER TABLE public.api_keys OWNER TO {W1};\\n\\n--\\n-- Data for Name: api_keys; Type: TABLE DATA; Schema: public; Owner: {W1}\\n--\\n\\nCOPY public.api_keys (id, token) FROM stdin;\\n1\\t{T}\\n\\\\.\\n\\n-- Completed on {DT} UTC\\n\\n--\\n-- PostgreSQL database dump complete\\n--\\n\"]],\"ssh\":[\"text/plain; charset=utf-8\",[\"# moved to the deploy vault\\n# vault token: {T}\\n\"]],\"svn\":[\"text/plain; charset=utf-8\",[\"12\\n\"]]},\"paths\":{\"/.aws/config\":\"aws_config\",\"/.aws/credentials\":\"aws_credentials\",\"/.docker/config.json\":\"docker\",\"/.env\":\"env\",\"/.env.backup\":\"env\",\"/.env.bak\":\"env\",\"/.env.dev\":\"env\",\"/.env.local\":\"env\",\"/.env.prod\":\"env\",\"/.env.production\":\"env\",\"/.env.save\":\"env\",\"/.git/config\":\"git_config\",\"/.git/head\":\"git_head\",\"/.git/logs/head\":\"git_logs\",\"/.gitlab-ci.yml\":\"ci\",\"/.htpasswd\":\"htpasswd\",\"/.kube/config\":\"kube\",\"/.npmrc\":\"npmrc\",\"/.ssh/id_ed25519\":\"ssh\",\"/.ssh/id_rsa\":\"ssh\",\"/.svn/entries\":\"svn\",\"/.travis.yml\":\"ci\",\"/.vscode/sftp.json\":\"sftp\",\"/actuator/env\":\"actuator_env\",\"/backup.sql\":\"sql\",\"/database.sql\":\"sql\",\"/db.sql\":\"sql\",\"/dump.sql\":\"sql\",\"/id_rsa\":\"ssh\",\"/sftp-config.json\":\"sftp\",\"/wp-config.php\":\"php\",\"/wp-config.php.bak\":\"php\",\"/wp-config.php.old\":\"php\"},\"world\":[[\"db.internal\",\"db01.internal\",\"pg.internal\",\"sql.internal\",\"database.internal\",\"db-primary.internal\",\"rds.internal\",\"dbhost.internal\"],[\"app\",\"appuser\",\"webapp\",\"svc_app\",\"api\",\"backend\",\"service\",\"web\"],[\"app\",\"appdb\",\"app_production\",\"main\",\"production\",\"core\",\"webapp\",\"service\"],[\"git.internal\",\"scm.internal\",\"gitlab.internal\",\"code.internal\"],[\"platform/app\",\"web/site\",\"backend/api\",\"infra/deploy\",\"team/service\",\"core/web\"],[\"ci\",\"deploy\",\"gitlab-ci\",\"builder\"],[\"main\",\"master\"]]}");
 const EDGE_DECOYS = DECOY_SPEC.paths;
+// Paths nobody who uses an application asks for, besides the exact ones in the table above: a copy of a secret file under
+// another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
+// A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
+// pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
+const NEVER_SHOWN_RX = /^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/\.env\.(?:example|sample|dist|template)$/;
+const NEVER_FILES = [
+  ['env', /\/\.env(?:[._-][a-z0-9_.-]*)?~?$/],
+  ['git_config', /\/\.git(?:\/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:\/.*)?)?)?$/],
+  ['ssh', /\/\.ssh\/|\/id_(?:rsa|dsa|ecdsa|ed25519)$/],
+  ['aws_credentials', /\/\.aws\//],
+  ['kube', /\/\.kube\//],
+  ['docker', /\/\.docker\//],
+  ['svn', /\/\.(?:svn|hg)\//],
+  ['npmrc', /\/\.npmrc$/],
+  ['htpasswd', /\/\.htpasswd$/],
+  ['php', /\/wp-config\.php(?:[.~_-][a-z0-9~]*)?$/],
+  ['sql', /\/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?$/],
+  ['sftp', /\/(?:\.vscode\/sftp|sftp-config)\.json$/],
+  ['env', /\/\.(?:pgpass|netrc|git-credentials|bash_history)$|\/\.gnupg\//],
+];
+const NEVER_ANYWHERE_RX = /(?:^|[\/\\=])\.\.(?:[\/\\]|%2f|%5c)|\/etc\/(?:passwd|shadow)|\/proc\/(?:self|[0-9]+)\/|(?:^|[\/\\])(?:win|boot)\.ini$|\/run\/secrets\/|169\.254\.169\.254|metadata\.google\.internal/;
+function neverPath(pl) {
+  if (NEVER_ANYWHERE_RX.test(pl)) return 'env';
+  for (let i = 0; i < NEVER_FILES.length; i++) {
+    if (NEVER_FILES[i][1].test(pl)) return NEVER_SHOWN_RX.test(pl) ? '' : NEVER_FILES[i][0];
+  }
+  return '';
+}
 const DECOY_KINDS = DECOY_SPEC.kinds;
 const DECOY_WORLD = DECOY_SPEC.world;
 const LEGACY_KINDS = { git: 'git_config', aws: 'aws_credentials', backup: 'env', actuator: 'actuator_env' };
@@ -2717,6 +2745,7 @@ export class Shield {
     this._decoyNotice = String(opts.decoyNotice ?? process.env.REDME_SHIELD_DECOY_NOTICE ?? '').replace(/[^\x20-\x7e]/g, ' ').slice(0, 200).trim();
     const pick = (v, env, allowed, dflt) => { const x = String(v ?? process.env[env] ?? '').trim().toLowerCase(); return allowed.includes(x) ? x : dflt; };
     this._scannerUa = pick(opts.scannerUa, 'REDME_SHIELD_SCANNER_UA', ['off', 'observe', 'block'], 'observe');
+    this._neverPaths = pick(opts.neverPaths, 'REDME_SHIELD_NEVER_PATHS', ['off', 'on'], 'on') === 'on';
     this._burst = pick(opts.burst, 'REDME_SHIELD_BURST', ['off', 'observe', 'quarantine'], 'observe');
     this._burstThreshold = Math.max(10, Math.min(100000, Number(opts.burstThreshold) || 120));
     this._uaScope = pick(opts.quarantineScope, 'REDME_SHIELD_QUARANTINE_SCOPE', ['ip', 'ip+ua'], 'ip') === 'ip+ua';
@@ -4160,6 +4189,10 @@ export class Shield {
       if (!kind) {
         const prefs = this._lists.dynamicPrefixes;
         for (let i = 0; i < prefs.length; i++) if (pl.startsWith(prefs[i])) { kind = 'env'; break; }
+      }
+      if (!kind && this._neverPaths) {
+        kind = neverPath(pl);
+        if (kind && sentByBrowser(headers)) kind = '';
       }
       if (kind && this._mayAct('decoy', ip, scope, pl, req, test)) {
         const deceive = this.mirageMode === 'deceive';

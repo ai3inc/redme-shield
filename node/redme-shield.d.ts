@@ -79,6 +79,8 @@ export interface ShieldOptions {
   blockResponse?: { status?: number; contentType?: string; body?: string };
   /** Default User-Agents of public scanning tools: "observe" (default: report only), "block", or "off". */
   scannerUa?: 'observe' | 'block' | 'off';
+  /** Paths no user of an application asks for (`/app/.env.staging`, `/../../etc/passwd`), besides the decoy paths: "on" (default) handles them like a decoy path, "off" leaves them to the application. */
+  neverPaths?: 'on' | 'off';
   /** 404 / 401 bursts per address: "observe" (default: report only), "quarantine", or "off". */
   burst?: 'observe' | 'quarantine' | 'off';
   /** 404 / 401 answers per address per minute that count as a burst (default 120). */

@@ -225,7 +225,7 @@ test('real paths are never decoys: existing files, the running script, presets, 
         T::eq($hit($s, '/wp-config.php'), 'pass', 'the script the web server is running');
         T::eq($s->blocked(['ip' => '203.0.113.10']), false, 'and the visitor is not quarantined');
         T::eq($hit($s, '/dump.sql', '203.0.113.11'), 200, 'a path that does not exist is still a decoy');
-        T::eq($hit($s, '/../backup.sql', '203.0.113.12'), 'pass');
+        T::eq($hit($s, '/../backup.sql', '203.0.113.12'), 200, 'a path that climbs out of the web root is no file of the application');
         T::eq($s->stats()['realPathSkipped'], 2);
         // A rule server (or a configuration mistake) names real WordPress paths as decoys.
         $lists = ['dynamic_decoys' => ['/wp-login.php' => 'env', '/xmlrpc.php' => 'env', '/blog/wp-login.php' => 'env', '/wp-content/uploads/2026/12/a.jpg' => 'env'], 'dynamic_prefixes' => ['/wp-json/wp/', '/wp-admin/']];

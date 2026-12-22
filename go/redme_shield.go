@@ -129,6 +129,59 @@ func init() {
 	}
 }
 
+// Paths nobody who uses an application asks for, besides the exact ones in the table above: a copy of a secret file under
+// another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
+// A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
+// pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
+var neverShownRx = regexp.MustCompile(`^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/\.env\.(?:example|sample|dist|template)$`)
+var neverFiles = []struct {
+	kind string
+	rx   *regexp.Regexp
+}{
+	{"env", regexp.MustCompile(`/\.env(?:[._-][a-z0-9_.-]*)?~?$`)},
+	{"git_config", regexp.MustCompile(`/\.git(?:/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:/.*)?)?)?$`)},
+	{"ssh", regexp.MustCompile(`/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)$`)},
+	{"aws_credentials", regexp.MustCompile(`/\.aws/`)},
+	{"kube", regexp.MustCompile(`/\.kube/`)},
+	{"docker", regexp.MustCompile(`/\.docker/`)},
+	{"svn", regexp.MustCompile(`/\.(?:svn|hg)/`)},
+	{"npmrc", regexp.MustCompile(`/\.npmrc$`)},
+	{"htpasswd", regexp.MustCompile(`/\.htpasswd$`)},
+	{"php", regexp.MustCompile(`/wp-config\.php(?:[.~_-][a-z0-9~]*)?$`)},
+	{"sql", regexp.MustCompile(`/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?$`)},
+	{"sftp", regexp.MustCompile(`/(?:\.vscode/sftp|sftp-config)\.json$`)},
+	{"env", regexp.MustCompile(`/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/`)},
+}
+var neverAnywhereRx = regexp.MustCompile(`(?:^|[/\\=])\.\.(?:[/\\]|%2f|%5c)|/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal`)
+
+// Every pattern above needs one of these; looking for them is cheaper than running the patterns on ordinary paths.
+var neverHints = []string{"/.", "..", "/id_", ".sql", "wp-config", "/etc/", "/proc/", ".ini", "/run/", "169.254.", "metadata.", "sftp-config"}
+
+func neverPath(pl string) string {
+	hint := false
+	for _, h := range neverHints {
+		if strings.Contains(pl, h) {
+			hint = true
+			break
+		}
+	}
+	if !hint {
+		return ""
+	}
+	if neverAnywhereRx.MatchString(pl) {
+		return "env"
+	}
+	for i := range neverFiles {
+		if neverFiles[i].rx.MatchString(pl) {
+			if neverShownRx.MatchString(pl) {
+				return ""
+			}
+			return neverFiles[i].kind
+		}
+	}
+	return ""
+}
+
 var legacyKinds = map[string]string{"git": "git_config", "aws": "aws_credentials", "backup": "env", "actuator": "actuator_env"}
 var noticePrefix = map[string]string{"env": "# ", "aws_credentials": "# ", "php": "// ", "sql": "-- "}
 
@@ -1762,6 +1815,7 @@ type Options struct {
 	BlockStatus        int    // refusal status (default 403)
 	BlockContentType   string // refusal content type (default text/plain; charset=utf-8)
 	BlockBody          string // refusal body (default "Forbidden\n")
+	NeverPaths         string // "on" (default: paths nobody asks an application for are handled like a decoy path) or "off"
 	ScannerUA          string // "observe" (default: report only), "block" or "off"
 	Burst              string // 404/401 bursts per address: "observe" (default), "quarantine" or "off"
 	BurstThreshold     int    // 404/401 answers per address per minute that count as a burst (default 120)
@@ -1954,6 +2008,7 @@ type Shield struct {
 	forbidden   decision
 	decoyNotice string
 	scannerUA   string
+	neverOff    bool
 	burstMode   string
 	burstLimit  int
 	uaScope     bool
@@ -2080,6 +2135,7 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.DecoyNotice = os.Getenv("REDME_SHIELD_DECOY_NOTICE")
 	o.ScannerUA = os.Getenv("REDME_SHIELD_SCANNER_UA")
 	o.Burst = os.Getenv("REDME_SHIELD_BURST")
+	o.NeverPaths = os.Getenv("REDME_SHIELD_NEVER_PATHS")
 	o.QuarantineScope = os.Getenv("REDME_SHIELD_QUARANTINE_SCOPE")
 	o.QuarantineEscalate = envFlag("REDME_SHIELD_QUARANTINE_ESCALATE")
 	o.QuarantineWiden = os.Getenv("REDME_SHIELD_QUARANTINE_WIDEN")
@@ -2285,6 +2341,7 @@ func NewWithOptions(o Options) *Shield {
 		return dflt
 	}
 	sh.scannerUA = pick(o.ScannerUA, []string{"off", "observe", "block"}, "observe")
+	sh.neverOff = pick(o.NeverPaths, []string{"off", "on"}, "on") == "off"
 	sh.burstMode = pick(o.Burst, []string{"off", "observe", "quarantine"}, "observe")
 	sh.burstLimit = o.BurstThreshold
 	if sh.burstLimit < 10 {
@@ -5447,6 +5504,11 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 					kind = "env"
 					break
 				}
+			}
+		}
+		if kind == "" && !s.neverOff {
+			if kind = neverPath(pl); kind != "" && sentByBrowser(r, true) {
+				kind = ""
 			}
 		}
 		if kind != "" && s.mayAct("decoy", ip, scope, pl, r, test) {

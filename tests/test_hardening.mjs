@@ -31,6 +31,7 @@ function mkShield(cfg = {}, extra = {}) {
   if (cfg.seed) o.seed = cfg.seed;
   if (cfg.decoy_notice) o.decoyNotice = cfg.decoy_notice;
   if (cfg.scanner_ua) o.scannerUa = cfg.scanner_ua;
+  if (cfg.never_paths) o.neverPaths = cfg.never_paths;
   if (cfg.quarantine_scope) o.quarantineScope = cfg.quarantine_scope;
   if (cfg.block_status) o.blockResponse = { status: cfg.block_status, body: cfg.block_body };
   if (cfg.protected_header) o.isProtected = (req) => Boolean(req.headers[cfg.protected_header]);

@@ -29,7 +29,7 @@ def mk_shield(cfg=None, **extra):
     for src, dst in (("mode", "mode"), ("mirage_mode", "mirage_mode"), ("trust_proxy_hops", "trust_proxy_hops"),
                      ("trusted_proxies", "trusted_proxies"), ("client_ip_header", "client_ip_header"),
                      ("allow_paths", "allow_paths"), ("allow_ips", "allow_ips"), ("test_token", "test_token"), ("seed", "seed"),
-                     ("decoy_notice", "decoy_notice"), ("scanner_ua", "scanner_ua"), ("quarantine_scope", "quarantine_scope")):
+                     ("decoy_notice", "decoy_notice"), ("scanner_ua", "scanner_ua"), ("never_paths", "never_paths"), ("quarantine_scope", "quarantine_scope")):
         if cfg.get(src):
             kw[dst] = cfg[src]
     if cfg.get("trust_proxy") is False:

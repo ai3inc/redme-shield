@@ -25,7 +25,7 @@ function mk_opts(array $cfg, array $extra = []): array
 {
     $o = $extra + ['store' => new MemoryStore(), 'background' => 'off'];
     $map = ['mode' => 'mode', 'mirage_mode' => 'mirageMode', 'trust_proxy_hops' => 'trustProxyHops', 'trusted_proxies' => 'trustedProxies', 'client_ip_header' => 'clientIpHeader',
-        'allow_paths' => 'allowPaths', 'allow_ips' => 'allowIps', 'test_token' => 'testToken', 'seed' => 'seed', 'decoy_notice' => 'decoyNotice', 'scanner_ua' => 'scannerUa', 'quarantine_scope' => 'quarantineScope'];
+        'allow_paths' => 'allowPaths', 'allow_ips' => 'allowIps', 'test_token' => 'testToken', 'seed' => 'seed', 'decoy_notice' => 'decoyNotice', 'scanner_ua' => 'scannerUa', 'never_paths' => 'neverPaths', 'quarantine_scope' => 'quarantineScope'];
     foreach ($map as $from => $to) {
         if (!empty($cfg[$from])) {
             $o[$to] = $cfg[$from];

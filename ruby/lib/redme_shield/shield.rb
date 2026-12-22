@@ -141,6 +141,7 @@ module RedmeShield
         allowed.include?(x) ? x : dflt
       end
       @scanner_ua = pick.call(opts[:scanner_ua], 'REDME_SHIELD_SCANNER_UA', %w[off observe block], 'observe')
+      @never_paths = pick.call(opts[:never_paths], 'REDME_SHIELD_NEVER_PATHS', %w[off on], 'on') == 'on'
       @burst = pick.call(opts[:burst], 'REDME_SHIELD_BURST', %w[off observe quarantine], 'observe')
       bt = opts[:burst_threshold].to_i
       @burst_threshold = [[bt.zero? ? 120 : bt, 10].max, 100_000].min
@@ -1585,6 +1586,10 @@ module RedmeShield
         kind = @extra_decoys[pl] || lists[:dynamic_decoys][pl] || EDGE_DECOYS[pl]
         exact_decoy = !kind.nil?
         kind ||= 'env' if lists[:dynamic_prefixes].any? { |pref| pl.start_with?(pref) }
+        if kind.nil? && @never_paths
+          kind = never_path(pl)
+          kind = nil if kind && sent_by_browser?(headers)
+        end
         if kind && (@real_path || !@public_dir.empty?) && real_path?(raw)
           # The application serves this path itself: no decoy, no quarantine. Counted, and said once.
           @lock.synchronize { @c[:real_path] += 1 }
@@ -1621,6 +1626,13 @@ module RedmeShield
       end
       @lock.synchronize { @c[:passed] += 1 }
       nil
+    end
+
+    def never_path(pl)
+      return 'env' if NEVER_ANYWHERE_RX.match?(pl)
+
+      hit = NEVER_FILES.find { |f| f[1].match?(pl) }
+      hit && !NEVER_SHOWN_RX.match?(pl) ? hit[0] : nil
     end
 
     # Which scanner signature a User-Agent carries ('' = none). Remembered per distinct string (bounded).

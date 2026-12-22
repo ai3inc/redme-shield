@@ -36,6 +36,27 @@ module RedmeShield
   EDGE_DECOYS = DECOY_SPEC['paths'].freeze
   DECOY_KINDS = DECOY_SPEC['kinds'].freeze
   DECOY_WORLD = DECOY_SPEC['world'].freeze
+  # Paths nobody who uses an application asks for, besides the exact ones in the table above: a copy of a secret file under
+  # another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
+  # A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
+  # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
+  NEVER_SHOWN_RX = %r~\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/\.env\.(?:example|sample|dist|template)\z~.freeze
+  NEVER_FILES = [
+    ['env', %r~/\.env(?:[._-][a-z0-9_.-]*)?\~?\z~],
+    ['git_config', %r~/\.git(?:/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:/.*)?)?)?\z~],
+    ['ssh', %r~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)\z~],
+    ['aws_credentials', %r~/\.aws/~],
+    ['kube', %r~/\.kube/~],
+    ['docker', %r~/\.docker/~],
+    ['svn', %r~/\.(?:svn|hg)/~],
+    ['npmrc', %r~/\.npmrc\z~],
+    ['htpasswd', %r~/\.htpasswd\z~],
+    ['php', %r~/wp-config\.php(?:[.\~_-][a-z0-9\~]*)?\z~],
+    ['sql', %r~/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?\z~],
+    ['sftp', %r~/(?:\.vscode/sftp|sftp-config)\.json\z~],
+    ['env', %r~/\.(?:pgpass|netrc|git-credentials|bash_history)\z|/\.gnupg/~],
+  ].freeze
+  NEVER_ANYWHERE_RX = %r~(?:\A|[/\\=])\.\.(?:[/\\]|%2f|%5c)|/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:\A|[/\\])(?:win|boot)\.ini\z|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~.freeze
   LEGACY_KINDS = { 'git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env' }.freeze
   NOTICE_PREFIX = { 'env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- ' }.freeze
   # Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.

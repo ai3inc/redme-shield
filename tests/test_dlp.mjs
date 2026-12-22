@@ -853,7 +853,7 @@ test('the path of a request does not switch the check off: a file extension coun
 });
 
 test('a path that is not settled is under no excluded prefix of the check', async () => {
-  const h = await paired({ dlpAllowPaths: ['/account/keys'] }, { skip_prefixes: ['/Downloads/'] });
+  const h = await paired({ dlpAllowPaths: ['/account/keys'], neverPaths: 'off' }, { skip_prefixes: ['/Downloads/'] });
   try {
     for (const url of ['/account/keys/new', '/account/keys/a;b', '/downloads/report', '/downloads/a;v=2/x']) assert.equal(respond(h.s, { url, body: BODY }).body, BODY, url);
     const unsettled = [

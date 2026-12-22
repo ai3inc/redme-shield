@@ -39,6 +39,27 @@ final class Shield
     public const LEGACY_KINDS = ['git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env'];
     public const NOTICE_PREFIX = ['env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- '];
     // Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.
+    // Paths nobody who uses an application asks for, besides the exact ones in the table above: a copy of a secret file under
+    // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
+    // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
+    // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
+    private const NEVER_SHOWN_RX = '~^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/\.env\.(?:example|sample|dist|template)$~D';
+    private const NEVER_FILES = [
+        ['env', '~/\.env(?:[._-][a-z0-9_.-]*)?\~?$~D'],
+        ['git_config', '~/\.git(?:/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:/.*)?)?)?$~D'],
+        ['ssh', '~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)$~D'],
+        ['aws_credentials', '~/\.aws/~D'],
+        ['kube', '~/\.kube/~D'],
+        ['docker', '~/\.docker/~D'],
+        ['svn', '~/\.(?:svn|hg)/~D'],
+        ['npmrc', '~/\.npmrc$~D'],
+        ['htpasswd', '~/\.htpasswd$~D'],
+        ['php', '~/wp-config\.php(?:[.\~_-][a-z0-9\~]*)?$~D'],
+        ['sql', '~/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?$~D'],
+        ['sftp', '~/(?:\.vscode/sftp|sftp-config)\.json$~D'],
+        ['env', '~/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/~D'],
+    ];
+    private const NEVER_ANYWHERE_RX = '~(?:^|[/\\\\=])\.\.(?:[/\\\\]|%2f|%5c)|/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~D';
     public const SCANNER_UA_RX = '/feroxbuster|gobuster|wpscan|whatweb|fuzz faster u fool|nikto|sqlmap|nuclei|dirbuster|wfuzz|masscan|zgrab|nmap scripting engine|\(\) \{ :;/i';
     public const SENSITIVE_QKEY_RX = '/(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$|token|secret|password|apikey|api_key)/i';
     public const SUBADDRESS_HOSTS = ['outlook.com', 'hotmail.com', 'live.com', 'icloud.com', 'me.com', 'proton.me', 'protonmail.com', 'fastmail.com', 'yahoo.com', 'naver.com', 'kakao.com', 'daum.net'];
@@ -154,6 +175,8 @@ final class Shield
     private $blockResponse = [];
     private $decoyNotice;
     private $scannerUa;
+    /** @var bool */
+    private $neverPaths;
     private $burst;
     private $burstThreshold;
     private $uaScope;
@@ -256,6 +279,7 @@ final class Shield
             return in_array($x, $allowed, true) ? $x : $dflt;
         };
         $this->scannerUa = $pick($opts['scannerUa'] ?? null, 'REDME_SHIELD_SCANNER_UA', ['off', 'observe', 'block'], 'observe');
+        $this->neverPaths = $pick($opts['neverPaths'] ?? null, 'REDME_SHIELD_NEVER_PATHS', ['off', 'on'], 'on') === 'on';
         $this->burst = $pick($opts['burst'] ?? null, 'REDME_SHIELD_BURST', ['off', 'observe', 'quarantine'], 'observe');
         $this->burstThreshold = max(10, min(100000, (int) ($opts['burstThreshold'] ?? 0) ?: 120));
         $this->uaScope = $pick($opts['quarantineScope'] ?? null, 'REDME_SHIELD_QUARANTINE_SCOPE', ['ip', 'ip+ua'], 'ip') === 'ip+ua';
@@ -2064,6 +2088,13 @@ final class Shield
                     }
                 }
             }
+            if ($kind === null && $this->neverPaths) {
+                $kind = self::neverPath($pl);
+                if ($kind !== null && self::sentByBrowser($headers)) {
+                    $kind = null;
+                }
+                $fromServer = $fromServer || $kind !== null;     // (the application's own routing is asked first here too)
+            }
             if ($kind !== null && $this->isRealPath($pl, $raw)) {
                 // The application serves this path itself: no decoy, no quarantine. Counted, and said once.
                 $this->bump('c', 'realPath');
@@ -2085,6 +2116,19 @@ final class Shield
             }
         }
         $this->c['passed']++;
+        return null;
+    }
+
+    private static function neverPath(string $pl): ?string
+    {
+        if (preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1) {
+            return 'env';
+        }
+        foreach (self::NEVER_FILES as $f) {
+            if (preg_match($f[1], $pl) === 1) {
+                return preg_match(self::NEVER_SHOWN_RX, $pl) === 1 ? null : $f[0];
+            }
+        }
         return null;
     }
 

@@ -74,6 +74,7 @@ type vecConfig struct {
 	Seed            string   `json:"seed"`
 	DecoyNotice     string   `json:"decoy_notice"`
 	ScannerUA       string   `json:"scanner_ua"`
+	NeverPaths      string   `json:"never_paths"`
 	QuarantineScope string   `json:"quarantine_scope"`
 	BlockStatus     int      `json:"block_status"`
 	BlockBody       string   `json:"block_body"`
@@ -129,7 +130,7 @@ func loadVectors(t *testing.T) vectors {
 func mkShield(c vecConfig) *Shield {
 	o := Options{Mode: c.Mode, MirageMode: c.MirageMode, TrustProxyHops: c.TrustProxyHops, TrustedProxies: c.TrustedProxies,
 		ClientIPHeader: c.ClientIPHeader, AllowPaths: c.AllowPaths, AllowIPs: c.AllowIPs, TestToken: c.TestToken, Disabled: c.Disabled,
-		Seed: c.Seed, DecoyNotice: c.DecoyNotice, ScannerUA: c.ScannerUA, QuarantineScope: c.QuarantineScope, BlockStatus: c.BlockStatus, BlockBody: c.BlockBody}
+		Seed: c.Seed, DecoyNotice: c.DecoyNotice, ScannerUA: c.ScannerUA, NeverPaths: c.NeverPaths, QuarantineScope: c.QuarantineScope, BlockStatus: c.BlockStatus, BlockBody: c.BlockBody}
 	if c.TrustProxy != nil && !*c.TrustProxy {
 		o.NoTrustProxy = true
 	}
