@@ -59,7 +59,7 @@ module RedmeShield
   NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)~.freeze
   # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
   # HTTP clients send as it stands.
-  NEVER_CLIMB_RX = %r~\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini\z~.freeze
+  NEVER_CLIMB_RX = %r~\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\z|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))\z)|/run/secrets/|(?:win|boot)\.ini\z~.freeze
   # Link previews and search engines fetch whatever address somebody posted.
   NEVER_PREVIEW_RX = %r~facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot~i.freeze
   LEGACY_KINDS = { 'git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env' }.freeze

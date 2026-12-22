@@ -110,7 +110,7 @@ _NEVER_FILES = (
 _NEVER_ANYWHERE_RX = re.compile(r"\A/etc/(?:passwd|shadow)-?\Z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\Z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\Z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\Z)")
 # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 # HTTP clients send as it stands.
-_NEVER_CLIMB_RX = re.compile(r"\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini\Z")
+_NEVER_CLIMB_RX = re.compile(r"\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\Z|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))\Z)|/run/secrets/|(?:win|boot)\.ini\Z")
 # Link previews and search engines fetch whatever address somebody posted.
 _NEVER_PREVIEW_RX = re.compile(r"facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot", re.I)
 _NEVER_SEP_RX = re.compile(r"[/\\]|%2f|%5c")

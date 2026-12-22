@@ -12,7 +12,8 @@
 - **One request for a path nobody asks an application for is enough.** Besides the 33 decoy paths, the same files under
   another name or in another folder (`/app/.env.staging`, `/blog/.git/index`, `/backups/dump.sql.gz`), paths that climb out
   of the web root to a system file, system files and the cloud metadata address are now answered with a decoy, and the address is blocked.
-  This is on after an upgrade. Requests a browser assembled, uploads, link previews and search engines, the pages of a file
+  This is on after an upgrade. Requests a browser assembled, uploads with PUT, link previews and search engines (by the name they give, so a scanner can
+  borrow it; the 33 exact paths ignore that name), the pages of a file
   browser, a code host or an object store, `.env.example`, a wrong relative link (`/../img/logo.png`) and (PHP, Ruby) paths
   your application serves go to your application as before. `allowPaths` exempts a path of your own;
   `neverPaths: 'off'` (Python and Ruby `never_paths`, Go `NeverPaths`, `REDME_SHIELD_NEVER_PATHS=off`) switches it off.

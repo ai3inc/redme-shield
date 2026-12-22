@@ -62,7 +62,7 @@ final class Shield
     private const NEVER_ANYWHERE_RX = '~^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)~D';
     // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
     // HTTP clients send as it stands.
-    private const NEVER_CLIMB_RX = '~\.\.(?:\\\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini$~D';
+    private const NEVER_CLIMB_RX = '~\.\.(?:\\\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))$)|/run/secrets/|(?:win|boot)\.ini$~D';
     // Link previews and search engines fetch whatever address somebody posted.
     private const NEVER_PREVIEW_RX = '~facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot~i';
     public const SCANNER_UA_RX = '/feroxbuster|gobuster|wpscan|whatweb|fuzz faster u fool|nikto|sqlmap|nuclei|dirbuster|wfuzz|masscan|zgrab|nmap scripting engine|\(\) \{ :;/i';

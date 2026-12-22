@@ -156,13 +156,14 @@ var neverAnywhereRx = regexp.MustCompile(`^/etc/(?:passwd|shadow)-?$|^/proc/(?:s
 
 // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 // HTTP clients send as it stands.
-var neverClimbRx = regexp.MustCompile(`\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini$`)
+var neverClimbRx = regexp.MustCompile(`\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))$)|/run/secrets/|(?:win|boot)\.ini$`)
 
 // Link previews and search engines fetch whatever address somebody posted.
 var neverPreviewRx = regexp.MustCompile(`(?i)(?:facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot)`)
 
 // Every pattern above needs one of these; looking for them is cheaper than running the patterns on ordinary paths.
-var neverHints = []string{"/.", "..", "/id_", ".sql", "wp-config", "/etc/", "/proc/", ".ini", "/run/", "169.254.", "metadata.", "sftp-config"}
+// The first four have no dot.
+var neverHints = []string{"/id_", "/etc/", "/proc/", "/run/", "/.", "..", ".sql", "wp-config", ".ini", "169.254.", "metadata.", "sftp-config"}
 
 var neverSep = strings.NewReplacer("\\", "/", "%2f", "/", "%5c", "/")
 
@@ -190,8 +191,13 @@ func neverMethod(m string) bool {
 }
 
 func neverPath(pl string) string {
+	// Most paths have no dot, and then only four of the hints can stand in them.
 	hint := false
-	for _, h := range neverHints {
+	hints := neverHints
+	if strings.IndexByte(pl, '.') < 0 {
+		hints = neverHints[:4]
+	}
+	for _, h := range hints {
 		if strings.Contains(pl, h) {
 			hint = true
 			break
