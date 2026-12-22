@@ -51,7 +51,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "6.4.3"
+	SDKVersion = "6.5.0"
 )
 
 // Input bounds (identical in the Node.js, Python and Go engines): every per-request string is cut to these lengths

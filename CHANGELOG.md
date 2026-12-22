@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 6.5.0 — one request for a secret file is enough, and advice for your sign-up form
+
+### When you upgrade
+
+- Nothing has to be configured. The new path rule below is on: if your application serves such a path to tools on purpose,
+  name it in `allowPaths` first.
 
 ### Added (all five engines)
 
