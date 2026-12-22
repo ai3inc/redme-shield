@@ -91,12 +91,10 @@ _EDGE_DECOYS = _DECOY_SPEC["paths"]
 # another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
 # A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
 # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-_NEVER_SHOWN_RX = re.compile(
-    r"^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/"
-    r"|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|.*/\.env\.(?:example|sample|dist|template)\Z")
+_NEVER_SHOWN_RX = re.compile(r"\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\Z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\Z")
 _NEVER_FILES = (
     ("env", re.compile(r"/\.env(?:[._-][a-z0-9_.-]*)?~?\Z")),
-    ("git_config", re.compile(r"/\.git(?:/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:/.*)?)?)?\Z")),
+    ("git_config", re.compile(r"/\.git/?\Z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\Z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\Z)")),
     ("ssh", re.compile(r"/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)\Z")),
     ("aws_credentials", re.compile(r"/\.aws/")),
     ("kube", re.compile(r"/\.kube/")),
@@ -104,16 +102,17 @@ _NEVER_FILES = (
     ("svn", re.compile(r"/\.(?:svn|hg)/")),
     ("npmrc", re.compile(r"/\.npmrc\Z")),
     ("htpasswd", re.compile(r"/\.htpasswd\Z")),
-    ("php", re.compile(r"/wp-config\.php(?:[.~_-][a-z0-9~]*)?\Z")),
-    ("sql", re.compile(r"/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?\Z")),
+    ("php", re.compile(r"/wp-config\.php(?:[._-](?:bak|backup|old|orig|save|swp|txt|new|tmp|copy|dist|[0-9]+))?~?\Z")),
+    ("sql", re.compile(r"\A/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?\Z")),
     ("sftp", re.compile(r"/(?:\.vscode/sftp|sftp-config)\.json\Z")),
-    ("env", re.compile(r"/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/")),
+    ("env", re.compile(r"/\.(?:pgpass|netrc|git-credentials|bash_history)\Z|/\.gnupg/")),
 )
-_NEVER_ANYWHERE_RX = re.compile(
-    r"/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\])(?:win|boot)\.ini$"
-    r"|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal")
-
-
+_NEVER_ANYWHERE_RX = re.compile(r"\A/etc/(?:passwd|shadow)-?\Z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\Z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\Z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\Z)")
+# What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
+# HTTP clients send as it stands.
+_NEVER_CLIMB_RX = re.compile(r"\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini\Z")
+# Link previews and search engines fetch whatever address somebody posted.
+_NEVER_PREVIEW_RX = re.compile(r"facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot", re.I)
 _NEVER_SEP_RX = re.compile(r"[/\\]|%2f|%5c")
 
 
@@ -134,17 +133,17 @@ def _climbs_out(pl: str) -> bool:
 
 
 # Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
-_NEVER_HINT_RX = re.compile(r"/\.|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini$|/run/|169\.254\.|metadata\.")
+_NEVER_HINT_RX = re.compile(r"/\.|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini\Z|/run/|169\.254\.|metadata\.")
 
 
 def _never_path(pl: str) -> str:
     if not _NEVER_HINT_RX.search(pl):
         return ""
-    if _climbs_out(pl) or _NEVER_ANYWHERE_RX.search(pl):
+    if _NEVER_ANYWHERE_RX.search(pl) or (_NEVER_CLIMB_RX.search(pl) and _climbs_out(pl)):
         return "env"
     for kind, rx in _NEVER_FILES:
         if rx.search(pl):
-            return "" if _NEVER_SHOWN_RX.match(pl) else kind
+            return "" if _NEVER_SHOWN_RX.search(pl) else kind
     return ""
 
 
@@ -5144,7 +5143,9 @@ class Shield:
                 kind = "env"
             if not kind and self._never_paths:
                 kind = _never_path(pl)
-                if kind and _sent_by_browser(hdr):
+                # An upload names a file of the sender's own.
+                if kind and (str(method or "GET").upper() not in ("GET", "HEAD", "POST") or _NEVER_PREVIEW_RX.search(ua)
+                             or _sent_by_browser(hdr)):
                     kind = ""
             if kind and self._may_act("decoy", a, sa, sc, ssc, pl, req, test):
                 deceive = self.mirage_mode == "deceive"

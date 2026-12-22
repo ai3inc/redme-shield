@@ -133,13 +133,13 @@ func init() {
 // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
 // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
 // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-var neverShownRx = regexp.MustCompile(`^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/\.env\.(?:example|sample|dist|template)$`)
+var neverShownRx = regexp.MustCompile(`^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$`)
 var neverFiles = []struct {
 	kind string
 	rx   *regexp.Regexp
 }{
 	{"env", regexp.MustCompile(`/\.env(?:[._-][a-z0-9_.-]*)?~?$`)},
-	{"git_config", regexp.MustCompile(`/\.git(?:/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:/.*)?)?)?$`)},
+	{"git_config", regexp.MustCompile(`/\.git/?$|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|$)|^/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|$)`)},
 	{"ssh", regexp.MustCompile(`/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)$`)},
 	{"aws_credentials", regexp.MustCompile(`/\.aws/`)},
 	{"kube", regexp.MustCompile(`/\.kube/`)},
@@ -147,12 +147,19 @@ var neverFiles = []struct {
 	{"svn", regexp.MustCompile(`/\.(?:svn|hg)/`)},
 	{"npmrc", regexp.MustCompile(`/\.npmrc$`)},
 	{"htpasswd", regexp.MustCompile(`/\.htpasswd$`)},
-	{"php", regexp.MustCompile(`/wp-config\.php(?:[.~_-][a-z0-9~]*)?$`)},
-	{"sql", regexp.MustCompile(`/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?$`)},
+	{"php", regexp.MustCompile(`/wp-config\.php(?:[._-](?:bak|backup|old|orig|save|swp|txt|new|tmp|copy|dist|[0-9]+))?~?$`)},
+	{"sql", regexp.MustCompile(`^/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?$`)},
 	{"sftp", regexp.MustCompile(`/(?:\.vscode/sftp|sftp-config)\.json$`)},
 	{"env", regexp.MustCompile(`/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/`)},
 }
-var neverAnywhereRx = regexp.MustCompile(`/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal`)
+var neverAnywhereRx = regexp.MustCompile(`^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)`)
+
+// What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
+// HTTP clients send as it stands.
+var neverClimbRx = regexp.MustCompile(`\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini$`)
+
+// Link previews and search engines fetch whatever address somebody posted.
+var neverPreviewRx = regexp.MustCompile(`(?i)(?:facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot)`)
 
 // Every pattern above needs one of these; looking for them is cheaper than running the patterns on ordinary paths.
 var neverHints = []string{"/.", "..", "/id_", ".sql", "wp-config", "/etc/", "/proc/", ".ini", "/run/", "169.254.", "metadata.", "sftp-config"}
@@ -178,6 +185,10 @@ func climbsOut(pl string) bool {
 	return false
 }
 
+func neverMethod(m string) bool {
+	return m == "" || strings.EqualFold(m, "GET") || strings.EqualFold(m, "HEAD") || strings.EqualFold(m, "POST")
+}
+
 func neverPath(pl string) string {
 	hint := false
 	for _, h := range neverHints {
@@ -189,7 +200,7 @@ func neverPath(pl string) string {
 	if !hint {
 		return ""
 	}
-	if climbsOut(pl) || neverAnywhereRx.MatchString(pl) {
+	if neverAnywhereRx.MatchString(pl) || (neverClimbRx.MatchString(pl) && climbsOut(pl)) {
 		return "env"
 	}
 	for i := range neverFiles {
@@ -5528,7 +5539,8 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 			}
 		}
 		if kind == "" && !s.neverOff {
-			if kind = neverPath(pl); kind != "" && sentByBrowser(r, true) {
+			// An upload names a file of the sender's own.
+			if kind = neverPath(pl); kind != "" && (!neverMethod(r.Method) || neverPreviewRx.MatchString(ua) || sentByBrowser(r, true)) {
 				kind = ""
 			}
 		}

@@ -43,10 +43,10 @@ const EDGE_DECOYS = DECOY_SPEC.paths;
 // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
 // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
 // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-const NEVER_SHOWN_RX = /^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/\.env\.(?:example|sample|dist|template)$/;
+const NEVER_SHOWN_RX = /^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/-\/(?:raw|blob|blame|edit|tree|commits?)\/|\/repos\/[^\/]+\/[^\/]+\/(?:raw|media|contents|archive)\/|\/(?:contents|repository\/files)\/|\/v[0-9]+\/objects?\/|\/\.env\.(?:example|sample|dist|template)$|\/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$/;
 const NEVER_FILES = [
   ['env', /\/\.env(?:[._-][a-z0-9_.-]*)?~?$/],
-  ['git_config', /\/\.git(?:\/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:\/.*)?)?)?$/],
+  ['git_config', /\/\.git\/?$|\/\.git\/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:\/|$)|^\/\.git\/(?:head|objects|packed-refs|fetch_head|refs)(?:\/|$)/],
   ['ssh', /\/\.ssh\/|\/id_(?:rsa|dsa|ecdsa|ed25519)$/],
   ['aws_credentials', /\/\.aws\//],
   ['kube', /\/\.kube\//],
@@ -54,12 +54,17 @@ const NEVER_FILES = [
   ['svn', /\/\.(?:svn|hg)\//],
   ['npmrc', /\/\.npmrc$/],
   ['htpasswd', /\/\.htpasswd$/],
-  ['php', /\/wp-config\.php(?:[.~_-][a-z0-9~]*)?$/],
-  ['sql', /\/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?$/],
+  ['php', /\/wp-config\.php(?:[._-](?:bak|backup|old|orig|save|swp|txt|new|tmp|copy|dist|[0-9]+))?~?$/],
+  ['sql', /^\/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)\/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?$/],
   ['sftp', /\/(?:\.vscode\/sftp|sftp-config)\.json$/],
   ['env', /\/\.(?:pgpass|netrc|git-credentials|bash_history)$|\/\.gnupg\//],
 ];
-const NEVER_ANYWHERE_RX = /\/etc\/(?:passwd|shadow)|\/proc\/(?:self|[0-9]+)\/|(?:^|[\/\\])(?:win|boot)\.ini$|\/run\/secrets\/|169\.254\.169\.254|metadata\.google\.internal/;
+const NEVER_ANYWHERE_RX = /^\/etc\/(?:passwd|shadow)-?$|^\/proc\/(?:self\/|[0-9]+\/(?:environ|cmdline|maps)$)|^\/(?:c:\/)?(?:windows\/)?(?:win|boot)\.ini$|^\/run\/secrets\/|(?:169\.254\.169\.254|metadata\.google\.internal)\/(?:latest|computemetadata|metadata|opc|openstack)(?:\/|$)/;
+// What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
+// HTTP clients send as it stands.
+const NEVER_CLIMB_RX = /\.\.(?:\\|%2f|%5c)|\/etc\/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|\/etc\/(?:nginx|apache2|ssh|mysql)\/|\/proc\/(?:self|version|cpuinfo|[0-9]+\/)|\/run\/secrets\/|(?:win|boot)\.ini$/;
+// Link previews and search engines fetch whatever address somebody posted.
+const NEVER_PREVIEW_RX = /facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti\/|naverbot|daum|applebot/i;
 // True when the `..` of a path lead above the web root. A `..` that stays inside it can come from a client that joins
 // URLs badly.
 function climbsOut(pl) {
@@ -74,7 +79,7 @@ function climbsOut(pl) {
 const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\./;
 function neverPath(pl) {
   if (!NEVER_HINT_RX.test(pl)) return '';
-  if (climbsOut(pl) || NEVER_ANYWHERE_RX.test(pl)) return 'env';
+  if (NEVER_ANYWHERE_RX.test(pl) || (NEVER_CLIMB_RX.test(pl) && climbsOut(pl))) return 'env';
   for (let i = 0; i < NEVER_FILES.length; i++) {
     if (NEVER_FILES[i][1].test(pl)) return NEVER_SHOWN_RX.test(pl) ? '' : NEVER_FILES[i][0];
   }
@@ -4205,7 +4210,8 @@ export class Shield {
       }
       if (!kind && this._neverPaths) {
         kind = neverPath(pl);
-        if (kind && sentByBrowser(headers)) kind = '';
+        // An upload names a file of the sender's own.
+        if (kind && (!/^(?:get|head|post)$/i.test(method || 'GET') || NEVER_PREVIEW_RX.test(ua) || sentByBrowser(headers))) kind = '';
       }
       if (kind && this._mayAct('decoy', ip, scope, pl, req, test)) {
         const deceive = this.mirageMode === 'deceive';

@@ -1588,7 +1588,8 @@ module RedmeShield
         kind ||= 'env' if lists[:dynamic_prefixes].any? { |pref| pl.start_with?(pref) }
         if kind.nil? && @never_paths
           kind = never_path(pl)
-          kind = nil if kind && sent_by_browser?(headers)
+          # An upload names a file of the sender's own.
+          kind = nil if kind && (!['', 'GET', 'HEAD', 'POST'].include?(method.to_s.upcase) || NEVER_PREVIEW_RX.match?(ua) || sent_by_browser?(headers))
         end
         if kind && (@real_path || !@public_dir.empty?) && real_path?(raw)
           # The application serves this path itself: no decoy, no quarantine. Counted, and said once.
@@ -1646,7 +1647,7 @@ module RedmeShield
     end
 
     def never_path(pl)
-      return 'env' if climbs_out?(pl) || NEVER_ANYWHERE_RX.match?(pl)
+      return 'env' if NEVER_ANYWHERE_RX.match?(pl) || (NEVER_CLIMB_RX.match?(pl) && climbs_out?(pl))
 
       hit = NEVER_FILES.find { |f| f[1].match?(pl) }
       hit && !NEVER_SHOWN_RX.match?(pl) ? hit[0] : nil

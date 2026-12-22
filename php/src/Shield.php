@@ -43,10 +43,10 @@ final class Shield
     // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
     // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
     // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-    private const NEVER_SHOWN_RX = '~^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/\.env\.(?:example|sample|dist|template)$~D';
+    private const NEVER_SHOWN_RX = '~^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$~D';
     private const NEVER_FILES = [
         ['env', '~/\.env(?:[._-][a-z0-9_.-]*)?\~?$~D'],
-        ['git_config', '~/\.git(?:/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:/.*)?)?)?$~D'],
+        ['git_config', '~/\.git/?$|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|$)|^/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|$)~D'],
         ['ssh', '~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)$~D'],
         ['aws_credentials', '~/\.aws/~D'],
         ['kube', '~/\.kube/~D'],
@@ -54,12 +54,17 @@ final class Shield
         ['svn', '~/\.(?:svn|hg)/~D'],
         ['npmrc', '~/\.npmrc$~D'],
         ['htpasswd', '~/\.htpasswd$~D'],
-        ['php', '~/wp-config\.php(?:[.\~_-][a-z0-9\~]*)?$~D'],
-        ['sql', '~/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?$~D'],
+        ['php', '~/wp-config\.php(?:[._-](?:bak|backup|old|orig|save|swp|txt|new|tmp|copy|dist|[0-9]+))?\~?$~D'],
+        ['sql', '~^/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?$~D'],
         ['sftp', '~/(?:\.vscode/sftp|sftp-config)\.json$~D'],
         ['env', '~/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/~D'],
     ];
-    private const NEVER_ANYWHERE_RX = '~/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~D';
+    private const NEVER_ANYWHERE_RX = '~^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)~D';
+    // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
+    // HTTP clients send as it stands.
+    private const NEVER_CLIMB_RX = '~\.\.(?:\\\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini$~D';
+    // Link previews and search engines fetch whatever address somebody posted.
+    private const NEVER_PREVIEW_RX = '~facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot~i';
     public const SCANNER_UA_RX = '/feroxbuster|gobuster|wpscan|whatweb|fuzz faster u fool|nikto|sqlmap|nuclei|dirbuster|wfuzz|masscan|zgrab|nmap scripting engine|\(\) \{ :;/i';
     public const SENSITIVE_QKEY_RX = '/(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$|token|secret|password|apikey|api_key)/i';
     public const SUBADDRESS_HOSTS = ['outlook.com', 'hotmail.com', 'live.com', 'icloud.com', 'me.com', 'proton.me', 'protonmail.com', 'fastmail.com', 'yahoo.com', 'naver.com', 'kakao.com', 'daum.net'];
@@ -2090,7 +2095,8 @@ final class Shield
             }
             if ($kind === null && $this->neverPaths) {
                 $kind = self::neverPath($pl);
-                if ($kind !== null && self::sentByBrowser($headers)) {
+                // An upload names a file of the sender's own.
+                if ($kind !== null && (!in_array(strtoupper($method), ['', 'GET', 'HEAD', 'POST'], true) || preg_match(self::NEVER_PREVIEW_RX, $ua) === 1 || self::sentByBrowser($headers))) {
                     $kind = null;
                 }
                 $fromServer = $fromServer || $kind !== null;     // (the application's own routing is asked first here too)
@@ -2140,7 +2146,7 @@ final class Shield
 
     private static function neverPath(string $pl): ?string
     {
-        if (self::climbsOut($pl) || preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1) {
+        if (preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1 || (preg_match(self::NEVER_CLIMB_RX, $pl) === 1 && self::climbsOut($pl))) {
             return 'env';
         }
         foreach (self::NEVER_FILES as $f) {

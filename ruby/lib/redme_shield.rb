@@ -40,10 +40,10 @@ module RedmeShield
   # another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
   # A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
   # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-  NEVER_SHOWN_RX = %r~\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/\.env\.(?:example|sample|dist|template)\z~.freeze
+  NEVER_SHOWN_RX = %r~\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\z~.freeze
   NEVER_FILES = [
     ['env', %r~/\.env(?:[._-][a-z0-9_.-]*)?\~?\z~],
-    ['git_config', %r~/\.git(?:/(?:(?:config|head|index|logs|objects|packed-refs|commit_editmsg|orig_head|fetch_head|description|hooks|refs)(?:/.*)?)?)?\z~],
+    ['git_config', %r~/\.git/?\z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\z)~],
     ['ssh', %r~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)\z~],
     ['aws_credentials', %r~/\.aws/~],
     ['kube', %r~/\.kube/~],
@@ -51,12 +51,17 @@ module RedmeShield
     ['svn', %r~/\.(?:svn|hg)/~],
     ['npmrc', %r~/\.npmrc\z~],
     ['htpasswd', %r~/\.htpasswd\z~],
-    ['php', %r~/wp-config\.php(?:[.\~_-][a-z0-9\~]*)?\z~],
-    ['sql', %r~/(?:backup|database|db|dump)\.sql(?:\.[a-z0-9]+)?\z~],
+    ['php', %r~/wp-config\.php(?:[._-](?:bak|backup|old|orig|save|swp|txt|new|tmp|copy|dist|[0-9]+))?\~?\z~],
+    ['sql', %r~\A/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?\z~],
     ['sftp', %r~/(?:\.vscode/sftp|sftp-config)\.json\z~],
     ['env', %r~/\.(?:pgpass|netrc|git-credentials|bash_history)\z|/\.gnupg/~],
   ].freeze
-  NEVER_ANYWHERE_RX = %r~/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:\A|[/\\])(?:win|boot)\.ini\z|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~.freeze
+  NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)~.freeze
+  # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
+  # HTTP clients send as it stands.
+  NEVER_CLIMB_RX = %r~\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self|version|cpuinfo|[0-9]+/)|/run/secrets/|(?:win|boot)\.ini\z~.freeze
+  # Link previews and search engines fetch whatever address somebody posted.
+  NEVER_PREVIEW_RX = %r~facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot~i.freeze
   LEGACY_KINDS = { 'git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env' }.freeze
   NOTICE_PREFIX = { 'env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- ' }.freeze
   # Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.
