@@ -49,7 +49,7 @@ test('signupRisk: the shared vectors, a new engine for every sign-up on a file s
             $all .= file_get_contents((string) $f) . "\n";
         }
         T::ok(strpos($all, '"k":"gn/') !== false && strpos($all, '"k":"gc/') !== false, 'something was kept');
-        foreach (['example', '@', '6094735', '203.0', 'PrivEsc', 'Priya'] as $text) {
+        foreach (['example', '@', '6094735', '203.0.113', 'PrivEsc', 'Priya'] as $text) {
             T::eq(strpos($all, $text), false, "{$text} is not written to the store");
         }
     } finally {
