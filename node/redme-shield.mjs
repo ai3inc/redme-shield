@@ -59,9 +59,19 @@ const NEVER_FILES = [
   ['sftp', /\/(?:\.vscode\/sftp|sftp-config)\.json$/],
   ['env', /\/\.(?:pgpass|netrc|git-credentials|bash_history)$|\/\.gnupg\//],
 ];
-const NEVER_ANYWHERE_RX = /(?:^|[\/\\=])\.\.(?:[\/\\]|%2f|%5c)|\/etc\/(?:passwd|shadow)|\/proc\/(?:self|[0-9]+)\/|(?:^|[\/\\])(?:win|boot)\.ini$|\/run\/secrets\/|169\.254\.169\.254|metadata\.google\.internal/;
+const NEVER_ANYWHERE_RX = /\/etc\/(?:passwd|shadow)|\/proc\/(?:self|[0-9]+)\/|(?:^|[\/\\])(?:win|boot)\.ini$|\/run\/secrets\/|169\.254\.169\.254|metadata\.google\.internal/;
+// True when the `..` of a path lead above the web root. A `..` that stays inside it can come from a client that joins
+// URLs badly.
+function climbsOut(pl) {
+  if (!pl.includes('..')) return false;
+  let depth = 0;
+  for (const s of pl.split(/[\/\\]|%2f|%5c/)) {
+    if (s === '..') { if (--depth < 0) return true; } else if (s !== '' && s !== '.') depth++;
+  }
+  return false;
+}
 function neverPath(pl) {
-  if (NEVER_ANYWHERE_RX.test(pl)) return 'env';
+  if (climbsOut(pl) || NEVER_ANYWHERE_RX.test(pl)) return 'env';
   for (let i = 0; i < NEVER_FILES.length; i++) {
     if (NEVER_FILES[i][1].test(pl)) return NEVER_SHOWN_RX.test(pl) ? '' : NEVER_FILES[i][0];
   }

@@ -59,7 +59,7 @@ final class Shield
         ['sftp', '~/(?:\.vscode/sftp|sftp-config)\.json$~D'],
         ['env', '~/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/~D'],
     ];
-    private const NEVER_ANYWHERE_RX = '~(?:^|[/\\\\=])\.\.(?:[/\\\\]|%2f|%5c)|/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~D';
+    private const NEVER_ANYWHERE_RX = '~/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~D';
     public const SCANNER_UA_RX = '/feroxbuster|gobuster|wpscan|whatweb|fuzz faster u fool|nikto|sqlmap|nuclei|dirbuster|wfuzz|masscan|zgrab|nmap scripting engine|\(\) \{ :;/i';
     public const SENSITIVE_QKEY_RX = '/(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$|token|secret|password|apikey|api_key)/i';
     public const SUBADDRESS_HOSTS = ['outlook.com', 'hotmail.com', 'live.com', 'icloud.com', 'me.com', 'proton.me', 'protonmail.com', 'fastmail.com', 'yahoo.com', 'naver.com', 'kakao.com', 'daum.net'];
@@ -2119,9 +2119,28 @@ final class Shield
         return null;
     }
 
+    /** True when the `..` of a path lead above the web root. A `..` that stays inside it can come from a client that joins URLs badly. */
+    private static function climbsOut(string $pl): bool
+    {
+        if (strpos($pl, '..') === false) {
+            return false;
+        }
+        $depth = 0;
+        foreach (explode('/', str_replace(['\\', '%2f', '%5c'], '/', $pl)) as $s) {
+            if ($s === '..') {
+                if (--$depth < 0) {
+                    return true;
+                }
+            } elseif ($s !== '' && $s !== '.') {
+                $depth++;
+            }
+        }
+        return false;
+    }
+
     private static function neverPath(string $pl): ?string
     {
-        if (preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1) {
+        if (self::climbsOut($pl) || preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1) {
             return 'env';
         }
         foreach (self::NEVER_FILES as $f) {

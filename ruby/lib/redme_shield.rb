@@ -56,7 +56,7 @@ module RedmeShield
     ['sftp', %r~/(?:\.vscode/sftp|sftp-config)\.json\z~],
     ['env', %r~/\.(?:pgpass|netrc|git-credentials|bash_history)\z|/\.gnupg/~],
   ].freeze
-  NEVER_ANYWHERE_RX = %r~(?:\A|[/\\=])\.\.(?:[/\\]|%2f|%5c)|/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:\A|[/\\])(?:win|boot)\.ini\z|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~.freeze
+  NEVER_ANYWHERE_RX = %r~/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:\A|[/\\])(?:win|boot)\.ini\z|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal~.freeze
   LEGACY_KINDS = { 'git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env' }.freeze
   NOTICE_PREFIX = { 'env' => '# ', 'aws_credentials' => '# ', 'php' => '// ', 'sql' => '-- ' }.freeze
   # Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.

@@ -1628,8 +1628,25 @@ module RedmeShield
       nil
     end
 
+    # True when the `..` of a path lead above the web root. A `..` that stays inside it can come from a client that joins
+    # URLs badly.
+    def climbs_out?(pl)
+      return false unless pl.include?('..')
+
+      depth = 0
+      pl.split(%r{[/\\]|%2f|%5c}).each do |s|
+        if s == '..'
+          depth -= 1
+          return true if depth.negative?
+        elsif s != '' && s != '.'
+          depth += 1
+        end
+      end
+      false
+    end
+
     def never_path(pl)
-      return 'env' if NEVER_ANYWHERE_RX.match?(pl)
+      return 'env' if climbs_out?(pl) || NEVER_ANYWHERE_RX.match?(pl)
 
       hit = NEVER_FILES.find { |f| f[1].match?(pl) }
       hit && !NEVER_SHOWN_RX.match?(pl) ? hit[0] : nil

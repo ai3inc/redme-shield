@@ -110,12 +110,31 @@ _NEVER_FILES = (
     ("env", re.compile(r"/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/")),
 )
 _NEVER_ANYWHERE_RX = re.compile(
-    r"(?:^|[/\\=])\.\.(?:[/\\]|%2f|%5c)|/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\])(?:win|boot)\.ini$"
+    r"/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\])(?:win|boot)\.ini$"
     r"|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal")
 
 
+_NEVER_SEP_RX = re.compile(r"[/\\]|%2f|%5c")
+
+
+def _climbs_out(pl: str) -> bool:
+    """True when the `..` of a path lead above the web root. A `..` that stays inside it can come from a client that
+    joins URLs badly."""
+    if ".." not in pl:
+        return False
+    depth = 0
+    for s in _NEVER_SEP_RX.split(pl):
+        if s == "..":
+            depth -= 1
+            if depth < 0:
+                return True
+        elif s and s != ".":
+            depth += 1
+    return False
+
+
 def _never_path(pl: str) -> str:
-    if _NEVER_ANYWHERE_RX.search(pl):
+    if _climbs_out(pl) or _NEVER_ANYWHERE_RX.search(pl):
         return "env"
     for kind, rx in _NEVER_FILES:
         if rx.search(pl):

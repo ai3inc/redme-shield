@@ -152,10 +152,31 @@ var neverFiles = []struct {
 	{"sftp", regexp.MustCompile(`/(?:\.vscode/sftp|sftp-config)\.json$`)},
 	{"env", regexp.MustCompile(`/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/`)},
 }
-var neverAnywhereRx = regexp.MustCompile(`(?:^|[/\\=])\.\.(?:[/\\]|%2f|%5c)|/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal`)
+var neverAnywhereRx = regexp.MustCompile(`/etc/(?:passwd|shadow)|/proc/(?:self|[0-9]+)/|(?:^|[/\\])(?:win|boot)\.ini$|/run/secrets/|169\.254\.169\.254|metadata\.google\.internal`)
 
 // Every pattern above needs one of these; looking for them is cheaper than running the patterns on ordinary paths.
 var neverHints = []string{"/.", "..", "/id_", ".sql", "wp-config", "/etc/", "/proc/", ".ini", "/run/", "169.254.", "metadata.", "sftp-config"}
+
+var neverSep = strings.NewReplacer("\\", "/", "%2f", "/", "%5c", "/")
+
+// climbsOut: the ".." of a path lead above the web root. A ".." that stays inside it can come from a client that joins
+// URLs badly.
+func climbsOut(pl string) bool {
+	if !strings.Contains(pl, "..") {
+		return false
+	}
+	depth := 0
+	for _, s := range strings.Split(neverSep.Replace(pl), "/") {
+		if s == ".." {
+			if depth--; depth < 0 {
+				return true
+			}
+		} else if s != "" && s != "." {
+			depth++
+		}
+	}
+	return false
+}
 
 func neverPath(pl string) string {
 	hint := false
@@ -168,7 +189,7 @@ func neverPath(pl string) string {
 	if !hint {
 		return ""
 	}
-	if neverAnywhereRx.MatchString(pl) {
+	if climbsOut(pl) || neverAnywhereRx.MatchString(pl) {
 		return "env"
 	}
 	for i := range neverFiles {
