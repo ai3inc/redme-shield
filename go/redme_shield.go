@@ -2045,12 +2045,12 @@ type Shield struct {
 	watchLines       map[string]*watchLine
 	watchOrder       []string
 
-	ck          []byte
-	pfx         string
-	seeded      bool
-	issued      map[string]string
-	forbidden   decision
-	decoyNotice string
+	ck           []byte
+	pfx          string
+	seeded       bool
+	issued       map[string]string
+	forbidden    decision
+	decoyNotice  string
 	scannerUA    string
 	headlessUA   string
 	neverOff     bool
@@ -2075,11 +2075,11 @@ type Shield struct {
 	vis          visState
 	cScannerUA   atomic.Int64
 	cHeadlessUA  atomic.Int64
-	cCanarySeen atomic.Int64
-	cViaBrowser atomic.Int64
-	cBursts     atomic.Int64
-	cSuppressed atomic.Int64
-	crw         crawlerState
+	cCanarySeen  atomic.Int64
+	cViaBrowser  atomic.Int64
+	cBursts      atomic.Int64
+	cSuppressed  atomic.Int64
+	crw          crawlerState
 
 	dlpOn          bool
 	dlpLocal       string // the local setting: "off", "detect" or "swap"
