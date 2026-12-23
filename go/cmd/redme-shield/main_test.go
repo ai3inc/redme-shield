@@ -302,7 +302,7 @@ func TestHelpShowsTheThreePlansOfTheReadmeWithTheirPricesAndThePointerToTheLates
 			t.Errorf("the help does not show %q:\n%s", want, help)
 		}
 	}
-	if !strings.HasPrefix(help, "Redme Shield CLI v6.5.0 — open-source AI hacking shield\n") {
+	if !strings.HasPrefix(help, "Redme Shield CLI v6.5.1 — open-source AI hacking shield\n") {
 		t.Errorf("first line:\n%s", help)
 	}
 	if !strings.Contains(help, "\n  Latest prices: https://redme.ai\n\nCommands") || !strings.HasSuffix(strings.TrimRight(help, "\n"), "\nCloud connection: see https://redme.ai") {

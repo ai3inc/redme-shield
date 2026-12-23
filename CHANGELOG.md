@@ -1,5 +1,26 @@
 # Changelog
 
+## 6.5.1 — headless browser blocking and least-privilege bypass headers
+
+### When you upgrade
+
+- Nothing has to be configured. `headlessUa` defaults to `observe`, so existing Playwright/Cypress suites and synthetic
+  monitors keep working until you opt in to blocking.
+
+### Added (all five engines)
+
+- **Explicit headless browser User-Agent detection and opt-in blocking (`headlessUa` / `REDME_SHIELD_HEADLESS_UA`).**
+  Matches `HeadlessChrome`, `Playwright`, `Puppeteer`, `Selenium`, `PhantomJS`, `chromedp`, `Cypress`, and `WebDriver`
+  (`'observe'` by default, `'block'` to refuse with 403, `'off'` to disable). Known crawlers, `allowIps`, and
+  `isProtected` callers pass as before, and hits are counted in `stats().headlessUa` (`headless_ua`) and reported as
+  `headless_ua` events (rate-limited per address).
+- **Least-privilege bypass token for authorized automation (`bypassToken` / `REDME_SHIELD_BYPASS_TOKEN`).**
+  Requests carrying a valid `x-redme-shield-bypass` header (16+ character secret) are exempt from `headlessUa` **only** —
+  decoys, canaries, quarantine, `scannerUa`, and DLP stay active so a leaked header can never weaken security rules.
+  Supports 5-minute HMAC-signed headers (`v1.<unix_ts>.<hmac>`) minted with `mintHeadlessBypass` / `mint_headless_bypass`
+  / `MintHeadlessBypass` / `Shield::mintHeadlessBypass` / `RedmeShield.mint_headless_bypass` so the raw secret never
+  travels in headers or logs.
+
 ## 6.5.0 — one request for a secret file is enough, and advice for your sign-up form
 
 ### When you upgrade

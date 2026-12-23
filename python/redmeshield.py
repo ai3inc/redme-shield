@@ -57,7 +57,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "6.5.0"
+SDK_VERSION = "6.5.1"
 __version__ = SDK_VERSION
 
 _MAX_RESP_BYTES = 4 * 1024 * 1024
