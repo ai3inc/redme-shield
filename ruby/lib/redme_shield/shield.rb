@@ -88,6 +88,8 @@ module RedmeShield
       @is_protected = opts[:is_protected].respond_to?(:call) ? opts[:is_protected] : nil
       tt = (opts.key?(:test_token) ? opts[:test_token] : env['REDME_SHIELD_TEST_TOKEN']).to_s
       @test_digest = tt.length >= 16 ? OpenSSL::Digest::SHA256.digest(tt) : nil
+      bt = (opts.key?(:bypass_token) ? opts[:bypass_token] : env['REDME_SHIELD_BYPASS_TOKEN']).to_s.strip
+      @bypass_digest = bt.length >= 16 ? OpenSSL::Digest::SHA256.digest(bt) : nil
 
       @lists = compile_lists({})
       @quarantine = {}
@@ -141,6 +143,7 @@ module RedmeShield
         allowed.include?(x) ? x : dflt
       end
       @scanner_ua = pick.call(opts[:scanner_ua], 'REDME_SHIELD_SCANNER_UA', %w[off observe block], 'observe')
+      @headless_ua = pick.call(opts[:headless_ua], 'REDME_SHIELD_HEADLESS_UA', %w[off observe block], 'observe')
       @never_paths = pick.call(opts[:never_paths], 'REDME_SHIELD_NEVER_PATHS', %w[off on], 'on') == 'on'
       @burst = pick.call(opts[:burst], 'REDME_SHIELD_BURST', %w[off observe quarantine], 'observe')
       bt = opts[:burst_threshold].to_i
@@ -157,13 +160,15 @@ module RedmeShield
       @mask_ips = opts[:mask_ips] == true || RedmeShield.env_flag(env['REDME_SHIELD_MASK_IPS'])
       @strikes = {}
       @scanner_seen = {}
+      @headless_seen = {}
       @ua_sig = {}
+      @hl_sig = {}
       @bursts = {}
       @recent = []
       t = now_ms
       @vis = { quarantined: [], qn: 0, decoy: 0, canary: 0, seen: 0, scanner: 0, scanner_req: 0, burst: 0, refused: 0, crawler: 0, tokens: 30.0, refill: t, suppressed: 0, timer: nil,
                b_canary: { tokens: 10.0, refill: t }, b_quarantine: { tokens: 10.0, refill: t }, b_crawler: { tokens: 10.0, refill: t } }
-      @cv = { scanner_ua: 0, bursts: 0, canary_seen: 0, decoy_browser: 0 }
+      @cv = { scanner_ua: 0, headless_ua: 0, bursts: 0, canary_seen: 0, decoy_browser: 0 }
       # Paths the application serves itself are never decoys (see real_path?).
       @real_path = opts[:real_path].respond_to?(:call) ? opts[:real_path] : nil
       @public_dir = opts[:public_dir].to_s.sub(%r{/+\z}, '')
@@ -1222,6 +1227,26 @@ module RedmeShield
       OpenSSL.fixed_length_secure_compare(OpenSSL::Digest::SHA256.digest(got), @test_digest)
     end
 
+    def bypass_request?(headers)
+      return false unless @bypass_digest
+
+      got = headers['x-redme-shield-bypass']
+      return false unless got.is_a?(String)
+
+      s = got.strip
+      return false if s.bytesize < 16 || s.bytesize > 256
+
+      if s.start_with?('v1.')
+        parts = s.split('.')
+        return false unless parts.length == 3 && /\A\d{9,12}\z/.match?(parts[1]) && /\A[0-9a-f]{64}\z/.match?(parts[2])
+        return false if (Time.now.to_i - parts[1].to_i).abs > 300
+
+        want = OpenSSL::HMAC.hexdigest('SHA256', @bypass_digest, "shield-bypass:#{parts[1]}")
+        return OpenSSL.fixed_length_secure_compare(want, parts[2])
+      end
+      OpenSSL.fixed_length_secure_compare(OpenSSL::Digest::SHA256.digest(s), @bypass_digest)
+    end
+
     # Decides whether a matched rule may act. Protected or allow-listed callers are never blocked or deceived:
     # the hit is counted and reported instead.
     def may_act?(rule, ip, path_l, req, test)
@@ -1581,6 +1606,37 @@ module RedmeShield
         end
       end
 
+      # 3c. Explicit headless browser / automation User-Agents: observed by default; refused when headless_ua: 'block'.
+      if @headless_ua != 'off' && !ua.empty?
+        hm = headless_sig(ua)
+        if !hm.empty? && !test
+          if !@bypass_digest.nil? && bypass_request?(headers)
+            @lock.synchronize { @c[:allowlisted] += 1 }
+          elsif may_act?('ua', ip, pl, req, test)
+            report = @lock.synchronize do
+              @cv[:headless_ua] += 1
+              now = now_ms
+              last = @headless_seen[ip]
+              if last.nil? || now - last > 600_000
+                @headless_seen.clear if @headless_seen.size >= 1024
+                @headless_seen[ip] = now
+                true
+              else
+                false
+              end
+            end
+            seen('headless_ua', ip, pl, hm) if report
+            if @headless_ua == 'block' && enforce
+              @lock.synchronize do
+                @c[:blocked] += 1
+                @by_rule['ua'] += 1
+              end
+              return @forbidden
+            end
+          end
+        end
+      end
+
       # 4. Mirage decoys.
       if @mirage_mode != 'off'
         kind = @extra_decoys[pl] || lists[:dynamic_decoys][pl] || EDGE_DECOYS[pl]
@@ -1667,6 +1723,19 @@ module RedmeShield
       end
     end
 
+    def headless_sig(ua)
+      @lock.synchronize do
+        sig = @hl_sig[ua]
+        if sig.nil?
+          m = HEADLESS_UA_RX.match(ua)
+          sig = m ? m[0].downcase : ''
+          @hl_sig.clear if @hl_sig.size >= 1024
+          @hl_sig[ua] = sig if ua.length <= 512
+        end
+        sig
+      end
+    end
+
     # Tell the engine how the application answered a request it let through (the Rack middleware does).
     # `headers` (lower-case names), when given, are those of the request: a request a browser assembled never counts
     # towards a burst quarantine.
@@ -1707,6 +1776,7 @@ module RedmeShield
           },
           recent: @recent.dup,
           scanner_ua: @cv[:scanner_ua],
+          headless_ua: @cv[:headless_ua],
           canary_seen: @cv[:canary_seen],
           decoy_browser: @cv[:decoy_browser], # decoys given to a request a browser sent (nobody was quarantined for it)
           bursts: @cv[:bursts],

@@ -48,7 +48,7 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "test": "node --test tests/test_node_sdk.mjs tests/test_hardening.mjs tests/test_crawlers.mjs tests/test_doctor.mjs tests/test_cli.mjs tests/test_policy.mjs tests/test_dlp.mjs tests/test_maze.mjs tests/test_tailored.mjs tests/test_signup.mjs",
+    "test": "node --test tests/test_node_sdk.mjs tests/test_hardening.mjs tests/test_crawlers.mjs tests/test_doctor.mjs tests/test_cli.mjs tests/test_policy.mjs tests/test_dlp.mjs tests/test_maze.mjs tests/test_tailored.mjs tests/test_signup.mjs tests/test_headless_bypass.mjs",
     "bench": "node bench/bench_node.mjs",
     "bench:check": "python3 bench/check.py",
     "pack:check": "node bench/pack_check.mjs",

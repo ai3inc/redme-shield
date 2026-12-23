@@ -151,10 +151,46 @@ _DECOY_KINDS = _DECOY_SPEC["kinds"]
 _DECOY_WORLD = _DECOY_SPEC["world"]
 _LEGACY_KINDS = {"git": "git_config", "aws": "aws_credentials", "backup": "env", "actuator": "actuator_env"}
 _NOTICE_PREFIX = {"env": "# ", "aws_credentials": "# ", "php": "// ", "sql": "-- "}
+def mint_headless_bypass(secret: str, now_s: int | None = None) -> str:
+    """Create a 5-minute HMAC-signed `x-redme-shield-bypass` header (`v1.<ts>.<hmac>`). Never sends the raw secret."""
+    s = str(secret or "").strip()
+    if len(s) < 16:
+        raise ValueError("bypass_token must be at least 16 characters")
+    ts = str(int(time.time()) if now_s is None else int(now_s))
+    key = hashlib.sha256(s.encode("utf-8")).digest()
+    mac = hmac.new(key, f"shield-bypass:{ts}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"v1.{ts}.{mac}"
+
+
+def _verify_bypass_token(raw, digest: bytes | None, now_s: int | None = None) -> bool:
+    if digest is None or not isinstance(raw, str):
+        return False
+    got = raw.strip()
+    if len(got) < 16 or len(got) > 256:
+        return False
+    if got.startswith("v1."):
+        parts = got.split(".")
+        if len(parts) != 3 or not (9 <= len(parts[1]) <= 12 and parts[1].isascii() and parts[1].isdigit()) or len(parts[2]) != 64:
+            return False
+        try:
+            got_b = bytes.fromhex(parts[2])
+        except ValueError:
+            return False
+        now = int(time.time()) if now_s is None else int(now_s)
+        if abs(now - int(parts[1])) > 300:
+            return False
+        want = hmac.new(digest, f"shield-bypass:{parts[1]}".encode("utf-8"), hashlib.sha256).digest()
+        return hmac.compare_digest(got_b, want)
+    return hmac.compare_digest(hashlib.sha256(got.encode("utf-8", "replace")).digest(), digest)
+
+
 # Default User-Agent strings of public scanning tools (the tool names themselves, plus one well-known payload
 # pattern). Observed and reported by default; refusing them is opt-in (`scanner_ua="block"`).
 _SCANNER_UAS = ("feroxbuster", "gobuster", "wpscan", "whatweb", "fuzz faster u fool", "nikto", "sqlmap", "nuclei", "dirbuster", "wfuzz", "masscan", "zgrab", "nmap scripting engine", "() { :;")
 _SCANNER_UA_RX = re.compile("|".join(re.escape(x) for x in _SCANNER_UAS), re.I)
+# Explicit headless browser / automation framework User-Agents. Observed by default; refusing is opt-in (`headless_ua="block"`).
+_HEADLESS_UAS = ("headlesschrome", "playwright", "puppeteer", "selenium", "phantomjs", "chromedp", "cypress", "webdriver")
+_HEADLESS_UA_RX = re.compile("|".join(re.escape(x) for x in _HEADLESS_UAS), re.I)
 _HEX32_RX = re.compile(r"[0-9a-f]{32}\Z")
 _BASIC_RX = re.compile(r"basic ", re.I)
 _PCT5F_RX = re.compile(r"%5f", re.I)
@@ -3402,11 +3438,13 @@ class Shield:
         chain: str | None = None,
         tailored: str | bool | None = None,
         test_token: str | None = None,
+        bypass_token: str | None = None,
         telemetry_paths: str | None = None,
         seed: str | None = None,
         decoy_notice: str | None = None,
         block_response: dict | None = None,
         scanner_ua: str | None = None,
+        headless_ua: str | None = None,
         never_paths: str | None = None,
         burst: str | None = None,
         burst_threshold: int = 120,
@@ -3456,6 +3494,7 @@ class Shield:
             return x if x in allowed else dflt
 
         self._scanner_ua = _pick(scanner_ua, "REDME_SHIELD_SCANNER_UA", ("off", "observe", "block"), "observe")
+        self._headless_ua = _pick(headless_ua, "REDME_SHIELD_HEADLESS_UA", ("off", "observe", "block"), "observe")
         self._never_paths = _pick(never_paths, "REDME_SHIELD_NEVER_PATHS", ("off", "on"), "on") == "on"
         self._burst = _pick(burst, "REDME_SHIELD_BURST", ("off", "observe", "quarantine"), "observe")
         self._burst_threshold = max(10, min(100000, int(burst_threshold or 120)))
@@ -3469,14 +3508,16 @@ class Shield:
         self._mask_ips = bool(mask_ips) or _env_flag("REDME_SHIELD_MASK_IPS")
         self._strikes: dict[str, int] = {}
         self._scanner_seen: dict[str, float] = {}
+        self._headless_seen: dict[str, float] = {}
         self._ua_sig: dict[str, str] = {}
+        self._hl_sig: dict[str, str] = {}
         self._bursts: dict[str, list] = {}
         self._recent: list[dict] = []
         self._vis = {"qn": 0, "quarantined": [], "decoy": 0, "canary": 0, "seen": 0, "scanner": 0, "scanner_req": 0, "burst": 0, "refused": 0,
                      "tokens": 30.0, "refill": time.monotonic(), "suppressed": 0, "timer": None,
                      "b_canary": {"tokens": 10.0, "refill": time.monotonic()}, "b_quarantine": {"tokens": 10.0, "refill": time.monotonic()},
                      "b_crawler": {"tokens": 10.0, "refill": time.monotonic()}, "crawler": 0}
-        self._cv = {"scanner_ua": 0, "bursts": 0, "canary_seen": 0, "decoy_browser": 0}
+        self._cv = {"scanner_ua": 0, "headless_ua": 0, "bursts": 0, "canary_seen": 0, "decoy_browser": 0}
         # Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
         self.disabled = bool(disabled) or _env_flag("REDME_SHIELD_DISABLED")
         self.cloud_enabled = bool(self.base and self.key_id and self._sec) and not self.disabled
@@ -3519,6 +3560,8 @@ class Shield:
         self._quiet = _env_flag("REDME_SHIELD_QUIET")
         tt = test_token if test_token is not None else (os.environ.get("REDME_SHIELD_TEST_TOKEN") or "")
         self._test_digest = hashlib.sha256(tt.encode()).digest() if len(tt) >= 16 else None
+        bt = (bypass_token if bypass_token is not None else (os.environ.get("REDME_SHIELD_BYPASS_TOKEN") or "")).strip()
+        self._bypass_digest = hashlib.sha256(bt.encode()).digest() if len(bt) >= 16 else None
 
         self._lock = threading.Lock()
         self._lists = _compile_lists({})
@@ -3950,6 +3993,23 @@ class Shield:
             if len(ua) <= 512:
                 self._ua_sig[ua] = sig
         return sig
+
+    def _headless_sig(self, ua: str) -> str:
+        """Which headless browser signature a User-Agent carries ('' = none). Remembered per distinct string (bounded)."""
+        sig = self._hl_sig.get(ua)
+        if sig is None:
+            m = _HEADLESS_UA_RX.search(ua)
+            sig = m.group(0).lower() if m else ""
+            if len(self._hl_sig) >= 1024:
+                self._hl_sig.clear()
+            if len(ua) <= 512:
+                self._hl_sig[ua] = sig
+        return sig
+
+    def _is_bypass(self, hdr: dict) -> bool:
+        if self._bypass_digest is None:
+            return False
+        return _verify_bypass_token(hdr.get("x-redme-shield-bypass"), self._bypass_digest)
 
     def _find_canary(self, hdr: dict, query: str, path: str):
         """Where a replayed canary can arrive, and what it proves. Returns None or (nonce, where).
@@ -5119,6 +5179,26 @@ class Shield:
                     self._by_rule["ua"] += 1
                     return self._forbidden
 
+        # 3c. Explicit headless browser / automation User-Agents: observed by default; refused when `headless_ua="block"`.
+        if self._headless_ua != "off" and ua:
+            hm = self._headless_sig(ua)
+            if hm and not test:
+                if self._bypass_digest is not None and self._is_bypass(hdr):
+                    c["allowlisted"] += 1
+                elif self._may_act("ua", a, sa, sc, ssc, pl, req, test):
+                    self._cv["headless_ua"] += 1
+                    now_h = time.monotonic()
+                    last_h = self._headless_seen.get(sa)
+                    if last_h is None or now_h - last_h > 600.0:
+                        if len(self._headless_seen) >= 1024:
+                            self._headless_seen.clear()
+                        self._headless_seen[sa] = now_h
+                        self._seen("headless_ua", sa, pl, hm)
+                    if self._headless_ua == "block" and enforce:
+                        c["blocked"] += 1
+                        self._by_rule["ua"] += 1
+                        return self._forbidden
+
         # 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else of the rule
         # server names it; a decoy path of the operator's own stays a decoy.
         tmap = L["tailored"]["map"]
@@ -5443,6 +5523,7 @@ class Shield:
             },
             "recent": list(self._recent),
             "scanner_ua": self._cv["scanner_ua"],
+            "headless_ua": self._cv["headless_ua"],
             "canary_seen": self._cv["canary_seen"],
             "decoy_browser": self._cv["decoy_browser"],  # decoys given to a request a browser sent (nobody was quarantined for it)
             "bursts": self._cv["bursts"],

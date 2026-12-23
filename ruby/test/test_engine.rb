@@ -2169,4 +2169,32 @@ class EngineTest < Minitest::Test
     ths.each(&:join)
     assert_equal ['address_burst'], s.signup_risk(email: 'last@one.example', ip: '203.0.1.7')[:reasons]
   end
+
+  def test_headless_ua_and_bypass_token
+    hl = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36'
+    obs = shield
+    assert_nil obs.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => hl })
+    assert_equal 1, obs.stats[:headless_ua]
+
+    tok = 'redme-internal-ops-bypass-2026'
+    signed = RedmeShield.mint_headless_bypass(tok)
+    assert signed.start_with?('v1.') && !signed.include?(tok)
+    blk = shield(headless_ua: 'block', scanner_ua: 'block', bypass_token: tok, allow_ips: ['203.0.113.99'])
+    d = blk.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => hl })
+    assert_equal 403, d&.status
+    d2 = blk.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => 'Playwright/1.50.0' })
+    assert_equal 403, d2&.status
+    assert_nil blk.decide_request(path: '/app', client_ip: '203.0.113.99', headers: { 'user-agent' => hl })
+    assert_nil blk.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => hl, 'x-redme-shield-bypass' => signed })
+    assert_nil blk.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => hl, 'x-redme-shield-bypass' => tok })
+    expired = RedmeShield.mint_headless_bypass(tok, now_s: Time.now.to_i - 600)
+    assert_equal 403, blk.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => hl, 'x-redme-shield-bypass' => expired })&.status
+    bad = blk.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => hl, 'x-redme-shield-bypass' => 'wrong-token-value-123456' })
+    assert_equal 403, bad&.status
+    # Least privilege: bypass NEVER skips decoys or quarantine
+    decoy = blk.decide_request(path: '/.env', client_ip: '203.0.113.40', headers: { 'user-agent' => hl, 'x-redme-shield-bypass' => signed })
+    assert_equal 200, decoy&.status
+    quar = blk.decide_request(path: '/app', client_ip: '203.0.113.40', headers: { 'user-agent' => hl, 'x-redme-shield-bypass' => signed })
+    assert_equal 403, quar&.status
+  end
 end

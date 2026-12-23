@@ -66,6 +66,7 @@ final class Shield
     // Link previews and search engines fetch whatever address somebody posted.
     private const NEVER_PREVIEW_RX = '~facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot~i';
     public const SCANNER_UA_RX = '/feroxbuster|gobuster|wpscan|whatweb|fuzz faster u fool|nikto|sqlmap|nuclei|dirbuster|wfuzz|masscan|zgrab|nmap scripting engine|\(\) \{ :;/i';
+    public const HEADLESS_UA_RX = '/headlesschrome|playwright|puppeteer|selenium|phantomjs|chromedp|cypress|webdriver/i';
     public const SENSITIVE_QKEY_RX = '/(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$|token|secret|password|apikey|api_key)/i';
     public const SUBADDRESS_HOSTS = ['outlook.com', 'hotmail.com', 'live.com', 'icloud.com', 'me.com', 'proton.me', 'protonmail.com', 'fastmail.com', 'yahoo.com', 'naver.com', 'kakao.com', 'daum.net'];
 
@@ -176,10 +177,12 @@ final class Shield
     private $quiet;
     private $logger;
     private $testDigest = null;
+    private $bypassDigest = null;
     private $forbidden = null;
     private $blockResponse = [];
     private $decoyNotice;
     private $scannerUa;
+    private $headlessUa;
     /** @var bool */
     private $neverPaths;
     private $burst;
@@ -274,6 +277,8 @@ final class Shield
         $this->isProtected = isset($opts['isProtected']) && is_callable($opts['isProtected']) ? $opts['isProtected'] : null;
         $tt = (string) ($opts['testToken'] ?? self::env('REDME_SHIELD_TEST_TOKEN') ?? '');
         $this->testDigest = strlen($tt) >= 16 ? hash('sha256', $tt, true) : null;
+        $bt = trim((string) ($opts['bypassToken'] ?? self::env('REDME_SHIELD_BYPASS_TOKEN') ?? ''));
+        $this->bypassDigest = strlen($bt) >= 16 ? hash('sha256', $bt, true) : null;
         $rawSbom = strtolower(trim((string) (self::env('REDME_SHIELD_SBOM') ?? '1')));
         $this->sbomEnabled = !in_array($rawSbom, ['0', 'false', 'off', 'no'], true);
 
@@ -284,6 +289,7 @@ final class Shield
             return in_array($x, $allowed, true) ? $x : $dflt;
         };
         $this->scannerUa = $pick($opts['scannerUa'] ?? null, 'REDME_SHIELD_SCANNER_UA', ['off', 'observe', 'block'], 'observe');
+        $this->headlessUa = $pick($opts['headlessUa'] ?? null, 'REDME_SHIELD_HEADLESS_UA', ['off', 'observe', 'block'], 'observe');
         $this->neverPaths = $pick($opts['neverPaths'] ?? null, 'REDME_SHIELD_NEVER_PATHS', ['off', 'on'], 'on') === 'on';
         $this->burst = $pick($opts['burst'] ?? null, 'REDME_SHIELD_BURST', ['off', 'observe', 'quarantine'], 'observe');
         $this->burstThreshold = max(10, min(100000, (int) ($opts['burstThreshold'] ?? 0) ?: 120));
@@ -1609,6 +1615,45 @@ final class Shield
         return hash_equals($this->testDigest, hash('sha256', $got, true));
     }
 
+    public static function mintHeadlessBypass(string $secret, ?int $nowSec = null): string
+    {
+        $s = trim($secret);
+        if (strlen($s) < 16) {
+            throw new \InvalidArgumentException('bypassToken must be at least 16 characters');
+        }
+        $ts = (string) ($nowSec ?? time());
+        $key = hash('sha256', $s, true);
+        $mac = hash_hmac('sha256', 'shield-bypass:' . $ts, $key);
+        return 'v1.' . $ts . '.' . $mac;
+    }
+
+    private function isBypass(array $headers): bool
+    {
+        if ($this->bypassDigest === null) {
+            return false;
+        }
+        $got = $headers['x-redme-shield-bypass'] ?? null;
+        if (!is_string($got)) {
+            return false;
+        }
+        $got = trim($got);
+        if (strlen($got) < 16 || strlen($got) > 256) {
+            return false;
+        }
+        if (strncmp($got, 'v1.', 3) === 0) {
+            $parts = explode('.', $got);
+            if (count($parts) !== 3 || !preg_match('/^\d{9,12}$/', $parts[1]) || !preg_match('/^[0-9a-f]{64}$/', $parts[2])) {
+                return false;
+            }
+            if (abs(time() - (int) $parts[1]) > 300) {
+                return false;
+            }
+            $want = hash_hmac('sha256', 'shield-bypass:' . $parts[1], $this->bypassDigest);
+            return hash_equals($want, $parts[2]);
+        }
+        return hash_equals($this->bypassDigest, hash('sha256', $got, true));
+    }
+
     // Decides whether a matched rule may act. Protected or allow-listed callers are never blocked or deceived:
     // the hit is counted and reported instead.
     private function mayAct(string $rule, string $ip, string $pl, $req, bool $test): bool
@@ -2067,6 +2112,23 @@ final class Shield
                     $this->bump('c', 'blocked');
                     $this->bump('byRule', 'ua');
                     return $this->forbidden();
+                }
+            }
+        }
+
+        // 3c. Explicit headless browser / automation User-Agents: observed by default; refused when `headlessUa: 'block'`.
+        if ($this->headlessUa !== 'off' && $ua !== '' && preg_match(self::HEADLESS_UA_RX, $ua, $hm) === 1) {
+            if (!$test) {
+                if ($this->bypassDigest !== null && $this->isBypass($headers)) {
+                    $this->bump('c', 'allowlisted');
+                } elseif ($this->mayAct('ua', $ip, $pl, $req, $test)) {
+                    $this->bump('cv', 'headlessUa');
+                    $this->seen('headless_ua', $ip, $pl, strtolower($hm[0]));
+                    if ($this->headlessUa === 'block' && $enforce) {
+                        $this->bump('c', 'blocked');
+                        $this->bump('byRule', 'ua');
+                        return $this->forbidden();
+                    }
                 }
             }
         }
@@ -3065,6 +3127,7 @@ final class Shield
             ],
             'recent' => array_values(array_filter((array) ($d['recent'] ?? []), 'is_array')),
             'scannerUa' => $n($cv, 'scannerUa'),
+            'headlessUa' => $n($cv, 'headlessUa'),
             'canarySeen' => $n($cv, 'canarySeen'),
             'decoyBrowser' => $n($cv, 'decoyBrowser'), // decoys given to a request a browser sent (nobody was quarantined for it)
             'bursts' => $n($cv, 'bursts'),
