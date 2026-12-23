@@ -93,6 +93,34 @@ const NOTICE_PREFIX = { env: '# ', aws_credentials: '# ', php: '// ', sql: '-- '
 // pattern). Observed and reported by default; refusing them is opt-in (`scannerUa: 'block'`).
 const SCANNER_UAS = ['feroxbuster', 'gobuster', 'wpscan', 'whatweb', 'fuzz faster u fool', 'nikto', 'sqlmap', 'nuclei', 'dirbuster', 'wfuzz', 'masscan', 'zgrab', 'nmap scripting engine', '() { :;'];
 const SCANNER_UA_RX = new RegExp(SCANNER_UAS.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'i');
+// Explicit headless browser / automation framework User-Agents. Observed by default; refusing is opt-in (`headlessUa: 'block'`).
+const HEADLESS_UAS = ['headlesschrome', 'playwright', 'puppeteer', 'selenium', 'phantomjs', 'chromedp', 'cypress', 'webdriver'];
+const HEADLESS_UA_RX = new RegExp(HEADLESS_UAS.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'i');
+
+export function mintHeadlessBypass(secret, nowSec = null) {
+  const s = String(secret || '').trim();
+  if (s.length < 16) throw new Error('bypassToken must be at least 16 characters');
+  const ts = String(nowSec !== null && nowSec !== undefined ? Math.trunc(Number(nowSec)) : Math.floor(Date.now() / 1000));
+  const key = crypto.createHash('sha256').update(s, 'utf8').digest();
+  const mac = crypto.createHmac('sha256', key).update(`shield-bypass:${ts}`, 'utf8').digest('hex');
+  return `v1.${ts}.${mac}`;
+}
+
+function verifyBypassToken(raw, digest, nowSec = null) {
+  if (!digest || typeof raw !== 'string') return false;
+  const got = raw.trim();
+  if (got.length < 16 || got.length > 256) return false;
+  if (got.startsWith('v1.')) {
+    const parts = got.split('.');
+    if (parts.length !== 3 || !/^\d{9,12}$/.test(parts[1]) || !/^[0-9a-f]{64}$/.test(parts[2])) return false;
+    const now = nowSec !== null && nowSec !== undefined ? Math.trunc(Number(nowSec)) : Math.floor(Date.now() / 1000);
+    if (Math.abs(now - Number(parts[1])) > 300) return false;
+    const want = crypto.createHmac('sha256', digest).update(`shield-bypass:${parts[1]}`, 'utf8').digest();
+    const gotBuf = Buffer.from(parts[2], 'hex');
+    return gotBuf.length === want.length && crypto.timingSafeEqual(gotBuf, want);
+  }
+  return crypto.timingSafeEqual(crypto.createHash('sha256').update(got, 'utf8').digest(), digest);
+}
 const SENSITIVE_QKEY_RX = /(?:^(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)$|token|secret|password|apikey|api_key)/i;
 // E-mail addresses are compared in one canonical spelling (see canonicalEmail).
 // Mailbox providers that deliver `name+anything@` to `name@` (sub-addressing, RFC 5233).
@@ -2623,6 +2651,8 @@ export class Shield {
     this._logger = typeof opts.logger === 'function' ? opts.logger : null;
     const tt = String(opts.testToken ?? process.env.REDME_SHIELD_TEST_TOKEN ?? '');
     hidden(this, '_testDigest', tt.length >= 16 ? crypto.createHash('sha256').update(tt).digest() : null);
+    const bt = String(opts.bypassToken ?? process.env.REDME_SHIELD_BYPASS_TOKEN ?? '').trim();
+    hidden(this, '_bypassDigest', bt.length >= 16 ? crypto.createHash('sha256').update(bt).digest() : null);
 
     this._lists = compileLists({});
     this._quarantine = new Map();
@@ -2763,6 +2793,7 @@ export class Shield {
     this._decoyNotice = String(opts.decoyNotice ?? process.env.REDME_SHIELD_DECOY_NOTICE ?? '').replace(/[^\x20-\x7e]/g, ' ').slice(0, 200).trim();
     const pick = (v, env, allowed, dflt) => { const x = String(v ?? process.env[env] ?? '').trim().toLowerCase(); return allowed.includes(x) ? x : dflt; };
     this._scannerUa = pick(opts.scannerUa, 'REDME_SHIELD_SCANNER_UA', ['off', 'observe', 'block'], 'observe');
+    this._headlessUa = pick(opts.headlessUa, 'REDME_SHIELD_HEADLESS_UA', ['off', 'observe', 'block'], 'observe');
     this._neverPaths = pick(opts.neverPaths, 'REDME_SHIELD_NEVER_PATHS', ['off', 'on'], 'on') === 'on';
     this._burst = pick(opts.burst, 'REDME_SHIELD_BURST', ['off', 'observe', 'quarantine'], 'observe');
     this._burstThreshold = Math.max(10, Math.min(100000, Number(opts.burstThreshold) || 120));
@@ -2778,11 +2809,13 @@ export class Shield {
     this._maskIps = opts.maskIps === true || envFlag(process.env.REDME_SHIELD_MASK_IPS);
     this._strikes = new Map();
     this._scannerSeen = new Map();
+    this._headlessSeen = new Map();
     this._uaSig = new Map();
+    this._hlSig = new Map();
     this._bursts = new Map();
     this._recent = [];
     this._vis = { minute: 0, quarantined: [], decoy: 0, canary: 0, scanner: 0, burst: 0, refused: 0, tokens: 30, refill: nowMs(), suppressed: 0, timer: null, bCanary: { tokens: 10, refill: nowMs() }, bQuarantine: { tokens: 10, refill: nowMs() }, bCrawler: { tokens: 10, refill: nowMs() } };
-    this._cv = { scannerUa: 0, bursts: 0, canarySeen: 0, decoyBrowser: 0 };
+    this._cv = { scannerUa: 0, headlessUa: 0, bursts: 0, canarySeen: 0, decoyBrowser: 0 };
     // Known crawlers: on unless switched off (knownCrawlers: 'off' / REDME_SHIELD_CRAWLERS=off).
     {
       const off = ['off', '0', 'false', 'no'].includes(String(opts.knownCrawlers ?? process.env.REDME_SHIELD_CRAWLERS ?? '').trim().toLowerCase());
@@ -3009,6 +3042,17 @@ export class Shield {
       sig = m ? m[0].toLowerCase() : '';
       if (this._uaSig.size >= 1024) this._uaSig.clear();
       if (ua.length <= 512) this._uaSig.set(ua, sig);
+    }
+    return sig;
+  }
+
+  _headlessSig(ua) {
+    let sig = this._hlSig.get(ua);
+    if (sig === undefined) {
+      const m = HEADLESS_UA_RX.exec(ua);
+      sig = m ? m[0].toLowerCase() : '';
+      if (this._hlSig.size >= 1024) this._hlSig.clear();
+      if (ua.length <= 512) this._hlSig.set(ua, sig);
     }
     return sig;
   }
@@ -3857,6 +3901,11 @@ export class Shield {
     return crypto.timingSafeEqual(crypto.createHash('sha256').update(got).digest(), this._testDigest);
   }
 
+  _isBypass(headers) {
+    if (!this._bypassDigest) return false;
+    return verifyBypassToken(headers['x-redme-shield-bypass'], this._bypassDigest);
+  }
+
   // Decides whether a matched rule may act. Protected or allow-listed callers are never blocked or deceived:
   // the hit is counted and reported instead.
   _mayAct(rule, ip, scope, pl, req, test) {
@@ -4184,6 +4233,26 @@ export class Shield {
           this._seen('scanner_ua', ip, pl, m);
         }
         if (this._scannerUa === 'block' && enforce) { this._c.blocked++; this._byRule.ua++; return this._forbidden; }
+      }
+    }
+
+    // 3c. Explicit headless browser / automation User-Agents: observed by default; refused when `headlessUa: 'block'`.
+    if (this._headlessUa !== 'off' && ua) {
+      const hm = this._headlessSig(ua);
+      if (hm && !test) {
+        if (this._bypassDigest !== null && this._isBypass(headers)) {
+          this._c.allowlisted++;
+        } else if (this._mayAct('ua', ip, scope, pl, req, test)) {
+          this._cv.headlessUa++;
+          const now = nowMs();
+          const last = this._headlessSeen.get(ip);
+          if (last === undefined || now - last > 600_000) {
+            if (this._headlessSeen.size >= 1024) this._headlessSeen.clear();
+            this._headlessSeen.set(ip, now);
+            this._seen('headless_ua', ip, pl, hm);
+          }
+          if (this._headlessUa === 'block' && enforce) { this._c.blocked++; this._byRule.ua++; return this._forbidden; }
+        }
       }
     }
 
@@ -4802,6 +4871,7 @@ export class Shield {
       },
       recent: this._recent.slice(),
       scannerUa: this._cv.scannerUa,
+      headlessUa: this._cv.headlessUa,
       canarySeen: this._cv.canarySeen,
       decoyBrowser: this._cv.decoyBrowser, // decoys given to a request a browser sent (nobody was quarantined for it)
       bursts: this._cv.bursts,

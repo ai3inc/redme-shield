@@ -1046,3 +1046,32 @@ test('the dependency inventory reads composer.lock only: names and versions, no 
         rm_rf($dir);
     }
 });
+
+test('headlessUa observes by default, blocks when enabled, and bypassToken is least-privilege with HMAC support', static function () {
+    $hl = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36';
+    $obs = sh();
+    T::eq($obs->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl]]), null);
+    T::eq($obs->stats()['headlessUa'], 1);
+
+    $tok = 'redme-internal-ops-bypass-2026';
+    $signed = Shield::mintHeadlessBypass($tok);
+    T::ok(strncmp($signed, 'v1.', 3) === 0 && strpos($signed, $tok) === false, 'signed format');
+    $blk = sh(['headlessUa' => 'block', 'scannerUa' => 'block', 'bypassToken' => $tok, 'allowIps' => ['203.0.113.99']]);
+    $d = $blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl]]);
+    T::ok($d !== null && $d->status === 403, 'HeadlessChrome blocked');
+    $d2 = $blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => 'Playwright/1.50.0']]);
+    T::ok($d2 !== null && $d2->status === 403, 'Playwright blocked');
+    T::eq($blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.99', 'headers' => ['user-agent' => $hl]]), null, 'allowIps passes');
+    T::eq($blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl, 'x-redme-shield-bypass' => $signed]]), null, 'signed bypass passes');
+    T::eq($blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl, 'x-redme-shield-bypass' => $tok]]), null, 'static bypass passes');
+    $expired = Shield::mintHeadlessBypass($tok, time() - 600);
+    $rExp = $blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl, 'x-redme-shield-bypass' => $expired]]);
+    T::ok($rExp !== null && $rExp->status === 403, 'expired signed bypass blocked');
+    $bad = $blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl, 'x-redme-shield-bypass' => 'wrong-token-value-123456']]);
+    T::ok($bad !== null && $bad->status === 403, 'wrong bypass blocked');
+    // Least privilege: bypass NEVER skips decoys or quarantine
+    $rDecoy = $blk->decideRequest(['path' => '/.env', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl, 'x-redme-shield-bypass' => $signed]]);
+    T::ok($rDecoy !== null && $rDecoy->status === 200, 'decoy still fires');
+    $rQuar = $blk->decideRequest(['path' => '/app', 'clientIp' => '203.0.113.40', 'headers' => ['user-agent' => $hl, 'x-redme-shield-bypass' => $signed]]);
+    T::ok($rQuar !== null && $rQuar->status === 403, 'quarantined IP stays blocked');
+});

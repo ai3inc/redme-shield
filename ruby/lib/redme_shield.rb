@@ -67,6 +67,18 @@ module RedmeShield
   # Default User-Agent strings of public scanning tools. Observed and reported by default; refusing is opt-in.
   SCANNER_UAS = ['feroxbuster', 'gobuster', 'wpscan', 'whatweb', 'fuzz faster u fool', 'nikto', 'sqlmap', 'nuclei', 'dirbuster', 'wfuzz', 'masscan', 'zgrab', 'nmap scripting engine', '() { :;'].freeze
   SCANNER_UA_RX = Regexp.new(SCANNER_UAS.map { |x| Regexp.escape(x) }.join('|'), Regexp::IGNORECASE)
+  HEADLESS_UAS = %w[headlesschrome playwright puppeteer selenium phantomjs chromedp cypress webdriver].freeze
+  HEADLESS_UA_RX = Regexp.new(HEADLESS_UAS.map { |x| Regexp.escape(x) }.join('|'), Regexp::IGNORECASE)
+
+  def self.mint_headless_bypass(secret, now_s: nil)
+    s = secret.to_s.strip
+    raise ArgumentError, 'bypass_token must be at least 16 characters' if s.bytesize < 16
+
+    ts = (now_s.nil? ? Time.now.to_i : now_s.to_i).to_s
+    key = OpenSSL::Digest::SHA256.digest(s)
+    mac = OpenSSL::HMAC.hexdigest('SHA256', key, "shield-bypass:#{ts}")
+    "v1.#{ts}.#{mac}"
+  end
   SENSITIVE_QKEY_RX = /(?:\A(?:code|state|nonce|sig|signature|auth|authorization|jwt|sid|session|key|apikey|api_key|pwd|passwd)\z|token|secret|password|apikey|api_key)/i
   SUBADDRESS_HOSTS = %w[outlook.com hotmail.com live.com icloud.com me.com proton.me protonmail.com fastmail.com yahoo.com naver.com kakao.com daum.net].freeze
   FULL_STOP_LOOKALIKES = /[。‧·・܁܂]/

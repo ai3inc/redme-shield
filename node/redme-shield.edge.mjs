@@ -75,6 +75,7 @@ export function redmeShield(opts) {
 
 export function canonicalEmail() { return need(); }
 export function emailHash() { return need(); }
+export function mintHeadlessBypass() { return need(); }
 export function ruleIsTooBroad() { return true; }
 export function dlpAnchorIsTooBroad() { return true; }
 export function callbackHost() { return null; }

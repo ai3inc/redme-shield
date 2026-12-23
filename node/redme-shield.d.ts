@@ -79,6 +79,8 @@ export interface ShieldOptions {
   blockResponse?: { status?: number; contentType?: string; body?: string };
   /** Default User-Agents of public scanning tools: "observe" (default: report only), "block", or "off". */
   scannerUa?: 'observe' | 'block' | 'off';
+  /** Explicit headless browser / automation User-Agents (HeadlessChrome, Playwright, Puppeteer, Selenium, PhantomJS, chromedp, Cypress, WebDriver): "observe" (default), "block", or "off" (also `REDME_SHIELD_HEADLESS_UA`). */
+  headlessUa?: 'observe' | 'block' | 'off';
   /** Paths no user of an application asks for (`/app/.env.staging`, `/../../etc/passwd`), besides the decoy paths: "on" (default) handles them like a decoy path, "off" leaves them to the application. */
   neverPaths?: 'on' | 'off';
   /** 404 / 401 bursts per address: "observe" (default: report only), "quarantine", or "off". */
@@ -205,6 +207,12 @@ export interface ShieldOptions {
   /** Requests carrying `x-redme-shield-test: <token>` (16+ chars) exercise rules without quarantine, statistics or telemetry. */
   testToken?: string;
   /**
+   * Requests carrying `x-redme-shield-bypass` (16+ char secret, also `REDME_SHIELD_BYPASS_TOKEN`) are exempt from
+   * `headlessUa` only (decoys, canaries, quarantine, scannerUa and DLP remain active). Prefer 5-minute HMAC-signed
+   * headers from `mintHeadlessBypass(token)` so the raw secret never travels in headers or logs.
+   */
+  bypassToken?: string;
+  /**
    * Known crawlers (search engines, link previews, AI crawlers), recognised by source address only — a User-Agent
    * or a forwarded claim never counts. "allow" (default): a request from a published crawler range is never
    * refused, quarantined or answered with a decoy; the matched rule is reported as `crawler_pass`.
@@ -242,7 +250,7 @@ export interface ShieldOptions {
 }
 
 export interface ShieldLocalEvent {
-  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'dlp_hit' | 'maze_step' | 'maze_rotate' | 'lists_expired' | 'protected_hit' | 'log';
+  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'headless_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'dlp_hit' | 'maze_step' | 'maze_rotate' | 'lists_expired' | 'protected_hit' | 'log';
   [key: string]: unknown;
 }
 
@@ -262,6 +270,7 @@ export interface ShieldStats {
   /** The last 20 detections (decoy hits, canary replays, new quarantines, scanner User-Agents, bursts). */
   recent: Array<{ at: string; type: string; ip: string; path: string; rule: string; crawler?: string }>;
   scannerUa: number;
+  headlessUa: number;
   /** Requests refused because a canary arrived in a URL, cookie or browser request (nobody was quarantined). */
   canarySeen: number;
   bursts: number;
@@ -472,4 +481,6 @@ export interface PolicyReport {
 export function inspectPolicy(doc: unknown, options?: { signed?: boolean; now?: number; rev?: number | null; enabled?: Set<string> | null }): PolicyReport;
 
 export function redmeShield(opts?: ShieldOptions): ShieldExpressMiddleware;
+/** Build a 5-minute HMAC-signed `x-redme-shield-bypass` header (`v1.<ts>.<hmac>`) without sending the raw secret. */
+export function mintHeadlessBypass(secret: string, nowSec?: number): string;
 export default Shield;

@@ -227,6 +227,9 @@ var noticePrefix = map[string]string{"env": "# ", "aws_credentials": "# ", "php"
 // pattern). Observed and reported by default; refusing them is opt-in (Options.ScannerUA = "block").
 var scannerUAs = []string{"feroxbuster", "gobuster", "wpscan", "whatweb", "fuzz faster u fool", "nikto", "sqlmap", "nuclei", "dirbuster", "wfuzz", "masscan", "zgrab", "nmap scripting engine", "() { :;"}
 
+// Explicit headless browser / automation User-Agent tokens. Observed by default; refusing is opt-in (Options.HeadlessUA = "block").
+var headlessUAs = []string{"headlesschrome", "playwright", "puppeteer", "selenium", "phantomjs", "chromedp", "cypress", "webdriver"}
+
 // Server-pushed rules are refused when they are generic enough to match ordinary traffic.
 var benignUAs = []string{
 	"mozilla/5.0 (windows nt 10.0; win64; x64) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 safari/537.36 edg/131.0.0.0",
@@ -1845,6 +1848,7 @@ type Options struct {
 	// rules document) and do not announce that this engine understands them (also REDME_SHIELD_TAILORED=off).
 	Tailored       string
 	TestToken      string
+	BypassToken    string // requests carrying X-Redme-Shield-Bypass (16+ chars or 5m HMAC v1.<ts>.<hmac>) are exempt from HeadlessUA only (also REDME_SHIELD_BYPASS_TOKEN)
 	TelemetryPaths string // "words" (default) or "shape": telemetry never carries path words
 	// Seed is the installation secret (also REDME_SHIELD_SEED, 16+ characters). Canary prefix and key derive from it,
 	// so every worker and instance recognises the same canaries and they survive restarts. Never logged or reported.
@@ -1855,6 +1859,7 @@ type Options struct {
 	BlockBody          string // refusal body (default "Forbidden\n")
 	NeverPaths         string // "on" (default: paths nobody asks an application for are handled like a decoy path) or "off"
 	ScannerUA          string // "observe" (default: report only), "block" or "off"
+	HeadlessUA         string // explicit headless browser UAs: "observe" (default), "block" or "off" (also REDME_SHIELD_HEADLESS_UA)
 	Burst              string // 404/401 bursts per address: "observe" (default), "quarantine" or "off"
 	BurstThreshold     int    // 404/401 answers per address per minute that count as a burst (default 120)
 	QuarantineScope    string // "ip" (default) or "ip+ua"
@@ -1986,6 +1991,7 @@ type Shield struct {
 	listsMaxStale     time.Duration
 	requireSigned     bool // a rules document without a valid response signature is refused as a whole
 	testDigest        []byte
+	bypassDigest      []byte
 	started           time.Time
 
 	mu           sync.RWMutex
@@ -2039,36 +2045,41 @@ type Shield struct {
 	watchLines       map[string]*watchLine
 	watchOrder       []string
 
-	ck          []byte
-	pfx         string
-	seeded      bool
-	issued      map[string]string
-	forbidden   decision
-	decoyNotice string
-	scannerUA   string
-	neverOff    bool
-	burstMode   string
-	burstLimit  int
-	uaScope     bool
-	escalate    bool
-	maskIPs     bool
-	widen56     bool // a /56 is quarantined as a whole after quarantineWide56After of its /64s (QuarantineWiden "56" or "48")
-	widen48     bool // so is a /48 after quarantinePerSubnet of its /64s (QuarantineWiden "48")
-	uaQ         map[string]time.Time
-	scannerSeen map[string]time.Time
-	uaSig       sync.Map
-	uaSigN      atomic.Int64
-	pfxU        string
-	strikes     map[netip.Addr]int
-	bursts      map[netip.Addr]*burstState
-	recent      []Detection
-	vis         visState
-	cScannerUA  atomic.Int64
-	cCanarySeen atomic.Int64
-	cViaBrowser atomic.Int64
-	cBursts     atomic.Int64
-	cSuppressed atomic.Int64
-	crw         crawlerState
+	ck           []byte
+	pfx          string
+	seeded       bool
+	issued       map[string]string
+	forbidden    decision
+	decoyNotice  string
+	scannerUA    string
+	headlessUA   string
+	neverOff     bool
+	burstMode    string
+	burstLimit   int
+	uaScope      bool
+	escalate     bool
+	maskIPs      bool
+	widen56      bool // a /56 is quarantined as a whole after quarantineWide56After of its /64s (QuarantineWiden "56" or "48")
+	widen48      bool // so is a /48 after quarantinePerSubnet of its /64s (QuarantineWiden "48")
+	uaQ          map[string]time.Time
+	scannerSeen  map[string]time.Time
+	headlessSeen map[string]time.Time
+	uaSig        sync.Map
+	uaSigN       atomic.Int64
+	hlSig        sync.Map
+	hlSigN       atomic.Int64
+	pfxU         string
+	strikes      map[netip.Addr]int
+	bursts       map[netip.Addr]*burstState
+	recent       []Detection
+	vis          visState
+	cScannerUA   atomic.Int64
+	cHeadlessUA  atomic.Int64
+	cCanarySeen  atomic.Int64
+	cViaBrowser  atomic.Int64
+	cBursts      atomic.Int64
+	cSuppressed  atomic.Int64
+	crw          crawlerState
 
 	dlpOn          bool
 	dlpLocal       string // the local setting: "off", "detect" or "swap"
@@ -2168,10 +2179,12 @@ func optionsFromEnv(url, keyID, secret string) Options {
 	o.Chain = os.Getenv("REDME_SHIELD_CHAIN")
 	o.Tailored = os.Getenv("REDME_SHIELD_TAILORED")
 	o.TestToken = os.Getenv("REDME_SHIELD_TEST_TOKEN")
+	o.BypassToken = os.Getenv("REDME_SHIELD_BYPASS_TOKEN")
 	o.TelemetryPaths = os.Getenv("REDME_SHIELD_TELEMETRY_PATHS")
 	o.Seed = os.Getenv("REDME_SHIELD_SEED")
 	o.DecoyNotice = os.Getenv("REDME_SHIELD_DECOY_NOTICE")
 	o.ScannerUA = os.Getenv("REDME_SHIELD_SCANNER_UA")
+	o.HeadlessUA = os.Getenv("REDME_SHIELD_HEADLESS_UA")
 	o.Burst = os.Getenv("REDME_SHIELD_BURST")
 	o.NeverPaths = os.Getenv("REDME_SHIELD_NEVER_PATHS")
 	o.QuarantineScope = os.Getenv("REDME_SHIELD_QUARANTINE_SCOPE")
@@ -2323,6 +2336,10 @@ func NewWithOptions(o Options) *Shield {
 		d := sha256.Sum256([]byte(o.TestToken))
 		sh.testDigest = d[:]
 	}
+	if bt := strings.TrimSpace(o.BypassToken); len(bt) >= 16 {
+		d := sha256.Sum256([]byte(bt))
+		sh.bypassDigest = d[:]
+	}
 	sh.pathWords = strings.ToLower(strings.TrimSpace(o.TelemetryPaths)) != "shape"
 	// Canary key. With a seed (or a pairing secret) every process of the installation derives the same key, so a
 	// canary handed out by one worker is recognised by all of them and after a restart. Without either, the key is
@@ -2352,6 +2369,7 @@ func NewWithOptions(o Options) *Shield {
 	sh.issued = make(map[string]string)
 	sh.uaQ = make(map[string]time.Time)
 	sh.scannerSeen = make(map[string]time.Time)
+	sh.headlessSeen = make(map[string]time.Time)
 	sh.strikes = make(map[netip.Addr]int)
 	sh.bursts = make(map[netip.Addr]*burstState)
 	sh.vis.tokens, sh.vis.refill = 30, time.Now()
@@ -2379,6 +2397,7 @@ func NewWithOptions(o Options) *Shield {
 		return dflt
 	}
 	sh.scannerUA = pick(o.ScannerUA, []string{"off", "observe", "block"}, "observe")
+	sh.headlessUA = pick(o.HeadlessUA, []string{"off", "observe", "block"}, "observe")
 	sh.neverOff = pick(o.NeverPaths, []string{"off", "on"}, "on") == "off"
 	sh.burstMode = pick(o.Burst, []string{"off", "observe", "quarantine"}, "observe")
 	sh.burstLimit = o.BurstThreshold
@@ -3059,6 +3078,26 @@ func (s *Shield) scannerSig(ua string) string {
 	if len(ua) <= 512 && s.uaSigN.Load() < 1024 {
 		if _, loaded := s.uaSig.LoadOrStore(ua, sig); !loaded {
 			s.uaSigN.Add(1)
+		}
+	}
+	return sig
+}
+
+func (s *Shield) headlessSig(ua string) string {
+	if v, ok := s.hlSig.Load(ua); ok {
+		return v.(string)
+	}
+	sig := ""
+	uaL := strings.ToLower(ua)
+	for _, x := range headlessUAs {
+		if strings.Contains(uaL, x) {
+			sig = x
+			break
+		}
+	}
+	if len(ua) <= 512 && s.hlSigN.Load() < 1024 {
+		if _, loaded := s.hlSig.LoadOrStore(ua, sig); !loaded {
+			s.hlSigN.Add(1)
 		}
 	}
 	return sig
@@ -4189,6 +4228,56 @@ func (s *Shield) isTest(r *http.Request) bool {
 	}
 	d := sha256.Sum256([]byte(got))
 	return subtle.ConstantTimeCompare(d[:], s.testDigest) == 1
+}
+
+// MintHeadlessBypass builds a 5-minute HMAC-signed X-Redme-Shield-Bypass header ("v1.<ts>.<hmac>").
+// Pass nowSec <= 0 to use the current Unix time. Never sends the raw secret on the wire.
+func MintHeadlessBypass(secret string, nowSec int64) string {
+	s := strings.TrimSpace(secret)
+	if len(s) < 16 {
+		return ""
+	}
+	if nowSec <= 0 {
+		nowSec = time.Now().Unix()
+	}
+	ts := strconv.FormatInt(nowSec, 10)
+	key := sha256.Sum256([]byte(s))
+	m := hmac.New(sha256.New, key[:])
+	m.Write([]byte("shield-bypass:" + ts))
+	return "v1." + ts + "." + hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *Shield) isBypass(r *http.Request) bool {
+	if s.bypassDigest == nil {
+		return false
+	}
+	got := strings.TrimSpace(r.Header.Get("X-Redme-Shield-Bypass"))
+	if len(got) < 16 || len(got) > 256 {
+		return false
+	}
+	if strings.HasPrefix(got, "v1.") {
+		parts := strings.Split(got, ".")
+		if len(parts) != 3 || len(parts[1]) < 9 || len(parts[1]) > 12 || len(parts[2]) != 64 {
+			return false
+		}
+		ts, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return false
+		}
+		gotMac, err := hex.DecodeString(parts[2])
+		if err != nil || len(gotMac) != sha256.Size {
+			return false
+		}
+		diff := time.Now().Unix() - ts
+		if diff < -300 || diff > 300 {
+			return false
+		}
+		m := hmac.New(sha256.New, s.bypassDigest)
+		m.Write([]byte("shield-bypass:" + parts[1]))
+		return hmac.Equal(gotMac, m.Sum(nil))
+	}
+	d := sha256.Sum256([]byte(got))
+	return subtle.ConstantTimeCompare(d[:], s.bypassDigest) == 1
 }
 
 // headerAll returns every line of a header as one comma-separated list (a single line is returned as is), cut to its
@@ -5496,6 +5585,40 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 		}
 	}
 
+	// 3c. Explicit headless browser / automation User-Agents: observed by default; refused when Options.HeadlessUA == "block".
+	if s.headlessUA != "off" && ua != "" {
+		if sig := s.headlessSig(ua); sig != "" {
+			if !test {
+				if s.bypassDigest != nil && s.isBypass(r) {
+					s.cAllowlisted.Add(1)
+				} else if s.mayAct("ua", ip, scope, pl, r, test) {
+					s.cHeadlessUA.Add(1)
+					now := time.Now()
+					s.mu.Lock()
+					last, had := s.headlessSeen[ipStr]
+					report := !had || now.Sub(last) > 10*time.Minute
+					if report {
+						if len(s.headlessSeen) >= 1024 {
+							s.headlessSeen = make(map[string]time.Time)
+						}
+						s.headlessSeen[ipStr] = now
+					}
+					s.mu.Unlock()
+					if report {
+						s.seen("headless_ua", ipStr, pl, sig)
+					}
+					if s.headlessUA == "block" && enforce {
+						s.cBlocked.Add(1)
+						s.mu.Lock()
+						s.byRule["ua"]++
+						s.mu.Unlock()
+						return s.forbidden, ip, scope
+					}
+				}
+			}
+		}
+	}
+
 	// 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else of the rule
 	// server names it; a decoy path of the operator's own stays a decoy.
 	var tl *tailoredEntry
@@ -5739,6 +5862,7 @@ type Stats struct {
 	} `json:"observe"`
 	Recent           []Detection `json:"recent"`
 	ScannerUA        int64       `json:"scanner_ua"`
+	HeadlessUA       int64       `json:"headless_ua"`
 	CanarySeen       int64       `json:"canary_seen"`
 	DecoyBrowser     int64       `json:"decoy_browser"` // decoys given to a request a browser sent (nobody was quarantined for it)
 	Bursts           int64       `json:"bursts"`
@@ -5852,7 +5976,7 @@ func (s *Shield) Stats() Stats {
 	st.ProtectedHits, st.Allowlisted, st.TestRequests = s.cProtected.Load(), s.cAllowlisted.Load(), s.cTests.Load()
 	st.CanarySeen = s.cCanarySeen.Load()
 	st.DecoyBrowser = s.cViaBrowser.Load()
-	st.ScannerUA, st.Bursts, st.SuppressedEvents, st.CanarySeeded = s.cScannerUA.Load(), s.cBursts.Load(), s.cSuppressed.Load(), s.seeded || s.secret != ""
+	st.ScannerUA, st.HeadlessUA, st.Bursts, st.SuppressedEvents, st.CanarySeeded = s.cScannerUA.Load(), s.cHeadlessUA.Load(), s.cBursts.Load(), s.cSuppressed.Load(), s.seeded || s.secret != ""
 	st.ByRule = make(map[string]int64)
 	st.Observe.ByRule = make(map[string]int64)
 	s.mu.RLock()
