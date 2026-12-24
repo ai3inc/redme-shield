@@ -40,7 +40,7 @@ module RedmeShield
   # another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
   # A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
   # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-  NEVER_SHOWN_RX = %r~\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\z~.freeze
+  NEVER_SHOWN_RX = %r~\A/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json\z|\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\z~.freeze
   NEVER_FILES = [
     ['env', %r~/\.env(?:[._-][a-z0-9_.-]*)?\~?\z~],
     ['git_config', %r~/\.git/?\z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\z)~],
@@ -55,6 +55,8 @@ module RedmeShield
     ['sql', %r~\A/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?\z~],
     ['sftp', %r~/(?:\.vscode/sftp|sftp-config)\.json\z~],
     ['env', %r~/\.(?:pgpass|netrc|git-credentials|bash_history)\z|/\.gnupg/~],
+    # key files of cloud and AI tools
+    ['env', %r~/\.config/gcloud/|/application_default_credentials\.json\z|/\.composer/auth\.json\z|/\.(?:s3cfg|boto)\z|/\.env[0-9]{1,2}\z|/\.claude/\.credentials\.json\z|/\.codex/auth\.json\z|\A/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json\z~]
   ].freeze
   NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)~.freeze
   # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some

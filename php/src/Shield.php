@@ -29,7 +29,7 @@ final class Shield
     /** Wire-compatible family tag sent in payloads. */
     public const VERSION = '6-oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '6.5.1';
+    public const SDK_VERSION = '6.5.2';
 
     // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
     // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed
@@ -43,7 +43,7 @@ final class Shield
     // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
     // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
     // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-    private const NEVER_SHOWN_RX = '~^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$~D';
+    private const NEVER_SHOWN_RX = '~^/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json$|^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$~D';
     private const NEVER_FILES = [
         ['env', '~/\.env(?:[._-][a-z0-9_.-]*)?\~?$~D'],
         ['git_config', '~/\.git/?$|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|$)|^/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|$)~D'],
@@ -58,6 +58,8 @@ final class Shield
         ['sql', '~^/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?$~D'],
         ['sftp', '~/(?:\.vscode/sftp|sftp-config)\.json$~D'],
         ['env', '~/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/~D'],
+        // key files of cloud and AI tools
+        ['env', '~/\.config/gcloud/|/application_default_credentials\.json$|/\.composer/auth\.json$|/\.(?:s3cfg|boto)$|/\.env[0-9]{1,2}$|/\.claude/\.credentials\.json$|/\.codex/auth\.json$|^/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$~D'],
     ];
     private const NEVER_ANYWHERE_RX = '~^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)~D';
     // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some

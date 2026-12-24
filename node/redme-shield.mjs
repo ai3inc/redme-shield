@@ -24,7 +24,7 @@ import path from 'node:path';
 // `VERSION` is the wire-compatible family tag sent in payloads since 6.0.0 (kept so 6.0.x servers keep parsing it).
 // `SDK_VERSION` is the exact release, reported in the User-Agent so a paired console can flag outdated installs.
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.5.1';
+export const SDK_VERSION = '6.5.2';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -43,7 +43,7 @@ const EDGE_DECOYS = DECOY_SPEC.paths;
 // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
 // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
 // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-const NEVER_SHOWN_RX = /^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/-\/(?:raw|blob|blame|edit|tree|commits?)\/|\/repos\/[^\/]+\/[^\/]+\/(?:raw|media|contents|archive)\/|\/(?:contents|repository\/files)\/|\/v[0-9]+\/objects?\/|\/\.env\.(?:example|sample|dist|template)$|\/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$/;
+const NEVER_SHOWN_RX = /^\/_next\/data\/[^\/]+\/(?:[^\/.][^\/]*\/)*[^\/.][^\/]*\.json$|^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/-\/(?:raw|blob|blame|edit|tree|commits?)\/|\/repos\/[^\/]+\/[^\/]+\/(?:raw|media|contents|archive)\/|\/(?:contents|repository\/files)\/|\/v[0-9]+\/objects?\/|\/\.env\.(?:example|sample|dist|template)$|\/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$/;
 const NEVER_FILES = [
   ['env', /\/\.env(?:[._-][a-z0-9_.-]*)?~?$/],
   ['git_config', /\/\.git\/?$|\/\.git\/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:\/|$)|^\/\.git\/(?:head|objects|packed-refs|fetch_head|refs)(?:\/|$)/],
@@ -58,6 +58,8 @@ const NEVER_FILES = [
   ['sql', /^\/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)\/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?$/],
   ['sftp', /\/(?:\.vscode\/sftp|sftp-config)\.json$/],
   ['env', /\/\.(?:pgpass|netrc|git-credentials|bash_history)$|\/\.gnupg\//],
+  // key files of cloud and AI tools
+  ['env', /\/\.config\/gcloud\/|\/application_default_credentials\.json$|\/\.composer\/auth\.json$|\/\.(?:s3cfg|boto)$|\/\.env[0-9]{1,2}$|\/\.claude\/\.credentials\.json$|\/\.codex\/auth\.json$|^\/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$/],
 ];
 const NEVER_ANYWHERE_RX = /^\/etc\/(?:passwd|shadow)-?$|^\/proc\/(?:self\/|[0-9]+\/(?:environ|cmdline|maps)$)|^\/(?:c:\/)?(?:windows\/)?(?:win|boot)\.ini$|^\/run\/secrets\/|(?:169\.254\.169\.254|metadata\.google\.internal)\/(?:latest|computemetadata|metadata|opc|openstack)(?:\/|$)/;
 // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
@@ -76,7 +78,7 @@ function climbsOut(pl) {
   return false;
 }
 // Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
-const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\./;
+const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk/;
 function neverPath(pl) {
   if (!NEVER_HINT_RX.test(pl)) return '';
   if (NEVER_ANYWHERE_RX.test(pl) || (NEVER_CLIMB_RX.test(pl) && climbsOut(pl))) return 'env';

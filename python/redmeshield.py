@@ -57,7 +57,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "6.5.1"
+SDK_VERSION = "6.5.2"
 __version__ = SDK_VERSION
 
 _MAX_RESP_BYTES = 4 * 1024 * 1024
@@ -91,7 +91,7 @@ _EDGE_DECOYS = _DECOY_SPEC["paths"]
 # another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
 # A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
 # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-_NEVER_SHOWN_RX = re.compile(r"\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\Z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\Z")
+_NEVER_SHOWN_RX = re.compile(r"\A/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json\Z|\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\Z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\Z")
 _NEVER_FILES = (
     ("env", re.compile(r"/\.env(?:[._-][a-z0-9_.-]*)?~?\Z")),
     ("git_config", re.compile(r"/\.git/?\Z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\Z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\Z)")),
@@ -106,6 +106,8 @@ _NEVER_FILES = (
     ("sql", re.compile(r"\A/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?\Z")),
     ("sftp", re.compile(r"/(?:\.vscode/sftp|sftp-config)\.json\Z")),
     ("env", re.compile(r"/\.(?:pgpass|netrc|git-credentials|bash_history)\Z|/\.gnupg/")),
+    # key files of cloud and AI tools
+    ("env", re.compile(r"/\.config/gcloud/|/application_default_credentials\.json\Z|/\.composer/auth\.json\Z|/\.(?:s3cfg|boto)\Z|/\.env[0-9]{1,2}\Z|/\.claude/\.credentials\.json\Z|/\.codex/auth\.json\Z|\A/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json\Z")),
 )
 _NEVER_ANYWHERE_RX = re.compile(r"\A/etc/(?:passwd|shadow)-?\Z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\Z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\Z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\Z)")
 # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
@@ -133,7 +135,7 @@ def _climbs_out(pl: str) -> bool:
 
 
 # Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
-_NEVER_HINT_RX = re.compile(r"/\.|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini\Z|/run/|169\.254\.|metadata\.")
+_NEVER_HINT_RX = re.compile(r"/\.|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini\Z|/run/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk")
 
 
 def _never_path(pl: str) -> str:

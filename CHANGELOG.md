@@ -1,5 +1,23 @@
 # Changelog
 
+## 6.5.2 — the key files of cloud and AI tools
+
+### When you upgrade
+
+- Nothing has to be configured. If your application serves one of the paths below to tools on purpose, name it in
+  `allowPaths` first.
+
+### Added (all five engines)
+
+- **One request for a key file of a cloud or AI tool is enough.** Scanners now also look for the Google Cloud folder
+  (`/.config/gcloud/…`, `/application_default_credentials.json`), `/.codex/auth.json`, `/.claude/.credentials.json`,
+  `/.composer/auth.json`, `/.s3cfg`, `/.boto`, `/.env1`, and files in the web root named after a provider (`/gcp-credentials.json`,
+  `/vertex-ai-credentials.json`, `/firebase-adminsdk.json`, `/google-service-account.json`). They are treated like the
+  other paths nobody asks an application for: a decoy, and the address is blocked. The exceptions are the same as well
+  (requests a browser assembled, uploads with PUT, link previews, file browsers and code hosts). Names an application may
+  have a file or a page of its own for (`/credentials.json`, `/service-account.json`, `/secrets.yml`,
+  `/.claude/settings.json`, `/docs/aws-credentials.json`, the page data of Next.js) still go to your application. `neverPaths: 'off'` switches the rule off, as before.
+
 ## 6.5.1 — headless browser blocking and least-privilege bypass headers
 
 ### When you upgrade

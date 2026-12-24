@@ -51,7 +51,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "6.5.1"
+	SDKVersion = "6.5.2"
 )
 
 // Input bounds (identical in the Node.js, Python and Go engines): every per-request string is cut to these lengths
@@ -133,7 +133,7 @@ func init() {
 // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
 // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
 // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-var neverShownRx = regexp.MustCompile(`^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$`)
+var neverShownRx = regexp.MustCompile(`^/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json$|^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$`)
 var neverFiles = []struct {
 	kind string
 	rx   *regexp.Regexp
@@ -151,6 +151,8 @@ var neverFiles = []struct {
 	{"sql", regexp.MustCompile(`^/(?:(?:backups?|sql|db|database|dumps?|old|tmp|www|public|admin|data|\.\.)/)?(?:backup|database|db|dump)\.sql(?:\.(?:gz|zip|bz2|xz|tgz|tar|7z|rar|old|bak))?$`)},
 	{"sftp", regexp.MustCompile(`/(?:\.vscode/sftp|sftp-config)\.json$`)},
 	{"env", regexp.MustCompile(`/\.(?:pgpass|netrc|git-credentials|bash_history)$|/\.gnupg/`)},
+	// key files of cloud and AI tools
+	{"env", regexp.MustCompile(`/\.config/gcloud/|/application_default_credentials\.json$|/\.composer/auth\.json$|/\.(?:s3cfg|boto)$|/\.env[0-9]{1,2}$|/\.claude/\.credentials\.json$|/\.codex/auth\.json$|^/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$`)},
 }
 var neverAnywhereRx = regexp.MustCompile(`^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)`)
 
@@ -163,7 +165,7 @@ var neverPreviewRx = regexp.MustCompile(`(?i)(?:facebookexternalhit|slackbot|sla
 
 // Every pattern above needs one of these; looking for them is cheaper than running the patterns on ordinary paths.
 // The first four have no dot.
-var neverHints = []string{"/id_", "/etc/", "/proc/", "/run/", "/.", "..", ".sql", "wp-config", ".ini", "169.254.", "metadata.", "sftp-config"}
+var neverHints = []string{"/id_", "/etc/", "/proc/", "/run/", "/.", "..", ".sql", "wp-config", ".ini", "169.254.", "metadata.", "sftp-config", "credential", "service-account", "service_account", "serviceaccount", "adminsdk"}
 
 var neverSep = strings.NewReplacer("\\", "/", "%2f", "/", "%5c", "/")
 
