@@ -33,7 +33,7 @@ test('doctor: clean offline project passes, reports overhead and guidance, never
     assert.ok(!raw.includes(secret), 'the secret must never be printed');
     assert.ok(doc.overhead.p50Us > 0 && doc.overhead.p99Us >= doc.overhead.p50Us);
     const by = (area) => doc.checks.filter((c) => c.area === area);
-    assert.match(by('install')[0].msg, /Engine 6\.\d+\.\d+ .*identical to the file shipped/);
+    assert.match(by('install')[0].msg, /Engine 7\.\d+\.\d+ .*identical to the file shipped/);
     assert.equal(by('self-test').every((c) => c.level === 'ok'), true);
     assert.equal(by('client-ip')[0].level, 'warn', 'undeclared proxy topology is flagged with guidance');
     assert.match(by('client-ip')[0].msg, /Known limit/);

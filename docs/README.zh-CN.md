@@ -66,11 +66,11 @@ app.add_middleware(ShieldMiddleware)      # FastAPI、Starlette 等 ASGI 应用
 
 ```bash
 # 在空文件夹里，请先运行：go mod init <模块名>
-go get github.com/ai3inc/redme-shield/go/v6@latest
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+go get github.com/ai3inc/redme-shield/go/v7@latest
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 ```
 ```go
-import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+import redmeshield "github.com/ai3inc/redme-shield/go/v7"
 
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
 ```
@@ -109,7 +109,7 @@ npx redme-shield selftest     # 演示扫描器被拦截、正常访客顺利通
 npx redme-shield doctor       # 检查你的设置，并告诉你哪里需要修改
 ```
 
-Python 用 `python -m redme_shield selftest`，Go 用 `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`，PHP 用 `vendor/bin/redme-shield doctor`，Ruby 用 `bundle exec redme-shield doctor`。
+Python 用 `python -m redme_shield selftest`，Go 用 `go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest selftest`，PHP 用 `vendor/bin/redme-shield doctor`，Ruby 用 `bundle exec redme-shield doctor`。
 
 ## 在正式服务器上启用之前
 
@@ -135,23 +135,27 @@ Python 用 `python -m redme_shield selftest`，Go 用 `go run github.com/ai3inc/
 
 ## 方案与价格对比
 
-<p align="center">
-  <img src="../assets/cloud-brain.png" alt="开源版 Redme Shield、Shield Pro 与 Shield Ultra 对比" width="100%" />
-</p>
+免费版只靠你自己的服务器拦下常见黑客扫描；连接账号后，拦截规则会持续更新。要让多台服务器一起防护并检查流出的密钥，选 Pro；要困住攻击 AI 并追踪攻击者，选 Ultra。免费版是开源软件（MIT），Pro 与 Ultra 为商业许可。
 
-| | **开源版** | **Shield Pro** | **Shield Ultra** |
-| :--- | :--- | :--- | :--- |
-| **价格** | **$0**，永久免费 | **$49/月**<br>$490/年（赠 2 个月） | **$199/月**<br>$1,990/年（赠 2 个月） |
-| **适合场景** | 先挡住常见扫描 | 运营处理客户信息的服务 | 同样的攻击反复出现 |
-| **保护规模** | 在自己的服务器上不限量 | 5 个域名 · 每月 500 万次请求 | 15 个域名 · 每月 2,000 万次请求 |
-| **拦截规则** | 仅内置规则 | 针对新攻击，每 60 秒自动更新 | 与 Pro 相同 |
-| **防止响应中的密钥外泄** | 没有 | 发现后提醒，你选定的种类可在发出前换成替代值(提醒需在引擎中开启，替换需在控制台和引擎中开启 · Node.js、Python、Go) | Pro 功能 + 追踪使用替代值的攻击者 |
-| **多台服务器同步拦截** | 各服务器独立 | 一台服务器的拦截与你的其他服务器共享(仅限租用服务器、托管地址 · Node.js、Python、Go) | 与 Pro 相同 |
-| **诱饵** | 33 个常见路径 | 随你的服务变化的诱饵 | 让攻击 AI 不断消耗费用的 4 层迷宫(需要开启 · Node.js、Python、Go) |
-| **新漏洞通知** | 自行运行 `scan` 命令检查 | 正在使用的软件包出现漏洞时邮件通知 | 与 Pro 相同 |
-| **追踪攻击者** | 没有 | 没有 | 攻击工具触碰陷阱时找出真实服务器 |
-| **举报攻击者** | 没有 | 没有 | 可提交给 AWS、Cloudflare 与运营商的证据报告(仅限 Shield 服务器亲自确认的地址 · 仅凭引擎上报不会生成) |
-| | [安装](#安装) | [**开始使用 Shield Pro**](https://redme.ai/zh/open-source#brain-upgrade) | [**开始使用 Shield Ultra**](https://redme.ai/zh/open-source#brain-upgrade) |
+| 对比 | 免费开源版 | 免费连接版 | Shield Pro | Shield Ultra |
+| --- | --- | --- | --- | --- |
+| 价格 | $0 (无需账号 · 永久免费) | $0 (连接账号（Starter）) | $49/月 ($490/年 · 赠 2 个月) | $199/月 ($1,990/年 · 赠 2 个月) |
+| 许可证 | MIT 开源 | MIT 开源（同一套公开软件包） | 商业许可 | 商业许可 |
+| 代码位置 | 公开仓库 (GitHub · npm · PyPI · Go 模块 · Packagist · RubyGems) | 公开仓库 (另加账号连接) | 不公开 · Redme Shield Pro 引擎 (通过控制台和 redme-shield init 交付) | 不公开 · Redme Shield Pro 引擎 (通过控制台和 redme-shield init 交付) |
+| 支持语言 | Node.js · Python · Go · PHP · Ruby | Node.js · Python · Go · PHP · Ruby | 付费功能支持 Node.js · Python · Go (PHP 和 Ruby 暂不支持) | 付费功能支持 Node.js · Python · Go (PHP 和 Ruby 暂不支持) |
+| 保护规模 | 在自己的服务器上不限量 | 2 个域名 · 每月 100 万次请求 · 5 个密钥 | 5 个域名 · 每月 500 万次请求 · 20 个密钥 | 15 个域名 · 每月 2,000 万次请求 · 20 个密钥 |
+| 诱饵与服务器内拦截 | 诱饵 · 33 个常见路径及其变体 (搜索与 AI 爬虫放行 · 拦截金丝雀值重放 · 注册风险检查) | 包含 | 包含 | 包含 |
+| 依赖与 Dockerfile 检查 | 自行运行 `scan` 命令 (在本地完成) | 包含 | 包含 | 包含 |
+| 拦截规则 | 仅内置规则 | 由 Redme Cloud 更新 (针对新攻击，规则自动更新) | 与免费连接版相同 | 与免费连接版相同 |
+| 控制台 · 新漏洞通知 | — | 正在使用的软件包出现漏洞时邮件通知 | 包含 | 包含 |
+| 服务器间共享拦截 | 各服务器独立 | 各服务器独立 | 同一工作区的服务器之间共享拦截（仅限租用服务器和托管机房的地址） (仅限 Node.js、Python、Go) | 与 Pro 相同 |
+| 防止响应中的密钥外泄 | — | — | 找出混在响应里流出去的密钥并提醒，选定的类型可以换成替代值（按类型选择） (默认只提醒 · 需在引擎中开启 · 替换还需在控制台开启 · 仅限 Node.js、Python、Go) | 与 Pro 相同 |
+| 贴合你服务的诱饵 | — | — | 随你的服务变化的诱饵 | 与 Pro 相同 |
+| 困住攻击 AI（4 层） | — | — | — | 顺着诱饵里的链接走进来的工具，会继续看到假页面 (需在控制台和引擎中开启后才生效 · 仅限 Node.js、Python、Go) |
+| 追踪攻击者 | — | — | — | 攻击工具触碰陷阱时找出真实服务器 |
+| 举报攻击者 | — | — | — | 可提交给 AWS、Cloudflare 与运营商的证据报告 (仅限 Shield 服务器亲自确认的地址) |
+
+自 7.0 起，付费功能（服务器间共享拦截、密钥检查、贴合你服务的诱饵、困住攻击 AI、追踪攻击者）不再包含在开源软件包中。订阅用户通过控制台或 npx redme-shield init 获取单独的商业软件包「Redme Shield Pro 引擎」，应用代码无需改动。6.5.2 及之前公开的版本仍为 MIT。
 
 付费之前，你可以先免费连接 Shield 试用（最多 2 个域名）。不加 `--offline` 运行 `init`，在浏览器里批准一次即可。你的代码保持不变。已连接的引擎只应用规则服务器签过名的规则更新(从 6.4.1 起为默认)。
 
@@ -166,4 +170,4 @@ Python 用 `python -m redme_shield selftest`，Go 用 `go run github.com/ai3inc/
 
 贡献方式见 [CONTRIBUTING.md](../CONTRIBUTING.md)。测试用 `npm test` 运行。
 
-MIT 许可证。由 AI3 Inc. 开发。
+本软件包采用 MIT 许可证。Redme Shield Pro 引擎是采用商业许可的独立软件包。由 AI3 Inc. 开发。

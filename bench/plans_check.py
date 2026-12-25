@@ -1,7 +1,7 @@
-"""Plans guard: the help of the five command lines (Node.js, Python, Go, PHP, Ruby) shows the three plans of the
-comparison table in README.md: the same names, the same prices and the same one-line descriptions. A price or a
-condition that is not in the README table must not be in a help text either. When the table or a help text is
-changed alone, this fails.
+"""Plans guard: the help of the five command lines (Node.js, Python, Go, PHP, Ruby) shows three plans (open source,
+Pro, Ultra) at the prices of the comparison table in README.md, with the same one-line descriptions in all five. A
+price or a condition that is not in the README table must not be in a help text either. When the table or a help
+text is changed alone, this fails.
 
 Run: python3 bench/plans_check.py
 PHP and Ruby run from a local `php` / `ruby`, or, when PHP_IMAGE / RUBY_IMAGE are set, in that container image
@@ -18,33 +18,27 @@ STRICT = os.environ.get("CI") == "true"
 # Wording of earlier releases that must not come back unless the README table says it.
 OLD_PHRASES = ("free Starter included", "Starter", "trial")
 # A number with a unit (a limit of a plan): "15 domains", "5M requests/mo", "3 sites". One that is in a help text must be in the README.
+AMOUNT = r"\$\d(?:[\d,]*\d)?(?:/\w+)?"
 LIMIT = re.compile(r"\b\d[\d,.]*\s?[KMB]?\s*(?:domains?|requests?|sites?|servers?|users?|seats?|projects?|apps?|hosts?)\b(?:/\w+)?", re.I)
 
 
 def readme_plans():
-    """[(name, [price lines], best-for)] of the table in README.md."""
-    rows = {}
-    header = None
+    """[(name, [amounts])] of the table in README.md: its columns are free without an account, free connected, Pro, Ultra."""
+    header = prices = None
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
         for line in f:
-            if not line.startswith("|"):
+            cells = [c.strip().replace("*", "") for c in line.strip().strip("|").split("|")] if line.startswith("|") else []
+            if len(cells) != 5:
                 continue
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            if len(cells) != 4:
-                continue
-            key = cells[0].replace("*", "").strip()
-            if "Open source" in cells[1] and "Shield Pro" in cells[2] and "Shield Ultra" in cells[3]:
+            if cells[1:] == ["Free open source", "Free connected", "Shield Pro", "Shield Ultra"]:
                 header = cells
-            elif key in ("Price", "Best for"):
-                rows[key] = cells
-    if header is None or "Price" not in rows or "Best for" not in rows:
-        raise SystemExit("README.md: the plan table (header, Price, Best for) was not found")
-    plans = []
-    for i in (1, 2, 3):
-        name = header[i].replace("*", "").strip()
-        price = [p.replace("*", "").strip() for p in rows["Price"][i].split("<br>")]
-        plans.append((name, price, rows["Best for"][i].replace("*", "").strip()))
-    return plans
+            elif cells[0] == "Price":
+                prices = [re.findall(AMOUNT, c) for c in cells]
+    if header is None or prices is None:
+        raise SystemExit("README.md: the plan table (header, Price) was not found")
+    if prices[1] != ["$0"] or prices[2] != ["$0"] or len(prices[3]) != 2 or len(prices[4]) != 2:
+        raise SystemExit(f"README.md: the prices of the plan table read {prices[1:]!r}")
+    return [("Open source", prices[1]), ("Shield Pro", prices[3]), ("Shield Ultra", prices[4])]
 
 
 def run(cmd, cwd=None, env=None):
@@ -75,9 +69,8 @@ def helps():
 def main():
     plans = readme_plans()
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
-    amount = r"\$\d(?:[\d,]*\d)?(?:/\w+)?"
-    allowed_amounts = set(re.findall(amount, readme))
-    failed = 0
+    allowed_amounts = set(re.findall(AMOUNT, readme))
+    failed, first = 0, None    # first: the descriptions of the first command line that could be run
     for engine, (rc, text) in helps().items():
         if rc == 127 or (rc != 0 and not text.lstrip().startswith("Redme Shield")):
             # the command could not be run here (no php, no ruby, no docker)
@@ -90,27 +83,25 @@ def main():
         problems = []
         if rc != 0:
             problems.append(f"the help exits with {rc}")
-        # The plan lines: exactly the three plans of the table, in its order, each line made of the plan's name, its
-        # price and its one-line description and of nothing else; the line for the latest prices directly under them.
+        # The plan lines: exactly three, in the order of the table, each line made of the plan's name, its price and a
+        # one-line description and of nothing else; the line for the latest prices directly under them.
         lines = text.splitlines()
         start = next((i for i, l in enumerate(lines) if l.strip() == "Plans:"), None)
         if start is None:
             problems.append("has no 'Plans:' block")
         else:
-            block = lines[start + 1:start + 1 + len(plans)]
-            for line, (name, price, best) in zip(block, plans):
-                got = re.split(r"\s{2,}", line.strip())
-                want = [name, " · ".join(price), best]
-                if got != want:
-                    problems.append(f"the line of plan {name!r} reads {got!r}, README.md has {want!r}")
+            block = [re.split(r"\s{2,}", l.strip()) for l in lines[start + 1:start + 1 + len(plans)]]
+            for got, (name, amounts) in zip(block, plans):
+                if len(got) != 3 or got[0] != name or re.findall(AMOUNT, got[1]) != amounts:
+                    problems.append(f"the line of plan {name!r} reads {got!r}, README.md has {amounts!r}")
+            said = [got[-1] for got in block]
+            first = first or (engine, said)
+            if said != first[1]:
+                problems.append(f"describes the plans as {said!r}, {first[0]} as {first[1]!r}")
             after = lines[start + 1 + len(plans)] if len(lines) > start + 1 + len(plans) else ""
             if after.strip() != "Latest prices: https://redme.ai":
                 problems.append("the line that points to https://redme.ai for the latest prices is not directly under the plans")
-        for name, price, best in plans:
-            for want in [name] + price + [best]:
-                if want not in text:
-                    problems.append(f"does not show {want!r} (plan {name}) as README.md does")
-        for found in sorted(set(re.findall(amount, text)) - allowed_amounts):
+        for found in sorted(set(re.findall(AMOUNT, text)) - allowed_amounts):
             problems.append(f"shows {found!r}, which README.md does not")
         for found in sorted(set(m.group(0) for m in re.finditer(LIMIT, text)) - set(m.group(0) for m in re.finditer(LIMIT, readme))):
             problems.append(f"states the limit {found!r}, which README.md does not")

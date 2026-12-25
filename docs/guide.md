@@ -37,11 +37,11 @@ app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / any ASGI app
 
 ```bash
 # In an empty folder, run this first: go mod init <module name>
-go get github.com/ai3inc/redme-shield/go/v6@latest
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+go get github.com/ai3inc/redme-shield/go/v7@latest
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 ```
 ```go
-import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+import redmeshield "github.com/ai3inc/redme-shield/go/v7"
 
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
 ```
@@ -105,7 +105,7 @@ export function proxy(request) {
 
 **WebSocket (Node.js).** A Node.js server hands a WebSocket handshake to its `upgrade` listener, and Express or Connect middleware never sees it. Unless you add one of the two pieces below, a blocked or quarantined address can still open a WebSocket: that is so for `ws` attached with `{ server }` and for Socket.IO, and it was so before 6.4.2.
 
-For `ws`, put `upgradeMiddleware()` (from 6.4.2) in front of the handshake. The same address decisions apply as for HTTP: a blocked or quarantined address gets a 403, its socket is closed, and your handshake code does not run; every other connection is handed on unchanged. The adapter only refuses. It serves no decoy and no follow-up page on this channel (a handshake for a decoy path is handed to your application, and the address is quarantined from then on), and checking the handshake's credentials and the session's rights stays the job of your application.
+For `ws`, put `upgradeMiddleware()` (from 6.4.2) in front of the handshake. The same address decisions apply as for HTTP: a blocked or quarantined address gets a 403, its socket is closed, and your handshake code does not run; every other connection is handed on unchanged. The adapter only refuses. It serves no decoy on this channel (a handshake for a decoy path is handed to your application, and the address is quarantined from then on), and checking the handshake's credentials and the session's rights stays the job of your application.
 
 ```js
 // ws: create it with noServer and let the adapter decide before the handshake
@@ -148,7 +148,7 @@ app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
 
 The Node.js package is **ESM-only** (`import`; `require()` works from Node.js 22). Edge runtimes (Next.js `middleware.js` on the Edge runtime, Cloudflare Workers, Deno-based edge functions) are not supported, because the engine is written and tested for Node.js servers. On those runtimes the package loads a stand-in that logs one line (`[redme-shield] NOT ACTIVE …`) and lets every request through. Nothing is protected until you move to a Node.js runtime. On those runtimes the exported `UNSUPPORTED_RUNTIME` is `true`.
 
-**Go module path.** The module is `github.com/ai3inc/redme-shield/go/v6`. Go requires the major version in the path from v2 on, so `…/go@v6.x` cannot be fetched. Releases are tagged `go/v6.x.y`. A single-file copy is still available: `npx redme-shield init --stack go --offline` writes `internal/redmeshield/redme_shield.go`.
+**Go module path.** The module is `github.com/ai3inc/redme-shield/go/v7`. Go requires the major version in the path from v2 on, so `…/go@v7.x` cannot be fetched. Releases are tagged `go/v7.x.y`. A single-file copy is still available: `npx redme-shield init --stack go --offline` writes `internal/redmeshield/redme_shield.go`.
 
 ### PHP and Ruby
 
@@ -195,7 +195,7 @@ Connecting in the browser needs a person once. Everywhere else, copy the three v
 | **Docker** | `docker run --env-file` does **not** strip quotes: write `KEY=value` without the quotes `init` uses, or pass `-e KEY`. Compose `env_file:` accepts the quoted form. Do not `COPY .env` into an image. |
 | **systemd** | `EnvironmentFile=/etc/myapp/redme-shield.env` (root-owned, mode 600) in the unit. Quotes are accepted. |
 | **Kubernetes** | A `Secret`, mounted with `envFrom.secretRef`. Declare your proxy setup too (step 2 below). |
-| **Vercel** | Project → Settings → Environment Variables. The engine runs in Node.js-runtime functions and route handlers (Next.js `proxy.js`), not in Edge Middleware. Each function instance keeps its own block list in memory. Once connected, the instances share the block list. |
+| **Vercel** | Project → Settings → Environment Variables. The engine runs in Node.js-runtime functions and route handlers (Next.js `proxy.js`), not in Edge Middleware. Each function instance keeps its own block list in memory. Sharing blocks between instances needs the [Pro engine](#features-for-paid-plans). |
 | **Netlify** | Project configuration → Environment variables. Functions (Node.js) only. Edge Functions run on Deno and are not supported. |
 | **Cloudflare Workers / Pages Functions** | **Not supported.** Workers can provide Node.js modules through the `nodejs_compat` flag (on by default from compatibility date 2026-08-04), but this engine is written for Node.js servers. On Workers the package loads a stand-in that passes every request and says so. Run the engine on the origin behind Cloudflare instead, and declare Cloudflare as the proxy (step 2 below). |
 | **CI** | Repository or organization secrets, exposed to the job as environment variables. `npx redme-shield scan` and `doctor --json` read them from the environment. `init` is not needed in CI. |
@@ -375,7 +375,7 @@ What the free version does not see, as measured:
 - **Scans that avoid these paths.** A scanner that never asks for one of the 33 paths, or for a path of the same kind, is not noticed.
 - **A crawler that only follows links, and slow guessing** that stays below 120 not-found answers a minute from one address.
 - **Template scanners are stopped late by default.** They can send many requests before they reach a decoy path. Three observe-only signals stop them earlier if you turn them into enforcement: `scannerUa: 'block'` refuses the default User-Agents of public tools, `headlessUa: 'block'` (`REDME_SHIELD_HEADLESS_UA=block`) refuses explicit headless browsers (`HeadlessChrome`, `Playwright`, `Puppeteer`, `Selenium`, `PhantomJS`, `chromedp`, `Cypress`, `WebDriver`), and `burst: 'quarantine'` blocks an address after 120 not-found answers in a minute. Decide on each separately, because `headlessUa: 'block'` also catches your own Playwright/Cypress or synthetic monitors unless allowed via `allowIps`, `isProtected`, or `bypassToken`, and `burst: 'quarantine'` also catches a real user whose client produces many 404s. From 6.4.2 a request that a browser assembled is still counted and reported but no longer moves an address towards that block: a page can make a browser ask for any number of missing paths.
-- **Blocks are per process.** With several workers, each keeps its own list, so a blocked address is refused only by the workers that saw the scan. The seed lets every worker recognise a canary, but it does not share the block list (sharing it needs a connected engine).
+- **Blocks are per process.** With several workers, each keeps its own list, so a blocked address is refused only by the workers that saw the scan. The seed lets every worker recognise a canary, but it does not share the block list (sharing it needs the [Pro engine](#features-for-paid-plans)).
 - **Canaries inside request bodies.** The engine reads no request body, so a canary sent in a form field or a JSON body is not seen unless your code asks (`isDecoyCredential`, [above](#plant-a-canary-in-your-own-data)).
 - **Attacks that end before your application runs.** A memory-safety flaw in the web server, the TLS library or the language runtime is used up by the time a request would reach the middleware, or never becomes a request at all. Nothing in this package can stop that. Keeping the web server, the runtime and their libraries patched is the answer.
 - **An attacker who touches no decoy and uses no canary.** Chained mistakes of the application itself (an injection, a broken access check) look like ordinary requests. They are seen only where a planted canary lies in what was read, and only when that value is used.
@@ -483,10 +483,10 @@ The same command exists in Python (`python -m redme_shield doctor`) and Go (`go 
 - whether the keys are only in `.env` and not in the environment (and how to load the file)
 - your proxy settings, with the exact line to add
 - clock skew and whether the rule server is reachable
-- what the response check, follow-up pages and shared quarantine are set to, and a warning when one is switched on without a connected workspace (from 6.4.2)
+- which engine this is, and a warning when a setting of the Pro engine is set
 - a self-test, and the overhead measured on that machine
 
-It never prints a secret, opens no port, and sends no telemetry. For QA traffic that tests Shield itself, set `REDME_SHIELD_TEST_TOKEN` and send `x-redme-shield-test: <token>` (rules respond normally, but nothing is quarantined, counted or reported). For your own automation, Playwright E2E, or internal agents that need to pass `headlessUa: 'block'` regardless of changing IPs, set `REDME_SHIELD_BYPASS_TOKEN` (16+ chars, or `bypassToken`) and send `x-redme-shield-bypass`: this exempts **only `headlessUa`** (decoys, canaries, quarantine, `scannerUa` and DLP remain active), and supports 5-minute HMAC-signed headers (`v1.<unix_ts>.<hmac>` via `mintHeadlessBypass` / `mint_headless_bypass` / `MintHeadlessBypass`) so the raw secret never travels in headers or logs.
+It never prints a secret, opens no port, and sends no telemetry. For QA traffic that tests Shield itself, set `REDME_SHIELD_TEST_TOKEN` and send `x-redme-shield-test: <token>` (rules respond normally, but nothing is quarantined, counted or reported). For your own automation, Playwright E2E, or internal agents that need to pass `headlessUa: 'block'` regardless of changing IPs, set `REDME_SHIELD_BYPASS_TOKEN` (16+ chars, or `bypassToken`) and send `x-redme-shield-bypass`: this exempts **only `headlessUa`** (decoys, canaries, quarantine and `scannerUa` remain active), and supports 5-minute HMAC-signed headers (`v1.<unix_ts>.<hmac>` via `mintHeadlessBypass` / `mint_headless_bypass` / `MintHeadlessBypass`) so the raw secret never travels in headers or logs.
 
 **Signed rule updates.** The engine checks one kind of response signature: a signature over the response, made with your connection secret, in the `x-shield-resp-sig` header. When a rule update arrives without that header, `doctor` says so (and names any other signature header it saw, which this release does not verify). Integrity then rests on TLS and on the signed request. `REDME_SHIELD_REQUIRE_SIGNED_LISTS=1` refuses every update that lacks the header. Against a server that does not send it, that means no rule update is ever applied (local rules stay in force and the engine logs `unsigned_lists`). From 6.4.1 this is the default: a rule update without a valid signature is not applied, and an unsigned "not modified" answer does not count as a fresh update. The Redme rule server signs every update. Only with a rule server that does not sign, set `REDME_SHIELD_REQUIRE_SIGNED_LISTS=0` to accept unsigned updates as 6.4.0 did.
 
@@ -530,14 +530,14 @@ Request bodies are never read, so upload size does not matter. Over real HTTP on
 
 ## Connect to Redme Cloud (optional)
 
-The free version works offline for as long as you like. If you want the paid features, connect the same middleware to Redme Cloud. Nothing in your code changes. For what each plan adds, see the [plan comparison in the README](../README.md#compare-plans).
+The free version works offline for as long as you like. A free connection adds rule updates, learned decoys and vulnerability alerts. The paid features also need the [Redme Shield Pro engine](#features-for-paid-plans), which `init` downloads for a workspace on a paid plan. The code of your application stays the same. For what each plan adds, see the [plan comparison in the README](../README.md#compare-plans).
 
 Run `init` without `--offline` and approve it once in the browser:
 
 ```bash
 npx redme-shield init                                                       # Node.js
 python -m redme_shield init                                                 # Python
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init    # Go
 ```
 
 You can connect for free before you pay (up to 2 domains).
@@ -557,70 +557,23 @@ What a connected engine sends to the cloud, and what it never sends, is listed i
 
 ---
 
-## Features for paid plans (6.4.0, Node.js, Python and Go)
+## Features for paid plans
 
-These need a connected workspace, and each needs a plan that includes it ([plan comparison](../README.md#compare-plans)). The PHP and Ruby engines do not have them yet. An engine that is not connected behaves as before.
+From 7.0.0 the code of the paid features is not in this package. These features run in the **Redme Shield Pro engine**, a separate commercial package for workspaces on Shield Pro and Shield Ultra ([plan comparison](../README.md#compare-plans)). It exists for Node.js, Python and Go; PHP and Ruby have the open-source engine only.
 
-| Feature | Default when connected | Switch |
-| :--- | :--- | :--- |
-| Block once, on every server | on, if the plan includes it | `REDME_SHIELD_FLEET=off` |
-| Request totals for the console | on | `REDME_SHIELD_USAGE=0` |
-| Who a returned canary was given to | on, if the plan includes it | `REDME_SHIELD_CHAIN=off` |
-| Response check | **off** | `REDME_SHIELD_DLP=detect` or `swap` |
-| Environment values in the response check | **off** | `REDME_SHIELD_DLP_ENV=NAME1,NAME2` |
-| Follow-up pages | **off** | `REDME_SHIELD_MAZE=observe` or `on` |
-| Everything the rule server sends besides block lists | on | `REDME_SHIELD_POLICY=off` |
-| Paths tailored to your workspace (6.4.3) | on | `REDME_SHIELD_TAILORED=off` |
+| Feature | Plan |
+| :--- | :--- |
+| Servers of one workspace share their blocks | Pro, Ultra |
+| Finding, and if you choose replacing, keys that leak in responses | Pro, Ultra |
+| Decoys that adapt to your service | Pro, Ultra |
+| Holding an attacking AI in further fake pages | Ultra |
+| Tracing an attacker who changes addresses | Ultra |
 
-What to look for comes from the rule server as plain data (fixed kinds, numbers, short literal text), is accepted only with a valid response signature, and is checked before use. The rule server can lower a setting of yours, never raise it.
+**How to get it.** On a paid plan, run `npx redme-shield init` (Python: `redme-shield init`, Go: `go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init`). After you approve it in the browser, the command downloads the Pro engine for your project, checks its SHA-256 and puts it in `redme-shield-pro/`. You can also download it in the [console](https://redme.ai/app?tab=shield). It has the same name, functions and settings as this package and takes its place, so your code does not change.
 
-**Go: this release is the first that applies the rules of a connected workspace.** Up to 6.3.1 the Go engine did not apply a rule update from the rule server (block lists, learned decoys, `User-Agent` rules); it ran on its built-in rules. If you run a connected Go engine, start 6.4.0 with `REDME_SHIELD_MODE=observe`, look at what it would refuse, then enforce.
+**With this package installed,** the settings `REDME_SHIELD_DLP` and `REDME_SHIELD_MAZE` do nothing, and the engine says so in one log line (`pro_engine`). A workspace on a paid plan gets one line as well (`pro_engine_plan`). Everything else on this page works without a plan. Versions 6.4.0 to 6.5.2 stay available under the MIT license.
 
-### Block once, on every server
-
-When one server of a workspace quarantines an address, the others refuse it too, usually within a minute, until that quarantine ends. Only addresses quarantined by address alone are shared, and only addresses of rented servers; an address of a phone network or a home line is not. Known crawlers, your allow-list, `isProtected` callers, private addresses and QA-token requests are never refused this way, and neither is a request that arrives through a proxy you have not declared.
-
-### Response check
-
-With `REDME_SHIELD_DLP=detect` the engine counts values in your text responses that look like an API key, a private key or a database password, and the console shows the kind, the count and the shape of the path. It counts by shape, so a value that is meant to be public (a public key id, a key a web page carries on purpose) is counted too. With `swap` it also replaces the kinds the workspace marks for it (by default a private key block) with a made-up value of the same length. Start with `detect` for a week or two. The check works only with the policy of a connected workspace. On an engine that is not connected, or when the workspace sends no response rules, nothing is looked at; from 6.4.2 the engine says so in one log line (`dlp_unpaired`, `dlp_no_policy`) and `doctor` shows it.
-
-- **Where it works.** Only responses that pass through the middleware: `middleware()` (Express, Connect, Fastify, Koa, `node:http`), `ShieldMiddleware` (ASGI: FastAPI, Starlette), `ShieldWSGIMiddleware` (Flask and other WSGI apps), `Middleware()` (Go `net/http`, Gin, Echo). It does **not** apply where you call `decideRequest()` yourself (the Next.js `proxy.js` and Hono examples) or with Fiber.
-- **What it does not look at.** A response your app compressed (see below), `HEAD`, `206`, `304`, downloads (`Content-Disposition: attachment`), a `.js`, `.mjs`, `.css` or `.svg` response whose `Content-Type` is that kind of file (from 6.4.2 the path alone no longer switches the check off; images, fonts, media and archives are not text and are never looked at), anything after a binary byte, UTF-16/32, and paths you exclude with `REDME_SHIELD_DLP_ALLOW_PATHS`.
-- **Compression.** If a compression middleware runs after Shield, the response is already compressed when Shield sees it and nothing is looked at. Mount compression *before* Shield (outside it), or let your proxy compress. `stats().dlp.skipped.encoded` counts the responses skipped for this reason.
-- **Only the first part of a large response.** One response gets at most 2 ms of processor time and 1 MiB. On Node.js and Python 2 ms is roughly the first 100 KB of text (more for plain markup on Node.js); the rest goes out unchecked. You can raise both (`REDME_SHIELD_DLP_BUDGET_US` up to 10000, `REDME_SHIELD_DLP_MAX_SCAN` up to 4194304).
-- **Cost.** Each text response costs extra processor time: about 0.07 ms (Node.js), 0.2 ms (Python) and 0.03 ms (Go) for 16 KB, and about 0.3 ms, 1.8 ms and 0.2 ms for 100 KB, measured on one test machine. A process that is already at full load serves fewer large text responses (in that test, 100 KB pages: about half as many with Go, a quarter with Express, a tenth to a sixth with FastAPI and Flask). With the check off there is no cost.
-- **Streams.** The bytes are the same, but where one piece ends can move: a piece that ends with the first letters of something that might be a key is held back until the next piece, for at most 100 ms (with WSGI: until the next piece arrives). Server-sent events are not affected. With `swap`, when that wait ends in the middle of a private key block, the first part has gone out as written and the rest of the key is replaced line by line: only lines of base64 characters, each when its line end has been seen (or, when the wait ends again inside a line, once 24 of its characters have been read). A sentence after an example key, an example cut short with dots, and the END line stay as written (from 6.4.2).
-- **`swap` changes responses.** If your service hands a private key to its user (a service-account file, an SSH key you generate, a key shown in documentation), exclude those paths with `REDME_SHIELD_DLP_ALLOW_PATHS` first, or the user gets a key that does not work. From 6.4.2 that includes the short keys (Ed25519, X25519, X448, Ed448), which earlier versions did not take for keys. A response in which a value was replaced gets `Cache-Control: private, no-store` (`dlpNoStore: false` keeps yours; an app that sends its headers before the body keeps its own). From 6.4.2 such a response also goes out without `ETag`, `Content-MD5`, `Digest`, `Content-Digest` and `Repr-Digest`, because those were computed from the body your application wrote. Headers that have already gone out cannot be taken back (a streamed response, a value in a later piece, headers passed straight to `writeHead(status, { ETag })`), so do not put a validator computed from the body on a response that may hold a secret. With `REDME_SHIELD_MODE=observe` nothing is replaced, only counted.
-- **Environment values.** `REDME_SHIELD_DLP_ENV=STRIPE_SECRET_KEY,DATABASE_PASSWORD` also looks for the values of the variables you name. Name them one by one: `=1` is not accepted, because many variables with `KEY` in their name hold public keys. A variable whose name says it is public or not a secret (`PUBLIC`, `PUBLISHABLE`, `SITE_KEY`, `ANON`, `CLIENT_ID`, a name starting with `VITE_`, `REACT_APP_` or `GATSBY_`, a name part `ID`, `NAME`, `REALM`, `PATH` or `URL`), or whose value starts with `pk_`, is left out even if you name it. Such a value is counted; it is replaced only if you also set `REDME_SHIELD_DLP_ENV_SWAP=1`. **Do not name a variable whose value is sent to browsers** (a maps, search, Firebase or Mapbox key and other public keys): the engine cannot tell from the name that it is public. A name that is not set in the environment (a typo, different letter case) is skipped without a message; `stats().dlp.envValues` shows how many values are looked for, and that number includes the engine's own key.
-
-### Follow-up pages
-
-With `REDME_SHIELD_MAZE=on`, a client that took a decoy and follows the link in it gets further made-up pages instead of the plain refusal. This makes an automated tool spend more requests, tokens and time on your decoys. `observe` only counts the requests that would have been answered. Only a quarantined address with a link signed for it gets a page; known crawlers, your allow-list, `isProtected` callers and private addresses never do, and following a link quarantines nobody. Pages are text with links back into the pages, never call your application, and carry no script.
-
-| Limit | Default | Highest you can set (`mazeLimits`) |
-| :--- | :--- | :--- |
-| Slow downloads at once | 8 | 64 |
-| Pages per address per minute | 30 | 120 |
-| Pages per process per minute | 600 | 6000 |
-| Bytes per page | 65536 | 262144 |
-| Slow download: duration, speed | 20 s, 512 B/s | 60 s, 2048 B/s |
-| Pages per decoy link | 400 | 2000 |
-| Pages per process per second | 100 | fixed |
-| How long a link is valid | 24 hours | fixed |
-
-Over a limit the answer is the ordinary refusal. The slow download is written only by the Node.js middleware, Go `net/http` and the ASGI middleware; with WSGI, and where you call `decideRequest()` yourself, such a link gets an ordinary page.
-
-### Who a returned canary was given to
-
-When a canary comes back from another address, the report says which address it had been given to (as a keyed mark, not the address) and what kind of canary it is. If the attacker's tool touches one of the traps directly, the console can show the real server behind the changing addresses. When a request that a rule already acted on names a call-back host in a known attack form, that host name is reported.
-
-### Paths tailored to your workspace (6.4.3)
-
-The rule server can turn a path that scanners asked your service for, and that your service does not have, into a decoy for your workspace. Before it does, it can ask the engine to look at the path first: a request to a watched path is passed to your application untouched (no decoy, nobody blocked, nothing added to the response), and the engine reports which class of status your application answered with (`2xx`, `3xx`, `auth` for 401 and 403, `404`, `other`), the method, whether the request differed from the path in letter case, and the client address. A path your application really serves, for any caller, therefore does not become a decoy. One of the 33 built-in decoy paths, or a decoy path you set yourself (`extraDecoys`), cannot be watched: it stays a decoy. Tailored paths are taken only from a rules document with a valid signature, also where you allowed unsigned rule updates. The engine answers only for the paths it was asked about and reports nothing about any other path, so the rule server never receives a list of your routes. A tailored decoy matches exactly as written, upper and lower case included, and only for `GET` and `HEAD` unless the entry names other methods. Decoy paths from the rule server that are not tailored, and the 33 built-in ones, match as before.
-
-Where you call `decideRequest()` yourself the engine does not see the response, so a watched path is passed on and nothing is reported. `REDME_SHIELD_TELEMETRY_PATHS=shape` sends no such report either. `REDME_SHIELD_TAILORED=off` switches all of it off, and so does `REDME_SHIELD_POLICY=off`.
-
-Everything a connected engine sends is listed in [SECURITY.md](../SECURITY.md#what-leaves-your-server).
+What a free connection adds (updated blocking rules, learned decoys, vulnerability alerts) is part of this package. Two switches belong to it: `REDME_SHIELD_USAGE=0` stops the request totals for the console, and `REDME_SHIELD_POLICY=off` ignores everything the rule server sends besides the block lists, learned decoys and `User-Agent` rules.
 
 ---
 

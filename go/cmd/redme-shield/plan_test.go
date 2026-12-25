@@ -65,8 +65,8 @@ func TestDoctorShowsThePlanAndThePolicySectionsOfASignedAnswer(t *testing.T) {
 		return srv.caps, rows
 	}
 	until := time.Now().Unix() + 600
-	fleet := func(plan, addr string) string {
-		raw, _ := json.Marshal(map[string]any{"ip": []any{}, "ent": map[string]any{"plan": plan}, "policy": map[string]any{"rev": 3, "fleet": map[string]any{"q": []any{[]any{addr, until}}}}})
+	withPlan := func(plan string) string {
+		raw, _ := json.Marshal(map[string]any{"ip": []any{}, "ent": map[string]any{"plan": plan}, "policy": map[string]any{"rev": 3, "until": until}})
 		return string(raw)
 	}
 	for _, c := range []struct {
@@ -74,14 +74,14 @@ func TestDoctorShowsThePlanAndThePolicySectionsOfASignedAnswer(t *testing.T) {
 		sign bool
 		want [][2]string
 	}{
-		{fleet("pro", "45.1.2.3"), true, [][2]string{{"info", "Plan: pro. Policy sections received: fleet."}}},
-		{fleet("ultra", "10.0.0.1"), true, [][2]string{{"warn", "Plan: ultra. Policy sections received: none. Not applied (failed a local check): fleet (private_address)."}}},
+		{withPlan("pro"), true, [][2]string{{"info", "Plan: pro. Policy sections received: none."}}},
+		{withPlan("ultra"), true, [][2]string{{"info", "Plan: ultra. Policy sections received: none."}}},
 		{`{"ip":[],"ent":{"plan":"free"}}`, true, [][2]string{{"info", "Plan: free. Policy sections received: none."}}},
 		{`{"ip":[],"ent":{"plan":"pro"},"policy":{"rev":3}}`, false, [][2]string{{"warn", "The rule server sent plan or policy data, but the response carried no valid signature: the engine ignores it."}}},
 		{`{"ip":[],"cidr":[]}`, true, [][2]string{}},
 	} {
 		caps, rows := ask(c.doc, c.sign)
-		if caps != "p2;fleet1;dlp1;maze1;chain1" {
+		if caps != "p2" {
 			t.Errorf("capabilities %q", caps)
 		}
 		if len(rows) != len(c.want) || (len(rows) == 1 && rows[0] != c.want[0]) {

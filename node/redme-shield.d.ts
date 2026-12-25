@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export const VERSION: string;
+/** `'pro'`: the commercial engine; `'oss'`: the open-source one. */
+export const EDITION: 'pro' | 'oss';
 /** Exact release (e.g. "6.2.0"). `VERSION` stays the wire-compatible family tag. */
 export const SDK_VERSION: string;
 /**
@@ -138,67 +140,8 @@ export interface ShieldOptions {
   requireSignedLists?: boolean;
   /** `'off'` ignores the plan and policy a paired rule server sends (also `REDME_SHIELD_POLICY=off`). */
   policy?: 'on' | 'off';
-  /** `'off'` ignores addresses quarantined by other servers of the same workspace (also `REDME_SHIELD_FLEET=off`). */
-  fleet?: 'on' | 'off';
   /** `false` sends no request totals to the paired console (also `REDME_SHIELD_USAGE=0`). */
   usage?: boolean;
-  /**
-   * Response check, off by default (also `REDME_SHIELD_DLP`). `'detect'` counts values in text responses that match
-   * the rules of the paired workspace (an API key, a private key, a database password); `'swap'` also replaces them
-   * with a made-up value of the same length. Needs a paired rule server that sends the rules; without them nothing
-   * is looked at. The rule server can lower this setting, never raise it.
-   */
-  dlp?: 'off' | 'detect' | 'swap';
-  /** Path prefixes whose responses are never looked at (also `REDME_SHIELD_DLP_ALLOW_PATHS`, comma-separated). */
-  dlpAllowPaths?: string[];
-  /**
-   * Names of environment variables whose values are looked for as well (also `REDME_SHIELD_DLP_ENV=NAME1,NAME2`).
-   * They are named one by one: `true` / `=1` ("all of them") is not taken and looks for nothing. A variable whose name
-   * says the value is public or not a secret (a publishable or site key, an id, a name, an address) is left out.
-   */
-  dlpEnv?: string[] | string | boolean;
-  /** Also replace a value found that way when `dlp` is `'swap'` (also `REDME_SHIELD_DLP_ENV_SWAP=1`). Without it such a value is only counted. */
-  dlpEnvSwap?: boolean;
-  /** `false`: do not add `Cache-Control: private, no-store` to a response in which a value was replaced. */
-  dlpNoStore?: boolean;
-  /**
-   * What looking at one response may cost at most. Each is cut to a fixed maximum: `budget_us` 10000 (processor time,
-   * microseconds), `max_scan` 4194304 (bytes looked at). Defaults: 2000, 1048576. Also `REDME_SHIELD_DLP_BUDGET_US`
-   * and `REDME_SHIELD_DLP_MAX_SCAN`. The rule server can lower these, never raise them; past a limit the rest of the
-   * response is passed on as it is.
-   */
-  dlpLimits?: Partial<Record<'budget_us' | 'max_scan', number>>;
-  /**
-   * More kinds of content that the rule server may ask to have looked at, as Content-Type prefixes (also
-   * `REDME_SHIELD_DLP_CONTENT_TYPES`, comma-separated). Without it only text, JSON, XML and YAML kinds are.
-   */
-  dlpContentTypes?: string[];
-  /**
-   * Follow-up pages, off by default (also `REDME_SHIELD_MAZE`). With `'on'`, a decoy carries a signed link, and a
-   * quarantined address that follows it is answered with further made-up pages instead of the plain refusal, so a
-   * client that keeps following them spends more requests and time. `'observe'` only counts the requests that would
-   * have been answered. Needs a paired rule server that sends the page descriptions. The rule server can lower this
-   * setting, never raise it. Only requests that reach this server are answered; nothing is sent anywhere.
-   */
-  maze?: 'off' | 'observe' | 'on';
-  /**
-   * Limits for follow-up pages. Each is cut to a fixed maximum: `conc` 64 (slow downloads at once), `per_ip_min` 120,
-   * `global_min` 6000, `max_bytes` 262144, `drip_ms` 60000, `drip_bps` 2048, `session_reqs` 2000.
-   * Defaults: 8, 30, 600, 65536, 20000, 512, 400. Over a limit the answer is the ordinary refusal.
-   */
-  mazeLimits?: Partial<Record<'conc' | 'per_ip_min' | 'global_min' | 'max_bytes' | 'drip_ms' | 'drip_bps' | 'session_reqs', number>>;
-  /**
-   * `'off'`: do not report which address a returned canary had been given to (as a keyed mark, never the address),
-   * nor the call-back host named in an attack request (also `REDME_SHIELD_CHAIN=off`). Both are reported only when
-   * the paired workspace has the feature.
-   */
-  chain?: 'on' | 'off';
-  /**
-   * `'off'` or `false`: do not read the paths the rule server tailors to this workspace (the key `tailored` of the
-   * rules document: paths to look at, and decoy paths that match as written and for named methods), and do not
-   * announce that this engine understands them (also `REDME_SHIELD_TAILORED=off`).
-   */
-  tailored?: 'on' | 'off' | boolean;
   /**
    * "words" (default): telemetry keeps path segments that read like a URL-dictionary word and replaces the rest with
    * `~<length>`. "shape": every segment is replaced (also `REDME_SHIELD_TELEMETRY_PATHS=shape`).
@@ -208,7 +151,7 @@ export interface ShieldOptions {
   testToken?: string;
   /**
    * Requests carrying `x-redme-shield-bypass` (16+ char secret, also `REDME_SHIELD_BYPASS_TOKEN`) are exempt from
-   * `headlessUa` only (decoys, canaries, quarantine, scannerUa and DLP remain active). Prefer 5-minute HMAC-signed
+   * `headlessUa` only (decoys, canaries, quarantine, scannerUa remain active). Prefer 5-minute HMAC-signed
    * headers from `mintHeadlessBypass(token)` so the raw secret never travels in headers or logs.
    */
   bypassToken?: string;
@@ -250,7 +193,7 @@ export interface ShieldOptions {
 }
 
 export interface ShieldLocalEvent {
-  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'headless_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'dlp_hit' | 'maze_step' | 'maze_rotate' | 'lists_expired' | 'protected_hit' | 'log';
+  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'headless_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'lists_expired' | 'protected_hit' | 'log';
   [key: string]: unknown;
 }
 
@@ -284,21 +227,6 @@ export interface ShieldStats {
   quarantine: { ips: number; scoped: number; ttlMs: number };
   /** /56 and /48 networks that are quarantined whole at this moment (see `quarantineWiden`). */
   quarantineWide: { 56: number; 48: number };
-  /** Addresses quarantined by other servers of the same workspace, and how many requests they refused here. */
-  fleet: { enabled: boolean; addresses: number; refused: number };
-  /** Response check: what is in force and what it found. Values are never part of this. */
-  dlp: {
-    enabled: boolean; local: 'off' | 'detect' | 'swap'; mode: 'off' | 'detect' | 'swap'; rules: number; envValues: number; envNamesRefused: number; envNeedsNames: boolean; envSwap: boolean;
-    responses: number; hits: number; swapped: number; swappedUntracked: number; masked: number; partial: number;
-    skipped: { budget: number; binary: number; size: number; error: number; encoded: number }; byClass: Record<string, number>;
-  };
-  /** Follow-up pages: what is in force and how much was served. */
-  maze: {
-    enabled: boolean; local: 'off' | 'observe' | 'on'; mode: 'off' | 'observe' | 'on'; templates: number; prefix: string | null;
-    limits: Record<string, number>; served: number; bytes: number; refusedCap: number; observed: number; rotations: number; active: number; sessions: number;
-  };
-  /** Reports that tie addresses together: whether the section is in force, and call-back hosts found. */
-  chain: { enabled: boolean; active: boolean; suffixes: number; callbacks: number };
   /** Known crawlers: what is in use, and how many requests matched a rule and were let through. */
   crawlers: {
     enabled: boolean;
@@ -340,7 +268,6 @@ export interface ShieldStats {
     };
     usage: { enabled: boolean; reports: number };
     /** Paths the rule server tailors to this workspace: entries in force, entries dropped, report lines made. */
-    tailored: { enabled: boolean; watch: number; decoys: number; rejected: number; observed: number };
   };
   warnings: string[];
 }
@@ -454,16 +381,6 @@ export function shapePath(path: string, words?: boolean): string;
 /** True when a server-pushed rule is generic enough to match ordinary traffic (such rules are ignored). */
 export function ruleIsTooBroad(kind: 'ua' | 'prefix' | 'decoy', value: string): boolean;
 
-/** True when a literal prefix is too common in ordinary text to anchor a response rule on (such a section is refused). */
-export function dlpAnchorIsTooBroad(anchor: string): boolean;
-/** The words no response rule may be anchored on, sorted. The Node.js, Python and Go engines hold the same ones. */
-export const DLP_BROAD_WORDS: readonly string[];
-/**
- * The call-back host named in the path or query of an attack request, or null. Three fixed forms only: a
- * `${jndi:<scheme>://host` lookup, a host under one of `suffixes`, and `curl` / `wget` with a host after a shell
- * separator. An ordinary parameter that carries an address is never read.
- */
-export function callbackHost(path: string, query?: string, suffixes?: string[]): { h: string; k: 'jndi' | 'oast' | 'cmdi' } | null;
 
 /** The capabilities an engine of this release announces with a rule update (`x-shield-caps`), without the usage report. */
 export const POLICY_CAPS: string;

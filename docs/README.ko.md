@@ -66,11 +66,11 @@ app.add_middleware(ShieldMiddleware)      # FastAPI, Starlette 등 ASGI 앱
 
 ```bash
 # 빈 폴더라면 먼저 실행: go mod init <모듈 이름>
-go get github.com/ai3inc/redme-shield/go/v6@latest
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+go get github.com/ai3inc/redme-shield/go/v7@latest
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 ```
 ```go
-import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+import redmeshield "github.com/ai3inc/redme-shield/go/v7"
 
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
 ```
@@ -109,7 +109,7 @@ npx redme-shield selftest     # 해킹 스캔은 막히고 정상 방문자는 �
 npx redme-shield doctor       # 설정을 점검하고 고칠 점을 알려 줍니다
 ```
 
-Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`, PHP는 `vendor/bin/redme-shield doctor`, Ruby는 `bundle exec redme-shield doctor`입니다.
+Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest selftest`, PHP는 `vendor/bin/redme-shield doctor`, Ruby는 `bundle exec redme-shield doctor`입니다.
 
 ## 운영 서버에 켜기 전에
 
@@ -135,23 +135,27 @@ Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/red
 
 ## 플랜과 가격 비교
 
-<p align="center">
-  <img src="../assets/cloud-brain.png" alt="오픈소스 Redme Shield, Shield Pro, Shield Ultra 비교" width="100%" />
-</p>
+무료판은 내 서버 혼자서 흔한 해킹 스캔을 막고, 계정을 연결하면 차단 규칙이 계속 새로워져요. 여러 서버를 함께 지키고 새어 나가는 키를 확인하려면 Pro, 공격 AI를 붙잡고 공격자를 추적하려면 Ultra예요. 무료판은 오픈소스(MIT), Pro·Ultra는 상용 라이선스예요.
 
-| | **오픈소스** | **Shield Pro** | **Shield Ultra** |
-| :--- | :--- | :--- | :--- |
-| **가격** | **0원**, 영구 무료 | **월 69,000원**<br>연 690,000원 (2개월 무료) | **월 279,000원**<br>연 2,790,000원 (2개월 무료) |
-| **이런 경우에** | 흔한 스캔부터 막고 싶을 때 | 고객 정보를 다루는 서비스를 운영할 때 | 같은 공격이 계속 반복될 때 |
-| **보호 규모** | 내 서버에서 제한 없이 | 도메인 5개, 월 요청 500만 건 | 도메인 15개, 월 요청 2,000만 건 |
-| **공격 차단 규칙** | 내장 규칙만 | 새 공격에 맞춰 60초마다 자동 업데이트 | Pro와 같음 |
-| **응답 속 키 유출 방지** | 없음 | 찾아서 알리고, 고른 종류는 나가기 전에 대체 값으로 바꿈(알리기는 엔진에서, 바꾸기는 콘솔과 엔진에서 켜야 동작 · Node.js·Python·Go) | Pro 기능 + 바뀐 값을 쓰는 공격자 추적 |
-| **여러 서버 동시 차단** | 서버마다 따로 | 한 서버의 차단을 내 다른 서버와 함께 씀(임대 서버·호스팅 주소만 · Node.js·Python·Go) | Pro와 같음 |
-| **미끼** | 흔한 경로 33개 | 내 서비스에 맞춰 바뀌는 미끼 | 공격 AI를 붙잡아 비용을 쓰게 하는 4단계 미로(켜야 동작 · Node.js·Python·Go) |
-| **새 취약점 알림** | `scan` 명령으로 직접 점검 | 사용 중인 패키지에 취약점이 나오면 이메일 알림 | Pro와 같음 |
-| **공격자 추적** | 없음 | 없음 | 공격 도구가 덫에 닿으면 실제 서버 추적 |
-| **공격자 신고** | 없음 | 없음 | AWS·Cloudflare·통신사에 낼 증거 리포트(Shield 서버가 직접 확인한 주소만 · 엔진이 보고한 기록만으로는 만들지 않음) |
-| | [설치](#설치) | [**Shield Pro 시작하기**](https://redme.ai/open-source#brain-upgrade) | [**Shield Ultra 시작하기**](https://redme.ai/open-source#brain-upgrade) |
+| 비교 | 무료 오픈소스 | 무료 연결 | Shield Pro | Shield Ultra |
+| --- | --- | --- | --- | --- |
+| 가격 | 0원 (계정 없이 · 영구 무료) | 0원 (계정 연결 (Starter)) | 월 69,000원 (연 690,000원 · 2개월 무료) | 월 279,000원 (연 2,790,000원 · 2개월 무료) |
+| 라이선스 | MIT 오픈소스 | MIT 오픈소스 (공개 패키지 그대로) | 상용 라이선스 | 상용 라이선스 |
+| 코드 위치 | 공개 저장소 (GitHub · npm · PyPI · Go 모듈 · Packagist · RubyGems) | 공개 저장소 (계정 연결만 추가) | 비공개 · Redme Shield Pro 엔진 (콘솔 · redme-shield init 으로 받아요) | 비공개 · Redme Shield Pro 엔진 (콘솔 · redme-shield init 으로 받아요) |
+| 지원 언어 | Node.js · Python · Go · PHP · Ruby | Node.js · Python · Go · PHP · Ruby | 유료 기능은 Node.js · Python · Go (PHP · Ruby에는 아직 없어요) | 유료 기능은 Node.js · Python · Go (PHP · Ruby에는 아직 없어요) |
+| 보호 규모 | 내 서버에서 제한 없이 | 도메인 2개 · 월 요청 100만 건 · 키 5개 | 도메인 5개 · 월 요청 500만 건 · 키 20개 | 도메인 15개 · 월 요청 2,000만 건 · 키 20개 |
+| 미끼와 서버 안 차단 | 미끼 · 흔한 경로 33곳과 변형 (검색·AI 크롤러는 통과 · 카나리 재사용 차단 · 가입 위험 확인) | 포함 | 포함 | 포함 |
+| 패키지·Dockerfile 점검 | `scan` 명령으로 직접 (내 컴퓨터에서) | 포함 | 포함 | 포함 |
+| 차단 규칙 | 내장 규칙만 | Redme Cloud에서 업데이트 (새 공격에 맞춰 규칙 자동 업데이트) | 무료 연결과 같음 | 무료 연결과 같음 |
+| 콘솔 · 새 취약점 알림 | — | 쓰는 패키지에 취약점이 나오면 이메일 알림 | 포함 | 포함 |
+| 서버 간 차단 공유 | 서버마다 따로 | 서버마다 따로 | 같은 워크스페이스의 서버끼리 차단을 함께 써요(임대 서버·호스팅 주소만) (Node.js · Python · Go) | Pro와 같음 |
+| 응답 속 키 유출 방지 | — | — | 응답에 섞여 나가는 키를 찾아 알리고, 고른 종류는 대체 값으로 바꿀 수 있어요(종류별 선택) (기본은 알림 · 엔진에서 켜야 동작 · 바꾸기는 콘솔에서도 켜요 · Node.js · Python · Go) | Pro와 같음 |
+| 내 서비스 맞춤 미끼 | — | — | 내 서비스에 맞춰 바뀌는 미끼 | Pro와 같음 |
+| 공격 AI 붙잡기 (4단계) | — | — | — | 링크를 따라오면 가짜 페이지를 더 보여 줘요 (콘솔과 엔진에서 켜야 동작 · Node.js · Python · Go) |
+| 공격자 추적 | — | — | — | 공격 도구가 덫에 닿으면 실제 서버 추적 |
+| 공격자 신고 | — | — | — | AWS·Cloudflare·통신사에 낼 증거 리포트 (Shield 서버가 직접 확인한 주소만) |
+
+7.0부터 유료 기능(서버 간 차단 공유 · 응답 속 키 확인 · 내 서비스 맞춤 미끼 · 공격 AI 붙잡기 · 공격자 추적)은 오픈소스 패키지에 들어 있지 않아요. 구독하면 상용 패키지 「Redme Shield Pro 엔진」을 콘솔이나 npx redme-shield init으로 받고, 앱 코드는 바꾸지 않아요. 6.5.2까지 공개한 버전은 계속 MIT예요.
 
 결제하기 전에 Shield를 무료로 연결해 볼 수 있습니다(도메인 2개까지). `--offline` 없이 `init`을 실행하고 브라우저에서 한 번 승인하면 됩니다. 코드는 그대로 둡니다. 연결된 엔진은 규칙 서버가 서명한 규칙 갱신만 적용합니다(6.4.1부터 기본값).
 
@@ -166,4 +170,4 @@ Python은 `python -m redme_shield selftest`, Go는 `go run github.com/ai3inc/red
 
 기여 방법은 [CONTRIBUTING.md](../CONTRIBUTING.md)에 있습니다. 시험은 `npm test`로 실행합니다.
 
-MIT 라이선스. AI3 Inc. 가 만듭니다.
+이 패키지는 MIT 라이선스입니다. Redme Shield Pro 엔진은 상용 라이선스를 따르는 별도 패키지입니다. AI3 Inc. 가 만듭니다.

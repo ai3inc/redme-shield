@@ -301,7 +301,7 @@ test('fingerprint: exact SDK version travels in the User-Agent, legacy family ta
   try {
     await tickAsync();
     assert.equal(VERSION, '6-oss');
-    assert.match(SDK_VERSION, /^6\.\d+\.\d+$/);
+    assert.match(SDK_VERSION, /^7\.\d+\.\d+$/);
     assert.equal(h.calls[0].init.headers['user-agent'], `redmeshield-node/6-oss sdk/${SDK_VERSION}`);
   } finally { h.restore(); }
 });
@@ -1583,7 +1583,7 @@ test('key material is not shown when an instance is printed or serialised', asyn
       try { json = JSON.stringify(s) || ''; } catch { json = ''; }
       for (const text of [shown, json, Object.keys(s).join(' '), JSON.stringify(s.stats())]) {
         for (const secret of [SECRET, SEED, TEST, s._ck.toString('hex'), s._ck.toString('base64'), s._testDigest.toString('hex'), s._pfxU]) assert.ok(!text.includes(secret), 'a secret or a value derived from one is shown');
-        for (const name of ['_sec', '_ck', '_testDigest', '_dlpKey', '_pfx']) assert.ok(!new RegExp(`\\b${name}\\b`).test(text), name);
+        for (const name of ['_sec', '_ck', '_testDigest', '_pfx']) assert.ok(!new RegExp(`\\b${name}\\b`).test(text), name);
       }
       for (const name of ['_sec', '_ck', '_testDigest', '_pfx', '_pfxU']) assert.equal(Object.prototype.propertyIsEnumerable.call(s, name), false, name);
     }

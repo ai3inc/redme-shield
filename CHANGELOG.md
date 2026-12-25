@@ -1,5 +1,44 @@
 # Changelog
 
+## 7.0.0 — the features of the paid plans move to a package of their own
+
+### When you upgrade
+
+- **You use the open-source version, connected for free or not connected at all:** requests are answered as in 6.5.2. If
+  your code names an item of a paid feature, see the list under "Removed" below. In Go the module path has a new ending, as Go asks for with a new
+  major version: run `go get github.com/ai3inc/redme-shield/go/v7@latest` and change the import from `/go/v6` to `/go/v7`.
+- **Your workspace is on Shield Pro or Shield Ultra:** install the Redme Shield Pro engine in place of this package before
+  you upgrade, or the features of your plan stop working. Run `redme-shield init` once more, or download it in the
+  [console](https://redme.ai/app?tab=shield). It has the same name, functions and settings, so your code does not change.
+- Versions 6.4.0 to 6.5.2 stay available under the MIT license.
+
+### Removed from the open-source packages (Node.js, Python, Go)
+
+- Sharing blocks between the servers of a workspace, the check of responses for leaking keys, decoys that adapt to a
+  service, further fake pages for an attacking AI, and the tracing of attackers, with their options, types and entries in
+  `stats()`. They are part of the Redme Shield Pro engine, a commercial package. The PHP and Ruby packages never had them.
+- What your code can no longer name: the options `dlp…`, `maze…`, `fleet`, `chain` and `tailored` (they are accepted
+  and do nothing in Node.js and Python; TypeScript and Go report them when you compile), the entries `dlp`, `maze`,
+  `fleet` and `chain` of `stats()` with `tailored` under `cloud`, and the exports `callbackHost` (`callback_host`,
+  `CallbackHost`), `dlpAnchorIsTooBroad` (`dlp_anchor_is_too_broad`, `DLPAnchorIsTooBroad`) and `DLP_BROAD_WORDS`. In
+  Go also the types `ChainSection`, `DLPSection`, `FleetEntry` and `MazeSection` and the fields `Class`, `N` and
+  `Status` of `Event`.
+- With `REDME_SHIELD_DLP` or `REDME_SHIELD_MAZE` set, or one of these options in Node.js or Python, the engine writes one
+  log line (`pro_engine`) that the setting does nothing here; `doctor` reports the two
+  variables too. Connected to a workspace on a paid plan, the engine writes one line as well (`pro_engine_plan`).
+
+### Unchanged
+
+- Decoys, blocking, canaries (planted ones too), the sign-up check, crawler checks, the package and Dockerfile scan, and
+  everything a free connection adds: signed rule updates, learned decoys and vulnerability alerts.
+
+### Added
+
+- `init` in the Node.js, Python and Go commands downloads the Pro engine for a workspace on a paid plan. The file is taken
+  only from the server you paired with, and only when its size and SHA-256 are the ones that server named. It is stored
+  in `redme-shield-pro/` of your project. When it does not work out, the pairing stays and the reason is printed.
+- `EDITION` (Go: `Edition`) says which engine is running: `oss` or `pro`.
+
 ## 6.5.2 — the key files of cloud and AI tools
 
 ### When you upgrade
@@ -34,7 +73,7 @@
   `headless_ua` events (rate-limited per address).
 - **Least-privilege bypass token for authorized automation (`bypassToken` / `REDME_SHIELD_BYPASS_TOKEN`).**
   Requests carrying a valid `x-redme-shield-bypass` header (16+ character secret) are exempt from `headlessUa` **only** —
-  decoys, canaries, quarantine, `scannerUa`, and DLP stay active so a leaked header can never weaken security rules.
+  decoys, canaries, quarantine, and `scannerUa` stay active so a leaked header can never weaken security rules.
   Supports 5-minute HMAC-signed headers (`v1.<unix_ts>.<hmac>`) minted with `mintHeadlessBypass` / `mint_headless_bypass`
   / `MintHeadlessBypass` / `Shield::mintHeadlessBypass` / `RedmeShield.mint_headless_bypass` so the raw secret never
   travels in headers or logs.
@@ -69,11 +108,11 @@
   that store. It never throws, and the stand-in for edge runtimes always answers `none`. Who gets `high` by mistake is in
   the [guide](docs/guide.md#check-a-sign-up).
 
-## 6.4.3 — decoys that agree with each other, canaries you plant yourself, paths tailored to a workspace
+## 6.4.3 — decoys that agree with each other, canaries you plant yourself
 
 Attack tools now read what a server answers and check it with their next request, and some attacks never ask for a
 decoy path at all. This release answers both. Ordinary requests are answered as in 6.4.2: the tests of every engine
-compare the responses byte for byte with and without the new rules in force.
+compare the responses byte for byte.
 
 ### When you upgrade
 
@@ -81,10 +120,6 @@ compare the responses byte for byte with and without the new rules in force.
 - **The files a decoy path serves are new.** The paths and kinds are the same; the made-up names in them now come from
   your seed, and the dump (`/backup.sql` and the other three) is a PostgreSQL dump, like the database the other decoys
   name. If you compare decoy bodies in your own tests, they changed.
-- A connected engine sends a few more things, all listed in SECURITY.md: `kind: planted` in the report of a planted
-  canary that came back (all five engines; never the label, never the value); the words `au` and `ck` in `hdr_sig`
-  (an `Authorization` or a `Cookie` header was present; Node.js, Python, Go); and, when the rule server asks for it, what class of status your application
-  answered on a path it named (Node.js, Python, Go). `REDME_SHIELD_TAILORED=off` switches the last one off.
 - PHP: `Decision::notModified()` takes two more arguments (the `If-Modified-Since` value and the method); the old
   call with one argument still works.
 
@@ -132,32 +167,11 @@ compare the responses byte for byte with and without the new rules in force.
 - **What is not covered:** two clients get different secrets, so a tool that fetches one decoy from two addresses and
   compares them can tell. That is what lets a returned canary say who took it.
 
-### Added (connected workspaces: Node.js, Python, Go)
-
-- **Paths tailored to your workspace.** The rule server can make a path that scanners asked your service for, and
-  that your service does not have, a decoy of your workspace. Such a decoy matches exactly as written, upper and lower
-  case included, and only for `GET` and `HEAD` unless the entry names other methods. Before a path becomes a decoy the
-  rule server can ask the engine to look at it: the request goes to your application untouched, and the engine reports
-  the class of status your application answered with (`2xx`, `3xx`, `auth`, `404`, `other`), so that a path your
-  application really serves does not become a decoy. The engine answers only for the paths it was asked about; what
-  your application answers on any other path is reported nowhere. A watched path gets no decoy from the lists of the
-  rule server; a built-in decoy path, or a decoy path of your own (`extraDecoys`), cannot be watched and stays a
-  decoy. The paths are taken from a rules document with a valid signature only (also with `requireSignedLists: false`)
-  and go when it goes; an entry with a field the engine does not
-  know is dropped by itself. An engine of 6.4.2 or earlier ignores them, and a rule server that does not send them
-  changes nothing. `REDME_SHIELD_TAILORED=off` (`tailored: false`) switches it off; `REDME_SHIELD_POLICY=off` does too.
-  The decoy paths the rule server sent before, and the 33 built-in ones, match as they did.
-- The engine announces this with `td1` in `x-shield-caps`. The Go engine sends `POST /v1/probes` for the first time,
-  and only for these reports.
-
 ### Fixed
 
 - **`init` shows the plan the rule server reported.** After pairing, a workspace that had not paid was shown as
   "Active Plan: Redme Shield Pro". The line now says Free, Pro or Ultra as reported, and the heading no longer names a
   plan (all five command lines).
-- **Response check (Node.js, Python, Go):** a short private key whose wrapping says version 1 (the same wrapping with
-  room for the public key) is taken for a key, as version 0 already was. With `swap`, exclude the paths on which your
-  service hands such keys to its users (`REDME_SHIELD_DLP_ALLOW_PATHS`), as for the other short keys.
 - The guide's list of what the free version does not see had an entry without its sentence ("Canaries inside request
   bodies"). It is written out now.
 
@@ -182,10 +196,6 @@ passes unchanged.
   that is three times as wide as before (the narrow one failed on a busy machine).
 - A rule update is asked for by the version the document names, not by a validator from the response headers; a
   signed "not modified" answer to that request confirms the rules in use (Node.js, Python, Go).
-- `tests/tailored_vectors.json` (Node.js, Python, Go) and new parts of `tests/vectors.json` (all five): what one
-  client finds in several decoys, planted canaries, and that a reported path is shaped as in 6.4.2 (a segment with a
-  capital letter, a name or a code included, is replaced). `tools/gen_seeded_vectors.mjs`
-  rewrites the parts that are derived from a seed.
 
 ## 6.4.2 — fixes
 
@@ -193,15 +203,6 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
 
 ### When you upgrade
 
-- An engine that is not connected: nothing changes for requests and responses. If `REDME_SHIELD_DLP` is set on
-  such an engine, one new line appears in the log at start (`dlp_unpaired`).
-- A connected engine sends three more things, all listed in SECURITY.md: a report for a canary that a browser
-  sent in a credential header, the word list `hdr_sig` in reports it already made, and `dlp_local` in the usage
-  report. `REDME_SHIELD_USAGE=0` stops the usage report, as before.
-- With `REDME_SHIELD_DLP=swap`: a value written in two pieces with a pause between them is replaced within
-  narrower bounds than in 6.4.1. A value written in one piece is handled as before, with two exceptions that are
-  now found: the password of an address with a list of hosts, and a short private key (Ed25519, X25519, X448,
-  Ed448). If your service hands such keys to its users, exclude those paths (`REDME_SHIELD_DLP_ALLOW_PATHS`).
 - IPv6: when 8 /64s of one /56 are quarantined, the next one quarantines that /56 (see below). Where a provider gives
   each customer one /64 out of a shared /56, the other customers of that /56 (at most 256 /64s) are refused for one
   quarantine time too. `REDME_SHIELD_QUARANTINE_WIDEN=off` keeps every /64 apart. `48` goes further and is not the
@@ -223,8 +224,7 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   it named one address, and the next request came from another one. Teredo and NAT64 addresses, which stand for one
   IPv4 client each, and addresses outside `2000::/3` are quarantined one by one as before, with no limit per
   neighbourhood. Reports, `stats()` and events show the client address itself, as before. Block lists from the rule
-  server, and the addresses an installation shares with others through the rule server, are single addresses and
-  are matched as sent.
+  server hold single addresses and are matched as sent.
 - **A client that holds more than a /64.** Many providers hand a customer a /56. When 8 quarantined /64s lie in one
   /56, the next one quarantines that /56 as a whole. Such an entry runs out like any quarantine and is renewed only by
   a new hit from inside it; as requests from inside it are refused before they reach a decoy, it lasts one quarantine
@@ -278,47 +278,6 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   request could quarantine its sender on one engine and not on another. Node.js's `http` module passes on only
   the first `Authorization` line of a request.
 
-### Fixed (the response check: Node.js, Python, Go)
-
-- **The path of a request no longer switches the check off.** Before, a response to a path that ended like a static
-  file (`.png`, `.css`, `.js`, …) was not looked at, whatever the response was. Now a `.js`, `.mjs`, `.css` or `.svg`
-  response is left alone only when its `Content-Type` is that kind of file. Images, fonts, media and archives are
-  not text and were never looked at. The excluded prefixes of the check (`dlpAllowPaths` and the policy's own)
-  follow the rule for unusual paths above.
-- **A changed response does not keep a validator of the unchanged one.** When a value is replaced or masked before
-  the headers have gone out, `ETag`, `Content-MD5`, `Digest`, `Content-Digest` and `Repr-Digest` are removed: they
-  were computed from the body the application wrote. A response in which nothing was changed keeps them. See
-  SECURITY.md for the case in which the headers are already out.
-- **Node.js: responses over HTTP/2** (the compatibility API of `node:http2`) arrive whole. Before, with the check
-  on, a body that ended in a digit, a hyphen or the first character of a prefix lost its last characters.
-- **Go: the wait for the second piece of a value** never writes to the response while the handler may be setting
-  headers. A first piece that is held as a whole goes out with the handler's next `Write`, `Flush` or return, and
-  whether the response is looked at is decided from the headers of that moment.
-- **After a pause, less text is changed.** When a value is written in two pieces and the wait for the second
-  one ends, what follows of the value is replaced (6.4.1). For a private key block this now happens in whole lines
-  of base64 characters only, each when its line end has been seen. The sentence after an example key in
-  documentation, an example cut short with dots, a row of `x`, a hash, and the END line are no longer changed. The
-  first line of a key block counts as begun only with 32 characters that hold small letters, capitals and digits.
-  When a second pause falls inside a line of which fewer than 24 characters have been read, that one line goes out
-  as written. **What this costs:** a real key is replaced a little less often when a response pauses more than
-  once inside it. A key whose first line holds no digit in what had been written (about one key in a thousand at 40
-  characters) is not taken as begun, and each further pause near the start of a line lets one line through. In a
-  test that cuts a key in up to eight places with a pause after each, 45% of the lines of the key went out as
-  written, against 40% in 6.4.1. With a single pause the share is the same as in 6.4.1: the part written before the
-  pause.
-- **Addresses.** A list of hosts (`mongodb://a:27017,b:27017`), several addresses in a row and an IPv6 host with a
-  port are no longer taken for the start of a password. In an address with a list of hosts, the password ends at
-  the `@` before the first host: before, a user name further on in the list could make the range too long, and
-  the password went out as written. A password with an `@` in it is replaced up to the host, as before.
-- **Limits.** What follows a prefixed value is replaced as far as the longest value of its rule goes (it was 512
-  bytes for every rule, so the end of a longer value could go out as written). A key block is followed as far as a
-  whole block is looked at (8 KiB; it was 16 KiB).
-- **Short private keys.** A key block whose body was shorter than 100 characters was not taken for a key, so the keys
-  of the short curves went out as written: Ed25519 and X25519 (one line of 64 characters), X448 and Ed448. Such a
-  block now counts when its body is a whole key in the common wrapping (PKCS#8): its first bytes say "a structure of
-  exactly this length, version 0, the name of an algorithm". A short block that is anything else (a row of `x`, the
-  first line of a longer key, a placeholder, a public key) is left as it is, as before.
-
 ### Fixed (one engine)
 
 - **Ruby: `Sec-Fetch-Site`, `Origin` and `Upgrade-Insecure-Requests` of any length are read in a fixed, small amount
@@ -359,8 +318,8 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   for anything of its parent's. In a multi-worker setup, the 8 quarantined /64s that widen a quarantine to a /56 are
   counted in each worker by itself (the widened entry is then shared through the state folder).
 - **Go:** a single IPv6 address in a block list is taken from global unicast space only, as ranges already were.
-  `MaskIPs` also applies to the log line about an undeclared proxy. `CallbackHost` with an empty suffix finds
-  nothing. The command line takes content, mode and owner of `.env` from the same open file.
+  `MaskIPs` also applies to the log line about an undeclared proxy. The command line takes content,
+  mode and owner of `.env` from the same open file.
 
 ### Reports of a connected engine (Node.js, Python, Go)
 
@@ -370,17 +329,6 @@ What is sent is listed in SECURITY.md, "What Leaves Your Server". New in this re
   (`canary_seen`, marked `browser`). Nobody is quarantined for it, as before.
 - Reports of decoy hits, and the probe reports of Node.js and Python, carry `hdr_sig`: a few words from a fixed
   list that say how the request was put together (`ac:html`, `al`, `sf`, `sf:xsite`, `ch` …). No value of a header.
-- The usage report carries `dlp_local`: `off`, `detect` or `swap`, what you allow the response check to do here.
-
-### Said out loud (Node.js, Python, Go)
-
-- **The response check switched on, but nothing to work with.** `REDME_SHIELD_DLP=detect` or `swap` on an engine
-  that is not connected did nothing and said nothing. The engine now writes one line at start (`dlp_unpaired`), and
-  one line when it is connected but the workspace sends no response rules (`dlp_no_policy`). No request and no
-  response is handled differently.
-- **`doctor` shows the optional features** (Node.js, Python and Go command lines): the response check, follow-up
-  pages and shared quarantine, each with what it is set to here and, when the rule server was asked, whether the
-  workspace sends what it needs. A feature switched on without a connected workspace is a warning.
 
 ### Documentation and tests
 
@@ -388,10 +336,6 @@ What is sent is listed in SECURITY.md, "What Leaves Your Server". New in this re
 - The guide shows how to put `upgradeMiddleware()` in front of a `ws` server, what it does not do (no decoy on that
   channel; the handshake's credentials stay the application's job), and what Socket.IO needs instead. Without one of
   the two, a quarantined address can still open a WebSocket, as before this release.
-- README and guide say what a request made by a browser gets on a decoy path, and where that ends (6.4.1), and
-  describe the changes of this release: the /64 of an IPv6 client, `burst: quarantine` and browsers,
-  `clientIpHeader` with declared proxy ranges, which responses the response check leaves out, and the validators of
-  a changed response.
 - The PHP page: `REDME_SHIELD_TRUST_PROXY=0`, the two places for DNS lookups, a state directory inside the document
   root, the `doctor` lines about `intl` and `mbstring`, and what PHP's built-in server does with a decoy path when
   it runs without a router script.
@@ -452,130 +396,40 @@ Upgrade is recommended for every install. Nothing has to be configured. Ordinary
   the application sees the connection.
 - **Python: the saved copy of the rules** is written without following links, is tied to your pairing secret, and is
   read only by a paired engine.
-- **Node.js, Python, Go: the response check** no longer skips a response because the request carried an `Upgrade`
-  header.
-- **Node.js, Python, Go: a value written in two pieces.** When your application writes a value in two pieces and the
-  wait for the second one ends (100 ms; WSGI waits for the next piece and replaces the whole value), the first piece
-  still goes out as written, as before, and what follows of the value is now replaced, so the two pieces do not add
-  up to the value. This happens only when the first piece was the start of a value beyond doubt: the first line of
-  a key block with 32 characters of the key after it, a prefix with eight characters of more than one kind after
-  it, twelve characters of a value you named, eight characters of a password in an address (not one kind of
-  character only, not starting like a placeholder). Text that only begins like a value (a hyphen, the first letters
-  of a prefix, the first line of a key block named in a sentence, the port of an address with one host) is not
-  touched, and neither are digits: a card number is only known by its last digit. Text with the same beginning as
-  a value is changed like one when a pause falls inside it: an example key printed in documentation (the first
-  line and 32 or more characters that look like key material), and, where `swap` is chosen for addresses, a list of
-  hosts in one address or an IPv6 host with a port. SECURITY.md has the details.
-- **Go: follow-up pages.** A page that was not written takes back only what was counted for it.
 - **Go: a request with a very large number of header lines** costs a fixed, small amount of work.
-- **Go: the response check** decides from the headers that are actually sent whether a response is looked at; a
-  response the application compressed is never changed, also when `Content-Encoding` is set late.
 - **Go and Python command lines:** the temporary file for `.env` is handled through its open file, so a link put in
   its place is not followed, and a pipe or device in place of `.env` is refused instead of being read.
 - **PHP: file store.** Counters are updated under a lock, old entries are removed regularly, and a state folder that
   another user created or can write to is not used.
 - **PHP: DNS verification of crawlers** (when switched on) asks at most once per address in a while.
 
-### Documentation
-
-- SECURITY.md says what a private-address proxy must do for the default client-address rule to hold, that shared
-  quarantine follows the same rule as local quarantine when a forwarding header is forged, and what the response
-  check does with a value written in two pieces and when its time limit is reached.
-
 ### Packages
 
 - All five packages are version 6.4.1.
 
-## 6.4.0 — more for paired workspaces on a paid plan
+## 6.4.0 — more for connected workspaces
 
-An install that is not paired with a workspace behaves exactly as in 6.3.1: the same decisions, the same responses, and
-no call to any server. Everything below needs a paired workspace, and most of it needs a paid plan.
-
-For a paired install: shared quarantine, the request totals and the canary reports are **on** (the first and the last
-when the plan includes them; each has an off switch below). The response check, environment values in it and follow-up
-pages are **off** until you switch them on. A paired engine that gets no policy from the rule server answers requests
-exactly as 6.3.1 does; what it sends differs in four ways, listed under "What a paired engine now sends".
+An install that is not connected to a workspace behaves exactly as in 6.3.1: the same decisions, the same responses,
+and no call to any server. The features for paid plans that this release added are not part of this package any more
+(see 7.0.0).
 
 ### Added (Node.js, Python and Go)
 
-- **Block once, on every server.** When one server of a workspace quarantines an address, the other servers of the
-  same workspace refuse it too, usually within a minute. It applies to addresses quarantined by address alone, it never
-  applies to known crawlers, your allow-list, `isProtected` callers or private addresses, and it ends when the
-  quarantine ends. On when the plan of the workspace includes it; `REDME_SHIELD_FLEET=off` switches it off.
-- **Response check** (off by default). With `REDME_SHIELD_DLP=detect` the engine counts values in your text responses
-  that look like an API key, a private key or a database password. With `REDME_SHIELD_DLP=swap` it also replaces the
-  kinds the workspace marks for it with a made-up value of the same length, and recognises that value if someone
-  sends it back. The response is never collected as a whole and its bytes arrive in order; only the last few bytes of
-  a piece can wait for the next piece (at most 100 ms; with WSGI until the next piece), so where a piece ends can
-  move. Paths that show a user their own key can be excluded (`REDME_SHIELD_DLP_ALLOW_PATHS`); a service that hands
-  private keys to its users must exclude those paths before using `swap`. One response gets at most 2 ms of processor
-  time and 1 MiB (you can raise both locally with `dlpLimits`, up to 10 ms and 4 MiB): the time is read inside a
-  piece too, and what lies past the limit goes out unchecked. A response your app compressed is not looked at
-  (`stats().dlp.skipped.encoded` counts them). An engine in `observe` mode counts and replaces nothing.
-- **Environment values in the response check** (off by default). `REDME_SHIELD_DLP_ENV=NAME1,NAME2` also looks for
-  the values of the variables you name. They must be named one by one (`=1` is not accepted), a variable whose name
-  says the value is public is left out, and a value found this way is only counted unless you also set
-  `REDME_SHIELD_DLP_ENV_SWAP=1`.
-- **Follow-up pages** (off by default). With `REDME_SHIELD_MAZE=on`, a client that took a decoy and follows the link
-  in it gets further made-up pages instead of the plain refusal, so an automated tool spends more requests and time.
-  Only a quarantined address with a signed link gets them, they never call your application, and they are limited in
-  number, size and time. `REDME_SHIELD_MAZE=observe` only counts.
-- **Who a returned canary was given to.** When a canary comes back from another address, the report says which
-  address it had been given to (as a keyed mark, not the address) and what kind of canary it is. When a request that
-  a rule already acted on names a call-back host in one of three fixed attack forms, the host name is reported.
-  `REDME_SHIELD_CHAIN=off` switches both off.
-- **Request totals for the console.** A paired engine reports how many requests it handled and how many site names it
+- **Request totals for the console.** A connected engine reports how many requests it handled and how many site names it
   saw (the count, never the names), every five minutes. `REDME_SHIELD_USAGE=0` switches it off.
-- `doctor` shows the plan of the workspace and which of these the rule server sent.
-
-### How it is kept safe
-
-- What to look for and what the pages look like comes from the rule server as plain data: fixed kinds, numbers and
-  short literal text. No pattern language, no code, no address to fetch. The engine checks every part before using it
-  and drops a part that fails, and it accepts none of it without a valid response signature.
-- The rule server can lower a setting, never raise it. A response is only ever changed when you switched that on
-  here, and `REDME_SHIELD_POLICY=off` ignores all of it.
-- A rule for the response check cannot be anchored on text that ordinary responses carry: common words, field names
-  of a login or API answer, or anything shaped like a field name, a path or markup.
-- Errors, timeouts and missing data all mean the same thing: your response goes out as your application wrote it.
-
-### What a paired engine now sends
-
-Compared with 6.3.1, a paired engine that gets no policy differs in these four ways:
-
-- the version number in its `User-Agent`;
-- with a rule update, the header `x-shield-caps`: the names of the features this engine understands;
-- with a decoy, canary or quarantine report, whether the quarantine named the address alone (`narrow`);
-- every five minutes, the request totals (`POST /v1/usage`).
-
-With the features in force it also sends: for a returned canary its kind and the mark of the address it was given to;
-a response-check finding (kind, rule name, count, status and the shape of the path — never the value, the path or the
-address the response went to); steps through follow-up pages (address, marks and counts); and the call-back host
-named in an attack request. The new reports carry no request or response body, no header value, no site name and no
-value the response check found. (`POST /v1/probes` sends the request host, as it did before 6.4.0.) The full table is
-in SECURITY.md.
+- `doctor` shows the plan of the workspace.
 
 ### Fixed
 
 - Go: a rule update in which a field arrives in another form than the engine expects (a list sent as an object, for
   instance) is applied, and only that field is left out, as in the other engines. Before, the Go engine refused such
-  an update as a whole. **For a paired Go install this is the first release that applies the rules of its workspace**
+  an update as a whole. **For a connected Go install this is the first release that applies the rules of its workspace**
   (block lists, learned decoys, `User-Agent` rules): start it with `REDME_SHIELD_MODE=observe` if you want to see what
   it would refuse first.
 
-### Not in this release
-
-- PHP and Ruby: the engines are those of 6.3.1 with the new version number. They do not announce the features above,
-  so a rule server sends them the same rules as before.
-
-### Documentation
-
-- The guide (four languages) has a section on these features: how to switch each on, what it does not see, what it
-  costs. SECURITY.md lists everything a paired engine sends.
-
 ### Packages
 
-- All five packages are version 6.4.0.
+- All five packages are version 6.4.0. The PHP and Ruby engines are those of 6.3.1 with the new version number.
 
 ## 6.3.1 — the command line does only what you ask
 

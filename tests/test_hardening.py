@@ -1149,10 +1149,8 @@ class TestBoundsAndStats(unittest.TestCase):
 
     def test_the_table_of_issued_canaries_is_changed_under_the_lock_and_stays_bounded(self):
         import threading
-        for chain in (False, True):
+        for chain in (False,):
             s = Shield(seed="unit-test-seed-0123456789")
-            if chain:
-                s._chain = {"oast": []}  # the second form of a canary, which names the address it was given to
             for i in range(4096):
                 s._issued[f"n{i:011d}"] = "203.0.113.1"
             done = threading.Event()
@@ -2003,13 +2001,6 @@ class TestQuarantineWiden(unittest.TestCase):
             self.assertEqual(list(s._wide_quarantine), ["2001:db8:1:200::/56"], "8 live ones, and one more")
             self.assertEqual(len(s._local_quarantine), 8)
 
-    def test_the_maze_link_is_given_to_a_client_inside_a_wide_quarantine(self):
-        s = Shield(seed=self.SEED)
-        for j in range(9):
-            _decoy(s, _in56(2, j))
-        self.assertTrue(s._q_held(_in56(2, 99)))
-        self.assertFalse(s._q_held(_in56(3, 99)))
-        self.assertFalse(s._q_held("203.0.113.5"))
 
 
 class TestADeclaredProxyIsNotQuarantined(unittest.TestCase):

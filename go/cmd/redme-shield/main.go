@@ -1,7 +1,7 @@
 // Command redme-shield is the Redme Shield CLI for Go projects.
 //
-//	go get github.com/ai3inc/redme-shield/go/v6@latest
-//	go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+//	go get github.com/ai3inc/redme-shield/go/v7@latest
+//	go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 //
 // Commands: init [--offline], status, doctor [--json] [--offline], selftest, crawlers [list | check <ip> [--dns]].
 // Standard library only. The pairing protocol, the way .env is written and the messages are the same as in the
@@ -34,15 +34,22 @@ import (
 	"syscall"
 	"time"
 
-	redmeshield "github.com/ai3inc/redme-shield/go/v6"
+	redmeshield "github.com/ai3inc/redme-shield/go/v7"
 )
 
 const (
 	defaultBase = "https://redme.ai"
-	modulePath  = "github.com/ai3inc/redme-shield/go/v6"
+	modulePath  = "github.com/ai3inc/redme-shield/go/v7"
 	symlinkNote = ".env is a symbolic link and was left untouched. Set the values in the file it points to."
 	writeFailed = "Could not write .env; the new key was not stored. Create a key in the console and set it yourself."
+	proDir      = "redme-shield-pro"
+	proMaxBytes = 8 * 1024 * 1024
 	envLoadNote = "The engine reads REDME_SHIELD_* from the process environment, not from .env: load the file before starting (`set -a; . ./.env; set +a`, systemd EnvironmentFile=, github.com/joho/godotenv), or set the same names on your platform."
+)
+
+const (
+	tagline     = "open-source AI hacking shield"
+	offlineName = "Redme Shield (MIT Open-Source Edge)"
 )
 
 var (
@@ -787,7 +794,7 @@ func str(m map[string]any, k string) string {
 }
 
 func banner(e *env) {
-	e.say("\n[Redme] Redme Shield v%s — open-source AI hacking shield", version)
+	e.say("\n[Redme] Redme Shield v%s — %s", version, tagline)
 	e.say("   Forged across 748,000+ weekly live AI hacking attempts · Open source → Shield Pro → Shield Ultra\n")
 }
 
@@ -801,7 +808,7 @@ func printMountGuide(e *env, kind string) {
 }
 
 func cmdHelp(e *env) int {
-	e.say("Redme Shield CLI v%s — open-source AI hacking shield\n", version)
+	e.say("Redme Shield CLI v%s — %s\n", version, tagline)
 	e.say("Plans:")
 	e.say("  Open source   $0, free forever                       Stopping common scans")
 	e.say("  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data")
@@ -809,7 +816,7 @@ func cmdHelp(e *env) int {
 	e.say("  Latest prices: https://redme.ai")
 	e.say("\nCommands (prefix each with: %s):", self)
 	e.say("  init                        Write a seed to .env + pair Shield Pro / Ultra in the browser")
-	e.say("  init --offline              MIT Open-Source Edge only (100%% offline, 0 keys)")
+	e.say("  init --offline              The engine only (100%% offline, 0 keys)")
 	e.say("  status                      Check the engine & .env Shield Pro / Ultra status")
 	e.say("  doctor [--json] [--offline] Check install, client-IP trust, secrets, clock, rule server & overhead")
 	e.say("  selftest                    Show decoy, quarantine and crawler pass-through on the engine, in-process")
@@ -873,7 +880,7 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 	}
 
 	if o.offline {
-		e.say("\n✓ Redme Shield (MIT Open-Source Edge) is ready — 100%% Offline Mode.")
+		e.say("\n✓ %s is ready — 100%% Offline Mode.", offlineName)
 		e.say("  Connect to Redme Cloud anytime: %s init (plans and prices: https://redme.ai)", self)
 		printMountGuide(e, p.kind)
 		return 0, nil
@@ -962,8 +969,109 @@ func cmdInit(e *env, o options, cwd string) (int, error) {
 	e.say("  • Key ID     : %s", printable(str(paired, "key_id"), 80))
 	e.say("  • Secret     : written to .env (not shown)")
 	e.say("  • Live SOC   : %s/app?tab=shield", safeURL)
+	offerProEngine(e, paired["pro_engine"], o.url, cwd)
 	printMountGuide(e, p.kind)
 	return 0, nil
+}
+
+// ---- the Pro engine of a workspace on a paid plan -----------------------------------------------------------------------
+
+type proFile struct {
+	version, name, url, sha256 string
+	size                       int64
+}
+
+var (
+	oldModuleRx  = regexp.MustCompile(`redme-shield/go/v[2-6]\b`)
+	proVersionRx = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	proNameRx    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,119}$`)
+	sha256Rx     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// proEngineFile is the Go file of the Pro engine a paired server offers; false when the offer has none or describes it in
+// a form this release does not accept: a plain file name, an address on base itself, a size and a SHA-256.
+func proEngineFile(offer any, base string) (proFile, bool) {
+	doc, _ := offer.(map[string]any)
+	files, _ := doc["files"].(map[string]any)
+	f, _ := files["go"].(map[string]any)
+	size, _ := f["size"].(float64)
+	p := proFile{version: str(doc, "version"), name: str(f, "name"), url: sameOriginAddress(str(f, "url"), base), sha256: str(f, "sha256"), size: int64(size)}
+	ok := proVersionRx.MatchString(p.version) && proNameRx.MatchString(p.name) && strings.HasSuffix(p.name, ".tar.gz") && p.url != "" &&
+		sha256Rx.MatchString(p.sha256) && size >= 1 && size <= proMaxBytes && float64(p.size) == size
+	return p, ok
+}
+
+// fetchProEngine downloads that file, checks it, and writes it to redme-shield-pro/ of the project. On an error, which is
+// also a file that is not the one described, nothing is written.
+func fetchProEngine(e *env, f proFile, cwd string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, f.url, nil)
+	if err != nil {
+		return "", errors.New("the address cannot be used")
+	}
+	req.Header.Set("User-Agent", "redme-shield-cli/"+version)
+	client := *e.client // the same client (it follows no redirect), with time for a larger file
+	client.Timeout = 60 * time.Second
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", errors.New(netErr(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, f.size+1))
+	if err != nil {
+		return "", errors.New(netErr(err))
+	}
+	if int64(len(data)) > f.size {
+		return "", errors.New("the file is larger than announced")
+	}
+	if sum := sha256.Sum256(data); int64(len(data)) != f.size || hex.EncodeToString(sum[:]) != f.sha256 {
+		return "", errors.New("the file does not match its SHA-256")
+	}
+	dir := filepath.Join(cwd, proDir)
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", errors.New("the folder " + proDir + " cannot be created")
+	}
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return "", errors.New(proDir + " is not a folder")
+	}
+	dest := filepath.Join(dir, f.name)
+	st, err := os.Lstat(dest)
+	if err != nil {
+		st = nil
+	}
+	if err := replaceFile(dest, data, 0o644, st); err != nil {
+		return "", errors.New("the file cannot be written")
+	}
+	return proDir + "/" + f.name, nil
+}
+
+// offerProEngine gives a workspace on a paid plan the engine that has the features of the plan. Nothing here undoes the
+// pairing: when it does not work out, the open-source engine goes on protecting the app and the reason is printed.
+func offerProEngine(e *env, offer any, base, cwd string) {
+	if offer == nil {
+		return
+	}
+	again := fmt.Sprintf("Get it in the console (%s/app?tab=shield), or run %s init again.", base, self)
+	f, ok := proEngineFile(offer, base)
+	if !ok {
+		e.say("\n  ! Your plan includes the Redme Shield Pro engine, but its download was not described in a form this release accepts. %s", again)
+		return
+	}
+	rel, err := fetchProEngine(e, f, cwd)
+	if err != nil {
+		e.say("\n  ! The Redme Shield Pro engine was not downloaded (%s). The features of your plan are not active yet. %s", printable(err.Error(), 120), again)
+		return
+	}
+	e.say("\n  ✓ Redme Shield Pro engine %s : %s (%d KB, SHA-256 checked)", f.version, rel, (f.size+512)/1024)
+	e.say("    Commit this file, and copy the folder %s/ in your Dockerfile before the dependencies are installed. It replaces the open-source package; your code stays the same.", proDir)
+	if mod, _ := readSmall(filepath.Join(cwd, "go.mod"), 256*1024); oldModuleRx.MatchString(mod) {
+		e.say("    ! go.mod names an older version of the engine. Change the import in your code to %s first: the Pro engine takes the place of that path only.", modulePath)
+	}
+	e.say("    Install it:")
+	e.say("      tar -xzf %s -C %s", rel, proDir)
+	e.say("      go mod edit -replace=%s=./%s/go-%s && go mod tidy", modulePath, proDir, f.version)
 }
 
 // netErr names a network failure without repeating the URL (which the user typed) or any payload.
@@ -1277,67 +1385,18 @@ func planRow(add func(level, area, msg, fix string), c cloudProbe) (got []string
 	return got, true
 }
 
-var offWords = []string{"off", "0", "false", "no"}
-
-func oneOf(v string, words []string) bool {
-	for _, w := range words {
-		if v == w {
-			return true
-		}
-	}
-	return false
-}
-
-// featureRows says what the response check, follow-up pages and shared quarantine are set to here, one line each.
-// They work with the policy of a paired workspace only, so a setting without one is said out loud. sections: the
-// policy sections the rule server sent just now (known is false when it was not asked or did not answer).
-func featureRows(add func(level, area, msg, fix string), get func(string) string, paired bool, sections []string, known bool, self string) {
-	lower := func(k string) string { return strings.ToLower(strings.TrimSpace(get(k))) }
-	policyOff := oneOf(lower("REDME_SHIELD_POLICY"), offWords)
-	row := func(label, env string, modes []string, section, idle string) {
-		raw := lower(env)
-		list := strings.Join(modes, ", ")
-		switch {
-		case raw != "" && !oneOf(raw, modes):
-			add("warn", "features", label+": "+env+"="+printable(raw, 20)+" is not one of "+list+". It is off: "+idle+".", "Set "+env+" to one of "+list+".")
-		case raw == "":
-			add("info", "features", label+": off ("+env+" is not set): "+idle+".", "")
-		case raw == "off":
-			add("info", "features", label+": off ("+env+" is off): "+idle+".", "")
-		case !paired:
-			add("warn", "features", label+": "+env+"="+raw+" is set, but this engine is not paired. It works only with the policy of a paired workspace: "+idle+".", "Pair the engine (`"+self+" init`), or remove "+env+".")
-		case policyOff:
-			add("warn", "features", label+": "+env+"="+raw+" is set, but REDME_SHIELD_POLICY is off, so every policy is ignored: "+idle+".", "Remove REDME_SHIELD_POLICY=off.")
-		case known && !oneOf(section, sections):
-			add("warn", "features", label+": "+env+"="+raw+" is set, but the policy of the workspace holds no \""+section+"\" section right now (its plan, or a setting in the console): "+idle+".", "Switch it on for the workspace in the console.")
+func featureRows(add func(level, area, msg, fix string), get func(string) string) {
+	// Settings of the commercial engine do nothing in this one, so they are said out loud.
+	var set []string
+	for _, k := range []string{"REDME_SHIELD_DLP", "REDME_SHIELD_MAZE"} {
+		switch strings.ToLower(strings.TrimSpace(get(k))) {
+		case "", "off", "0", "false", "no":
 		default:
-			sends := ""
-			if known {
-				sends = ", and the workspace sends the \"" + section + "\" section"
-			}
-			add("info", "features", label+": "+env+"="+raw+sends+". A policy can lower this setting, never raise it; stats() of the running application shows what is in force.", "")
+			set = append(set, k)
 		}
 	}
-	row("Response check", "REDME_SHIELD_DLP", []string{"off", "detect", "swap"}, "dlp", "responses are not looked at")
-	row("Follow-up pages", "REDME_SHIELD_MAZE", []string{"off", "observe", "on"}, "maze", "a decoy carries no link to further pages")
-	fleetOff := oneOf(lower("REDME_SHIELD_FLEET"), offWords)
-	switch {
-	case !paired:
-		add("info", "features", "Shared quarantine: not in use (the engine is not paired). An address is quarantined on the server that saw it.", "")
-	case policyOff:
-		add("info", "features", "Shared quarantine: off (REDME_SHIELD_POLICY is off). Addresses your other servers quarantined are not applied here.", "")
-	case fleetOff:
-		add("info", "features", "Shared quarantine: off (REDME_SHIELD_FLEET is off). Addresses your other servers quarantined are not applied here.", "")
-	case lower("REDME_SHIELD_QUARANTINE_SCOPE") == "ip+ua":
-		add("info", "features", "Shared quarantine: off, because quarantine is narrowed to address and User-Agent here (REDME_SHIELD_QUARANTINE_SCOPE=ip+ua).", "")
-	case known && !oneOf("fleet", sections):
-		add("info", "features", "Shared quarantine: on here, but the policy of the workspace holds no \"fleet\" section right now (its plan, or a setting in the console): nothing is shared.", "")
-	default:
-		sends := ""
-		if known {
-			sends = ", and the workspace sends the \"fleet\" section"
-		}
-		add("info", "features", "Shared quarantine: on"+sends+". Addresses your other servers quarantined are applied here.", "")
+	if len(set) > 0 {
+		add("warn", "features", strings.Join(set, ", ")+" is set, but this is the open-source engine, which does not have that feature.", "Run `"+self+" init` to install the Redme Shield Pro engine (Pro and Ultra plans), or remove the setting.")
 	}
 }
 
@@ -1560,8 +1619,6 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	}
 
 	// 5. Cloud link, clock, rule signature
-	var sections []string
-	sectionsKnown := false
 	if paired && !o.offline {
 		// A key is signed for the address that was set in the same place as the key: a .env in a checkout must not choose
 		// where a key from the environment goes (and the other way round). --url is the person's own choice.
@@ -1631,7 +1688,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 				default:
 					add("warn", "rule-signature", unsignedNote(c.otherSig), "")
 				}
-				sections, sectionsKnown = planRow(add, c)
+				planRow(add, c)
 			case c.status == 429:
 				ra := ""
 				if c.retryAfter != "" {
@@ -1647,7 +1704,7 @@ func cmdDoctor(e *env, o options, cwd string) int {
 	} else if paired {
 		add("info", "cloud", "Skipped (--offline).", "")
 	}
-	featureRows(add, get, paired, sections, sectionsKnown, self)
+	featureRows(add, get)
 
 	// 6. Overhead + functional self-test (the Go engine of this command, in-process, no sockets)
 	var domains []string

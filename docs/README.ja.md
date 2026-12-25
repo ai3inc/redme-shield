@@ -66,11 +66,11 @@ app.add_middleware(ShieldMiddleware)      # FastAPI、Starlette などの ASGI �
 
 ```bash
 # 空のフォルダーでは先に実行: go mod init <モジュール名>
-go get github.com/ai3inc/redme-shield/go/v6@latest
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+go get github.com/ai3inc/redme-shield/go/v7@latest
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 ```
 ```go
-import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+import redmeshield "github.com/ai3inc/redme-shield/go/v7"
 
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
 ```
@@ -109,7 +109,7 @@ npx redme-shield selftest     # スキャンが遮断され、通常の訪問者
 npx redme-shield doctor       # 設定を点検し、直すところを教えます
 ```
 
-Python は `python -m redme_shield selftest`、Go は `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`、PHP は `vendor/bin/redme-shield doctor`、Ruby は `bundle exec redme-shield doctor` です。
+Python は `python -m redme_shield selftest`、Go は `go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest selftest`、PHP は `vendor/bin/redme-shield doctor`、Ruby は `bundle exec redme-shield doctor` です。
 
 ## 本番サーバーで有効にする前に
 
@@ -135,23 +135,27 @@ Web ページが訪問者のブラウザーにおとりのパスをリクエス�
 
 ## プランと料金の比較
 
-<p align="center">
-  <img src="../assets/cloud-brain.png" alt="オープンソースの Redme Shield、Shield Pro、Shield Ultra の比較" width="100%" />
-</p>
+無料版は自分のサーバーだけでよくあるハッキングスキャンを止め、アカウントを連携すると遮断ルールが更新され続けます。複数のサーバーをまとめて守り、漏れ出るキーを確認するなら Pro、攻撃AIを引き留めて攻撃者を追跡するなら Ultra です。無料版はオープンソース（MIT）、Pro・Ultra は商用ライセンスです。
 
-| | **オープンソース** | **Shield Pro** | **Shield Ultra** |
-| :--- | :--- | :--- | :--- |
-| **料金** | **$0**、永久無料 | **$49/月**<br>$490/年(2か月分無料) | **$199/月**<br>$1,990/年(2か月分無料) |
-| **こんなときに** | まずはよくあるスキャンを防ぎたい | 顧客情報を扱うサービスを運営している | 同じ攻撃が何度も繰り返される |
-| **保護の規模** | 自社サーバーで無制限 | 5ドメイン · 月間リクエスト500万件 | 15ドメイン · 月間リクエスト2,000万件 |
-| **遮断ルール** | 内蔵ルールのみ | 新しい攻撃に合わせて60秒ごとに自動更新 | Pro と同じ |
-| **レスポンス内のキー流出防止** | なし | 見つけて通知し、選んだ種類は出ていく前に代わりの値に置き換え(通知はエンジンで、置き換えはコンソールとエンジンで有効化 · Node.js・Python・Go) | Pro の機能 + 置き換えた値を使った攻撃者を追跡 |
-| **複数サーバーの同時遮断** | サーバーごとに別 | 1台での遮断をほかの自社サーバーと共有(レンタルサーバー・ホスティングのアドレスのみ · Node.js・Python・Go) | Pro と同じ |
-| **おとり** | よくあるパス33か所 | 自社サービスに合わせて変わるおとり | 攻撃AIに費用を使わせる4層の迷路(有効化が必要 · Node.js・Python・Go) |
-| **新しい脆弱性の通知** | `scan` コマンドで自分で点検 | 利用中のパッケージに脆弱性が出たらメールで通知 | Pro と同じ |
-| **攻撃者の追跡** | なし | なし | 攻撃ツールがわなに触れると実際のサーバーを特定 |
-| **攻撃者の通報** | なし | なし | AWS・Cloudflare・ISP に提出できる証拠レポート(Shield サーバーが直接確認したアドレスのみ · エンジンの報告だけでは作成しません) |
-| | [インストール](#インストール) | [**Shield Pro を始める**](https://redme.ai/ja/open-source#brain-upgrade) | [**Shield Ultra を始める**](https://redme.ai/ja/open-source#brain-upgrade) |
+| 比較 | 無料オープンソース | 無料連携 | Shield Pro | Shield Ultra |
+| --- | --- | --- | --- | --- |
+| 料金 | $0 (アカウント不要 · 永久無料) | $0 (アカウント連携（Starter）) | $49/月 ($490/年 · 2か月分無料) | $199/月 ($1,990/年 · 2か月分無料) |
+| ライセンス | MIT オープンソース | MIT オープンソース（公開パッケージのまま） | 商用ライセンス | 商用ライセンス |
+| コードの場所 | 公開リポジトリ (GitHub · npm · PyPI · Go モジュール · Packagist · RubyGems) | 公開リポジトリ (アカウント連携を追加) | 非公開 · Redme Shield Pro エンジン (コンソールと redme-shield init で受け取ります) | 非公開 · Redme Shield Pro エンジン (コンソールと redme-shield init で受け取ります) |
+| 対応言語 | Node.js · Python · Go · PHP · Ruby | Node.js · Python · Go · PHP · Ruby | 有料機能は Node.js · Python · Go (PHP・Ruby にはまだありません) | 有料機能は Node.js · Python · Go (PHP・Ruby にはまだありません) |
+| 保護の規模 | 自社サーバーで無制限 | 2ドメイン · 月間リクエスト100万件 · キー5個 | 5ドメイン · 月間リクエスト500万件 · キー20個 | 15ドメイン · 月間リクエスト2,000万件 · キー20個 |
+| おとりとサーバー内の遮断 | おとり · よくあるパス33か所とその変形 (検索・AIクローラーは通過 · カナリア再利用の遮断 · 登録リスクの確認) | 含む | 含む | 含む |
+| 依存関係・Dockerfile の点検 | `scan` コマンドで自分で点検 (手元の環境で) | 含む | 含む | 含む |
+| 遮断ルール | 内蔵ルールのみ | Redme Cloud から更新 (新しい攻撃に合わせてルールを自動更新) | 無料連携と同じ | 無料連携と同じ |
+| コンソール · 脆弱性の通知 | — | 利用中のパッケージに脆弱性が出たらメールで通知 | 含む | 含む |
+| サーバー間の遮断共有 | サーバーごとに別 | サーバーごとに別 | 同じワークスペースのサーバー同士で遮断を共有します（レンタルサーバー・ホスティングのアドレスのみ） (Node.js・Python・Go のみ) | Proと同じ |
+| 応答に混ざるキーの流出防止 | — | — | 応答に混ざって出ていくキーを見つけて知らせ、選んだ種類は別の値に置き換えることもできます（種類ごとに選択） (通知が基本 · エンジンで有効にすると動作 · 置き換えはコンソールでも有効に · Node.js・Python・Go のみ) | Proと同じ |
+| 自社サービス向けのおとり | — | — | 自社サービスに合わせて変わるおとり | Proと同じ |
+| 攻撃AIの引き留め（4段階） | — | — | — | おとりのリンクをたどったツールに偽ページを見せ続けます (コンソールとエンジンで有効にすると動作 · Node.js・Python・Go のみ) |
+| 攻撃者の追跡 | — | — | — | 攻撃ツールがわなに触れると実際のサーバーを特定 |
+| 攻撃者の通報 | — | — | — | AWS・Cloudflare・ISPに提出できる証拠レポート (Shieldサーバーが直接確認したアドレスのみ) |
+
+7.0 から有料機能（サーバー間の遮断共有・キーの確認・自社サービス向けのおとり・攻撃AIの引き留め・攻撃者の追跡）はオープンソースのパッケージに含まれません。ご契約者は別の商用パッケージ「Redme Shield Pro エンジン」をコンソールか npx redme-shield init で受け取ります。アプリのコードは変わりません。6.5.2 までに公開した版は引き続き MIT です。
 
 お支払いの前に、Shield を無料で連携して試せます(2ドメインまで)。`--offline` を付けずに `init` を実行し、ブラウザで一度承認するだけです。コードはそのままです。連携したエンジンは、ルールサーバーが署名したルール更新だけを適用します(6.4.1 からの既定)。
 
@@ -166,4 +170,4 @@ Web ページが訪問者のブラウザーにおとりのパスをリクエス�
 
 コントリビュートの方法は [CONTRIBUTING.md](../CONTRIBUTING.md) にあります。テストは `npm test` で実行します。
 
-MIT ライセンス。AI3 Inc. が開発しています。
+このパッケージは MIT ライセンスです。Redme Shield Pro エンジンは、商用ライセンスの別パッケージです。AI3 Inc. が開発しています。

@@ -37,11 +37,11 @@ app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 任何 ASGI �
 
 ```bash
 # 在空文件夹里，请先运行：go mod init <模块名>
-go get github.com/ai3inc/redme-shield/go/v6@latest
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+go get github.com/ai3inc/redme-shield/go/v7@latest
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 ```
 ```go
-import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+import redmeshield "github.com/ai3inc/redme-shield/go/v7"
 
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http、Chi
 ```
@@ -105,7 +105,7 @@ export function proxy(request) {
 
 **WebSocket(Node.js)。** Node.js 服务器把 WebSocket 握手交给 `upgrade` 监听器，Express 或 Connect 中间件看不到它。如果不加下面两种做法之一，被拦截或隔离的地址仍然可以打开 WebSocket：用 `{ server }` 挂载的 `ws` 和 Socket.IO 都是这样，6.4.2 之前也是如此。
 
-对于 `ws`，在握手之前放上 `upgradeMiddleware()`(从 6.4.2 起)。它应用与 HTTP 相同的地址判定：被拦截或隔离的地址得到 403，其套接字随即关闭，你的握手代码不会运行；其他连接原样交给你。这个适配器只做拒绝，不会在这个通道上返回诱饵或后续页面(指向诱饵路径的握手会交给你的应用，该地址从此被隔离)；握手的认证和会话权限仍然由你的应用负责。
+对于 `ws`，在握手之前放上 `upgradeMiddleware()`(从 6.4.2 起)。它应用与 HTTP 相同的地址判定：被拦截或隔离的地址得到 403，其套接字随即关闭，你的握手代码不会运行；其他连接原样交给你。这个适配器只做拒绝，不会在这个通道上返回诱饵(指向诱饵路径的握手会交给你的应用，该地址从此被隔离)；握手的认证和会话权限仍然由你的应用负责。
 
 ```js
 // ws: create it with noServer and let the adapter decide before the handshake
@@ -148,7 +148,7 @@ app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
 
 Node.js 包 **只支持 ESM**(使用 `import`；从 Node.js 22 起可以用 `require()`)。边缘运行时(Edge 运行时上的 Next.js `middleware.js`、Cloudflare Workers、基于 Deno 的边缘函数)不受支持，因为引擎是为 Node.js 服务器编写和测试的。在这些运行时上，包会加载一个占位模块，它只输出一行日志(`[redme-shield] NOT ACTIVE …`)，并放行所有请求。在你迁移到 Node.js 运行时之前，没有任何保护。在这些运行时上，导出的 `UNSUPPORTED_RUNTIME` 为 `true`。
 
-**Go 模块路径。** 模块路径是 `github.com/ai3inc/redme-shield/go/v6`。Go 从 v2 起要求路径中带有主版本号，所以无法用 `…/go@v6.x` 获取。发布标签是 `go/v6.x.y`。单文件副本依然可用：`npx redme-shield init --stack go --offline` 会写出 `internal/redmeshield/redme_shield.go`。
+**Go 模块路径。** 模块路径是 `github.com/ai3inc/redme-shield/go/v7`。Go 从 v2 起要求路径中带有主版本号，所以无法用 `…/go@v7.x` 获取。发布标签是 `go/v7.x.y`。单文件副本依然可用：`npx redme-shield init --stack go --offline` 会写出 `internal/redmeshield/redme_shield.go`。
 
 ### PHP 与 Ruby
 
@@ -195,7 +195,7 @@ curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googl
 | **Docker** | `docker run --env-file` **不会**去掉引号：请写成不带 `init` 所加引号的 `KEY=value`，或者用 `-e KEY` 传入。Compose 的 `env_file:` 可以接受带引号的写法。不要把 `.env` `COPY` 进镜像。 |
 | **systemd** | 在 unit 中写 `EnvironmentFile=/etc/myapp/redme-shield.env`(归 root 所有，权限 600)。带引号也可以。 |
 | **Kubernetes** | 创建一个 `Secret`，用 `envFrom.secretRef` 注入。同时请声明代理配置(见下面第 2 步)。 |
-| **Vercel** | Project → Settings → Environment Variables。引擎运行在 Node.js 运行时的函数和路由处理函数中(Next.js 的 `proxy.js`)，不能运行在 Edge Middleware 里。每个函数实例各自在内存中保存自己的拦截列表。连接云端之后，各实例共享拦截列表。 |
+| **Vercel** | Project → Settings → Environment Variables。引擎运行在 Node.js 运行时的函数和路由处理函数中(Next.js 的 `proxy.js`)，不能运行在 Edge Middleware 里。每个函数实例各自在内存中保存自己的拦截列表。要在实例之间共享拦截，需要 [Pro 引擎](#付费方案的功能)。 |
 | **Netlify** | Project configuration → Environment variables。只支持 Functions(Node.js)。Edge Functions 运行在 Deno 上，不受支持。 |
 | **Cloudflare Workers / Pages Functions** | **不支持。** Workers 可以通过 `nodejs_compat` 标志提供 Node.js 模块(从兼容日期 2026-08-04 起默认开启)，但本引擎是为 Node.js 服务器编写的。在 Workers 上，包会加载一个放行所有请求的占位模块，并输出提示。请改为在 Cloudflare 后面的源站上运行引擎，并把 Cloudflare 声明为代理(见下面第 2 步)。 |
 | **CI** | 使用仓库或组织的 secrets，作为环境变量提供给任务。`npx redme-shield scan` 和 `doctor --json` 会从环境变量中读取。CI 中不需要运行 `init`。 |
@@ -375,7 +375,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 - **避开这些路径的扫描。** 从不请求这 33 个路径、也不请求同类路径的扫描器不会被发现。
 - **只跟随链接的爬虫，以及缓慢的猜测**，即单个地址每分钟产生的未找到(404)响应不到 120 次。
 - **默认设置下，模板类扫描器要到很晚才会被拦下。** 在碰到诱饵路径之前，它可以发出很多请求。把默认只观察的两个信号改成拦截，就能更早拦下它：`scannerUa: 'block'` 会拒绝公开工具的默认 User-Agent，`burst: 'quarantine'` 会在一个地址一分钟内产生 120 次未找到响应之后拦截它。这两项请分别决定，因为 `burst: 'quarantine'` 也会拦到客户端会产生大量 404 的真实用户。从 6.4.2 起，由浏览器组装的请求仍会被统计和上报，但不再计入这种拦截：一个页面可以让浏览器请求任意多个不存在的路径。
-- **拦截是按进程进行的。** 有多个工作进程时，每个进程各自保存自己的列表，所以被拦截的地址只会被看到这次扫描的工作进程拒绝。种子能让每个工作进程都识别金丝雀，但不会共享拦截列表(共享需要已连接的引擎)。
+- **拦截是按进程进行的。** 有多个工作进程时，每个进程各自保存自己的列表，所以被拦截的地址只会被看到这次扫描的工作进程拒绝。种子能让每个工作进程都识别金丝雀，但不会共享拦截列表(共享需要 [Pro 引擎](#付费方案的功能))。
 - **请求体里的金丝雀。** 引擎不读取请求体，所以表单字段或 JSON 正文里的金丝雀，只有在你的代码询问时才会被发现(`isDecoyCredential`，见[上文](#在自己的数据里埋设金丝雀))。
 - **在请求到达应用之前就结束的攻击。** Web 服务器、TLS 库或语言运行时的内存缺陷，在请求到达中间件之前就已经得手，或者根本不会成为一个请求。这个软件包拦不住它。答案是让 Web 服务器、运行时及其依赖库保持最新补丁。
 - **既不碰诱饵也不使用金丝雀的攻击者。** 把应用自身的失误(注入、错误的访问检查)串起来的攻击，看起来像普通请求。只有当被读取的数据里有埋设的金丝雀，并且那个值被使用时，才会被发现。
@@ -483,7 +483,7 @@ Python(`python -m redme_shield doctor`)和 Go(`go run …/cmd/redme-shield@lates
 - 密钥是否只在 `.env` 里而不在环境变量中(以及如何加载该文件)
 - 你的代理设置，并给出需要添加的那一行配置
 - 时钟偏差，以及规则服务器是否可以访问
-- 响应检查、后续页面和共享隔离当前的设置；如果在没有已连接工作区的情况下打开了其中一项，会给出警告(从 6.4.2 起)
+- 这是哪个引擎；如果设置了 Pro 引擎的选项，会给出警告
 - 一次自检，以及在这台机器上测得的开销
 
 它不会打印任何密钥，不会打开端口，也不会发送遥测数据。对于 QA 流量，请设置 `REDME_SHIELD_TEST_TOKEN`，并发送请求头 `x-redme-shield-test: <token>`。规则照常响应，但不会拦截、统计或上报任何东西。
@@ -530,14 +530,14 @@ Python(`python -m redme_shield doctor`)和 Go(`go run …/cmd/redme-shield@lates
 
 ## 接入 Redme 云端(可选)
 
-免费版可以一直离线使用。如果你想用付费功能，把同一个中间件连接到 Redme 云端就行，你的代码不需要任何改动。各个方案分别增加了什么，见 [README 中的方案对比](README.zh-CN.md#方案与价格对比)。
+免费版可以一直离线使用。免费连接后会增加规则更新、学习到的诱饵和漏洞提醒。付费功能还需要 [Redme Shield Pro 引擎](#付费方案的功能)，付费方案的工作区由 `init` 负责下载。应用代码无需改动。各个方案分别增加了什么，见 [README 中的方案对比](README.zh-CN.md#方案与价格对比)。
 
 不加 `--offline` 运行 `init`，并在浏览器里批准一次：
 
 ```bash
 npx redme-shield init                                                       # Node.js
 python -m redme_shield init                                                 # Python
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init    # Go
 ```
 
 付费之前可以先免费连接(最多 2 个域名)。
@@ -557,70 +557,23 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 
 ---
 
-## 付费方案的功能(6.4.0，Node.js、Python、Go)
+## 付费方案的功能
 
-这些功能需要连接到工作区，并且每项功能都需要包含它的方案([方案对比](README.zh-CN.md#方案与价格对比))。PHP 和 Ruby 引擎暂时没有这些功能。未连接的引擎行为与以前相同。
+从 7.0.0 起，付费功能的代码不再包含在本软件包中。付费功能在 **Redme Shield Pro 引擎**中运行，它是面向 Shield Pro 和 Shield Ultra 工作区的独立商业软件包([方案对比](README.zh-CN.md#方案与价格对比))。它支持 Node.js、Python 和 Go；PHP 和 Ruby 只有开源引擎。
 
-| 功能 | 连接后的默认值 | 开关 |
-| :--- | :--- | :--- |
-| 拦截一次，所有服务器生效 | 开(方案包含时) | `REDME_SHIELD_FLEET=off` |
-| 供控制台使用的请求总数 | 开 | `REDME_SHIELD_USAGE=0` |
-| 返回的金丝雀当初发给了谁 | 开(方案包含时) | `REDME_SHIELD_CHAIN=off` |
-| 响应检查 | **关** | `REDME_SHIELD_DLP=detect` 或 `swap` |
-| 响应检查中加入环境变量的值 | **关** | `REDME_SHIELD_DLP_ENV=名称1,名称2` |
-| 后续页面 | **关** | `REDME_SHIELD_MAZE=observe` 或 `on` |
-| 除拦截名单外规则服务器发送的全部内容 | 开 | `REDME_SHIELD_POLICY=off` |
-| 为工作区定制的路径(6.4.3) | 开 | `REDME_SHIELD_TAILORED=off` |
+| 功能 | 方案 |
+| :--- | :--- |
+| 同一工作区的服务器之间共享拦截 | Pro、Ultra |
+| 找出混在响应里流出去的密钥，并可替换你选定的种类 | Pro、Ultra |
+| 随你的服务变化的诱饵 | Pro、Ultra |
+| 用更多假页面困住攻击 AI | Ultra |
+| 追踪不断更换地址的攻击者 | Ultra |
 
-要查找什么，由规则服务器以简单的数据(固定的种类、数字、短文本)发送；只有响应签名有效时才接受，并在使用前检查。规则服务器只能调低你的设置，不能调高。
+**获取方法。** 在付费方案下运行 `npx redme-shield init`(Python：`redme-shield init`，Go：`go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init`)。在浏览器中批准后，该命令会下载适合你项目的 Pro 引擎，校验 SHA-256，并放入 `redme-shield-pro/`。也可以在[控制台](https://redme.ai/app?tab=shield)中自行下载。它的名称、函数和设置与本软件包相同，直接取代本软件包，因此代码无需改动。
 
-**Go：从这个版本开始，已连接工作区的规则才真正生效。** 在 6.3.1 及之前，Go 引擎无法应用规则服务器的规则更新(拦截名单、学习到的诱饵、`User-Agent` 规则)，只按内置规则运行。如果你在用已连接的 Go 引擎，请先用 `REDME_SHIELD_MODE=observe` 启动 6.4.0，看看它会拒绝什么，再切换为拦截。
+**使用本软件包时，** `REDME_SHIELD_DLP` 和 `REDME_SHIELD_MAZE` 这两项设置不起作用，引擎会用一行日志(`pro_engine`)说明。连接到付费方案的工作区时，也会有一行日志(`pro_engine_plan`)。本页的其他内容都不需要付费方案。6.4.0 至 6.5.2 的版本仍可按 MIT 许可使用。
 
-### 拦截一次，所有服务器生效
-
-工作区里的一台服务器隔离某个地址后，其他服务器通常在一分钟内也会拒绝它，并在该隔离结束时一起结束。只共享仅凭地址隔离的情况，而且只共享租用服务器的地址；移动网络或家庭线路的地址不共享。已知爬虫、允许名单、`isProtected` 调用方、私有地址和带 QA 令牌的请求不会因此被拒绝，经由未声明的代理到达的请求也不会。
-
-### 响应检查
-
-设置 `REDME_SHIELD_DLP=detect` 后，引擎会统计文本响应中看起来像 API 密钥、私钥或数据库密码的值，控制台显示种类、数量和路径的形状。它按形状统计，所以本来就要公开的值(公开密钥的 ID、网页上有意放的密钥)也会被统计。`swap` 还会把工作区指定的种类(默认是私钥块)替换成长度相同的虚构值。前一两周请先用 `detect`。响应检查只有在已连接工作区的策略下才会工作。引擎没有连接，或者工作区没有下发响应规则时，什么都不会检查。从 6.4.2 起，引擎会用一行日志(`dlp_unpaired`、`dlp_no_policy`)说明这一点，`doctor` 也会显示。
-
-- **在哪里生效。** 只检查经过中间件的响应：`middleware()`(Express、Connect、Fastify、Koa、`node:http`)、`ShieldMiddleware`(ASGI：FastAPI、Starlette)、`ShieldWSGIMiddleware`(Flask 等 WSGI 应用)、`Middleware()`(Go `net/http`、Gin、Echo)。自己调用 `decideRequest()` 的接法(Next.js `proxy.js`、Hono 示例)和 Fiber **不适用**。
-- **不检查的内容。** 应用自己压缩过的响应(见下)、`HEAD`、`206`、`304`、下载(`Content-Disposition: attachment`)、`Content-Type` 确实是该类文件的 `.js`、`.mjs`、`.css`、`.svg` 响应(从 6.4.2 起，仅凭路径不再关闭检查；图片、字体、媒体和压缩包不是文本，本来就不检查)、出现二进制字节之后的内容、UTF-16/32，以及用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除的路径。
-- **压缩。** 如果压缩中间件在 Shield 之后运行，Shield 看到的响应已经被压缩，什么也不会检查。请把压缩放在 Shield *之前*(外层)，或者交给代理压缩。因此被跳过的响应数量显示在 `stats().dlp.skipped.encoded`。
-- **大响应只看前面一部分。** 每个响应最多使用 2 ms 的 CPU 时间、最多检查 1 MiB。在 Node.js 和 Python 上，2 ms 大约是前 100 KB 文本(Node.js 上简单的标记会更多)，其余部分不经检查直接发出。两者都可以调高(`REDME_SHIELD_DLP_BUDGET_US` 最大 10000，`REDME_SHIELD_DLP_MAX_SCAN` 最大 4194304)。
-- **开销。** 每个文本响应都会多用一些 CPU 时间。在一台测试机上测得：16 KB 约 0.07 ms(Node.js)、0.2 ms(Python)、0.03 ms(Go)，100 KB 约 0.3 ms、1.8 ms、0.2 ms。已经满负荷的进程能处理的大文本响应会变少(同一测试中的 100 KB 页面：Go 约一半，Express 约四分之一，FastAPI 和 Flask 为十分之一到六分之一)。关闭检查则没有开销。
-- **流式响应。** 字节不变，但每一段结束的位置可能改变：如果一段以某个可能是密钥的值的开头几个字符结束，这个尾部会保留到下一段，最多 100 ms(WSGI 则等到下一段到来)。Server-Sent Events 不受影响。使用 `swap` 时，如果这段等待在私钥块中间结束，前一部分已经原样发出，密钥余下的部分按行替换：只替换由 base64 字符组成的行，并且在看到行尾之后才替换(如果等待在一行中间再次结束，只有已经读到这一行的 24 个字符时才替换)。示例密钥后面的句子、用省略号截短的示例以及 END 行保持原样(从 6.4.2 起)。
-- **`swap` 会改变响应。** 如果你的服务会把私钥交给用户(服务账号文件、你生成的 SSH 密钥、文档里展示的密钥)，请先用 `REDME_SHIELD_DLP_ALLOW_PATHS` 排除这些路径，否则用户拿到的是不能用的密钥。从 6.4.2 起，这也包括以前的版本不当作密钥的短密钥(Ed25519、X25519、X448、Ed448)。被替换过值的响应会加上 `Cache-Control: private, no-store`(`dlpNoStore: false` 保留你原来的；先发送响应头再发送正文的应用保留自己的响应头)。从 6.4.2 起，这样的响应还会去掉 `ETag`、`Content-MD5`、`Digest`、`Content-Digest` 和 `Repr-Digest`，因为它们是根据应用写出的正文计算的。已经发出的响应头无法收回(流式响应、出现在后面分段里的值、直接传给 `writeHead(status, { ETag })` 的响应头)，所以不要在可能含有密钥的响应上附带根据正文计算的校验值。在 `REDME_SHIELD_MODE=observe` 下不替换，只统计。
-- **环境变量的值。** `REDME_SHIELD_DLP_ENV=STRIPE_SECRET_KEY,DATABASE_PASSWORD` 会同时查找你写出名称的变量的值。名称要逐个写出，不接受 `=1`，因为名称里带 `KEY` 的变量很多是公开密钥。名称表明它是公开值或不是机密的变量(`PUBLIC`、`PUBLISHABLE`、`SITE_KEY`、`ANON`、`CLIENT_ID`，以 `VITE_`、`REACT_APP_`、`GATSBY_` 开头的名称，名称中的一段是 `ID`、`NAME`、`REALM`、`PATH`、`URL`)，以及值以 `pk_` 开头的变量，即使写了也不会纳入。这样找到的值只统计；只有同时设置 `REDME_SHIELD_DLP_ENV_SWAP=1` 才会替换。**不要写出其值会发送到浏览器的变量**(地图、搜索、Firebase、Mapbox 的密钥等公开密钥)：引擎无法仅凭名称判断它是否公开。写出的名称如果在环境中不存在(拼写错误、大小写不同)，会被跳过且没有提示；正在查找的值的数量显示在 `stats().dlp.envValues`，这个数字包含引擎自己的密钥。
-
-### 后续页面
-
-设置 `REDME_SHIELD_MAZE=on` 后，拿走诱饵并跟随其中链接的客户端得到的不是简单的拒绝，而是一页接一页的虚构页面。这会让自动化工具在诱饵上花掉更多的请求、令牌和时间。`observe` 只统计本来会应答的请求。只有被隔离的地址带着为它签名的链接时才会得到页面；已知爬虫、允许名单、`isProtected` 调用方和私有地址不会得到页面，跟随链接本身也不会让任何人被隔离。页面只有文字和回到这些页面的链接，不会调用你的应用，也不含脚本。
-
-| 上限 | 默认值 | 可设置的最大值(`mazeLimits`) |
-| :--- | :--- | :--- |
-| 同时进行的慢速下载 | 8 | 64 |
-| 每个地址每分钟的页面数 | 30 | 120 |
-| 每个进程每分钟的页面数 | 600 | 6000 |
-| 每页字节数 | 65536 | 262144 |
-| 慢速下载：时长、速度 | 20 秒、512 B/s | 60 秒、2048 B/s |
-| 每个诱饵链接的页面数 | 400 | 2000 |
-| 每个进程每秒的页面数 | 100 | 固定 |
-| 链接的有效时间 | 24 小时 | 固定 |
-
-超过上限时返回普通的拒绝。只有 Node.js 中间件、Go `net/http` 和 ASGI 中间件会发送慢速下载；在 WSGI 以及自己调用 `decideRequest()` 的接法中，这类链接得到的是普通页面。
-
-### 返回的金丝雀当初发给了谁
-
-当金丝雀从另一个地址返回时，报告会说明它当初发给了哪个地址(是用密钥生成的标记，而不是地址本身)以及金丝雀的种类。如果攻击工具直接碰到陷阱，控制台可以显示不断变化的地址背后的真实服务器。当规则已经处理过的请求中以已知的攻击形式带有回连主机时，会报告该主机名。
-
-### 为工作区定制的路径(6.4.3)
-
-规则服务器可以把扫描器向你的服务请求过、而你的服务并不存在的路径，变成你工作区的诱饵。在此之前，它可以先请引擎观察这个路径：发往被观察路径的请求会原样交给应用(没有诱饵，不拦截任何人，不向响应添加任何东西)，引擎上报应用回答的状态类别(`2xx`、`3xx`、401 和 403 为 `auth`、`404`、`other`)、方法、请求与路径是否只有大小写不同，以及客户端地址。因此，应用对任何调用方真实提供的路径都不会变成诱饵。内置的 33 个诱饵路径，以及你自己设置的诱饵路径(`extraDecoys`)，不能被改为观察对象：它们仍然是诱饵。定制路径只从签名有效的规则文档中接受，即使你允许了未签名的规则更新也是如此。引擎只回答被问到的路径，对其他路径什么都不上报，所以规则服务器不会收到你的路由列表。定制的诱饵只在与写法完全一致(包括大小写)时匹配，并且除非条目列出了其他方法，只对 `GET` 和 `HEAD` 生效。规则服务器发送的非定制诱饵路径，以及内置的 33 个，匹配方式和以前一样。
-
-在你自己调用 `decideRequest()` 的地方，引擎看不到响应，所以被观察的路径只会被放行，不会上报。`REDME_SHIELD_TELEMETRY_PATHS=shape` 时也不发送这种上报。`REDME_SHIELD_TAILORED=off` 会关闭整个功能，`REDME_SHIELD_POLICY=off` 也一样。
-
-已连接的引擎发送的全部内容列在 [SECURITY.md](../SECURITY.md#what-leaves-your-server)。
+免费连接带来的内容(拦截规则更新、学习到的诱饵、漏洞通知)包含在本软件包中。相关开关有两个：`REDME_SHIELD_USAGE=0` 停止发送供控制台使用的请求总数；`REDME_SHIELD_POLICY=off` 忽略规则服务器发送的、除拦截名单、学习到的诱饵和 `User-Agent` 规则以外的一切。
 
 ---
 

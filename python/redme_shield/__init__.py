@@ -28,11 +28,11 @@ _use_the_engine_installed_with_this_package()
 
 from redmeshield import (  # noqa: E402
     CRAWLER_SNAPSHOT, SDK_VERSION, VERSION, Shield, ShieldMiddleware, ShieldWSGIMiddleware, __version__, canonical_email,
-    callback_host, collect_runtime_sbom, crawler_operators, email_hash, fetch_crawler_ranges, rule_is_too_broad,
+    collect_runtime_sbom, crawler_operators, email_hash, fetch_crawler_ranges, rule_is_too_broad,
 )
 
 __all__ = [
     "Shield", "ShieldMiddleware", "ShieldWSGIMiddleware", "canonical_email", "collect_runtime_sbom", "email_hash",
-    "rule_is_too_broad", "callback_host", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
+    "rule_is_too_broad", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
     "__version__",
 ]

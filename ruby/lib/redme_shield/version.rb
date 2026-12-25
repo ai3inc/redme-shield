@@ -4,5 +4,5 @@ module RedmeShield
   # Wire-compatible family tag sent in payloads.
   VERSION = '6-oss'
   # The exact release, reported in the User-Agent so a paired console can flag outdated installs.
-  SDK_VERSION = '6.5.2'
+  SDK_VERSION = '7.0.0'
 end

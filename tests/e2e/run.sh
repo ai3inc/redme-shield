@@ -38,8 +38,6 @@ probes() {
   want "$name: crawler passes" "$(code -H 'X-Forwarded-For: 66.249.66.1' "$url/")" 200
   want "$name: local client gets the decoy" "$(code "$url/.env")" 200
   want "$name: local client is not refused" "$(code "$url/")" 200
-  # The app is paired, and the test double sends a signed policy with one address another server of the workspace quarantined.
-  want "$name: an address quarantined by another server is refused" "$(code -H 'X-Forwarded-For: 198.51.100.99' "$url/")" 403
 }
 env_checks() {
   local name="$1" dir="$2" out="$3"
@@ -183,7 +181,7 @@ go_case() { # <framework> <port>
   rm -rf "$dir"; mkdir -p "$dir"; cd "$dir"; go mod init "example.com/e2e-shop-$fw" >/dev/null 2>&1
   printf 'KEEP_ME=1\n' > .env; chgrp 10001 .env; chmod 640 .env; printf '.env\n' > .gitignore
   # The first line.
-  go get "github.com/ai3inc/redme-shield/go/v6@v$VERSION" > get.out 2>&1 && ok "$name: go get …/go/v6@v$VERSION ($(grep redme-shield go.mod | tr -s ' \t' ' '))" || bad "$name: go get: $(tail -2 get.out)"
+  go get "github.com/ai3inc/redme-shield/go/v7@v$VERSION" > get.out 2>&1 && ok "$name: go get …/go/v7@v$VERSION ($(grep redme-shield go.mod | tr -s ' \t' ' '))" || bad "$name: go get: $(tail -2 get.out)"
   local body=''
   case "$fw" in
     nethttp) body='mux := http.NewServeMux(); mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { if r.URL.Path != "/" { http.NotFound(w, r); return }; w.Write([]byte("home")) }); http.ListenAndServe("127.0.0.1:PORT", redmeshield.FromEnv().Middleware(mux))'; imports='"net/http"' ;;
@@ -191,10 +189,10 @@ go_case() { # <framework> <port>
     echo) body='e := echo.New(); e.GET("/", func(c echo.Context) error { return c.String(200, "home") }); http.ListenAndServe("127.0.0.1:PORT", redmeshield.FromEnv().Middleware(e))'; imports='"net/http"; "github.com/labstack/echo/v4"' ;;
     fiber) body='app := fiber.New(fiber.Config{DisableStartupMessage: true}); app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware)); app.Get("/", func(c *fiber.Ctx) error { return c.SendString("home") }); app.Listen("127.0.0.1:PORT")'; imports='"github.com/gofiber/fiber/v2"; "github.com/gofiber/fiber/v2/middleware/adaptor"' ;;
   esac
-  printf 'package main\n\nimport (\n%s\n\tredmeshield "github.com/ai3inc/redme-shield/go/v6"\n)\n\nfunc main() { %s }\n' "$(echo "$imports" | tr ';' '\n')" "${body//PORT/$port}" > main.go
+  printf 'package main\n\nimport (\n%s\n\tredmeshield "github.com/ai3inc/redme-shield/go/v7"\n)\n\nfunc main() { %s }\n' "$(echo "$imports" | tr ';' '\n')" "${body//PORT/$port}" > main.go
   go mod tidy > tidy.out 2>&1 || bad "$name: go mod tidy: $(tail -2 tidy.out)"
   # The second line.
-  go run "github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@v$VERSION" init --no-browser --url "$BASE" > init.out 2>&1
+  go run "github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@v$VERSION" init --no-browser --url "$BASE" > init.out 2>&1
   want "$name: init exit code" "$?" 0
   env_checks "$name" "$dir" init.out
   grep -A3 'Add this to your application' init.out | sed 's/^/        /'
@@ -202,14 +200,14 @@ go_case() { # <framework> <port>
   ( load_env "$dir"; ./app > app.out 2>&1 & echo $! > app.pid )
   wait_port "$port" || bad "$name: app did not start: $(head -5 app.out)"
   probes "$name" "$port"; paired_checks "$name" "$dir"
-  go run "github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@v$VERSION" doctor --json > doctor.json 2>doctor.err; want "$name: doctor" "$(node -p 'JSON.parse(require("fs").readFileSync("doctor.json","utf8")).fails' 2>/dev/null)" 0
+  go run "github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@v$VERSION" doctor --json > doctor.json 2>doctor.err; want "$name: doctor" "$(node -p 'JSON.parse(require("fs").readFileSync("doctor.json","utf8")).fails' 2>/dev/null)" 0
   stop "$(cat app.pid)"
 }
 go_all() {
   go_case nethttp 4301; go_case gin 4302; go_case echo 4303; go_case fiber 4304
-  # What does not work, and why the module path carries /v6:
+  # What does not work, and why the module path carries /v7:
   cd "$W" && rm -rf go-old && mkdir go-old && cd go-old && go mod init example.com/old >/dev/null 2>&1
-  if go get "github.com/ai3inc/redme-shield/go@v$VERSION" > old.out 2>&1; then bad "go: the path without /v6 unexpectedly resolved"; else ok "go: …/go@v$VERSION is refused by the go command: $(grep -v '^go: downloading' old.out | tail -1 | cut -c1-200)"; fi
+  if go get "github.com/ai3inc/redme-shield/go@v$VERSION" > old.out 2>&1; then bad "go: the path without /v7 unexpectedly resolved"; else ok "go: …/go@v$VERSION is refused by the go command: $(grep -v '^go: downloading' old.out | tail -1 | cut -c1-200)"; fi
 }
 
 case "${1:-all}" in

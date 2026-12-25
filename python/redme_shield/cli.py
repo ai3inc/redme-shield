@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -33,6 +34,11 @@ VERSION = _eng.SDK_VERSION
 DEFAULT_BASE = "https://redme.ai"
 SELF = "python -m redme_shield"
 SYMLINK_NOTE = ".env is a symbolic link and was left untouched. Set the values in the file it points to."
+
+TAGLINE = "open-source AI hacking shield"
+OFFLINE_NAME = "Redme Shield (MIT Open-Source Edge)"
+PRO_DIR = "redme-shield-pro"
+PRO_MAX_BYTES = 8 * 1024 * 1024
 
 ENV_KEYS = (
     "REDME_SHIELD_URL", "REDME_SHIELD_KEY_ID", "REDME_SHIELD_SECRET", "REDME_SHIELD_SEED", "REDME_SHIELD_MODE", "REDME_SHIELD_MIRAGE", "REDME_SHIELD_DISABLED",
@@ -205,7 +211,7 @@ def parse_args(argv: list) -> dict:
 # ---- commands ---------------------------------------------------------------------------------------------------------
 
 def _help(out) -> int:
-    out(f"Redme Shield CLI v{VERSION} — open-source AI hacking shield\n")
+    out(f"Redme Shield CLI v{VERSION} — {TAGLINE}\n")
     out("Plans:")
     out("  Open source   $0, free forever                       Stopping common scans")
     out("  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data")
@@ -213,7 +219,7 @@ def _help(out) -> int:
     out("  Latest prices: https://redme.ai")
     out("\nCommands:")
     out(f"  {SELF} init                        Write a seed to .env + pair Shield Pro / Ultra in the browser")
-    out(f"  {SELF} init --offline              MIT Open-Source Edge only (100% offline, 0 keys)")
+    out(f"  {SELF} init --offline              The engine only (100% offline, 0 keys)")
     out(f"  {SELF} status                      Check the engine & .env Shield Pro / Ultra status")
     out(f"  {SELF} doctor [--json] [--offline] Check install, client-IP trust, secrets, clock, rule server & overhead")
     out(f"  {SELF} selftest                    Show decoy, quarantine and crawler pass-through on the engine, in-process")
@@ -226,7 +232,7 @@ def _help(out) -> int:
 
 
 def _banner(out) -> None:
-    out(f"\n[Redme] Redme Shield v{VERSION} — open-source AI hacking shield")
+    out(f"\n[Redme] Redme Shield v{VERSION} — {TAGLINE}")
     out("   Forged across 748,000+ weekly live AI hacking attempts · Open source → Shield Pro → Shield Ultra\n")
 
 
@@ -265,7 +271,7 @@ def _init(o: dict, cwd: str, io: dict) -> int:
         out(f"  ! {n}")
 
     if o["offline"]:
-        out("\n✓ Redme Shield (MIT Open-Source Edge) is ready — 100% Offline Mode.")
+        out(f"\n✓ {OFFLINE_NAME} is ready — 100% Offline Mode.")
         out(f"  Connect to Redme Cloud anytime: {SELF} init (plans and prices: https://redme.ai)")
         _print_mount_guide(det["kind"], out)
         return 0
@@ -329,8 +335,81 @@ def _init(o: dict, cwd: str, io: dict) -> int:
     out(f"  • Key ID     : {printable(paired['key_id'], 80)}")
     out("  • Secret     : written to .env (not shown)")
     out(f"  • Live SOC   : {safe_url}/app?tab=shield")
+    _offer_pro_engine(paired.get("pro_engine"), o["url"], cwd, io)
     _print_mount_guide(det["kind"], out)
     return 0
+
+
+# ---- the Pro engine of a workspace on a paid plan ---------------------------------------------------------------------
+
+def pro_engine_file(offer, base: str):
+    """The Python file of the Pro engine a paired server offers, or None when it offers none or describes it in a form
+    this release does not accept: a plain file name, an address on `base` itself, a size and a SHA-256."""
+    files = offer.get("files") if isinstance(offer, dict) else None
+    f = files.get("python") if isinstance(files, dict) else None
+    if not isinstance(f, dict) or not all(isinstance(v, str) for v in (offer.get("version"), f.get("name"), f.get("url"), f.get("sha256"))):
+        return None
+    url = _eng._cli_same_origin_address(f["url"], base)
+    size = f.get("size")
+    if not url or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", offer["version"]) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,119}", f["name"]) or not f["name"].endswith(".whl"):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", f["sha256"]) or type(size) is not int or not 1 <= size <= PRO_MAX_BYTES:
+        return None
+    return {"version": offer["version"], "name": f["name"], "url": url, "sha256": f["sha256"], "size": size}
+
+
+def fetch_pro_engine(opener, file: dict, cwd: str) -> str:
+    """Downloads that file, checks it, and writes it to redme-shield-pro/ of the project. Raises RuntimeError, and writes
+    nothing, when it is not the file that was described."""
+    req = urllib.request.Request(file["url"], headers={"user-agent": f"redme-shield-cli/{VERSION}"})
+    try:
+        with opener.open(req, timeout=60) as r:
+            status = getattr(r, "status", 200)
+            data = r.read(file["size"] + 1) if status == 200 else b""
+    except urllib.error.HTTPError as e:
+        status = e.code
+        e.close()
+    except (OSError, ValueError, http.client.HTTPException) as e:  # also an answer that broke off half-way
+        raise RuntimeError(type(e).__name__) from None
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}")
+    if len(data) > file["size"]:
+        raise RuntimeError("the file is larger than announced")
+    if len(data) != file["size"] or hashlib.sha256(data).hexdigest() != file["sha256"]:
+        raise RuntimeError("the file does not match its SHA-256")
+    folder = os.path.join(cwd, PRO_DIR)
+    try:
+        if not os.path.lexists(folder):
+            os.mkdir(folder)
+        if os.path.islink(folder) or not os.path.isdir(folder):
+            raise RuntimeError(f"{PRO_DIR} is not a folder")
+        _eng._cli_replace_file(os.path.join(folder, file["name"]), data, 0o644)
+    except OSError:
+        raise RuntimeError("the file cannot be written") from None
+    return f"{PRO_DIR}/{file['name']}"
+
+
+def _offer_pro_engine(offer, base: str, cwd: str, io: dict) -> None:
+    """A workspace on a paid plan gets the engine that has the features of the plan. Nothing here undoes the pairing: when
+    it does not work out, the open-source engine goes on protecting the app and the reason is printed."""
+    out = io["out"]
+    if not offer:
+        return
+    again = f"Get it in the console ({base}/app?tab=shield), or run {SELF} init again."
+    file = pro_engine_file(offer, base)
+    if file is None:
+        out(f"\n  ! Your plan includes the Redme Shield Pro engine, but its download was not described in a form this release accepts. {again}")
+        return
+    try:
+        rel = fetch_pro_engine(io["opener"], file, cwd)
+    except RuntimeError as e:
+        out(f"\n  ! The Redme Shield Pro engine was not downloaded ({printable(str(e), 120)}). The features of your plan are not active yet. {again}")
+        return
+    out(f"\n  ✓ Redme Shield Pro engine {file['version']} : {rel} ({(file['size'] + 512) // 1024} KB, SHA-256 checked)")
+    out(f"    Commit this file, and copy the folder {PRO_DIR}/ in your Dockerfile before the dependencies are installed. It replaces the open-source package; your code stays the same.")
+    out("    Install it:")
+    out(f"      pip install --force-reinstall ./{rel}")
+    out(f"      # requirements.txt, in place of redme-shield:  ./{rel}")
 
 
 def _status(cwd: str, io: dict) -> int:
@@ -455,41 +534,10 @@ _OFF_WORDS = ("off", "0", "false", "no")
 
 
 def _feature_rows(add, get, paired: bool, sections) -> None:
-    """What the response check, follow-up pages and shared quarantine are set to here, one line each. They work with
-    the policy of a paired workspace only, so a setting without one is said out loud. `sections`: the policy sections
-    the rule server sent just now (None when it was not asked or did not answer)."""
-    policy_off = get("REDME_SHIELD_POLICY").strip().lower() in _OFF_WORDS
-
-    def row(label, env, modes, section, idle):
-        raw = get(env).strip().lower()
-        if raw and raw not in modes:
-            add("warn", "features", f"{label}: {env}={printable(raw, 20)} is not one of {', '.join(modes)}. It is off: {idle}.", f"Set {env} to one of {', '.join(modes)}.")
-        elif not raw or raw == "off":
-            add("info", "features", f"{label}: off ({env} is {'off' if raw else 'not set'}): {idle}.")
-        elif not paired:
-            add("warn", "features", f"{label}: {env}={raw} is set, but this engine is not paired. It works only with the policy of a paired workspace: {idle}.", f"Pair the engine (`{SELF} init`), or remove {env}.")
-        elif policy_off:
-            add("warn", "features", f"{label}: {env}={raw} is set, but REDME_SHIELD_POLICY is off, so every policy is ignored: {idle}.", "Remove REDME_SHIELD_POLICY=off.")
-        elif sections is not None and section not in sections:
-            add("warn", "features", f'{label}: {env}={raw} is set, but the policy of the workspace holds no "{section}" section right now (its plan, or a setting in the console): {idle}.', "Switch it on for the workspace in the console.")
-        else:
-            sends = f', and the workspace sends the "{section}" section' if sections is not None else ""
-            add("info", "features", f"{label}: {env}={raw}{sends}. A policy can lower this setting, never raise it; stats() of the running application shows what is in force.")
-
-    row("Response check", "REDME_SHIELD_DLP", ("off", "detect", "swap"), "dlp", "responses are not looked at")
-    row("Follow-up pages", "REDME_SHIELD_MAZE", ("off", "observe", "on"), "maze", "a decoy carries no link to further pages")
-    fleet_off = get("REDME_SHIELD_FLEET").strip().lower() in _OFF_WORDS
-    if not paired:
-        add("info", "features", "Shared quarantine: not in use (the engine is not paired). An address is quarantined on the server that saw it.")
-    elif policy_off or fleet_off:
-        add("info", "features", f"Shared quarantine: off ({'REDME_SHIELD_POLICY' if policy_off else 'REDME_SHIELD_FLEET'} is off). Addresses your other servers quarantined are not applied here.")
-    elif get("REDME_SHIELD_QUARANTINE_SCOPE").strip().lower() == "ip+ua":
-        add("info", "features", "Shared quarantine: off, because quarantine is narrowed to address and User-Agent here (REDME_SHIELD_QUARANTINE_SCOPE=ip+ua).")
-    elif sections is not None and "fleet" not in sections:
-        add("info", "features", 'Shared quarantine: on here, but the policy of the workspace holds no "fleet" section right now (its plan, or a setting in the console): nothing is shared.')
-    else:
-        sends = ', and the workspace sends the "fleet" section' if sections is not None else ""
-        add("info", "features", f"Shared quarantine: on{sends}. Addresses your other servers quarantined are applied here.")
+    """Settings of the commercial engine do nothing in this one, so they are said out loud."""
+    set_here = [k for k in ("REDME_SHIELD_DLP", "REDME_SHIELD_MAZE") if get(k).strip().lower() not in ("", *_OFF_WORDS)]
+    if set_here:
+        add("warn", "features", f"{', '.join(set_here)} is set, but this is the open-source engine, which does not have that feature.", f"Run `{SELF} init` to install the Redme Shield Pro engine (Pro and Ultra plans), or remove the setting.")
 
 
 def _probe_cloud(opener, url: str, key_id: str, secret: str) -> dict:

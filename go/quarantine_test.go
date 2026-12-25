@@ -525,15 +525,3 @@ func TestMaskIPsAlsoMasksTheAddressInTheNoteAboutAnUndeclaredProxy(t *testing.T)
 		}
 	}
 }
-
-func TestCallbackHostWithAnEmptySuffixFindsNothingAndDoesNotPanic(t *testing.T) {
-	for _, in := range [][2]string{{"", ""}, {"/", ""}, {"/a", "b"}, {"/x.oast.fun/a", "q=1"}} {
-		if h, k := CallbackHost(in[0], in[1], []string{""}); h != "" || k != "" {
-			t.Errorf("%q: %q %q", in, h, k)
-		}
-	}
-	// Control: an empty suffix beside a real one does not hide it.
-	if h, k := CallbackHost("/a", "u=http://abc.oast.fun/x", []string{"", ".oast.fun"}); h != "abc.oast.fun" || k != "oast" {
-		t.Errorf("%q %q", h, k)
-	}
-}

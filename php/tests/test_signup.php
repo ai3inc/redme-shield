@@ -103,7 +103,7 @@ test('signupRisk: the memory is bounded and holds keyed hashes only', static fun
     T::ok($store->count() <= 2 * 4096, (string) $store->count());
     T::eq($s->signupRisk(['email' => 'other62000000@one.example'], SIGNUP_NOW), SIGNUP_NONE, 'the oldest went first');
     T::eq($s->signupRisk(['email' => 'other' . (62000000 + 4295 * 13) . '@one.example'], SIGNUP_NOW)['reasons'], ['counter_shared']);
-    T::eq(preg_match('/example|box|198\./', serialize($store)), 0);
+    T::eq(preg_match('/example|box62\d{3}|198\.\d/', serialize($store)), 0);
     // One network keeps the latest three mailboxes, however many ask.
     $one = new MemoryStore();
     $s = signup_shield(['store' => $one]);

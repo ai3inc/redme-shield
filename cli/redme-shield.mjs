@@ -5,7 +5,7 @@
 // Usage:
 //   npx redme-shield init                        # One line: adds redme-shield to package.json (asks once), pairs Shield Pro / Ultra
 //   npx redme-shield init --yes | --no-install   # Add without asking | never run the package manager
-//   npx redme-shield init --offline              # Installs 100% offline MIT Open-Source Edge Engine (0 network calls)
+//   npx redme-shield init --offline              # Installs the engine only, 100% offline (0 network calls)
 //   npx redme-shield status                      # Verifies local Edge SDK + .env Shield Pro / Ultra connection
 //   npx redme-shield doctor | selftest           # Checks the installation | shows decoy, quarantine and crawler pass-through in-process
 //   npx redme-shield crawlers [list|check <ip>]  # Known-crawler ranges built into the engine (offline)
@@ -16,7 +16,9 @@
 //
 // Security Guarantees:
 //   - Zero third-party npm dependencies (pure Node 18+ stdlib).
-//   - Engine files are copied from this npm package only; nothing is downloaded.
+//   - Engine files are copied from this npm package only. One thing is downloaded, and only for a workspace on a paid plan,
+//     after the browser approval: the Redme Shield Pro engine, from the address the approval came from, checked against
+//     its size and SHA-256 before it is written to redme-shield-pro/.
 //   - Strict URL scheme allowlist + execFile (zero shell interpolation) when opening browser.
 //   - The package manager is started with an argument array (no shell), for this exact version of redme-shield only.
 //   - Secret keys are written to .env (temporary file + rename) and are never printed. A new file gets mode 0600; an
@@ -31,8 +33,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
 
-const VERSION = '6.5.2';
+const VERSION = '7.0.0';
 const DEFAULT_BASE = 'https://redme.ai';
+export const TAGLINE = 'open-source AI hacking shield';
+const OFFLINE_NAME = 'Redme Shield (MIT Open-Source Edge)';
+const PRO_DIR = 'redme-shield-pro';
+const PRO_MAX_BYTES = 8 * 1024 * 1024;
+const INSTALLS_ALL = 'this installs all of the project\'s dependencies and runs their install scripts (there is no node_modules here yet)';
+const GO_V7_NOTE = 'go.mod names an older version of the engine. Change the import in your code to github.com/ai3inc/redme-shield/go/v7 first: the Pro engine takes the place of that path only.';
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const BUNDLED_SDKS = Object.freeze({
@@ -554,6 +562,50 @@ export function sameOriginAddress(raw, base) {
   try { return checkBaseUrl(raw) === checkBaseUrl(base) ? raw : ''; } catch { return ''; }
 }
 
+// The Pro engine file a paired server offers for `stack`, or null when it offers none or describes it in a form this
+// release does not accept: a plain file name, an address on `base` itself, a size and a SHA-256.
+export function proEngineFile(offer, stack, base) {
+  const f = offer && typeof offer === 'object' && offer.files && typeof offer.files === 'object' ? offer.files[stack] : null;
+  if (!f || typeof f !== 'object' || !/^\d+\.\d+\.\d+$/.test(String(offer.version))) return null;
+  const url = sameOriginAddress(f.url, base);
+  const ext = { node: '.tgz', python: '.whl', go: '.tar.gz' }[stack];
+  if (!url || !ext || typeof f.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,119}$/.test(f.name) || !f.name.endsWith(ext)) return null;
+  if (typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256) || !Number.isInteger(f.size) || f.size < 1 || f.size > PRO_MAX_BYTES) return null;
+  return { version: String(offer.version), name: f.name, url, sha256: f.sha256, size: f.size };
+}
+
+// Downloads that file, checks it, and writes it to redme-shield-pro/ of the project. Throws, and writes nothing, when it
+// is not the file that was described.
+export async function fetchProEngine(file, cwd) {
+  const r = await fetch(file.url, { headers: { 'user-agent': `redme-shield-cli/${VERSION}` }, redirect: 'error', signal: AbortSignal.timeout(60000) });
+  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+  const parts = [];
+  let n = 0;
+  for await (const part of r.body) {
+    n += part.length;
+    if (n > file.size) throw new Error('the file is larger than announced');
+    parts.push(part);
+  }
+  const data = Buffer.concat(parts);
+  if (data.length !== file.size || crypto.createHash('sha256').update(data).digest('hex') !== file.sha256) throw new Error('the file does not match its SHA-256');
+  const dir = path.join(cwd, PRO_DIR);
+  let st = null;
+  try { st = fs.lstatSync(dir); } catch { fs.mkdirSync(dir); }
+  if (st && !st.isDirectory()) throw new Error(`${PRO_DIR} is not a folder`);
+  replaceFile(path.join(dir, file.name), data, 0o644);
+  return `${PRO_DIR}/${file.name}`;
+}
+
+// How a project takes the Pro engine from that file. For Node.js an argument array (run after asking), else what to type.
+export function proInstallCommand(stack, rel, version, pm = 'npm') {
+  if (stack === 'python') return { lines: [`pip install --force-reinstall ./${rel}`, `# requirements.txt, in place of redme-shield:  ./${rel}`] };
+  if (stack === 'go') return { lines: [`tar -xzf ${rel} -C ${PRO_DIR}`, `go mod edit -replace=github.com/ai3inc/redme-shield/go/v7=./${PRO_DIR}/go-${version} && go mod tidy`] };
+  const spec = `./${rel}`;
+  if (pm === 'yarn') return { cmd: 'yarn', args: ['add', '--exact', `file:${spec}`] };
+  if (pm === 'pnpm' || pm === 'bun') return { cmd: pm, args: ['add', spec] };
+  return { cmd: 'npm', args: ['install', spec] };
+}
+
 // What the server may hand out as a key: letters, digits, `_` and `-`, within a sensible length. Anything else is not
 // written to .env.
 export function validPairedKey(keyId, secret) {
@@ -768,7 +820,7 @@ export function mountGuide(detected, useNpmImport = false) {
     return { where: `${kind === 'fastapi' ? 'FastAPI' : kind === 'starlette' ? 'Starlette' : 'ASGI (FastAPI, Starlette)'}: where the app object is created`, lines: ['from redmeshield import ShieldMiddleware', 'app.add_middleware(ShieldMiddleware)'] };
   }
   if (detected.stack === 'go') {
-    const imp = detected.viaModule ? 'redmeshield "github.com/ai3inc/redme-shield/go/v6"' : `"${detected.module || '<your module>'}/internal/redmeshield"`;
+    const imp = detected.viaModule ? 'redmeshield "github.com/ai3inc/redme-shield/go/v7"' : `"${detected.module || '<your module>'}/internal/redmeshield"`;
     if (kind === 'gin' || kind === 'echo') return { where: `${kind === 'gin' ? 'Gin' : 'Echo'}: where the server is started (the router is an http.Handler)`, lines: [`import ${imp}`, `http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(${kind === 'gin' ? 'router' : 'e'}))`] };
     if (kind === 'fiber') return { where: 'Fiber: before your routes (through the net/http adaptor that ships with Fiber)', lines: [`import ${imp}`, 'app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))   // "github.com/gofiber/fiber/v2/middleware/adaptor"'] };
     return { where: 'net/http, Chi: around the handler you pass to the server', lines: [`import ${imp}`, 'http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))'] };
@@ -812,7 +864,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
     if (opts.cmd && !COMMANDS.includes(opts.cmd)) return refuse(`Unknown command: ${printable(opts.cmd, 40)}.`);
   }
   if (opts.help || !opts.cmd) {
-    console.log(`Redme Shield CLI v${VERSION} — open-source AI hacking shield\n`);
+    console.log(`Redme Shield CLI v${VERSION} — ${TAGLINE}\n`);
     console.log('Plans:');
     console.log('  Open source   $0, free forever                       Stopping common scans');
     console.log('  Shield Pro    $49/mo · $490/yr (2 months free)       Live services that handle customer data');
@@ -821,7 +873,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
     console.log('\nCommands:');
     console.log('  npx redme-shield init                        One line: add redme-shield to this project (asks once) + pair Shield Pro / Ultra');
     console.log('  npx redme-shield init --yes | --no-install   Add without asking | never run the package manager (a copy of the engine file is written)');
-    console.log('  npx redme-shield init --offline              Install MIT Open-Source Edge only (100% offline, 0 keys)');
+    console.log('  npx redme-shield init --offline              Install the engine only (100% offline, 0 keys)');
     console.log('  npx redme-shield scan [--app <slug>]         Scan lockfiles + Dockerfile root chains & sync to Shield');
     console.log('  npx redme-shield status                      Check local Edge SDK & .env Shield Pro / Ultra status');
     console.log('  npx redme-shield doctor [--json] [--offline] Check install, client-IP trust, secrets, clock, rule server & overhead');
@@ -865,7 +917,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   let useNpmImport = detected.stack === 'node' && detected.hasNpmPkg && !opts.copySdk;
 
   if (!opts.json) {
-    console.log(`\n${C.red}${C.bold}[Redme] Redme Shield${C.reset} ${C.dim}v${VERSION} — open-source AI hacking shield${C.reset}`);
+    console.log(`\n${C.red}${C.bold}[Redme] Redme Shield${C.reset} ${C.dim}v${VERSION} — ${TAGLINE}${C.reset}`);
     console.log(`${C.dim}   Forged across 748,000+ weekly live AI hacking attempts · Open source → Shield Pro → Shield Ultra${C.reset}\n`);
   }
 
@@ -967,7 +1019,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
       // the answer then defaults to No, and the question says so.
       const installed = isDirectory(path.join(cwd, 'node_modules'));
       if (!go && interactive) {
-        go = await (io.ask || askYesNo)(`  ? Add redme-shield to this project? Runs: ${line}${installed ? '' : ' — this installs all of the project\'s dependencies and runs their install scripts (there is no node_modules here yet)'}  (${installed ? 'Y/n' : 'y/N'}) `, installed);
+        go = await (io.ask || askYesNo)(`  ? Add redme-shield to this project? Runs: ${line}${installed ? '' : ` — ${INSTALLS_ALL}`}  (${installed ? 'Y/n' : 'y/N'}) `, installed);
       } else if (!go) console.log(`  ${C.yellow}!${C.reset} Not a terminal: redme-shield was not added to package.json. Run: ${C.bold}${line}${C.reset}  (or pass --yes)`);
       if (go) {
         console.log(`  ${C.dim}$ ${line}${C.reset}`);
@@ -994,7 +1046,7 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   for (const n of envNotes) console.log(`  ${C.yellow}!${C.reset} ${n}`);
 
   if (opts.standalone) {
-    console.log(`\n${C.green}${C.bold}✓ Redme Shield (MIT Open-Source Edge) is ready — 100% Offline Mode.${C.reset}`);
+    console.log(`\n${C.green}${C.bold}✓ ${OFFLINE_NAME} is ready — 100% Offline Mode.${C.reset}`);
     console.log(`${C.dim}  Connect to Redme Cloud anytime: npx redme-shield init (plans and prices: https://redme.ai)${C.reset}`);
     printMountGuide(detected, useNpmImport);
     return 0;
@@ -1059,7 +1111,6 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
 
   const safePairedUrl = lockPairedUrl(opts.url, paired.url);
 
-  const finalUseNpmImport = useNpmImport;
   let written;
   try {
     written = upsertEnvFile(envPath, {
@@ -1080,8 +1131,47 @@ export async function runCli(argv = process.argv, cwd = process.cwd(), io = {}) 
   console.log(`  • Key ID     : ${C.cyan}${printable(paired.key_id, 80)}${C.reset}`);
   console.log(`  • Secret     : ${C.dim}written to .env (not shown)${C.reset}`);
   console.log(`  • Live SOC   : ${C.cyan}${safePairedUrl}/app?tab=shield${C.reset}`);
-  printMountGuide(detected, finalUseNpmImport);
+  // The Pro engine is a package: an app that takes it imports the package, not the engine file copied into the project.
+  const pro = await offerProEngine(paired.pro_engine, detected, opts, cwd, io);
+  if (pro && detected.stack === 'node' && !useNpmImport) console.log(`  ${C.yellow}!${C.reset} Import the engine from the package as shown below, not from ./${detected.targetRel}: that file is a copy without the Pro package, and it can be removed.`);
+  printMountGuide(detected, useNpmImport || pro);
   return 0;
+}
+
+// A workspace on a paid plan gets the engine that has the features of the plan. Nothing here undoes the pairing: when it
+// does not work out, the open-source engine goes on protecting the app and the reason is printed. Returns whether the
+// file is in the project.
+async function offerProEngine(offer, detected, opts, cwd, io) {
+  if (!offer) return false;
+  const again = `Get it in the console (${opts.url}/app?tab=shield), or run ${SELF} init again.`;
+  const file = proEngineFile(offer, detected.stack, opts.url);
+  if (!file) { console.log(`\n  ${C.yellow}!${C.reset} Your plan includes the Redme Shield Pro engine, but its download was not described in a form this release accepts. ${again}`); return false; }
+  let rel;
+  try { rel = await fetchProEngine(file, cwd); } catch (e) {
+    console.log(`\n  ${C.yellow}!${C.reset} The Redme Shield Pro engine was not downloaded (${printable(e?.message || e, 120)}). The features of your plan are not active yet. ${again}`);
+    return false;
+  }
+  console.log(`\n  ${C.green}✓${C.reset} Redme Shield Pro engine ${file.version} : ${C.bold}${rel}${C.reset} (${C.dim}${(file.size / 1024).toFixed(0)} KB, SHA-256 checked${C.reset})`);
+  console.log(`    ${C.dim}Commit this file, and copy the folder ${PRO_DIR}/ in your Dockerfile before the dependencies are installed. It replaces the open-source package; your code stays the same.${C.reset}`);
+  const inst = proInstallCommand(detected.stack, rel, file.version, detected.stack === 'node' ? detectPackageManager(cwd) : '');
+  if (inst.lines) {
+    if (detected.stack === 'go' && /redme-shield\/go\/v[2-6]\b/.test(readProjectFileSafe(cwd, 'go.mod', 256 * 1024) || '')) console.log(`    ${C.yellow}!${C.reset} ${GO_V7_NOTE}`);
+    console.log('    Install it:');
+    for (const l of inst.lines) console.log(`      ${C.bold}${l}${C.reset}`);
+    return true;
+  }
+  const line = `${inst.cmd} ${inst.args.join(' ')}`;
+  // Without a package.json here the package manager would change the project of a parent folder: it is not run.
+  const can = detected.hasPackageJson && !opts.noInstall;
+  let go = Boolean(opts.yes) && can;
+  if (!go && can && (io.isInteractive ? io.isInteractive() : isInteractive())) {
+    const installed = isDirectory(path.join(cwd, 'node_modules'));   // as for the first question: without it, everything is installed
+    go = await (io.ask || askYesNo)(`  ? Install it now? Runs: ${line}${installed ? '' : ` — ${INSTALLS_ALL}`}  (${installed ? 'Y/n' : 'y/N'}) `, installed);
+  }
+  const r = go ? await (io.install || runInstall)(inst, cwd) : null;
+  if (r && r.ok) console.log(`  ${C.green}✓${C.reset} The Pro engine is installed. Restart the app to use it.`);
+  else console.log(`    ${r ? `It was not installed (${r.why}). ` : ''}Install it${detected.hasPackageJson ? '' : ' in the folder of your package.json'}: ${C.bold}${line}${C.reset}`);
+  return true;
 }
 
 // One REDME_SHIELD_* value: from the environment, or else from .env in the project folder. Returns [value, place].

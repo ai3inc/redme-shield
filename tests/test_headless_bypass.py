@@ -1,5 +1,6 @@
 import sys
 import time
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
@@ -69,3 +70,8 @@ def test_bypass_token_least_privilege_and_hmac():
     weak = Shield(headless_ua="block", bypass_token="short-token")
     res = weak.decide_request("GET", "/app", client_ip="203.0.113.40", headers={"user-agent": HEADLESS_UAS[0], "x-redme-shield-bypass": "short-token"})
     assert res is not None and res[0] == 403
+
+
+def load_tests(loader, tests, pattern):
+    """unittest runs functions only when it is told to."""
+    return unittest.TestSuite(unittest.FunctionTestCase(f) for n, f in sorted(globals().items()) if n.startswith("test_"))

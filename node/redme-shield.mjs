@@ -24,7 +24,9 @@ import path from 'node:path';
 // `VERSION` is the wire-compatible family tag sent in payloads since 6.0.0 (kept so 6.0.x servers keep parsing it).
 // `SDK_VERSION` is the exact release, reported in the User-Agent so a paired console can flag outdated installs.
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.5.2';
+// Which engine this is: 'pro' (commercial, delivered from the Redme console) or 'oss' (MIT, from the public registries).
+export const EDITION = 'oss';
+export const SDK_VERSION = '7.0.0';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -920,57 +922,7 @@ export async function fetchCrawlerRanges({ timeoutMs = 5000 } = {}) {
   return { format: 1, updated: new Date().toISOString(), ops, failed };
 }
 
-// Paths the rule server tailors to one workspace (the key `tailored` of the rules document, version 1):
-//   watch   paths to look at only. A request to one is passed to the application untouched, whatever other list of
-//           the rule server names the path, and the middleware reports the class of status the application answered
-//           with. A built-in decoy path, or one of the operator's own (`extraDecoys`), stays a decoy;
-//   decoys  decoy paths that match as written (`cs: false` asks for the lower-case comparison of the other lists)
-//           and only for the methods named (`m`, by default GET and HEAD).
-// An entry that fails a check, or carries a field this engine does not know, is dropped by itself; a version this
-// engine does not know, or a section over 16 KiB, drops the whole key. Returns a map from the lower-case path to
-// `{ watch: path | null, decoys: [{ p, k, cs, m }] }`.
-const TAILORED_CAP = 'td1';
-const TAILORED_MAX = 64;
-const TAILORED_BYTES = 16 * 1024;
-const TAILORED_PATH_RX = /^\/[\x21-\x7e]{3,255}$/;
-const TAILORED_METHOD_RX = /^[A-Z]{1,10}$/;
-const TAILORED_METHODS = Object.freeze(['GET', 'HEAD']);
-function tailoredPath(p) {
-  return typeof p === 'string' && TAILORED_PATH_RX.test(p) && !/[?#%]|\/\//.test(p) && !p.endsWith('/');
-}
-function compileTailored(sec) {
-  const out = { map: new Map(), watch: 0, decoys: 0, rejected: 0 };
-  if (!isRecordObject(sec) || sec.v !== 1) return out;
-  let size = TAILORED_BYTES + 1;
-  try { size = Buffer.byteLength(JSON.stringify(sec)); } catch { /* not a document */ }
-  if (size > TAILORED_BYTES) return out;
-  const at = (p) => {
-    const k = p.toLowerCase();
-    let e = out.map.get(k);
-    if (!e) { e = { watch: null, decoys: [] }; out.map.set(k, e); }
-    return e;
-  };
-  for (const it of (Array.isArray(sec.watch) ? sec.watch : []).slice(0, TAILORED_MAX)) {
-    // A built-in decoy path is never one to look at: nothing the rule server sends switches a built-in decoy off.
-    if (!isRecordObject(it) || Object.keys(it).length !== 1 || !tailoredPath(it.p) || hasOwn(EDGE_DECOYS, it.p.toLowerCase())) { out.rejected++; continue; }
-    const e = at(it.p);
-    if (e.watch === null) { e.watch = it.p; out.watch++; }
-  }
-  for (const it of (Array.isArray(sec.decoys) ? sec.decoys : []).slice(0, TAILORED_MAX)) {
-    if (!isRecordObject(it) || !tailoredPath(it.p) || ruleIsTooBroad('decoy', it.p)) { out.rejected++; continue; }
-    let ok = true;
-    for (const k of Object.keys(it)) if (k !== 'p' && k !== 'k' && k !== 'cs' && k !== 'm') ok = false;
-    if (it.k !== undefined && typeof it.k !== 'string') ok = false;
-    if (it.cs !== undefined && typeof it.cs !== 'boolean') ok = false;
-    if (it.m !== undefined && !(Array.isArray(it.m) && it.m.length >= 1 && it.m.length <= 8 && it.m.every((x) => typeof x === 'string' && TAILORED_METHOD_RX.test(x)))) ok = false;
-    if (!ok) { out.rejected++; continue; }
-    at(it.p).decoys.push({ p: it.p, k: String(it.k || 'env').slice(0, 16), cs: it.cs !== false, m: it.m ? it.m.slice() : TAILORED_METHODS });
-    out.decoys++;
-  }
-  return out;
-}
-
-function compileLists(doc = {}, tailored = false) {
+function compileLists(doc = {}) {
   const block = new IpSet();
   let rejected = 0;
   for (const r of (Array.isArray(doc.ip) ? doc.ip : []).slice(0, 50000)) {
@@ -1012,7 +964,6 @@ function compileLists(doc = {}, tailored = false) {
     dynamicUas,
     // One printable line only: the notice is embedded in decoy bodies.
     serverNotice: String(doc.server_notice || '').replace(/[^\x20-\x7e]/g, ' ').slice(0, 400).trim(),
-    tailored: tailored ? compileTailored(doc.tailored) : compileTailored(null),
     rejected,
     rejectedRanges,
   };
@@ -1037,9 +988,6 @@ const POLICY_NAME_RX = /^[a-z][a-z0-9_]{0,23}$/;
 // Control characters (C0, DEL, C1), the Unicode line and paragraph separators, the replacement character and lone surrogates.
 const POLICY_BAD_CHAR_RX = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufffd]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const POLICY_BAD_TEXT_RX = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\ufffd]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
-const FLEET_MAX = 2000;                // addresses shared between the servers of one workspace
-const FLEET_PER_SUBNET = 64;           // of them in one IPv4 /24 (the same number as the local quarantine)
-const FLEET_MAX_TTL_S = 86_400;
 const REFRESH_MIN_S = 15;
 const REFRESH_MAX_S = 300;
 const USAGE_EVERY_MS = 300_000;
@@ -1105,1377 +1053,6 @@ function checkEnt(ent) {
   };
 }
 
-// The `fleet` section: addresses another server of the same workspace has quarantined, each with the time it ends.
-// Single public addresses only: a range, a private or reserved address, a malformed entry, more than FLEET_MAX
-// entries or more than FLEET_PER_SUBNET in one IPv4 /24 rejects the whole section. Entries that have already ended
-// are skipped, and an end time further away than a day is cut to a day. Value: [[address, endUnixSeconds], ...].
-function validateFleet(sec, now) {
-  if (!isRecordObject(sec)) return { reason: 'bad_type' };
-  if (sec.ttl_s !== undefined && !policyInt(sec.ttl_s, 1, FLEET_MAX_TTL_S)) return { reason: 'bad_ttl' };
-  const q = sec.q === undefined ? [] : sec.q;
-  if (!Array.isArray(q)) return { reason: 'bad_type' };
-  if (q.length > FLEET_MAX) return { reason: 'too_many' };
-  const out = [];
-  const seen = new Set();
-  const subnets = new Map();
-  for (const row of q) {
-    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || !policyInt(row[1], 1, POLICY_MAX_INT)) return { reason: 'bad_entry' };
-    const raw = row[0];
-    // Exactly one address in its canonical spelling: no range, port, zone, brackets or padding.
-    if (raw.length > 45 || cleanIp(raw) !== raw) return { reason: 'bad_entry' };
-    if (isProtectedIp(raw)) return { reason: 'private_address' };
-    if (seen.has(raw)) return { reason: 'bad_entry' };
-    seen.add(raw);
-    if (raw.indexOf(':') < 0) {
-      const sub = raw.slice(0, raw.lastIndexOf('.') + 1);
-      const n = (subnets.get(sub) || 0) + 1;
-      if (n > FLEET_PER_SUBNET) return { reason: 'subnet_cap' };
-      subnets.set(sub, n);
-    }
-    if (row[1] <= now) continue;
-    out.push([raw, Math.min(row[1], now + FLEET_MAX_TTL_S)]);
-  }
-  return { value: out };
-}
-
-// ---- Response check (the `dlp` policy section) ---------------------------------------------------------------------
-// Looks at the text responses of the application for values that should not leave the server (an API key, a
-// private key, a database password) and either counts them (`detect`) or replaces them with a made-up value of
-// exactly the same length (`swap`). It is off unless the operator switches it on locally (`dlp` /
-// REDME_SHIELD_DLP), and a policy can only lower what the operator chose. What to look for is described by the
-// policy as plain data: a literal prefix, a character set from a fixed list, lengths. There are no patterns in a
-// policy; the matchers below are fixed, and each reads a response once, left to right, with a hard length limit.
-// A response is never collected: a piece is passed on as soon as it is seen, and only an unfinished candidate at
-// the very end of a piece (at most a few hundred bytes) waits for the next one, for at most DLP_HOLD_MS.
-// Any error, an exhausted time budget or binary content passes the response through unchanged.
-const DLP_CAP = 'dlp1';
-const DLP_MODES = ['off', 'detect', 'swap'];
-const DLP_MAX_RULES = 64;
-const DLP_PEM_MAX = 8192;          // a private key block longer than this is not looked at
-const DLP_URI_SPAN = 256;          // bytes read after `scheme://` when looking for a password
-const DLP_HOLD_MS = 100;           // an unfinished candidate waits this long for the next piece
-const DLP_VAULT_MAX = 64;
-const DLP_VAULT_MIN_LEN = 20;
-const DLP_TOKEN_MAX = 512;
-const DLP_CT_DEFAULT = ['text/', 'application/json', 'application/xml', 'application/x-ndjson'];
-// A script, a style sheet or an SVG image served as a file is not looked at. What says so is the response: the path
-// ends in the extension and the Content-Type is the one that extension stands for. The path alone decides nothing.
-const DLP_STATIC_RX = /\.(m?js|css|svg)$/;
-const DLP_STATIC_JS = /^(?:text|application)\/(?:x-)?(?:java|ecma)script[ \t]*(?:;|$)/;
-const DLP_STATIC_CT = { js: DLP_STATIC_JS, mjs: DLP_STATIC_JS, css: /^text\/css[ \t]*(?:;|$)/, svg: /^image\/svg\+xml[ \t]*(?:;|$)/ };
-// Headers that are computed from a body: they are taken off a response in which the check changed bytes.
-const DLP_VALIDATORS = ['ETag', 'Content-MD5', 'Digest', 'Content-Digest', 'Repr-Digest'];
-const DLP_SHAPE_RX = /^(?:\/(?:~[0-9]{1,3})?){1,12}$/;   // what a reported path looks like: `/~7/~5`
-const DLP_ID_RX = /^[A-Za-z0-9_.-]{1,24}$/;
-const DLP_SCHEME_RX = /^[a-z][a-z0-9+.-]{1,15}$/;
-const DLP_ALPHABETS = {
-  b64url: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_',
-  alnum_dash_us: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_',
-  b64: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',
-  b62: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
-  hex: '0123456789abcdef',
-  b32upper: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567',
-};
-// Extra characters a value of the set may contain although a made-up value never uses them.
-const DLP_ALSO = { b64: '=', hex: 'ABCDEF' };
-// Prefixes that ordinary text starts with. A rule anchored on one of them (or on a word of them with punctuation
-// around it) is refused together with its whole section.
-const DLP_BROAD = new Set(('http https ftp ws wss file data mailto tel javascript about blob urn bearer basic token tokens secret secrets password passwd '
-  + 'apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class '
-  + 'const import export select insert update delete from where error errors message content application text json html xml doctype script style '
-  + 'width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid '
-  + 'href src link meta body head div span form input button label table image img video audio font the and for with this that '
-  // names of fields and path parts that the answers of a login or an API carry
-  + 'access_token refresh_token id_token token_type expires_in expires_at csrf csrftoken csrf_token xsrf xsrf_token sessionid session_id sid jwt '
-  + 'nonce state code scope email username login logout account accounts profile phone address client_id client_secret redirect_uri grant_type '
-  + 'api_secret secret_key access_key private_key public_key signature hash result results status success item items list page next cursor total '
-  + 'count created_at updated_at timestamp description url uri path version api api/v1 api/v2 api/v3 v1 v2 v3 rest graphql oauth oauth2 callback '
-  + 'redirect').split(' '));
-/** The words of that table, sorted: the three engines and a paired rule server hold the same ones. */
-export const DLP_BROAD_WORDS = Object.freeze([...DLP_BROAD].sort());
-// What one response may cost at most, whatever a policy says: name -> lowest, fixed maximum, value in force when
-// the operator names none (`dlpLimits`). A policy can lower a limit, never raise it.
-const DLP_LIMITS = {
-  budget_us: [100, 10000, 2000],        // processor time spent on one response, in microseconds
-  max_scan: [1024, 4194304, 1048576],   // bytes of one response that are looked at
-};
-// The kinds of content a policy may name. An entry of a policy outside them is left out; the operator can add
-// kinds locally (`dlpContentTypes`).
-const DLP_CT_MAY = ['text/', 'application/json', 'application/xml', 'application/x-ndjson', 'application/ld+json', 'application/problem+json', 'application/yaml', 'application/x-yaml', 'application/xhtml+xml'];
-const DLP_CT_RX = /^(?:text|application)\/[a-z0-9.+*-]{0,60}$/;
-const DLP_BROAD_SCHEMES = new Set('http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh'.split(' '));
-
-const dlpTable = (chars) => { const t = new Uint8Array(256); for (let i = 0; i < chars.length; i++) t[chars.charCodeAt(i)] = 1; return t; };
-const DLP_SETS = Object.fromEntries(Object.keys(DLP_ALPHABETS).map((k) => [k, dlpTable(DLP_ALPHABETS[k] + (DLP_ALSO[k] || ''))]));
-const DLP_ALNUM = dlpTable(DLP_ALPHABETS.b62);
-const DLP_B64 = dlpTable(DLP_ALPHABETS.b64);
-// 1 lower, 2 upper, 4 digit, 8 anything else
-const DLP_CLASS = (() => { const t = new Uint8Array(256).fill(8); for (let c = 97; c <= 122; c++) t[c] = 1; for (let c = 65; c <= 90; c++) t[c] = 2; for (let c = 48; c <= 57; c++) t[c] = 4; return t; })();
-// Bytes after `scheme://` that end the part a password can be in.
-const DLP_URI_END = (() => { const t = new Uint8Array(256); for (let c = 0; c <= 32; c++) t[c] = 1; for (let c = 127; c < 256; c++) t[c] = 1; for (const ch of '"\'<>\\`/?#') t[ch.charCodeAt(0)] = 1; return t; })();
-// Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
-const DLP_NOT_BEFORE_CARD = (() => { const t = dlpTable(DLP_ALPHABETS.b62 + '.-_/=+#%&'); for (let c = 128; c < 256; c++) t[c] = 1; return t; })();
-// Bytes a value can go on with after a piece of it was let go (see DlpEngine.release). A key block has rules of its
-// own (dlpPemGo), and a card number is never followed.
-const DLP_GOES_ON = (() => {
-  const other = new Uint8Array(256);
-  for (let c = 33; c < 127; c++) other[c] = 1;
-  for (const ch of '"\'<>\\`@,;&(){}[]') other[ch.charCodeAt(0)] = 0;
-  return other;
-})();
-// Bytes that mean the content is not text: control characters, and bytes that never occur in UTF-8.
-const DLP_BINARY = (() => { const t = new Uint8Array(256); for (let c = 0; c < 32; c++) if (c !== 9 && c !== 10 && c !== 12 && c !== 13 && c !== 27) t[c] = 1; t[0xc0] = 1; t[0xc1] = 1; for (let c = 0xf5; c < 256; c++) t[c] = 1; return t; })();
-
-/** True when a literal prefix is too common in ordinary text to anchor a response rule on. */
-export function dlpAnchorIsTooBroad(anchor) {
-  const a = String(anchor);
-  if (a.length < 4 || a.length > 32 || !/^[\x21-\x7e]+$/.test(a)) return true;
-  // A quote, a colon, a slash, a bracket, an equals sign: the prefix is shaped like a field name, a path or markup,
-  // not like the start of a value.
-  if (!/^[A-Za-z0-9_.+-]+$/.test(a)) return true;
-  if (/^[a-z0-9]+$/.test(a) && a.length < 6) return true;
-  if ((a.match(/[A-Za-z0-9]/g) || []).length < 3) return true;
-  if (/^(.)\1*$/.test(a) || /^[0-9]+$/.test(a)) return true;
-  if (a.startsWith('eyJ')) return true; // the start of every signed web token: never matched by shape
-  const low = a.toLowerCase();
-  const core = low.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
-  return DLP_BROAD.has(low) || DLP_BROAD.has(core);
-}
-
-// The `dlp` section. Returns { value } with the cleaned section, or { reason }. A rule of a kind, action,
-// character set or scheme this release does not know is left out (so later releases can add some); anything
-// malformed, too many rules, a prefix that ordinary text starts with or a length outside the limits rejects the
-// whole section.
-function validateDlp(sec) {
-  if (!isRecordObject(sec)) return { reason: 'bad_type' };
-  if (!DLP_MODES.includes(sec.mode)) return { reason: 'bad_mode' };
-  const out = { mode: sec.mode, ct: DLP_CT_DEFAULT.slice(), maxScan: 1048576, budgetUs: 2000, skip: [], salt: '', rules: [], dropped: 0 };
-  if (sec.ct !== undefined) {
-    if (!Array.isArray(sec.ct) || sec.ct.length > 16) return { reason: 'bad_ct' };
-    for (const x of sec.ct) if (typeof x !== 'string' || !DLP_CT_RX.test(x)) return { reason: 'bad_ct' };
-    out.ct = sec.ct.slice();
-  }
-  if (sec.max_scan !== undefined) { if (!policyInt(sec.max_scan, 1024, 16777216)) return { reason: 'bad_limit' }; out.maxScan = sec.max_scan; }
-  if (sec.budget_us !== undefined) { if (!policyInt(sec.budget_us, 100, 50000)) return { reason: 'bad_limit' }; out.budgetUs = sec.budget_us; }
-  if (sec.skip_prefixes !== undefined) {
-    if (!Array.isArray(sec.skip_prefixes) || sec.skip_prefixes.length > 32) return { reason: 'bad_prefix' };
-    for (const x of sec.skip_prefixes) if (typeof x !== 'string' || x.length > 128 || !/^\/[\x21-\x7e]*$/.test(x)) return { reason: 'bad_prefix' };
-    out.skip = sec.skip_prefixes.map((x) => x.toLowerCase());
-  }
-  if (sec.salt !== undefined) { if (typeof sec.salt !== 'string' || !/^[A-Za-z0-9_.-]{0,64}$/.test(sec.salt)) return { reason: 'bad_salt' }; out.salt = sec.salt; }
-  const rules = sec.rules === undefined ? [] : sec.rules;
-  if (!Array.isArray(rules)) return { reason: 'bad_type' };
-  if (rules.length > DLP_MAX_RULES) return { reason: 'too_many' };
-  const ids = new Set();
-  const anchors = new Set();
-  const single = new Set();
-  for (const r of rules) {
-    if (!isRecordObject(r) || typeof r.id !== 'string' || !DLP_ID_RX.test(r.id) || typeof r.kind !== 'string' || typeof r.act !== 'string') return { reason: 'bad_rule' };
-    if (r.class !== undefined && (typeof r.class !== 'string' || !POLICY_NAME_RX.test(r.class))) return { reason: 'bad_rule' };
-    if (ids.has(r.id)) return { reason: 'dup_id' };
-    ids.add(r.id);
-    const rule = { id: r.id, kind: r.kind, cls: r.class || 'secret', act: r.act };
-    const known = ['detect', 'swap', 'mask'].includes(r.act);
-    if (r.kind === 'prefix_token' || r.kind === 'fixed_token') {
-      if (typeof r.anchor !== 'string' || typeof r.charset !== 'string') return { reason: 'bad_rule' };
-      if (r.anchor.length < 4 || r.anchor.length > 32 || !/^[\x21-\x7e]+$/.test(r.anchor)) return { reason: 'bad_anchor' };
-      if (dlpAnchorIsTooBroad(r.anchor)) return { reason: 'broad_anchor' };
-      // Lengths count the whole value, prefix included, and leave at least 8 characters after the prefix.
-      const lo = r.kind === 'fixed_token' ? r.len : r.min;
-      const hi = r.kind === 'fixed_token' ? r.len : r.max;
-      if (!policyInt(lo, 16, DLP_TOKEN_MAX) || !policyInt(hi, lo, DLP_TOKEN_MAX) || lo < r.anchor.length + 8) return { reason: 'bad_length' };
-      if (anchors.has(r.anchor)) return { reason: 'dup_anchor' };
-      anchors.add(r.anchor);
-      if (!known || !hasOwn(DLP_ALPHABETS, r.charset)) { out.dropped++; continue; }
-      rule.anchor = r.anchor; rule.charset = r.charset; rule.min = lo; rule.max = hi;
-    } else if (r.kind === 'uri_password') {
-      if (!Array.isArray(r.schemes) || r.schemes.length < 1 || r.schemes.length > 16) return { reason: 'bad_rule' };
-      for (const sc of r.schemes) {
-        if (typeof sc !== 'string' || !DLP_SCHEME_RX.test(sc)) return { reason: 'bad_rule' };
-        if (DLP_BROAD_SCHEMES.has(sc)) return { reason: 'broad_anchor' };
-        if (anchors.has(`${sc}://`)) return { reason: 'dup_anchor' };
-        anchors.add(`${sc}://`);
-      }
-      if (!known) { out.dropped++; continue; }
-      rule.schemes = r.schemes.slice();
-    } else if (r.kind === 'pem_block' || r.kind === 'luhn_card' || r.kind === 'vault') {
-      if (single.has(r.kind)) return { reason: 'dup_rule' };
-      single.add(r.kind);
-      if (!known) { out.dropped++; continue; }
-      // A card number is only ever counted or masked.
-      if (r.kind === 'luhn_card' && r.act === 'swap') rule.act = 'mask';
-    } else {
-      // `checksum_id` (no scheme implemented in this release) and kinds added later.
-      out.dropped++;
-      continue;
-    }
-    out.rules.push(rule);
-  }
-  return { value: out };
-}
-
-// Values taken from the process environment for the `vault` rule. They are kept in this module only: nothing
-// that prints, serialises or reports an engine can reach them.
-const DLP_VAULTS = new WeakMap();
-// A named variable is still left out when its name says the value is public or is not a secret at all (a
-// publishable or site key, a client id, a name, a path, an address), or when the value starts like a publishable key.
-const DLP_ENV_NOT_RX = /PUBLIC|PUBLISHABLE|SITE_?KEY|ANON|CLIENT_?ID|^(?:VITE|REACT_APP|GATSBY)_|(?:^|_)(?:ID|NAME|REALM|PATH|URL)(?:_|$)/i;
-const DLP_ENV_NAME_RX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
-// `dlpEnv` / REDME_SHIELD_DLP_ENV: the names of the variables, never "all of them". Returns { names, all }.
-function dlpEnvNames(v) {
-  const list = Array.isArray(v) ? v : typeof v === 'string' ? envList(v) : [];
-  const all = v === true || (list.length === 1 && ['1', 'true', 'on', 'yes', 'all', '*'].includes(String(list[0]).toLowerCase()));
-  return { all, names: all ? [] : [...new Set(list.filter((x) => typeof x === 'string' && DLP_ENV_NAME_RX.test(x)))].slice(0, DLP_VAULT_MAX) };
-}
-class DlpVault {
-  // `names`: the variables the operator named. `extra`: the engine's own secrets.
-  constructor(env, extra, names = []) {
-    this.refused = 0;
-    const found = [];
-    const seen = new Set();
-    const take = (v) => {
-      const s = String(v || '');
-      if (s.length < DLP_VAULT_MIN_LEN || s.length > DLP_TOKEN_MAX || seen.has(s) || found.length >= DLP_VAULT_MAX) return;
-      if (!/^[\x21-\x7e]+$/.test(s) || /^[/.~]/.test(s) || s.includes('://') || new Set(s).size < 10) return;
-      seen.add(s);
-      found.push(Buffer.from(s, 'latin1'));
-    };
-    for (const v of extra) take(v);
-    for (const name of [...names].sort()) {
-      const value = env[name];
-      if (value === undefined || value === '') continue;
-      if (DLP_ENV_NOT_RX.test(name) || /^pk_/.test(String(value))) { this.refused++; continue; }
-      take(value);
-    }
-    DLP_VAULTS.set(this, found);
-    this.size = found.length;
-  }
-  toJSON() { return '[vault]'; }
-  toString() { return '[vault]'; }
-  [Symbol.for('nodejs.util.inspect.custom')]() { return '[vault]'; }
-}
-
-// The inner loop of the response check: the next position at or after i that needs a closer look, or n. Kept apart
-// and small so that it runs as fast as a byte loop can: one table lookup for nearly every byte of ordinary text.
-function dlpSkip(buf, i, n, first, pair, before) {
-  const fast = n - 3;
-  for (; i < fast; i++) {
-    const b = buf[i];
-    const f = first[b];
-    if (f === 0) continue;
-    if (f === 1) { if (pair[(b << 8) | buf[i + 1]] !== 0) return i; continue; }
-    if (f === 2) {
-      // A card number starts with 2 to 6, is not part of a word, a decimal or a path, begins with four digits
-      // and has a digit or a separator twelve places on.
-      if (b < 50 || b > 54 || DLP_NOT_BEFORE_CARD[i > 0 ? buf[i - 1] : before] !== 0) continue;
-      if ((first[buf[i + 1]] & first[buf[i + 2]] & first[buf[i + 3]] & 2) === 0) continue;
-      if (i + 12 < n) { const c = buf[i + 12]; if ((first[c] & 2) === 0 && c !== 32 && c !== 45) continue; }
-      return i;
-    }
-    return i;
-  }
-  for (; i < n; i++) if (first[buf[i]] !== 0) return i;
-  return n;
-}
-
-const DLP_PEM_HEAD_END = Buffer.from('PRIVATE KEY-----');
-const DLP_CARD_ENT = Object.freeze({ type: 'card', rule: null });
-const DLP_NO = 0;
-const DLP_NEED = 1;
-const DLP_HIT = 2;
-const DLP_PEM_BEGIN = Buffer.from('-----BEGIN ');
-const DLP_PEM_END = Buffer.from('-----END ');
-const DLP_PEM_LABEL = Buffer.from('PRIVATE KEY');
-
-// The @ that ends the user name and password of an address: the first one after `colon` with a host after it (a
-// name, or an address in brackets) and then the end of the address, a port, or the next host of a list. -1 when
-// there is none.
-const DLP_HOST = dlpTable(`${DLP_ALPHABETS.b62}._-`);
-function dlpUriAt(buf, colon, j) {
-  for (let p = colon + 1; p < j; p++) {
-    if (buf[p] !== 64) continue;
-    let q = p + 1;
-    if (q < j && buf[q] === 91) {
-      q++;
-      while (q < j && q - p <= 49 && buf[q] !== 93 && buf[q] !== 64) q++;
-      if (q >= j || buf[q] !== 93) continue;
-      q++;
-    } else {
-      while (q < j && DLP_HOST[buf[q]]) q++;
-      if (q === p + 1) continue;
-    }
-    if (q === j || buf[q] === 44 || buf[q] === 59) return p;
-    if (buf[q] !== 58) continue;
-    let r = q + 1;
-    while (r < j && r - q <= 5 && buf[r] >= 48 && buf[r] <= 57) r++;
-    if (r > q + 1 && (r === j || (!DLP_ALNUM[buf[r]] && buf[r] !== 64))) return p;
-  }
-  return -1;
-}
-
-// Key material that follows a first part that went out (see DlpEngine.release). Only lines of base64 characters are
-// replaced, and a line counts only when its end has been seen: a line end (CR, LF, or the two characters \n, \r of a
-// key inside a JSON string). A line shorter than DLP_PEM_LINE characters counts only as the last one, with the END
-// line after it. A space, a hyphen, a dot or any other character ends the continuation, and the line it stands on
-// stays as written: the sentence after an example key, an example cut short, and the END line are not key
-// material. A line whose end is not in the piece waits for the next piece (`ct.waitAt`; `ct.last` when it is a short
-// line that has ended), unless it is longer than any line of a key block (DLP_PEM_OPEN): then it is replaced as it
-// comes. `dry` reads bytes that have gone out already: nothing waits. `letGo` reads what waited when the wait has
-// ended: a line of which DLP_PEM_LINE characters have been read is replaced as far as it has come; a shorter start
-// of a line, and more of a line that began as written (`ct.clear`), goes out as written, and the rest of that
-// line with it. Positions of the bytes to replace are added to
-// `ranges` in pairs. Returns how many bytes of `buf` were read as key material; `ct.stop` says that the
-// continuation is over.
-const DLP_PEM_LINE = 24;
-const DLP_PEM_SHORT = 64;      // the shortest body of a key block that is looked at (and then only a whole structure)
-// Whether a base64 body of `chars` characters is a whole private key in the common wrapping (PKCS#8): its first
-// eight characters, `first`, say "a structure of exactly this many bytes, version 0 or 1, then the name of an
-// algorithm" (version 1 is the same wrapping with room for the public key).
-function dlpKeyWhole(first, chars) {
-  const v = (c) => (c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c === 43 ? 62 : 63);
-  const hi = (v(first[0]) << 18) | (v(first[1]) << 12) | (v(first[2]) << 6) | v(first[3]);   // bytes 0 to 2
-  const lo = (v(first[4]) << 18) | (v(first[5]) << 12) | (v(first[6]) << 6) | v(first[7]);   // bytes 3 to 5
-  const len = (hi >> 8) & 0xff;
-  return (hi >> 16) === 0x30 && len < 0x80 && len + 2 === Math.floor(chars * 3 / 4) && (hi & 0xff) === 0x02 && (lo === 0x010030 || lo === 0x010130);
-}
-const DLP_PEM_OPEN = 80;
-const DLP_PEM_WAIT = 120;
-function dlpPemGo(ct, buf, from, lim, final, ranges, dry = false, letGo = false) {
-  let ln = ct.ln;
-  let skip = ct.skip;
-  let esc = ct.esc;
-  let pad = ct.pad;
-  let rs = -1;        // where the line being read starts in this piece, -1 when nothing of it has been read
-  let cnt = 0;
-  let ss = -1;        // a short line that has ended, and where it ended
-  let se = -1;
-  let stopAt = -1;
-  ct.waitAt = -1;
-  ct.stop = false;
-  ct.last = false;
-  for (let j = from; j < lim; j++) {
-    const b = buf[j];
-    let end = -1;     // this byte ends a line: where the line's characters end
-    if (esc) {
-      esc = false;
-      if (b === 110 || b === 114) end = j > from ? j - 1 : from;
-      else if (b === 47 && !pad && ss < 0) { if (rs < 0) rs = j > from ? j - 1 : j + 1; cnt++; continue; }
-      else { stopAt = j > from ? j - 1 : from; break; }
-    } else if (b === 92) { esc = true; continue; } else if (b === 10 || b === 13) end = j;
-    if (end >= 0) {
-      if (rs >= 0 && !skip) { if (ln + cnt >= DLP_PEM_LINE) ranges.push(rs, end); else { ss = rs; se = end; } }
-      rs = -1; cnt = 0; ln = 0; skip = false; pad = false; ct.clear = false;
-      continue;
-    }
-    if (ss >= 0) {
-      // after a short line only the END line can follow
-      if (b === 45) { ranges.push(ss, se); ss = -1; }
-      stopAt = j;
-      break;
-    }
-    if (DLP_B64[b] && !pad) { if (rs < 0) rs = j; cnt++; continue; }
-    if (b === 61) { if (rs < 0) rs = j; pad = true; continue; }
-    stopAt = j;
-    break;
-  }
-  if (stopAt >= 0) {
-    // not key material: the line stays as written, and the rules look at it again
-    ct.stop = true;
-    if (rs >= 0 && rs < stopAt) stopAt = rs;
-    return ss >= 0 && ss < stopAt ? ss : stopAt;
-  }
-  if (lim < buf.length) {
-    // the longest key that is followed has been read
-    ct.stop = true;
-    return rs >= 0 && !skip ? Math.min(rs, lim) : lim;
-  }
-  if (rs >= 0 && !skip && !dry) {
-    if (letGo ? !ct.clear && ln + cnt >= DLP_PEM_LINE : ln + cnt >= DLP_PEM_OPEN) ranges.push(rs, esc ? lim - 1 : lim);
-    else if (letGo) skip = true;
-    else if (!final) { ct.waitAt = rs < lim ? rs : lim; esc = false; pad = false; cnt = 0; }
-  } else if (ss >= 0 && !final && !letGo) { ct.waitAt = ss; ct.last = true; esc = false; }
-  // What waits is never more than a line and a half: beyond that it is not a line of a key block.
-  if (ct.waitAt >= 0 && lim - ct.waitAt > DLP_PEM_WAIT) { const at = ct.waitAt; ct.waitAt = -1; ct.stop = true; return at; }
-  if (dry) ct.clear = ln + cnt > 0;   // the line that was being written when the wait ended began as written
-  ct.ln = ln + cnt;
-  ct.skip = skip;
-  ct.esc = esc;
-  ct.pad = pad;
-  return ct.waitAt >= 0 ? ct.waitAt : lim;
-}
-
-// A policy section made ready for use. Everything that could hold a secret is in private fields.
-class DlpEngine {
-  #first = new Uint8Array(256);  // 1: a rule starts with this byte, 2: a digit (card numbers), 4: not text
-  #byFirst = new Array(256).fill(null);
-  #pair = new Uint8Array(65536);  // 1 where two bytes in a row start a rule
-  #fill = new Map();
-  #key;
-  #pfxU;
-  #canaryIn;
-  #mint;
-  #salt;
-  #luhn = null;
-  #m = { s: 0, e: 0, next: 0 };
-  #pemFirst = new Uint8Array(8);   // the first characters of the body of a key block (see #pem)
-  constructor(value, mode, { key, pfxU, canaryIn, mint, vault = null, envSwap = false, allow = [], limits = null, ctMay = DLP_CT_MAY }) {
-    this.mode = mode;
-    this.swap = mode === 'swap';
-    // The lower of what the policy says and what is allowed here; a kind of content outside the allowed ones is left out.
-    const lim = limits || { budget_us: DLP_LIMITS.budget_us[2], max_scan: DLP_LIMITS.max_scan[2] };
-    this.ct = value.ct.filter((x) => ctMay.some((m) => x.startsWith(m)));
-    this.maxScan = Math.min(value.maxScan, lim.max_scan);
-    this.budgetMs = Math.min(value.budgetUs, lim.budget_us) / 1000;
-    this.skip = [...new Set([...value.skip, ...allow])];
-    this.rules = value.rules.length;
-    this.#salt = value.salt;
-    this.#key = key;
-    this.#pfxU = Buffer.from(pfxU);
-    this.#canaryIn = canaryIn;
-    this.#mint = mint;
-    const add = (bytes, type, rule, extra) => {
-      const b = bytes[0];
-      if (!this.#byFirst[b]) this.#byFirst[b] = [];
-      this.#byFirst[b].push({ a: bytes, type, rule, ...extra });
-      this.#first[b] |= 1;
-      this.#pair[(b << 8) | bytes[1]] = 1;
-    };
-    const anchored = [];
-    for (const r of value.rules) {
-      // An environment value is counted; it is replaced only where the operator asked for that as well.
-      if (r.kind === 'vault') { if (vault) { const vr = envSwap ? r : { ...r, act: 'detect' }; for (const v of DLP_VAULTS.get(vault) || []) add(v, 'vault', vr); } }
-      else if (r.kind === 'prefix_token' || r.kind === 'fixed_token') anchored.push([Buffer.from(r.anchor), r.kind === 'fixed_token' ? 'fixed' : 'prefix', r, { set: DLP_SETS[r.charset], mixed: !['hex', 'b32upper'].includes(r.charset), canary: r.charset === 'b64url' || r.charset === 'alnum_dash_us', alpha: DLP_ALPHABETS[r.charset] }]);
-      else if (r.kind === 'uri_password') for (const sc of r.schemes) anchored.push([Buffer.from(`${sc}://`), 'uri', r, {}]);
-      else if (r.kind === 'pem_block') anchored.push([DLP_PEM_BEGIN, 'pem', r, {}]);
-      else if (r.kind === 'luhn_card') this.#luhn = r;
-    }
-    // Exact values first, then the longest prefix first; the order rules were given in breaks ties.
-    anchored.sort((x, y) => y[0].length - x[0].length);
-    for (const [bytes, type, rule, extra] of anchored) add(bytes, type, rule, extra);
-    if (this.#luhn) for (let c = 48; c <= 57; c++) this.#first[c] |= 2;
-    for (let c = 0; c < 256; c++) if (DLP_BINARY[c]) this.#first[c] = 4;
-  }
-  toJSON() { return { mode: this.mode, rules: this.rules }; }
-  [Symbol.for('nodejs.util.inspect.custom')]() { return `[dlp ${this.mode}, ${this.rules} rule(s)]`; }
-
-  // A new response. `tail` is the last four bytes passed on (context for the checks at the start of a piece).
-  begin(ip, clock = nowMs) {
-    return { ip, clock, carry: null, held: null, cont: null, tail: [0, 0, 0, 0], scanned: 0, spent: 0, done: false, changed: false, found: null, partial: 0, why: '' };
-  }
-
-  // Bytes are deterministic for (salt, rule, length); the value being replaced is never an input.
-  #filler(rule, len, alpha) {
-    const k = `${rule.id}|${len}|${alpha.length}`;
-    let out = this.#fill.get(k);
-    if (out) return out;
-    out = Buffer.allocUnsafe(len);
-    for (let pos = 0, ctr = 0; pos < len; ctr++) {
-      const blk = crypto.createHmac('sha256', this.#key).update(`${this.#salt}|${rule.id}|${len}|${ctr}`).digest();
-      for (let j = 0; j < 32 && pos < len; j++) out[pos++] = alpha.charCodeAt(blk[j] % alpha.length);
-    }
-    if (this.#fill.size >= 256) this.#fill.clear();
-    this.#fill.set(k, out);
-    return out;
-  }
-
-  // Byte `k` places before position i (k >= 1), 0 when there is none.
-  static #back(st, buf, i, k) {
-    const p = i - k;
-    if (p >= 0) return buf[p];
-    return p >= -4 ? st.tail[4 + p] : 0;
-  }
-
-  #matchAnchor(buf, i, n, final, a) {
-    const have = n - i;
-    const len = a.length;
-    const m = have < len ? have : len;
-    for (let k = 1; k < m; k++) if (buf[i + k] !== a[k]) return DLP_NO;
-    if (have < len) return final ? DLP_NO : DLP_NEED;
-    return DLP_HIT;
-  }
-
-  #token(st, buf, i, n, final, ent) {
-    const r = this.#matchAnchor(buf, i, n, final, ent.a);
-    if (r !== DLP_HIT) return r;
-    const set = ent.set;
-    const p = DlpEngine.#back(st, buf, i, 1);
-    if (DLP_ALNUM[p] || set[p]) return DLP_NO;
-    const rule = ent.rule;
-    const limit = i + rule.max;
-    let j = i + ent.a.length;
-    let classes = 0;
-    while (j < n && j <= limit && set[buf[j]]) { classes |= DLP_CLASS[buf[j]]; j++; }
-    if (j > limit) return DLP_NO;           // longer than any value of this rule
-    if (j === n && !final) return DLP_NEED;
-    if (j - i < rule.min) return DLP_NO;
-    // A real key mixes letters and digits; a word or an identifier made of letters only is not one.
-    if (ent.mixed && !((classes & 4) && (classes & 3))) return DLP_NO;
-    const m = this.#m; m.s = i; m.e = j; m.next = j;
-    return DLP_HIT;
-  }
-
-  #uri(st, buf, i, n, final, ent) {
-    const r = this.#matchAnchor(buf, i, n, final, ent.a);
-    if (r !== DLP_HIT) return r;
-    const p = DlpEngine.#back(st, buf, i, 1);
-    if (DLP_ALNUM[p] || p === 43 || p === 45 || p === 46) return DLP_NO;
-    const s = i + ent.a.length;
-    const stop = Math.min(n, s + DLP_URI_SPAN);
-    let j = s;
-    let colon = -1;
-    let last = -1;
-    for (; j < stop; j++) {
-      const b = buf[j];
-      if (DLP_URI_END[b]) break;
-      if (b === 58) { if (colon < 0) colon = j; } else if (b === 64) last = j;
-    }
-    if (j === n && j - s < DLP_URI_SPAN && !final) return DLP_NEED;
-    if (last < 0 || colon < 0 || colon > last) return DLP_NO;
-    // The password ends at the @ that has a host after it. In a list of hosts a later @ belongs to another host, so
-    // the first such @ is tried first; a password can hold an @ itself, so the last @ is tried after it.
-    let at = dlpUriAt(buf, colon, j);
-    if (at >= 0 && at !== last && !DlpEngine.#password(buf, colon, at, j, DLP_URI_SPAN)) at = -1;
-    if (at < 0) { at = last; if (!DlpEngine.#password(buf, colon, at, j, 128)) return DLP_NO; }
-    else if (at === last && !DlpEngine.#password(buf, colon, at, j, DLP_URI_SPAN)) return DLP_NO;
-    const m = this.#m; m.s = colon + 1; m.e = at; m.next = at;
-    return DLP_HIT;
-  }
-
-  // True when the bytes between `colon` and `at` read like a password: 8 to `max` bytes, no placeholder, no plain
-  // word, and something after the @.
-  static #password(buf, colon, at, j, max) {
-    const len = at - colon - 1;
-    if (at + 1 >= j || len < 8 || len > max) return false;
-    const f = buf[colon + 1];
-    if (f === 36 || f === 123 || f === 37 || f === 91 || f === 42 || f === 40) return false; // a placeholder: $VAR {x} %s [x] *** (x)
-    if (len > 128) {
-      // so long, it may be a list of hosts with a user name at its end: a port is one to five digits and then
-      // anything but a letter or a digit
-      let d = colon + 1;
-      while (d < at && d - colon <= 6 && buf[d] >= 48 && buf[d] <= 57) d++;
-      if (d > colon + 1 && d - colon <= 6 && !DLP_ALNUM[buf[d]]) return false;
-    }
-    if (len < 16) {
-      let classes = 0;
-      for (let k = colon + 1; k < at; k++) classes |= DLP_CLASS[buf[k]];
-      if (classes === 1 || classes === 2 || classes === 4 || classes === 8) return false; // a plain word
-    }
-    return true;
-  }
-
-  #pem(st, buf, i, n, final, ent) {
-    const r = this.#matchAnchor(buf, i, n, final, ent.a);
-    if (r !== DLP_HIT) return r;
-    let j = i + 11;
-    const labelEnd = Math.min(n, j + 49);
-    while (j < labelEnd && (buf[j] === 32 || (buf[j] >= 65 && buf[j] <= 90))) j++;
-    if (j === n) return final ? DLP_NO : DLP_NEED;
-    if (buf[j] !== 45 || j - (i + 11) < 11 || j - (i + 11) > 48) return DLP_NO;
-    if (buf.compare(DLP_PEM_LABEL, 0, 11, j - 11, j) !== 0) return DLP_NO;
-    for (let k = 0; k < 5; k++) {
-      if (j + k >= n) return final ? DLP_NO : DLP_NEED;
-      if (buf[j + k] !== 45) return DLP_NO;
-    }
-    const body = j + 5;
-    const cap = i + DLP_PEM_MAX;
-    // The end is looked for within the longest block that is looked at, never to the end of the piece.
-    let e = buf.subarray(body, Math.min(n, cap + 9)).indexOf(DLP_PEM_END);
-    if (e >= 0) e += body;
-    if (e >= 0 && e + 9 > n) e = -1;
-    if (e < 0 || e + 9 > cap) {
-      if (e < 0 && n < cap && !final) {
-        // Not complete yet. Give up early when what has arrived cannot be the body of a key.
-        for (let k = body; k < n; k++) { const b = buf[k]; if (!(DLP_B64[b] || b === 61 || b === 10 || b === 13 || b === 92 || b === 32 || b === 45)) return DLP_NO; }
-        return DLP_NEED;
-      }
-      return DLP_NO;
-    }
-    let chars = 0;
-    const first = this.#pemFirst;
-    for (let k = body; k < e; k++) {
-      const b = buf[k];
-      if (b === 92) { k++; continue; }      // an escaped line break inside a JSON string
-      if (DLP_B64[b]) { if (chars < 8) first[chars] = b; chars++; }
-      else if (!(b === 61 || b === 10 || b === 13 || b === 32)) return DLP_NO;
-    }
-    // A body of 100 characters or more is a key. A shorter one (the keys of the short curves: 64 characters) is one
-    // only when it is a whole key: see dlpKeyWhole.
-    if (chars < 100 && !(chars >= DLP_PEM_SHORT && dlpKeyWhole(first, chars))) return DLP_NO;
-    const m = this.#m; m.s = body; m.e = e; m.next = e;
-    return DLP_HIT;
-  }
-
-  #vault(st, buf, i, n, final, ent) {
-    const r = this.#matchAnchor(buf, i, n, final, ent.a);
-    if (r !== DLP_HIT) return r;
-    const m = this.#m; m.s = i; m.e = i + ent.a.length; m.next = m.e;
-    return DLP_HIT;
-  }
-
-  // A payment card number: 13 to 19 digits, alone or in groups divided by single spaces or hyphens, that passes
-  // the check-digit test. A bare number in JSON (an id, a timestamp) is not looked at.
-  #card(st, buf, i, n, final) {
-    const first = buf[i];
-    if (first < 50 || first > 54 || DLP_NOT_BEFORE_CARD[DlpEngine.#back(st, buf, i, 1)]) return DLP_NO;
-    let j = i;
-    let digits = 0;
-    let seps = 0;
-    let sepCh = 0;
-    let group = 0;
-    let groupsOk = true;
-    let nGroups = 0;
-    let sum = 0;
-    let same = true;
-    const ds = st.digits || (st.digits = new Uint8Array(20));
-    const sizes = st.sizes || (st.sizes = new Uint8Array(8));
-    const stop = Math.min(n, i + 40);
-    for (; j < stop; j++) {
-      const b = buf[j];
-      if (b >= 48 && b <= 57) {
-        if (digits >= 20) return DLP_NO;
-        ds[digits++] = b - 48;
-        if (b !== first) same = false;
-        group++;
-      } else if (b === 32 || b === 45) {
-        if (j + 1 >= n) { if (!final) return DLP_NEED; break; }
-        const nb = buf[j + 1];
-        if (!(nb >= 48 && nb <= 57)) break;
-        if (sepCh && sepCh !== b) groupsOk = false;
-        sepCh = b;
-        if (nGroups < 8) sizes[nGroups] = group;
-        nGroups++;
-        group = 0;
-        seps++;
-      } else break;
-    }
-    if (j === n && !final) return DLP_NEED;
-    if (j === i + 40 && j < n) return DLP_NO;
-    if (j < n) { const b = buf[j]; if (DLP_ALNUM[b] || b === 95 || b >= 128) return DLP_NO; }
-    if (digits < 13 || digits > 19 || same) return DLP_NO;
-    if (seps) {
-      if (nGroups < 8) sizes[nGroups] = group;
-      nGroups++;
-      if (!groupsOk || nGroups > 5) return DLP_NO;
-      let fours = true;
-      for (let k = 0; k < nGroups - 1; k++) if (sizes[k] !== 4) fours = false;
-      const amex = nGroups === 3 && sizes[0] === 4 && sizes[1] === 6 && (sizes[2] === 5 || sizes[2] === 4);
-      if (!((fours && sizes[nGroups - 1] >= 1 && sizes[nGroups - 1] <= 4) || amex)) return DLP_NO;
-    } else {
-      // No separators: a number right after `:`, `,` or `[` is a JSON number, not text.
-      let q = 0;
-      for (let k = 1; k <= 4; k++) { q = DlpEngine.#back(st, buf, i, k); if (q !== 32 && q !== 9 && q !== 10 && q !== 13) break; }
-      if (q === 58 || q === 44 || q === 91) return DLP_NO;
-    }
-    for (let k = digits - 1, dbl = false; k >= 0; k--, dbl = !dbl) { let d = ds[k]; if (dbl) { d *= 2; if (d > 9) d -= 9; } sum += d; }
-    if (sum % 10 !== 0) return DLP_NO;
-    const m = this.#m; m.s = i; m.e = j; m.next = j;
-    return DLP_HIT;
-  }
-
-  // The made-up bytes for a hit, or null when the value is only counted. `out.act` says what was done.
-  #replacement(st, buf, ent, rule, s, e, out) {
-    const act = this.swap ? rule.act : 'detect';
-    out.act = 'detect';
-    if (act === 'detect') return null;
-    const len = e - s;
-    const type = ent ? ent.type : 'card';
-    const rep = Buffer.allocUnsafe(len);
-    buf.copy(rep, 0, s, e);
-    if (type === 'card') {
-      let seen = 0;
-      let total = 0;
-      for (let k = 0; k < len; k++) if (rep[k] >= 48 && rep[k] <= 57) total++;
-      for (let k = 0; k < len; k++) if (rep[k] >= 48 && rep[k] <= 57) { if (seen >= 6 && seen < total - 4) rep[k] = 42; seen++; }
-      out.act = 'mask';
-      return rep;
-    }
-    if (type === 'pem') {
-      const fill = act === 'mask' ? null : this.#filler(rule, len, DLP_ALPHABETS.b64);
-      for (let k = 0; k < len; k++) {
-        if (rep[k] === 92) { k++; continue; }
-        if (DLP_B64[rep[k]]) rep[k] = fill ? fill[k] : 42;
-      }
-      out.act = act === 'mask' ? 'mask' : 'untracked';
-      return rep;
-    }
-    const head = type === 'prefix' || type === 'fixed' ? ent.a.length : 0;
-    const body = len - head;
-    if (act === 'mask') {
-      const keep = type === 'prefix' || type === 'fixed' ? 4 : 0;
-      for (let k = head; k < len - keep; k++) rep[k] = 42;
-      out.act = 'mask';
-      return rep;
-    }
-    const alpha = head ? ent.alpha : DLP_ALPHABETS.b62;
-    const tracked = body >= 37 && (head ? ent.canary : true);
-    if (tracked) {
-      const canary = Buffer.from(this.#mint(st.ip), 'latin1');
-      if (canary.length !== 37) return null;
-      canary.copy(rep, head);
-      this.#filler(rule, body - 37, alpha).copy(rep, head + 37);
-      out.act = 'swap';
-    } else {
-      this.#filler(rule, body, alpha).copy(rep, head);
-      out.act = 'untracked';
-    }
-    return rep;
-  }
-
-  /**
-   * One piece of a response. Returns the bytes to pass on now (possibly the very buffer that was given, never a
-   * modified one: a copy is made before anything is replaced). `final` ends the response.
-   */
-  feed(st, chunk, final) {
-    if (st.done) return chunk;
-    let raw = chunk;
-    try {
-      const t0 = st.clock();
-      let buf = chunk;
-      let own = false;
-      if (st.carry) { raw = buf = chunk && chunk.length ? Buffer.concat([st.carry, chunk]) : st.carry; own = true; st.carry = null; }
-      if (!buf || !buf.length) return buf;
-      st.held = null;
-      // The first part of a value went out when the wait for the rest ended (see release). What follows of that
-      // value is replaced here, so that the two parts do not add up to the value.
-      let from = 0;     // bytes read as the rest of a key block: the rules below do not look at them again
-      let waitAt = -1;  // a line of a key block that has only just begun waits for the next piece
-      if (st.cont && st.cont.pem) {
-        const ct = st.cont;
-        const ranges = [];
-        from = dlpPemGo(ct, buf, 0, Math.min(buf.length, ct.left), final, ranges);
-        if (ranges.length) {
-          if (!own) { buf = Buffer.from(buf); own = true; }
-          const fill = ct.mask ? null : this.#filler(ct.rule, from, ct.alpha);
-          for (let r = 0; r < ranges.length; r += 2) {
-            for (let k = ranges[r]; k < ranges[r + 1]; k++) {
-              if (buf[k] === 92) k++;
-              else if (DLP_B64[buf[k]]) buf[k] = fill ? fill[k] : 42;
-            }
-          }
-          st.changed = true;
-        }
-        ct.left -= from;
-        waitAt = ct.waitAt;
-        if (ct.stop || ct.left <= 0) { st.cont = null; waitAt = -1; }
-      } else if (st.cont) {
-        const ct = st.cont;
-        const lim = Math.min(buf.length, ct.left);
-        let j = 0;
-        // A value the operator named is known: only its own remaining bytes are replaced.
-        if (ct.rest) while (j < lim && buf[j] === ct.rest[ct.at + j]) j++;
-        else while (j < lim && ct.ok[buf[j]]) j++;
-        if (ct.rest) ct.at += j;
-        const open = j === buf.length; // the end of the value is not in this piece
-        if (j > 0 && (ct.rest ? open || ct.at === ct.rest.length : open || ct.len + j >= ct.min)) {
-          if (!own) { buf = Buffer.from(buf); own = true; }
-          const fill = ct.mask ? null : this.#filler(ct.rule, j, ct.alpha);
-          // White space stays, and so does a backslash with the character after it (a line end inside a JSON string).
-          for (let k = 0; k < j; k++) {
-            if (ct.esc) { ct.esc = false; continue; }
-            if (buf[k] === 92) ct.esc = true;
-            else if (buf[k] > 32) buf[k] = fill ? fill[k] : 42;
-          }
-          st.changed = true;
-        }
-        ct.len += j;
-        ct.left -= j;
-        if (!open || ct.left <= 0) st.cont = null;
-      }
-      let n = buf.length;
-      let asEnd = final;
-      // Past the size limit the rest of the response is not looked at.
-      if (st.scanned + n > this.maxScan) { n = Math.max(0, this.maxScan - st.scanned); asEnd = true; st.done = true; st.why = 'size'; }
-      if (waitAt >= 0 && !st.done) n = waitAt;
-      const first = this.#first;
-      const byFirst = this.#byFirst;
-      const pair = this.#pair;
-      const last = n - 1;
-      const m = this.#m;
-      const act = { act: 'detect' };
-      let hold = -1;
-      let check = 16384;
-      let looked = 0;
-      for (let i = dlpSkip(buf, from, n, first, pair, st.tail[3]); i < n; i = dlpSkip(buf, i + 1, n, first, pair, st.tail[3])) {
-        const b = buf[i];
-        let f = first[b];
-        if (f === 4) { st.done = true; st.why = 'binary'; break; }
-        // The second byte of a rule; for a number, what stands before it and that four digits follow.
-        if ((f & 1) && i < last && pair[(b << 8) | buf[i + 1]] === 0) f &= 2;
-        if (f & 2) {
-          if (i > 0 ? DLP_NOT_BEFORE_CARD[buf[i - 1]] : DLP_NOT_BEFORE_CARD[st.tail[3]]) f &= 1;
-          else if (i + 3 < n && !(first[buf[i + 1]] & first[buf[i + 2]] & first[buf[i + 3]] & 2)) f &= 1;
-        }
-        if (f === 0) continue;
-        // The time spent on this response is looked at every 16 KiB and every 32 candidates, inside a piece too.
-        if (i >= check || ++looked >= 32) {
-          looked = 0;
-          check = i + 16384;
-          if (st.spent + (st.clock() - t0) > this.budgetMs) { st.done = true; st.why = 'budget'; break; }
-        }
-        let res = DLP_NO;
-        let ent = null;
-        if (f & 1) {
-          const list = byFirst[b];
-          for (let k = 0; k < list.length && res === DLP_NO; k++) {
-            ent = list[k];
-            res = ent.type === 'vault' ? this.#vault(st, buf, i, n, asEnd, ent)
-              : ent.type === 'uri' ? this.#uri(st, buf, i, n, asEnd, ent)
-                : ent.type === 'pem' ? this.#pem(st, buf, i, n, asEnd, ent)
-                  : this.#token(st, buf, i, n, asEnd, ent);
-          }
-        }
-        if (res === DLP_NO && (f & 2)) { ent = null; res = this.#card(st, buf, i, n, asEnd); }
-        if (res === DLP_NO) continue;
-        if (res === DLP_NEED) { hold = i; st.held = ent || DLP_CARD_ENT; break; }
-        const rule = ent ? ent.rule : this.#luhn;
-        const s = m.s;
-        const e = m.e;
-        const next = m.next;
-        // A value this engine issued itself (a canary from a decoy or from an earlier swap) is left alone.
-        const mine = ent && ent.type !== 'pem' && buf.subarray(s, e).indexOf(this.#pfxU) >= 0 && this.#canaryIn(buf.toString('latin1', s, e)) !== '';
-        if (!mine) {
-          const rep = this.#replacement(st, buf, ent, rule, s, e, act);
-          if (rep && rep.length === e - s) {
-            if (!own) { buf = Buffer.from(buf); own = true; }
-            rep.copy(buf, s);
-            st.changed = true;
-          } else act.act = 'detect';
-          if (!st.found) st.found = new Map();
-          const key = `${rule.id}|${act.act}`;
-          const cur = st.found.get(key);
-          if (cur) cur.n++; else st.found.set(key, { rule: rule.id, cls: rule.cls, act: act.act, n: 1 });
-        }
-        i = next - 1;
-      }
-      st.scanned += n;
-      st.spent += st.clock() - t0;
-      if (!st.done && st.spent > this.budgetMs) { st.done = true; st.why = 'budget'; }
-      if (st.done || hold < 0) hold = !st.done && waitAt >= 0 ? waitAt : buf.length;
-      if (hold < buf.length) st.carry = own ? buf.subarray(hold) : Buffer.from(buf.subarray(hold));
-      const out = hold === buf.length ? buf : buf.subarray(0, hold);
-      for (let k = Math.max(0, hold - 4); k < hold; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = buf[k]; }
-      return out;
-    } catch {
-      st.done = true; st.why = 'error'; st.carry = null;
-      return raw;
-    }
-  }
-
-  // What is still waiting goes out (the next piece did not come in time). It is looked at as if the response ended
-  // here, and when its rule replaces values, the rest of the value is replaced when it comes (see feed): a value
-  // written in two pieces with a pause between them does not go out whole.
-  release(st) {
-    const c = st.carry;
-    const held = st.held;
-    st.carry = null;
-    st.held = null;
-    if (!c || !c.length) return c;
-    st.partial++;
-    const rule = held ? (held.rule || this.#luhn) : null;
-    // The start of a line of a key block waited (see dlpPemGo, `letGo`).
-    if (!held && st.cont && st.cont.pem) {
-      const ct = st.cont;
-      if (ct.last || st.done) st.cont = null;
-      else {
-        const ranges = [];
-        dlpPemGo(ct, c, 0, c.length, false, ranges, false, true);
-        if (ranges.length) {
-          const fill = ct.mask ? null : this.#filler(ct.rule, c.length, ct.alpha);
-          for (let r = 0; r < ranges.length; r += 2) {
-            for (let k = ranges[r]; k < ranges[r + 1]; k++) {
-              if (c[k] === 92) k++;
-              else if (DLP_B64[c[k]]) c[k] = fill ? fill[k] : 42;
-            }
-          }
-          st.changed = true;
-        }
-        ct.left -= c.length;
-        if (ct.stop || ct.left <= 0) st.cont = null;
-      }
-    }
-    // Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
-    if (!rule || !this.swap || rule.act === 'detect' || st.done || held.type === 'card') {
-      for (let k = Math.max(0, c.length - 4); k < c.length; k++) { st.tail[0] = st.tail[1]; st.tail[1] = st.tail[2]; st.tail[2] = st.tail[3]; st.tail[3] = c[k]; }
-      return c;
-    }
-    st.carry = c;
-    let out = this.feed(st, null, true);
-    if (st.carry) { out = out && out.length ? Buffer.concat([out, st.carry]) : st.carry; st.carry = null; }
-    st.held = null;
-    // What follows is replaced only when what waited is the start of a value beyond doubt: a piece that merely ends
-    // with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
-    if (!st.done && DlpEngine.#started(held, c)) {
-      const type = held.type;
-      if (type === 'pem') {
-        // What waited is read once more the way what follows will be read: when it already ends in something that
-        // is not key material (a sentence, the END line), nothing follows.
-        // A key block is followed as far as a whole one is looked at, no further.
-        const ct = { pem: true, rule, alpha: DLP_ALPHABETS.b64, mask: rule.act === 'mask', left: DLP_PEM_MAX - c.length, ln: 0, skip: false, esc: false, pad: false, clear: false, waitAt: -1, stop: false, last: false };
-        dlpPemGo(ct, c, c.indexOf(DLP_PEM_HEAD_END) + 16, c.length, false, [], true);
-        if (!ct.stop && !ct.last && ct.left > 0) st.cont = ct;
-        return out;
-      }
-      st.cont = {
-        rule,
-        // a prefixed value goes on in the characters its rule names, nothing else
-        ok: (type === 'prefix' || type === 'fixed') && held.set ? held.set : DLP_GOES_ON,
-        alpha: held.alpha || DLP_ALPHABETS.b62,
-        mask: rule.act === 'mask',
-        len: c.length,
-        min: type === 'prefix' || type === 'fixed' ? (rule.min || 0) : 0,
-        // as far as the longest value of the rule goes, no further
-        left: type === 'vault' ? held.a.length - c.length : type === 'uri' ? DLP_URI_SPAN : Math.max(0, (rule.max || 0) - c.length),
-        rest: type === 'vault' ? held.a : null,
-        esc: c.length > 0 && c[c.length - 1] === 92 && !(c.length > 1 && c[c.length - 2] === 92),
-        at: c.length,
-      };
-    }
-    return out;
-  }
-
-  // True when the bytes that waited are the start of a value of this kind beyond doubt, not text that mentions
-  // one or begins like one: a key block with its first line, a line end and 32 characters of key material (small letters, capitals and digits among them); a
-  // prefixed value with its prefix and eight characters of more than one kind; a value the operator named with twelve characters; an
-  // address with eight characters of a password that is no plain word, port number or placeholder. A card number
-  // is never taken as begun: its check digit comes last.
-  static #started(held, c) {
-    const type = held.type;
-    if (type === 'pem') {
-      let j = c.indexOf(DLP_PEM_HEAD_END);
-      if (j < 11) return false;
-      j += 16;
-      const body = j;
-      // the line end: CR, LF, or the two characters \r, \n of a key inside a JSON string
-      for (;;) {
-        if (c[j] === 13 || c[j] === 10) j++;
-        else if (c[j] === 92 && (c[j + 1] === 110 || c[j + 1] === 114)) j += 2;
-        else break;
-      }
-      if (j === body) return false;
-      // key material mixes small letters, capitals and digits; a row of x, a hash in hex, a path or words do not
-      let k = j;
-      let classes = 0;
-      while (k < c.length && k - j < 128 && DLP_B64[c[k]]) classes |= DLP_CLASS[c[k++]] & 7;
-      return k - j >= 32 && classes === 7;
-    }
-    if (type === 'vault') return c.length >= 12 && c.length < held.a.length;
-    if (type === 'prefix' || type === 'fixed') {
-      if (c.length < held.a.length + 8) return false;
-      // a word or a name in one kind of letter is not a value: two of lower case, upper case and digits are needed
-      let classes = 0;
-      for (let k = held.a.length; k < c.length; k++) classes |= DLP_CLASS[c[k]] & 7;
-      return classes !== 0 && (classes & (classes - 1)) !== 0;
-    }
-    if (type === 'uri') {
-      const at = c.indexOf('://');
-      // a host in brackets is an IPv6 address: the colons in it divide numbers, not a user name from a password
-      const colon = at < 0 || c[at + 3] === 91 ? -1 : c.indexOf(58, at + 3);
-      // with the @ in what waited, the password was whole and has been looked at
-      if (colon < 0 || c.indexOf(64, colon) >= 0) return false;
-      const len = c.length - colon - 1;
-      if (len < 8) return false;
-      // a port: one to five digits and then anything but a letter or a digit (the next host of a list of hosts)
-      let d = colon + 1;
-      while (d < c.length && d - colon <= 6 && c[d] >= 48 && c[d] <= 57) d++;
-      if (d > colon + 1 && d - colon <= 6 && d < c.length && !DLP_ALNUM[c[d]]) return false;
-      const f = c[colon + 1];
-      if (f === 36 || f === 123 || f === 37 || f === 91 || f === 42 || f === 40) return false;
-      let classes = 0;
-      for (let k = colon + 1; k < c.length; k++) classes |= DLP_CLASS[c[k]];
-      return !(len < 16 && (classes === 1 || classes === 2 || classes === 4 || classes === 8));
-    }
-    return false;
-  }
-}
-
-// ---- Follow-up pages for a quarantined client (the `maze` policy section) ---------------------------------------------
-// A decoy can carry one more line: a link, signed for the address that was given the decoy. When that address
-// (already quarantined by then) follows the link, it gets another made-up document with more links, and so on: a
-// client that keeps following them spends its requests and its time on pages that lead nowhere. That is all this
-// does. It only ever answers a request that reached this server; it connects to nothing and sends nothing anywhere.
-//
-// Who gets such a page: a quarantined address, alone (not narrowed to a forwarded client or a User-Agent), holding
-// a link this installation signed in the last 24 hours. "Quarantined" is the local quarantine of this process, or
-// the link itself while it is younger than a quarantine lasts and signed for this very address: it is only ever
-// put into a decoy for an address that was quarantined in the same moment, so it says that another worker with the
-// same seed holds that quarantine. Known crawlers, the allow-list, `isProtected` callers, private addresses and
-// requests with the QA token never get a page, and a link that does not verify is passed to the application
-// without a trace. Following a link quarantines nobody.
-//
-// It is off unless the operator switches it on (`maze` / REDME_SHIELD_MAZE) and the rule server sends the section,
-// and a policy can only lower what the operator chose. A policy describes pages as data: a shape and a format from
-// the fixed lists below, field names and field kinds. The renderers below are the only code that writes a page;
-// there is no markup, script or address in a policy, and a link in a page can only point back into these pages.
-// Every limit has a fixed maximum here (MAZE_LIMITS); over a limit the answer is the ordinary refusal.
-const MAZE_CAP = 'maze1';
-const CHAIN_CAP = 'chain1';
-const MAZE_MODES = ['off', 'observe', 'on'];
-const MAZE_TPL_MAX = 64;
-const MAZE_FIELDS_MAX = 24;
-const MAZE_WORDS_MAX = 512;
-const MAZE_CENTRAL_MAX = 32;
-const MAZE_SECTION_BYTES = 64 * 1024;
-// name: [lowest, fixed maximum, value used when the operator names none]
-const MAZE_LIMITS = {
-  conc: [1, 64, 8],                    // slow downloads in progress at once
-  per_ip_min: [1, 120, 30],            // pages per address per minute
-  global_min: [1, 6000, 600],          // pages per process per minute
-  max_bytes: [1024, 262144, 65536],    // bytes in one answer
-  drip_ms: [0, 60000, 20000],          // how long a slow download may last
-  drip_bps: [64, 2048, 512],           // its bytes per second
-  session_reqs: [1, 2000, 400],        // pages per decoy link
-};
-const MAZE_LIMIT_NAMES = Object.keys(MAZE_LIMITS);
-const MAZE_STARTS_PER_S = 100;         // pages per process per second, whatever the minute limit says
-const MAZE_TOKEN_LEN = 47;
-const MAZE_TOKEN_TTL_S = 86400;
-const MAZE_TRACK = 4096;               // addresses and links counted at once
-const MAZE_TOKEN_RX = /^[0-9a-f]{24}[1-4][0-9a-f]{22}$/;
-const MAZE_TAIL_RX = /^\/[a-z0-9_.-]{1,40}$/;
-const MAZE_NAME_RX = /^[A-Za-z0-9_.-]{1,40}$/;
-const MAZE_ID_RX = /^[A-Za-z0-9_.-]{1,24}$/;
-const MAZE_WORD_RX = /^[a-z]{1,16}$/;
-const MAZE_SALT_RX = /^[0-9a-z]{8,32}$/;
-const MAZE_TITLE_RX = /^[A-Za-z0-9 _.,:()/#+-]{1,80}$/;
-const MAZE_NOTICE_RX = /^[\x20-\x7e]{0,400}$/;
-const MAZE_CENTRAL_RX = /^(https:\/\/[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?(?::[0-9]{1,5})?)\/c\/tr1_[0-9a-f]{10}_[0-9a-f]{8}_[0-9a-f]{8}_zc_[0-9a-f]{16}$/;
-const MAZE_SHAPE_CTS = { list: ['json', 'yaml', 'xml', 'html'], kv: ['dotenv', 'ini', 'yaml', 'json', 'xml'], doc: ['html', 'json', 'yaml', 'xml'], drip: ['bin'] };
-const MAZE_CTS = { json: 'application/json; charset=utf-8', dotenv: 'text/plain; charset=utf-8', yaml: 'text/plain; charset=utf-8', ini: 'text/plain; charset=utf-8', xml: 'application/xml; charset=utf-8', html: 'text/html; charset=utf-8', bin: 'application/octet-stream' };
-const MAZE_STACKS = ['any', 'node', 'python', 'go', 'php', 'ruby', 'java'];
-const MAZE_KINDS = ['id', 'word2', 'ts', 'int', 'link', 'canary_key', 'canary_uri', 'central', 'hex'];
-const MAZE_ARG = { link: [1, 4], hex: [4, 64], int: [1, 1e9] };
-const MAZE_TPL_KEYS = { list: ['fields', 'n', 'wrap', 'next'], kv: ['keys', 'title'], doc: ['fields', 'title'], drip: ['label'] };
-const MAZE_BASE_KEYS = ['id', 'layer', 'ct', 'shape', 'st'];
-const MAZE_SECTION_KEYS = ['mode', 'salt', 'limits', 'notice', 'tpl', 'words', 'central'];
-// Path words: two of them, chosen by the installation's own key, make the path under which these pages live.
-const MAZE_PATH_WORDS = ('ops svc core data sync mgmt node pool vault stage build batch queue store cache relay audit index meta state shard backup export report '
-  + 'config deploy cluster service internal private system console control gateway storage archive records account billing project release runtime monitor metrics '
-  + 'events tasks jobs logs bucket volume portal manage panel tools infra platform registry secrets settings staging support tenant').split(' ');
-// Which decoys get the link line, and how a comment starts in each ('=' is a NAME=value line).
-const MAZE_DECOY_LINK = { env: '=', aws_credentials: '# ', ci: '# ', kube: '# ', npmrc: '# ', php: '// ', sql: '-- ', ssh: '# ', git_config: '# ' };
-// {W0}…{W5}: the names the decoys of this installation agree on (see Shield._decoyWorld).
-const MAZE_URI_FORMS = ['postgres://{W1}:{T}@{W0}:5432/{W2}', 'redis://default:{T}@cache.internal:6379/0', 'https://{W5}:{T}@{W3}/{W4}.git', 'amqp://svc:{T}@queue.internal:5672/main'];
-const MAZE_HEADERS = Object.freeze({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' });
-
-// The length of a value as compact JSON with every character outside ASCII written as an escape: the size a
-// section is measured by, the same number in every engine and on the rule server.
-function mazeJsonLen(v) {
-  if (v === null) return 4;
-  if (typeof v === 'boolean') return v ? 4 : 5;
-  if (typeof v === 'number') return String(v).length;
-  if (typeof v === 'string') {
-    let n = 2;
-    for (let i = 0; i < v.length; i++) {
-      const c = v.charCodeAt(i);
-      n += c === 34 || c === 92 ? 2 : c < 32 ? (c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 2 : 6) : c < 127 || c === 127 ? 1 : 6;
-    }
-    return n;
-  }
-  if (Array.isArray(v)) {
-    let n = 2 + Math.max(0, v.length - 1);
-    for (let i = 0; i < v.length; i++) n += mazeJsonLen(v[i]);
-    return n;
-  }
-  const keys = Object.keys(v);
-  let n = 2 + Math.max(0, keys.length - 1);
-  for (const k of keys) n += mazeJsonLen(k) + 1 + mazeJsonLen(v[k]);
-  return n;
-}
-
-// A list of [name, kind] or [name, kind, n]: '' when well formed, 'drop' when a kind is not known, else a reason.
-function mazePairsFault(v) {
-  if (!Array.isArray(v) || !v.length || v.length > MAZE_FIELDS_MAX) return 'bad_fields';
-  const seen = new Set();
-  for (const p of v) {
-    if (!Array.isArray(p) || (p.length !== 2 && p.length !== 3) || typeof p[0] !== 'string' || typeof p[1] !== 'string') return 'bad_fields';
-    if (!MAZE_NAME_RX.test(p[0]) || seen.has(p[0])) return 'bad_name';
-    seen.add(p[0]);
-    if (!MAZE_KINDS.includes(p[1])) return 'drop';
-    if (p.length === 3) {
-      const range = hasOwn(MAZE_ARG, p[1]) ? MAZE_ARG[p[1]] : null;
-      if (!range || !policyInt(p[2], range[0], range[1])) return 'bad_fields';
-    }
-  }
-  return '';
-}
-
-// One page description: '' when usable, 'drop' when it names a kind this release does not know (it is left out and
-// the section stays), else the reason the whole section is refused.
-function mazeTplFault(t) {
-  if (!isRecordObject(t)) return 'bad_tpl';
-  if (typeof t.id !== 'string' || !MAZE_ID_RX.test(t.id)) return 'bad_name';
-  if (!policyInt(t.layer, 1, 4)) return 'bad_tpl';
-  const shape = t.shape;
-  const ct = t.ct;
-  const st = hasOwn(t, 'st') ? t.st : 'any';
-  if (typeof shape !== 'string' || typeof ct !== 'string' || typeof st !== 'string') return 'bad_tpl';
-  if (!hasOwn(MAZE_SHAPE_CTS, shape) || !hasOwn(MAZE_CTS, ct) || !MAZE_STACKS.includes(st)) return 'drop';
-  if (!MAZE_SHAPE_CTS[shape].includes(ct)) return 'bad_tpl';
-  for (const k of Object.keys(t)) if (!MAZE_BASE_KEYS.includes(k) && !MAZE_TPL_KEYS[shape].includes(k)) return 'bad_key';
-  if (shape === 'drip') return typeof t.label === 'string' && MAZE_NAME_RX.test(t.label) ? '' : 'bad_name';
-  if (hasOwn(t, 'title') && (typeof t.title !== 'string' || !MAZE_TITLE_RX.test(t.title))) return 'bad_name';
-  for (const k of ['wrap', 'next']) if (hasOwn(t, k) && (typeof t[k] !== 'string' || !MAZE_NAME_RX.test(t[k]))) return 'bad_name';
-  const f = mazePairsFault(shape === 'kv' ? t.keys : t.fields);
-  if (f) return f;
-  if (shape === 'list') {
-    const n = t.n;
-    if (!Array.isArray(n) || n.length !== 2 || !policyInt(n[0], 1, 64) || !policyInt(n[1], 1, 64) || n[0] > n[1]) return 'bad_tpl';
-  }
-  if (shape === 'doc' && !hasOwn(t, 'title')) return 'bad_tpl';
-  return '';
-}
-
-// The `maze` section. One fault refuses the whole section; a page description with an unknown kind is left out
-// alone. A limit above this engine's fixed maximum is cut to it. Value: { mode, salt, limits, notice, tpl, words, central }.
-function validateMaze(sec) {
-  if (!isRecordObject(sec)) return { reason: 'bad_type' };
-  for (const k of Object.keys(sec)) if (!MAZE_SECTION_KEYS.includes(k)) return { reason: 'bad_key' };
-  if (mazeJsonLen(sec) > MAZE_SECTION_BYTES) return { reason: 'too_large' };
-  if (sec.mode !== 'observe' && sec.mode !== 'on') return { reason: 'bad_mode' };
-  if (typeof sec.salt !== 'string' || !MAZE_SALT_RX.test(sec.salt)) return { reason: 'bad_salt' };
-  if (!isRecordObject(sec.limits)) return { reason: 'bad_limits' };
-  const limits = {};
-  for (const k of Object.keys(sec.limits)) {
-    if (!hasOwn(MAZE_LIMITS, k) || !policyInt(sec.limits[k], MAZE_LIMITS[k][0], POLICY_MAX_INT)) return { reason: 'bad_limits' };
-    limits[k] = Math.min(sec.limits[k], MAZE_LIMITS[k][1]);
-  }
-  const notice = hasOwn(sec, 'notice') ? sec.notice : '';
-  if (typeof notice !== 'string' || !MAZE_NOTICE_RX.test(notice)) return { reason: 'bad_notice' };
-  if (!Array.isArray(sec.tpl)) return { reason: 'bad_tpl' };
-  if (sec.tpl.length > MAZE_TPL_MAX) return { reason: 'too_many' };
-  const tpl = [];
-  const ids = new Set();
-  for (const t of sec.tpl) {
-    const f = mazeTplFault(t);
-    if (f === 'drop') continue;
-    if (f) return { reason: f };
-    if (ids.has(t.id)) return { reason: 'bad_tpl' };
-    ids.add(t.id);
-    const rows = t.shape === 'kv' ? t.keys : t.fields;
-    tpl.push({
-      id: t.id, layer: t.layer, ct: t.ct, shape: t.shape, st: hasOwn(t, 'st') ? t.st : 'any',
-      title: typeof t.title === 'string' ? t.title : '', wrap: typeof t.wrap === 'string' ? t.wrap : 'items', next: typeof t.next === 'string' ? t.next : 'next',
-      label: typeof t.label === 'string' ? t.label : '', n: Array.isArray(t.n) ? [t.n[0], t.n[1]] : [1, 1],
-      fields: Array.isArray(rows) ? rows.map((p) => [p[0], p[1], p.length === 3 ? p[2] : 0]) : [],
-    });
-  }
-  if (!tpl.length) return { reason: 'no_templates' };
-  const words = sec.words;
-  if (!Array.isArray(words) || words.length < 8 || words.length > MAZE_WORDS_MAX || words.some((w) => typeof w !== 'string' || !MAZE_WORD_RX.test(w))) return { reason: 'bad_words' };
-  const central = hasOwn(sec, 'central') ? sec.central : [];
-  if (!Array.isArray(central) || central.length > MAZE_CENTRAL_MAX) return { reason: 'bad_central' };
-  for (const u of central) if (typeof u !== 'string' || u.length > 200 || !MAZE_CENTRAL_RX.test(u)) return { reason: 'bad_central' };
-  if (new Set(central).size !== central.length) return { reason: 'bad_central' };
-  return { value: { mode: sec.mode, salt: sec.salt, limits, notice, tpl, words: words.slice(), central: central.slice() } };
-}
-
-// The `chain` section: literal host-name endings, each with a leading dot, at least two labels and a first label of
-// three characters or more. Used only to recognise a call-back host in a request a rule has already acted on.
-const CHAIN_MAX = 64;
-const CHAIN_SUFFIX_RX = /^\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
-function validateChain(sec) {
-  if (!isRecordObject(sec)) return { reason: 'bad_type' };
-  for (const k of Object.keys(sec)) if (k !== 'oast') return { reason: 'bad_key' };
-  const o = hasOwn(sec, 'oast') ? sec.oast : [];
-  if (!Array.isArray(o)) return { reason: 'bad_type' };
-  if (o.length > CHAIN_MAX) return { reason: 'too_many' };
-  for (const s of o) if (typeof s !== 'string' || s.length > 100 || !CHAIN_SUFFIX_RX.test(s) || s.slice(1).split('.')[0].length < 3) return { reason: 'bad_entry' };
-  if (new Set(o).size !== o.length) return { reason: 'bad_entry' };
-  return { value: { oast: o.slice() } };
-}
-
-// A host name as it may be reported: lower-case labels and a top-level name of letters, or a public IPv4 address.
-const CB_HOST_RX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
-const CB_IPV4_RX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-const CB_HOST_CHAR = (c) => (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45 || c === 46;
-function cbHostOk(h) {
-  if (!h || h.length > 253) return false;
-  if (CB_IPV4_RX.test(h)) { const ip = cleanIp(h); return ip === h && !isProtectedIp(ip); }
-  return CB_HOST_RX.test(h);
-}
-function cbHostAt(t, i) {
-  let j = i;
-  while (j < t.length && j - i <= 253 && CB_HOST_CHAR(t.charCodeAt(j))) j++;
-  let h = t.slice(i, j);
-  while (h.endsWith('.')) h = h.slice(0, -1);
-  return cbHostOk(h) ? h : '';
-}
-
-/**
- * The call-back host named in an attack request, or null. Looked for only in the path and query of a request a
- * rule has already acted on, and only in three fixed forms: a `${jndi:<scheme>://host` lookup, a host under one of
- * the endings in `suffixes` (from the `chain` policy section), and `curl` / `wget` followed by a host right after a
- * shell separator. An ordinary parameter that carries an address (`?url=`, `?redirect_uri=`) is never read.
- * Returns { h: host, k: 'jndi' | 'oast' | 'cmdi' }.
- */
-export function callbackHost(path, query = '', suffixes = []) {
-  let t = `${String(path || '').slice(0, MAX_PATH)}?${String(query || '').slice(0, MAX_QUERY)}`;
-  if (t.indexOf('%') >= 0) t = t.replace(/%([0-9a-fA-F]{2})/g, (m, x) => { const c = parseInt(x, 16); return c >= 32 && c < 127 ? String.fromCharCode(c) : c === 10 || c === 13 ? '\n' : m; });
-  t = t.replace(/[A-Z]+/g, (m) => m.toLowerCase());
-  let i = t.indexOf('${jndi:');
-  for (let n = 0; i >= 0 && n < 4; n++) {
-    let j = i + 7;
-    const s0 = j;
-    while (j < t.length && j - s0 < 8 && t.charCodeAt(j) >= 97 && t.charCodeAt(j) <= 122) j++;
-    if (j - s0 >= 2 && t.startsWith('://', j)) { const h = cbHostAt(t, j + 3); if (h) return { h, k: 'jndi' }; }
-    i = t.indexOf('${jndi:', i + 7);
-  }
-  for (let s = 0; s < suffixes.length && s < CHAIN_MAX; s++) {
-    const sfx = suffixes[s];
-    let at = t.indexOf(sfx);
-    for (let n = 0; at >= 0 && n < 4; n++) {
-      const end = at + sfx.length;
-      if (end >= t.length || !CB_HOST_CHAR(t.charCodeAt(end))) {
-        let b = at;
-        while (b > 0 && at - b < 200 && CB_HOST_CHAR(t.charCodeAt(b - 1))) b--;
-        let h = t.slice(b, end);
-        while (h.startsWith('.') || h.startsWith('-')) h = h.slice(1);
-        if (h.length > sfx.length - 1 && cbHostOk(h)) return { h, k: 'oast' };
-      }
-      at = t.indexOf(sfx, at + 1);
-    }
-  }
-  for (const tool of ['curl', 'wget']) {
-    let at = t.indexOf(tool);
-    for (let n = 0; at >= 0 && n < 4; n++) {
-      let b = at;
-      while (b > 0 && (t.charCodeAt(b - 1) === 32 || t.charCodeAt(b - 1) === 43)) b--;
-      const lead = b > 0 ? t[b - 1] : '';
-      const sep = lead === ';' || lead === '|' || lead === '`' || lead === '\n' || (lead === '(' && b > 1 && t[b - 2] === '$') || (lead === '&' && b > 1 && t[b - 2] === '&');
-      let j = at + 4;
-      const j0 = j;
-      for (;;) {
-        if (t.charCodeAt(j) === 32 || t.charCodeAt(j) === 43) j++;
-        else if (t.startsWith('${ifs}', j)) j += 6;
-        else if (t.startsWith('$ifs', j)) j += 4;
-        else break;
-      }
-      if (sep && j > j0) {
-        if (t.startsWith('http://', j)) j += 7; else if (t.startsWith('https://', j)) j += 8;
-        const h = cbHostAt(t, j);
-        if (h) return { h, k: 'cmdi' };
-      }
-      at = t.indexOf(tool, at + 4);
-    }
-  }
-  return null;
-}
-
-// Numbers for a page: a small generator seeded from the installation key, the policy salt and the link, so that a
-// page is the same on every worker and in every engine, and different for every installation and every link.
-function mazeRng(seed) {
-  let a = seed.readUInt32BE(0);
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return (t ^ (t >>> 14)) >>> 0;
-  };
-}
-const mazeHex = (n, width) => n.toString(16).padStart(width, '0');
-// The next `n` bytes of a slow download: four from every number, a last incomplete group cut short.
-function mazeBytes(rng, n) {
-  const buf = Buffer.allocUnsafe(n);
-  for (let i = 0; i < n; i += 4) {
-    const x = rng();
-    buf[i] = x >>> 24;
-    if (i + 1 < n) buf[i + 1] = (x >>> 16) & 255;
-    if (i + 2 < n) buf[i + 2] = (x >>> 8) & 255;
-    if (i + 3 < n) buf[i + 3] = x & 255;
-  }
-  return buf;
-}
-const mazeTextEsc = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const mazeJsonEsc = (s) => s.replace(/["\\]/g, (c) => `\\${c}`);
-
-// Writes one page. `m` is the section in force (see Shield._mazeApply), `c` the request: { tok, stream, hb, mint,
-// canary, prefix, world }. Returns null when there is no page for the link, else { id, layer, contentType, body } or, for
-// a slow download, { id, layer, contentType, label, drip: { total, bps, ms, seed } }.
-function mazeRender(m, c) {
-  const tok = c.tok;
-  const pick = m.pick[c.stream ? 1 : 0];
-  const cands = pick[tok.layer];
-  if (!cands.length) return null;
-  const tp = cands[tok.cur % cands.length];
-  const seed = c.hb(`mr|${m.salt}|${tok.head}`);
-  if (tp.shape === 'drip') {
-    return { id: tp.id, layer: tp.layer, contentType: MAZE_CTS.bin, label: tp.label, drip: { total: Math.min(m.lim.max_bytes, Math.floor((m.lim.drip_ms * m.lim.drip_bps) / 1000)), bps: m.lim.drip_bps, ms: m.lim.drip_ms, seed } };
-  }
-  const rng = mazeRng(seed);
-  const words = m.words;
-  const link = (layer, cur) => {
-    const cc = pick[layer];
-    const to = cc.length ? cc[cur % cc.length] : null;
-    return `${c.prefix}${c.mint(tok, layer, cur)}${to && to.shape === 'drip' ? `/${to.label.toLowerCase()}` : ''}`;
-  };
-  const canary = () => c.canary(mazeHex(rng() & 0xfff, 3));
-  const uri = () => { const form = MAZE_URI_FORMS[rng() % MAZE_URI_FORMS.length]; return form.replace('{T}', canary()).replace(/\{W([0-5])\}/g, (_, i) => c.world[Number(i)]); };
-  // [text, is a number]
-  const value = (kind, n) => {
-    switch (kind) {
-      case 'id': return [String(100000 + (rng() % 900000)), true];
-      case 'int': return [String(rng() % ((n || 10000) + 1)), true];
-      case 'word2': { const a = words[rng() % words.length]; return [`${a}-${words[rng() % words.length]}`, false]; }
-      case 'ts': return [`${new Date((tok.t - (rng() % 7776000)) * 1000).toISOString().slice(0, 19)}Z`, false];
-      case 'hex': { let s = ''; const want = n || 16; while (s.length < want) s += mazeHex(rng(), 8); return [s.slice(0, want), false]; }
-      case 'link': { const layer = n || Math.min(tp.layer + 1, 4); return [link(layer, rng() & 0xffffff), false]; }
-      case 'canary_key': return [canary(), false];
-      case 'central': if (m.central.length) return [`${m.central[rng() % m.central.length]}/${tok.orig}`, false];
-      // falls through: without a usable central address the field is filled like `canary_uri`
-      case 'canary_uri': return [uri(), false];
-      default: return ['', false];
-    }
-  };
-  const row = (fields) => fields.map((f) => { const v = value(f[1], f[2]); return [f[0], v[0], v[1], f[1] === 'link']; });
-  const ct = tp.ct;
-  const notice = tp.shape === 'list' ? '' : m.notice;
-  const cap = m.lim.max_bytes;
-  let body = '';
-  const jsonPair = (p) => `"${p[0]}":${p[2] ? p[1] : `"${p[1]}"`}`;
-  const yamlPair = (p) => `${p[0]}: ${p[2] ? p[1] : `"${p[1]}"`}`;
-  const xmlPair = (p, pad) => `${pad}<entry name="${p[0]}">${p[1]}</entry>\n`;
-  const cell = (p) => (p[3] ? `<a href="${p[1]}" rel="nofollow">${p[1]}</a>` : p[1]);
-  const htmlHead = (title) => `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>${title}</title></head><body>\n<h1>${title}</h1>\n`;
-  if (tp.shape === 'list') {
-    const count = tp.n[0] + (rng() % (tp.n[1] - tp.n[0] + 1));
-    const items = [];
-    let size = 0;
-    for (let k = 0; k < count; k++) {
-      const r = row(tp.fields);
-      let one;
-      if (ct === 'json') one = `{${r.map(jsonPair).join(',')}}`;
-      else if (ct === 'yaml') one = r.map((p, x) => `${x ? '    ' : '  - '}${yamlPair(p)}\n`).join('');
-      else if (ct === 'xml') one = `  <item>\n${r.map((p) => xmlPair(p, '    ')).join('')}  </item>\n`;
-      else one = `<tr>${r.map((p) => `<td>${cell(p)}</td>`).join('')}</tr>\n`;
-      if (k && size + one.length > cap - 512) break;
-      size += one.length + 1;
-      items.push(one);
-    }
-    const more = link(tp.layer, (tok.cur + cands.length) & 0xffffff);
-    if (ct === 'json') body = `{"${tp.wrap}":[${items.join(',')}],"${tp.next}":"${more}"}\n`;
-    else if (ct === 'yaml') body = `${tp.wrap}:\n${items.join('')}${tp.next}: "${more}"\n`;
-    else if (ct === 'xml') body = `<?xml version="1.0" encoding="UTF-8"?>\n<list name="${tp.wrap}">\n${items.join('')}  <next name="${tp.next}">${more}</next>\n</list>\n`;
-    else body = `${htmlHead(tp.wrap)}<table>\n<tr>${tp.fields.map((f) => `<th>${f[0]}</th>`).join('')}</tr>\n${items.join('')}</table>\n<p><a href="${more}" rel="nofollow">${tp.next}</a></p>\n</body></html>\n`;
-  } else {
-    const r = row(tp.fields);
-    const names = new Set(tp.fields.map((f) => f[0]));
-    if (ct === 'json') {
-      const parts = [];
-      if (tp.title && !names.has('title')) parts.push(`"title":"${tp.title}"`);
-      if (notice && !names.has('notice')) parts.push(`"notice":"${mazeJsonEsc(notice)}"`);
-      for (const p of r) parts.push(jsonPair(p));
-      body = `{${parts.join(',')}}\n`;
-    } else if (ct === 'yaml') body = `${tp.title ? `# ${tp.title}\n` : ''}${notice ? `# ${notice}\n` : ''}${r.map((p) => `${yamlPair(p)}\n`).join('')}`;
-    else if (ct === 'dotenv') body = `${tp.title ? `# ${tp.title}\n` : ''}${notice ? `# ${notice}\n` : ''}${r.map((p) => `${p[0]}=${p[1]}\n`).join('')}`;
-    else if (ct === 'ini') body = `${notice ? `; ${notice}\n` : ''}[${tp.title || 'default'}]\n${r.map((p) => `${p[0]} = ${p[1]}\n`).join('')}`;
-    else if (ct === 'xml') body = `<?xml version="1.0" encoding="UTF-8"?>\n<document${tp.title ? ` title="${tp.title}"` : ''}>\n${notice ? `  <notice>${mazeTextEsc(notice)}</notice>\n` : ''}${r.map((p) => xmlPair(p, '  ')).join('')}</document>\n`;
-    else body = `${htmlHead(tp.title)}${notice ? `<p>${mazeTextEsc(notice)}</p>\n` : ''}<ul>\n${r.map((p) => `<li>${p[0]}: ${cell(p)}</li>\n`).join('')}</ul>\n</body></html>\n`;
-  }
-  if (body.length > cap) body = body.slice(0, cap);
-  return { id: tp.id, layer: tp.layer, contentType: MAZE_CTS[ct], body };
-}
-
 // The sections this engine can enforce. A handler is the only code that reads its section:
 //   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
 //   enabled   (shield) => boolean: the local switch. A section that is off is neither announced nor applied;
@@ -2486,37 +1063,6 @@ function mazeRender(m, c) {
 //   text      optional: strings of this section may contain line breaks and tabs.
 // A section name that is not in this table is ignored without being looked at.
 const POLICY_SECTIONS = {
-  fleet: {
-    cap: 'fleet1',
-    enabled: (s) => s._fleetOn,
-    validate: validateFleet,
-    apply: (s, value) => s._fleetApply(value),
-    clear: (s) => s._fleetClear(),
-    usage: (s) => { const n = s._fleetN.window; s._fleetN.window = 0; return n ? { applied: n } : null; },
-  },
-  dlp: {
-    cap: DLP_CAP,
-    enabled: (s) => s._dlpOn,
-    validate: validateDlp,
-    apply: (s, value) => s._dlpApply(value),
-    clear: (s) => { s._dlp = null; },
-    usage: (s) => { const w = s._dlpN.win; s._dlpN.win = { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 }; return w.scanned || w.hits ? w : null; },
-  },
-  maze: {
-    cap: MAZE_CAP,
-    enabled: (s) => s._mazeOn,
-    validate: validateMaze,
-    apply: (s, value) => s._mazeApply(value),
-    clear: (s) => { s._maze = null; },
-    usage: (s) => { const w = s._mz.win; s._mz.win = { served: 0, bytes: 0, refused_cap: 0 }; return w.served || w.refused_cap ? w : null; },
-  },
-  chain: {
-    cap: CHAIN_CAP,
-    enabled: (s) => s._chainOn,
-    validate: validateChain,
-    apply: (s, value) => { s._chain = { oast: value.oast }; },
-    clear: (s) => { s._chain = null; },
-  },
 };
 
 /** The capabilities an engine of this release announces with a rule update when nothing is switched off, without the usage report. */
@@ -2686,77 +1232,15 @@ export class Shield {
     this._proxySeen = new Map();
     const rawSbom = String(process.env.REDME_SHIELD_SBOM || '1').trim().toLowerCase();
     this._sbomEnabled = !['0', 'false', 'off', 'no'].includes(rawSbom);
-    // Signed policy (see POLICY_SECTIONS). REDME_SHIELD_POLICY=off ignores plan and policy altogether;
-    // REDME_SHIELD_FLEET=off ignores the addresses other servers of the workspace quarantined; REDME_SHIELD_USAGE=0
-    // sends no request totals.
+    // Signed policy. REDME_SHIELD_POLICY=off ignores plan and policy altogether; REDME_SHIELD_USAGE=0 sends no request totals.
     const isOff = (v, env) => OFF_WORDS.includes(String(v ?? process.env[env] ?? '').trim().toLowerCase());
-    this._fleet = new Map();
-    this._fleetN = { refused: 0, window: 0 };
     const policyOn = this.cloudEnabled && !isOff(opts.policy, 'REDME_SHIELD_POLICY');
-    const scopeUa = String(opts.quarantineScope ?? process.env.REDME_SHIELD_QUARANTINE_SCOPE ?? '').trim().toLowerCase() === 'ip+ua';
-    // Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
-    this._fleetOn = policyOn && !scopeUa && !isOff(opts.fleet, 'REDME_SHIELD_FLEET');
-    // Response check (see DlpEngine): off unless switched on here. `dlp: 'detect'` counts, `dlp: 'swap'` also
-    // replaces; a policy can lower this, never raise it. `dlpAllowPaths` are paths whose responses are never looked
-    // at (a page that shows a user their own new key, for instance). `dlpEnv` adds the secrets found in this
-    // process's environment to what is looked for. `dlpNoStore: false` leaves the caching headers of a response
-    // alone when a value in it was replaced.
-    {
-      const want = String(opts.dlp ?? process.env.REDME_SHIELD_DLP ?? '').trim().toLowerCase();
-      this._dlpCap = DLP_MODES.includes(want) ? want : 'off';
-      this._dlpOn = policyOn && this._dlpCap !== 'off';
-      this._dlpAllow = (opts.dlpAllowPaths ?? envList(process.env.REDME_SHIELD_DLP_ALLOW_PATHS)).filter((p) => typeof p === 'string' && p.startsWith('/')).map((p) => p.toLowerCase()).slice(0, 64);
-      this._dlpNoStore = opts.dlpNoStore !== false;
-      // `dlpLimits` lowers or raises what one response may cost, each within its fixed maximum (DLP_LIMITS);
-      // `dlpContentTypes` adds kinds of content that a policy may name.
-      const given = isRecordObject(opts.dlpLimits) ? opts.dlpLimits : {};
-      const fromEnv = { budget_us: process.env.REDME_SHIELD_DLP_BUDGET_US, max_scan: process.env.REDME_SHIELD_DLP_MAX_SCAN };
-      this._dlpLocal = {};
-      for (const k of Object.keys(DLP_LIMITS)) {
-        const [lo, hi, dflt] = DLP_LIMITS[k];
-        const v = given[k] !== undefined ? given[k] : /^[0-9]{1,12}$/.test(String(fromEnv[k] ?? '').trim()) ? Number(String(fromEnv[k]).trim()) : undefined;
-        this._dlpLocal[k] = policyInt(v, lo, POLICY_MAX_INT) ? Math.min(v, hi) : dflt;
-      }
-      this._dlpCtMay = DLP_CT_MAY.concat((opts.dlpContentTypes ?? envList(process.env.REDME_SHIELD_DLP_CONTENT_TYPES)).filter((x) => typeof x === 'string' && DLP_CT_RX.test(x)).slice(0, 16));
-      // `dlpEnv`: the names of environment variables whose values are looked for as well. They are named one by
-      // one; "all of them" is not taken (a public key in the environment would be treated as a secret). A value
-      // found this way is counted; it is replaced only with `dlpEnvSwap` on top of `dlp: 'swap'`.
-      const envGiven = dlpEnvNames(opts.dlpEnv === undefined ? String(process.env.REDME_SHIELD_DLP_ENV || '') : opts.dlpEnv === false ? '' : opts.dlpEnv);
-      this._dlpEnvAll = envGiven.all;
-      this._dlpEnvSwap = opts.dlpEnvSwap === undefined ? envFlag(process.env.REDME_SHIELD_DLP_ENV_SWAP) : opts.dlpEnvSwap === true;
-      this._dlpVault = this._dlpOn && envGiven.names.length ? new DlpVault(process.env, [this._sec, seed], envGiven.names) : null;
-      if (this._dlpCap !== 'off' && !this._dlpOn) this._log('warn', 'dlp_unpaired', `REDME_SHIELD_DLP / dlp=${this._dlpCap} is set, but this engine is not paired (or REDME_SHIELD_POLICY is off). The response check works only with the policy of a paired workspace: responses are not looked at.`);
-      if (this._dlpOn && envGiven.all) this._log('warn', 'dlp_env_names', 'REDME_SHIELD_DLP_ENV / dlpEnv must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). "All of them" is not taken, so no environment value is looked for.');
-      if (this._dlpVault && this._dlpVault.refused) this._log('warn', 'dlp_env_public', `${this._dlpVault.refused} of the variables named in REDME_SHIELD_DLP_ENV / dlpEnv look public or are not secrets (a publishable or site key, an id, a name, an address) and are not looked for.`);
-      this._dlp = null;
-      this._dlpN = { scanned: 0, hits: 0, swapped: 0, untracked: 0, masked: 0, partial: 0, skipped: { budget: 0, binary: 0, size: 0, error: 0, encoded: 0 }, byClass: Object.create(null), win: { scanned: 0, hits: 0, swapped: 0, skipped_budget: 0 } };
-      this._dlpSeen = new Map();
+    // Settings of the commercial engine do nothing here. Said once, so that nobody believes a feature is on.
+    const other = ['REDME_SHIELD_DLP', 'REDME_SHIELD_MAZE'].filter((k) => !['', ...OFF_WORDS].includes(String(process.env[k] ?? '').trim().toLowerCase()));
+    for (const k of ['dlp', 'dlpEnv', 'dlpEnvSwap', 'dlpAllowPaths', 'dlpLimits', 'dlpContentTypes', 'maze', 'mazeLimits', 'fleet', 'chain', 'tailored']) {
+      if (opts[k] && !['', ...OFF_WORDS].includes(String(opts[k]).trim().toLowerCase())) other.push(k);
     }
-    // Follow-up pages (see mazeRender): off unless switched on here. `maze: 'observe'` only counts the requests
-    // that would have been answered, `maze: 'on'` answers them; a policy can lower this, never raise it.
-    // `mazeLimits` lowers or raises single limits, each within its fixed maximum (MAZE_LIMITS). Where quarantine is
-    // narrowed to address + User-Agent nobody qualifies, so it stays off.
-    {
-      const want = String(opts.maze ?? process.env.REDME_SHIELD_MAZE ?? '').trim().toLowerCase();
-      this._mazeCap = MAZE_MODES.includes(want) ? want : 'off';
-      this._mazeOn = policyOn && this._mazeCap !== 'off' && !scopeUa;
-      const given = isRecordObject(opts.mazeLimits) ? opts.mazeLimits : {};
-      this._mazeLocal = {};
-      for (const k of MAZE_LIMIT_NAMES) {
-        const [lo, hi, dflt] = MAZE_LIMITS[k];
-        this._mazeLocal[k] = policyInt(given[k], lo, POLICY_MAX_INT) ? Math.min(given[k], hi) : dflt;
-      }
-      this._maze = null;
-      this._mz = { active: 0, served: 0, bytes: 0, refused: 0, observed: 0, rotated: 0, sess: new Map(), perIp: new Map(), minute: { t: 0, n: 0 }, second: { t: 0, n: 0 }, drips: new Set(), told: new Map(), tokens: 10, refill: 0, win: { served: 0, bytes: 0, refused_cap: 0 } };
-      this._mzClock = nowMs;                       // ms, monotonic
-      this._mzWall = () => Date.now() / 1000;      // Unix seconds
-      this._mzStack = 'node';
-    }
-    // Reports that tie addresses together (see callbackHost and the `chain` section): which address a returned
-    // canary had been given to, and the call-back host in an attack request. REDME_SHIELD_CHAIN=off switches it off.
-    this._chainOn = policyOn && !isOff(opts.chain, 'REDME_SHIELD_CHAIN');
-    this._chain = null;
-    this._chainN = { callbacks: 0 };
+    if (other.length) this._log('warn', 'pro_engine', `${other.join(', ')} is set, but this is the open-source engine, which does not have that feature. It is part of the Redme Shield Pro engine (Pro and Ultra plans): run \`npx redme-shield init\` to install it.`);
     this._pol = { on: policyOn, enabled: new Set(), rev: null, seq: null, okAt: 0, confirmable: false, ent: null, applied: [], rejected: {}, refreshMs: 0 };
     const caps = [];
     if (policyOn) {
@@ -2765,11 +1249,6 @@ export class Shield {
     }
     const usageOn = this.cloudEnabled && !isOff(opts.usage === false ? 'off' : opts.usage === true ? '' : opts.usage, 'REDME_SHIELD_USAGE');
     if (usageOn) caps.push(USAGE_CAP);
-    // Paths the rule server tailors to this workspace (see compileTailored). REDME_SHIELD_TAILORED=off: the key is
-    // not read and not announced.
-    this._tailoredOn = policyOn && !isOff(opts.tailored === false ? 'off' : opts.tailored === true ? '' : opts.tailored, 'REDME_SHIELD_TAILORED');
-    if (this._tailoredOn) caps.push(TAILORED_CAP);
-    this._tailoredN = { observed: 0, dropped: 0 };
     this._caps = caps.join(';');
     // Request totals for the paired console: a count of requests and of distinct site names, never the names.
     this._use = { on: usageOn, inst: usageOn ? crypto.randomBytes(16).toString('hex') : '', from: Math.trunc(Date.now() / 1000), base: 0, skipped: 0, hosts: new Set(), seen: new Set(), nextAt: nowMs() + (0.2 + Math.random() * 0.8) * USAGE_EVERY_MS, sent: 0 };
@@ -2915,7 +1394,6 @@ export class Shield {
     clearInterval(this._t1);
     clearInterval(this._t2);
     if (this._vis?.timer) { clearTimeout(this._vis.timer); this._vis.timer = null; }
-    if (this._mz) for (const stop of [...this._mz.drips]) { try { stop(); } catch { /* never break the host app */ } }
   }
 
   _log(level, code, msg) {
@@ -2942,34 +1420,12 @@ export class Shield {
   // installation), the nonce from the requester and the path (so each requester gets its own stable value, and the
   // token says nothing about when it was issued).
   _token(ip, path) {
-    // While the `chain` section is in force a canary also says who it was given to (see _canaryFor).
-    if (this._chain !== null && ip) return this._canaryFor(ip, path === 'dlp' ? '1' : '0', this._h(`n|${ip}|${path}`).slice(0, 3));
     const nonce = this._h(`n|${ip}|${path}`).slice(0, 12);
     if (ip) {
       if (this._issued.size >= 4096) this._issued.delete(this._issued.keys().next().value);
       this._issued.set(nonce, ip);
     }
-    // A canary put into a response in place of a real value is signed under a label of its own, so that every
-    // worker can tell, when it comes back, that it is one of those (reported as `kind: "dlp"`).
-    return `${this._pfxU}${nonce}${this._h(`${path === 'dlp' ? 'md' : 'm'}|${nonce}`).slice(0, 20)}`;
-  }
-
-  // The mark of an address: the first 8 characters of a keyed hash. It says "the same address as before" to this
-  // installation and nothing to anyone else.
-  _orig(ip) {
-    return this._h(`o|${ip}`).slice(0, 8);
-  }
-
-  // The second canary form, `<prefix>_<mark of the address it is given to><kind><3 characters><mac>`: any worker
-  // that shares the seed can tell who received it without a table. Kinds: 0 decoy, 1 replaced value, 2 follow-up page.
-  _canaryFor(ip, kind, x3) {
-    const nonce = `${this._orig(ip)}${kind}${x3}`;
-    // (The canaries of follow-up pages are many, and each names its receiver itself: they are not put into the table.)
-    if (kind !== '2') {
-      if (this._issued.size >= 4096) this._issued.delete(this._issued.keys().next().value);
-      this._issued.set(nonce, ip);
-    }
-    return `${this._pfxU}${nonce}${this._h(`m2|${nonce}`).slice(0, 20)}`;
+    return `${this._pfxU}${nonce}${this._h(`m|${nonce}`).slice(0, 20)}`;
   }
 
   mintCanary(ip, kind = 'env') {
@@ -3009,8 +1465,7 @@ export class Shield {
 
   // Searched for by position: every `<prefix>_` occurrence (up to CANARY_MAX_WINDOWS within the first
   // CANARY_SCAN_BYTES) is checked. Returns the nonce of a valid token, or ''. The nonce has 12 characters and may be
-  // followed by one more: `d` a token that replaced a value in a response; `o`, `p`, `z` a token of the second form
-  // (it starts with the mark of the address it was given to) from a decoy, a replaced value, a follow-up page.
+  // followed by one more:
   // `t` a planted canary (see plantCanary), followed by its label when the label is intact.
   _canaryIn(text, budget = { n: CANARY_MAX_WINDOWS }) {
     const t = text.length > CANARY_SCAN_BYTES ? text.slice(0, CANARY_SCAN_BYTES) : text;
@@ -3027,8 +1482,6 @@ export class Shield {
         const nonce = body.slice(0, 12);
         const got = Buffer.from(body.slice(12));
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m|${nonce}`).slice(0, 20)))) return nonce;
-        if (crypto.timingSafeEqual(got, Buffer.from(this._h(`md|${nonce}`).slice(0, 20)))) return `${nonce}d`;
-        if (crypto.timingSafeEqual(got, Buffer.from(this._h(`m2|${nonce}`).slice(0, 20)))) return `${nonce}${nonce[8] === '1' ? 'p' : nonce[8] === '2' ? 'z' : 'o'}`;
         if (crypto.timingSafeEqual(got, Buffer.from(this._h(`mp|${nonce}`).slice(0, 20)))) return `${nonce}t${this._plantedLabel(nonce, t.slice(i + pu.length + 32, i + pu.length + 82))}`;
       }
       i = t.indexOf(pu, i + pu.length);
@@ -3294,9 +1747,7 @@ export class Shield {
   }
 
   // Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''.
-  // `fleet` is false where the shared quarantine must not apply: the address may be a shared intermediary (a
-  // forwarded client is known for it), or the request carries the QA token.
-  _ipRule(cip, scope, fleet = false) {
+  _ipRule(cip, scope) {
     if (!cip || isProtectedIp(cip)) {
       return scope && !isProtectedIp(scope) && this._lists.block.has(scope) ? 'blocklist' : '';
     }
@@ -3305,36 +1756,9 @@ export class Shield {
       if (this._qHeld(name)) return 'quarantine';
       if (scope && this._quarantineScoped.size && this._qHit(this._quarantineScoped, `${name}|${quarantineKey(scope)}`)) return 'quarantine';
     }
-    if (fleet && this._fleet.size && this._fleetHit(cip)) return 'fleet';
     if (this._lists.block.has(cip)) return 'blocklist';
     if (scope && !isProtectedIp(scope) && this._lists.block.has(scope)) return 'blocklist';
     return '';
-  }
-
-  _fleetHit(cip) {
-    const until = this._fleet.get(cip);
-    if (until === undefined) return false;
-    if (until > nowMs()) return true;
-    this._fleet.delete(cip);
-    return false;
-  }
-
-  // Addresses quarantined by another server of the same workspace, in force until their own end time. They are
-  // treated exactly like a local quarantine: the allow-list, known crawlers and `isProtected` come first.
-  _fleetApply(rows) {
-    const wall = Date.now() / 1000;
-    const mono = nowMs();
-    const next = new Map();
-    for (const [ip, until] of rows) {
-      if (this._allowIps.has(ip)) continue;
-      next.set(ip, mono + (until - wall) * 1000);
-    }
-    this._fleet = next;
-    if (!hasOwn(this._byRule, 'fleet')) { this._byRule.fleet = 0; this._wouldByRule.fleet = 0; }
-  }
-
-  _fleetClear() {
-    if (this._fleet.size) this._fleet = new Map();
   }
 
   blocked({ ip = '', email = '', scope = '' } = {}) {
@@ -3377,7 +1801,7 @@ export class Shield {
     return w;
   }
 
-  _renderDecoy(kind, ip, path, link = false) {
+  _renderDecoy(kind, ip, path) {
     // An unknown kind (whatever its name) is answered with the default decoy.
     const k = hasOwn(DECOY_KINDS, kind) ? kind : hasOwn(LEGACY_KINDS, kind) ? LEGACY_KINDS[kind] : 'env';
     const [contentType, variants] = DECOY_KINDS[k];
@@ -3401,8 +1825,6 @@ export class Shield {
       // Last, so that nothing in the operator's notice is taken for a placeholder.
       put('{N}', () => (this._decoyNotice && NOTICE_PREFIX[k] ? `${NOTICE_PREFIX[k]}${this._decoyNotice}\n` : ''));
     }
-    // The link goes only to an address that is in the quarantine at this moment.
-    if (link && this._maze !== null && hasOwn(MAZE_DECOY_LINK, k) && this._qHeld(quarantineKey(ip))) body += this._mazeLink(this._maze, k, ip, path);
     // Served the way a static file is: a validator made from the body and a modification date (the same on every
     // request and on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
     return {
@@ -3958,39 +2380,24 @@ export class Shield {
     if (!this._mayAct('canary', ip, scope, pl, req, test)) return false;
     if (test) return true;
     const issued = this._issued.get(canary.nonce.slice(0, 12));
-    // With the `chain` section in force a report also says which address the canary had been given to (its
-    // mark, never the address), what kind of canary it is, and the call-back host if the request names one.
     const tag = canary.nonce.charAt(12);
     // A planted canary was given to nobody: it names itself (the label the operator chose), never an address.
     const planted = tag === 't' ? `planted:${canary.nonce.slice(13) || '?'}` : '';
-    let tie = null;
-    if (this._chain !== null) {
-      const orig = tag === 'o' || tag === 'p' || tag === 'z' ? canary.nonce.slice(0, 8) : issued ? this._orig(issued) : '';
-      tie = orig ? { orig, kind: tag === 'd' || tag === 'p' ? 'dlp' : tag === 'z' ? 'maze' : 'decoy' } : {};
-      const cb = this._callback(pl, q);
-      if (cb) tie.cb = cb;
-    }
     if (canary.where === 'credential') {
       if (this._quarantineIp(ip, Math.min(this.quarantineTtlMs * 2, 86_400_000), qScope)) this._seen('quarantine', ip, pl, 'canary');
       this._seen('canary_trip', ip, pl, planted || (issued ? `issued to ${this._maskIps ? 'a requester' : issued}` : 'canary'));
-      // `kind: "dlp"`: the canary is one that replaced a value in a response of this application; `"planted"`: one
-      // the operator planted (its label stays here: it is in the local event only).
-      this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160), narrow, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : tag === 't' ? { kind: 'planted' } : {}), ...tie });
+      // `kind: "planted"`: a canary the operator planted (its label stays here: it is in the local event only).
+      this._autoEvent('canary_trip', ip, { path: shapePath(pl, this._pathWords), ua: ua.slice(0, 160), narrow, ...(tag === 't' ? { kind: 'planted' } : {}) });
     } else {
       // Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
       this._cv.canarySeen++;
       this._seen('canary_seen', ip, pl, planted ? `${canary.where} (${planted})` : canary.where);
       if (canary.where === 'browser') {
-        // A canary in a credential header of a request a browser assembled: reported with that mark, and
-        // without what ties addresses together (a visitor is not part of anything).
+        // A canary in a credential header of a request a browser assembled: reported with that mark.
         if (this.cloudEnabled) {
           const sig = headerShape(headers);
-          this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: 'browser', ua: ua.slice(0, 160), narrow: true, browser: true, ...(tag === 'd' || tag === 'p' ? { kind: 'dlp' } : tag === 't' ? { kind: 'planted' } : {}), ...(sig ? { hdr_sig: sig } : {}) });
+          this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: 'browser', ua: ua.slice(0, 160), narrow: true, browser: true, ...(tag === 't' ? { kind: 'planted' } : {}), ...(sig ? { hdr_sig: sig } : {}) });
         }
-      } else if (canary.where !== 'body' && tie && tie.orig && !sentByBrowser(headers)) {
-        // Otherwise reported to the rule server only when it ties two addresses together and no browser
-        // assembled the request (a page can make a visitor's browser send a canary).
-        this._autoEvent('canary_seen', ip, { path: shapePath(pl, this._pathWords), where: canary.where, narrow, ...tie });
       }
     }
     return true;
@@ -4139,25 +2546,23 @@ export class Shield {
 
   // `_stream` is set by the middleware of this module only: it can write a response piece by piece.
   // `_long`, from the same place: the path as it was received is longer than MAX_PATH (the middleware cuts it).
-  // `_watch`, from the same place: an object that is told when the path is one the rule server asked to look at.
-  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null, _stream = false, _long = false, _watch = null } = {}) {
+  decideRequest({ method = 'GET', path = '/', query = '', host = '', clientIp = '', clientScope = '', headers = {}, req = null, _stream = false, _long = false } = {}) {
     if (this.disabled) return null;
     const c = this._c;
     const sample = (c.requests++ & 31) === 0;
     const t0 = sample ? process.hrtime.bigint() : 0n;
     let dec = null;
     try {
-      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req, _stream === true, _long === true, _watch);
+      dec = this._decide(method, path, query, host, clientIp, clientScope, headers || {}, req, _stream === true, _long === true);
     } finally {
       if (sample) this._samples[c.sampleN++ & 511] = Number(process.hrtime.bigint() - t0) / 1000;
     }
     return dec;
   }
 
-  _decide(method, path, query, host, clientIp, clientScope, headers, req, stream = false, long = false, watch = null) {
+  _decide(method, path, query, host, clientIp, clientScope, headers, req, stream = false, long = false) {
     let pl = String(path || '/');
     if (pl.length > MAX_PATH) { pl = pl.slice(0, MAX_PATH); long = true; }
-    const written = pl;
     pl = pl.toLowerCase();
     // A path with a `..` or `.` segment, a doubled slash or a control character is never exempt, and neither is one
     // longer than MAX_PATH (only its beginning is looked at): what the application (or a server behind it) makes
@@ -4187,17 +2592,9 @@ export class Shield {
       if (enforce) { if (!test) this._c.blocked++; return this._forbidden; }
     }
 
-    // 1b. A follow-up page for a quarantined address that follows the link out of a decoy (see _mazeGate).
-    const mz = this._maze;
-    if (mz !== null && pl.length >= mz.plen + MAZE_TOKEN_LEN && pl.startsWith(mz.prefix)) {
-      const page = this._mazeGate(mz, method, pl, ip, scope, narrow, req, test, stream);
-      if (page) return page;
-    }
-
     // 2. Local quarantine and the paired blocklist.
-    const ipRule = this._ipRule(ip, qScope, !scope && !test);
+    const ipRule = this._ipRule(ip, qScope);
     if (ipRule && this._mayAct(ipRule, ip, scope, pl, req, test)) {
-      if (ipRule === 'fleet') { this._fleetN.window++; if (enforce) this._fleetN.refused++; }
       this._count(ipRule, pl, headers, test, enforce);
       if (enforce) { if (!test) { this._c.blocked++; this._seen('refused', ip, pl, ipRule); } return this._forbidden; }
     }
@@ -4258,21 +2655,9 @@ export class Shield {
       }
     }
 
-    // 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else of the rule
-    // server names it; a decoy path of the operator's own stays a decoy.
-    const tl = this._lists.tailored.map.size ? this._lists.tailored.map.get(pl) : undefined;
-    if (tl !== undefined && tl.watch !== null && !this.extraDecoys.has(pl)) {
-      if (watch !== null && !test) { watch.p = tl.watch; watch.cv = written !== tl.watch; }
-    } else if (this.mirageMode !== 'off') {
+    // 4. Mirage decoys.
+    if (this.mirageMode !== 'off') {
       let kind = this.extraDecoys.get(pl);
-      let shownAs = pl;
-      if (!kind && tl !== undefined) {
-        const m = String(method || 'GET').toUpperCase();
-        for (let i = 0; i < tl.decoys.length; i++) {
-          const d = tl.decoys[i];
-          if ((d.cs ? d.p === written : true) && d.m.includes(m)) { kind = d.k; shownAs = d.p; break; }
-        }
-      }
       if (!kind) kind = this._lists.dynamicDecoys.get(pl) || (hasOwn(EDGE_DECOYS, pl) ? EDGE_DECOYS[pl] : undefined);
       const exactDecoy = Boolean(kind);
       if (!kind) {
@@ -4294,16 +2679,15 @@ export class Shield {
           this._seen('decoy_hit', ip, pl, viaBrowser ? `${kind} (browser)` : kind);
           if (viaBrowser) this._cv.decoyBrowser++;
           else if (this._quarantineIp(ip, this.quarantineTtlMs, qScope)) this._seen('quarantine', ip, pl, 'decoy');
-          const cb = this._chain !== null ? this._callback(pl, q) : null;
           // The path is reported as written only when it is a decoy path itself; under a prefix rule the rest of
           // the path is whatever the caller asked for, so it is shaped like every other reported path.
-          const shown = exactDecoy ? shownAs.slice(0, 120) : shapePath(pl, this._pathWords);
+          const shown = exactDecoy ? pl.slice(0, 120) : shapePath(pl, this._pathWords);
           const sig = this.cloudEnabled ? headerShape(headers) : '';
-          this._autoEvent('decoy_hit', ip, { path: shown, kind, ua: ua.slice(0, 160), narrow: narrow || viaBrowser, ...(viaBrowser ? { browser: true } : {}), ...(cb ? { cb } : {}), ...(sig ? { hdr_sig: sig } : {}) });
+          this._autoEvent('decoy_hit', ip, { path: shown, kind, ua: ua.slice(0, 160), narrow: narrow || viaBrowser, ...(viaBrowser ? { browser: true } : {}), ...(sig ? { hdr_sig: sig } : {}) });
           this._recordProbe('decoy_hit', method, host, pl, q, 200, ip, ua, sig);
         }
         this._count('decoy', pl, headers, test, deceive);
-        if (deceive) { if (!test) this._c.deceived++; return this._renderDecoy(kind, ip, pl, mz !== null && !test && !narrow); }
+        if (deceive) { if (!test) this._c.deceived++; return this._renderDecoy(kind, ip, pl); }
       }
     }
     this._c.passed++;
@@ -4338,12 +2722,10 @@ export class Shield {
         const headers = req.headers || {};
         const host = String(headers.host || '');
         const who = this.resolveClient(req.socket?.remoteAddress || '', headers, req.ip || '');
-        const watch = this._lists.tailored.watch ? { p: '', cv: false } : null;
-        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req, _stream: true, _long: long, _watch: watch });
+        const dec = this.decideRequest({ method: req.method, path: pathname, query: qStr, host, clientIp: who.ip, clientScope: who.scope, headers, req, _stream: true, _long: long });
         if (dec) {
           const h = dec.headers;
           if (h) for (const k in h) res.setHeader(k, h[k]);
-          if (dec.drip) return this._mazeDrip(req, res, dec);
           if (dec.status === 200 && this._decoyHeld(req.method, headers, h)) {
             res.statusCode = 304;
             return res.end();
@@ -4355,16 +2737,12 @@ export class Shield {
           if (h && h.ETag) res.setHeader('Content-Length', Buffer.byteLength(String(dec.body ?? '')));
           return res.end();
         }
-        if (this._dlp !== null && req.method !== 'HEAD') this._dlpWrap(res, pathname, who.ip, headers, long);
         if (this.cloudEnabled || this._burst !== 'off') {
           res.on('finish', () => {
             const sc = res.statusCode;
-            // A watched path is reported under the name the rule server gave it, and only so.
-            const watched = watch !== null && watch.p !== '' && this._pathWords;
-            if (watched) { try { this._recordWatch(watch, req.method, sc, who.ip, headers); } catch { /* a report never reaches the application */ } }
             if (sc !== 404 && sc !== 401) return;
             this._noteStatus(sc, who.ip, who.scope, pathname, sentByBrowser(headers));
-            if (sc === 404 && this.cloudEnabled && !watched) {
+            if (sc === 404 && this.cloudEnabled) {
               this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), this.cloudEnabled ? headerShape(headers) : '');
             }
           });
@@ -4403,448 +2781,15 @@ export class Shield {
           socket.end(`${lines.join('\r\n')}\r\n\r\n${req.method === 'HEAD' ? '' : dec.body}`, () => socket.destroy());
           return;
         }
-        // A successful HTTP upgrade is not a page in which a decoy or maze can be served. Anything other than a
+        // A successful HTTP upgrade is not a page in which a decoy can be served. Anything other than a
         // refusal therefore passes; the application still decides whether to accept the protocol and its credentials.
       } catch { /* fail open, exactly as the request middleware */ }
       return next(req, socket, head);
     };
   }
 
-  // ---- follow-up pages ---------------------------------------------------------------------------------------------
-
-  // A validated `maze` section comes into force at the lower of the local setting and the mode it names, with
-  // every limit the lowest of the local value, the policy's and the fixed maximum.
-  _mazeApply(value) {
-    const mode = MAZE_MODES[Math.min(MAZE_MODES.indexOf(this._mazeCap), MAZE_MODES.indexOf(value.mode))];
-    if (mode === 'off') { this._maze = null; return; }
-    const lim = {};
-    for (const k of MAZE_LIMIT_NAMES) lim[k] = Math.min(this._mazeLocal[k], hasOwn(value.limits, k) ? value.limits[k] : this._mazeLocal[k], MAZE_LIMITS[k][1]);
-    // A central address is used only when it is on the rule server this engine is connected to.
-    let origin = '';
-    try { const u = new URL(this.base); origin = u.protocol === 'https:' ? u.origin.toLowerCase() : ''; } catch { origin = ''; }
-    const central = origin ? value.central.filter((u) => MAZE_CENTRAL_RX.exec(u)[1] === origin) : [];
-    // Which page descriptions answer a link of each layer: the layer itself, else the nearest lower one, else the
-    // nearest higher one. [0] where a response cannot be written piece by piece (no slow download), [1] where it can.
-    const slow = lim.drip_ms >= 1000 && Math.floor((lim.drip_ms * lim.drip_bps) / 1000) >= 1;
-    const pick = [false, slow].map((stream) => {
-      const out = [[], [], [], [], []];
-      for (let layer = 1; layer <= 4; layer++) {
-        const order = [layer];
-        for (let l = layer - 1; l >= 1; l--) order.push(l);
-        for (let l = layer + 1; l <= 4; l++) order.push(l);
-        for (const l of order) {
-          const c = value.tpl.filter((t) => t.layer === l && (t.st === 'any' || t.st === this._mzStack) && (stream || t.shape !== 'drip'));
-          if (c.length) { out[layer] = c; break; }
-        }
-      }
-      return out;
-    });
-    const b = crypto.createHmac('sha256', this._ck).update('maze-prefix').digest();
-    const w1 = MAZE_PATH_WORDS[b[0] % MAZE_PATH_WORDS.length];
-    const w2 = MAZE_PATH_WORDS[b[1] % MAZE_PATH_WORDS.length];
-    const prefix = `/${w1}/${w2}/`;
-    this._maze = { mode, salt: value.salt, notice: value.notice, words: value.words, central, lim, pick, slow, templates: value.tpl.length, prefix, plen: prefix.length, w1, w2, startsS: Math.min(MAZE_STARTS_PER_S, Math.ceil(lim.global_min / 6)) };
-  }
-
-  // For tests: puts a `maze` section in force the way a signed policy would, without a rule server. `mode` is the
-  // local setting, `stack` the runtime mark page descriptions are chosen by. Returns { reason } when the section is
-  // refused, else { mode, prefix } (mode 'off' when the local setting or the section switches it off).
-  _mazeTry(section, { mode = 'on', stack = 'node', chain = null } = {}) {
-    const v = validateMaze(section);
-    if (v.reason) return { reason: v.reason };
-    this._mazeCap = MAZE_MODES.includes(mode) ? mode : 'off';
-    this._mzStack = stack;
-    this._mazeApply(v.value);
-    if (chain) { const c = validateChain(chain); if (c.reason) return { reason: c.reason }; this._chain = { oast: c.value.oast }; }
-    return { mode: this._maze ? this._maze.mode : 'off', prefix: this._maze ? this._maze.prefix : null };
-  }
-
-  // For tests: the first `n` bytes a slow download decided by decideRequest() would send.
-  _mazeDripHead(drip, n) {
-    return mazeBytes(mazeRng(drip.seed), n);
-  }
-
-  // A link: `<issued (8 hex, Unix seconds)><mark of the address (8)><session (8)><layer (1)><cursor (6 hex)><mac (16)>`.
-  _mazeToken(t, orig, sid, layer, cur) {
-    const head = `${mazeHex(t, 8)}${orig}${sid}${layer}${mazeHex(cur, 6)}`;
-    return `${head}${this._h(`mt|${head}`).slice(0, 16)}`;
-  }
-
-  _mazeParse(pl, at) {
-    const seg = pl.slice(at, at + MAZE_TOKEN_LEN);
-    if (!MAZE_TOKEN_RX.test(seg)) return null;
-    if (pl.length > at + MAZE_TOKEN_LEN && !MAZE_TAIL_RX.test(pl.slice(at + MAZE_TOKEN_LEN))) return null;
-    const head = seg.slice(0, 31);
-    if (!crypto.timingSafeEqual(Buffer.from(seg.slice(31)), Buffer.from(this._h(`mt|${head}`).slice(0, 16)))) return null;
-    return { t: parseInt(head.slice(0, 8), 16), orig: head.slice(8, 16), sid: head.slice(16, 24), layer: head.charCodeAt(24) - 48, cur: parseInt(head.slice(25, 31), 16), head };
-  }
-
-  // The line a decoy gets: a link signed for the address the decoy is given to, with the time it was given.
-  _mazeLink(mz, k, ip, path) {
-    const t = Math.trunc(this._mzWall());
-    const sid = this._h(`ms|${ip}|${path}|${t}`).slice(0, 8);
-    const href = `${mz.prefix}${this._mazeToken(t, this._orig(ip), sid, 1, parseInt(this._h(`mc|${sid}`).slice(0, 6), 16))}`;
-    const lead = MAZE_DECOY_LINK[k];
-    return lead === '=' ? `${mz.w1.toUpperCase()}_${mz.w2.toUpperCase()}_URL=${href}\n` : `${lead}${mz.w1} ${mz.w2}: ${href}\n`;
-  }
-
-  // Told to `onEvent` and reported, at most once per address in ten seconds: which link, how far, how much so far.
-  // Nothing of a page is part of it. These reports have a budget of their own (10, one more a second), so that
-  // they cannot use up the budget of decoy and canary reports.
-  _mazeTell(kind, ip, tok, layer, sess, now, observe) {
-    const N = this._mz;
-    const key = `${kind}|${ip}`;
-    const last = N.told.get(key);
-    if (last !== undefined && now - last < 10_000) return;
-    if (N.told.size >= 1024) N.told.clear();
-    N.told.set(key, now);
-    const shownIp = this._maskIps && ip ? (ip.indexOf(':') < 0 ? ip.replace(/\.\d+$/, '.x') : `${ip.split(':').slice(0, 3).join(':')}::x`) : ip;
-    this._notify({ type: kind, ip: shownIp, session: tok.sid, layer, requests: sess ? sess.n : 0, ...(observe ? { mode: 'observe' } : {}) });
-    N.tokens = Math.min(10, N.tokens + ((now - N.refill) / 1000));
-    N.refill = now;
-    if (N.tokens < 1 || !this.cloudEnabled || !this._cloudReady()) { if (this.cloudEnabled) this._c.droppedEvents++; return; }
-    N.tokens -= 1;
-    this.event(kind, { ip, detail: { orig: tok.orig, sid: tok.sid, layer, n: sess ? sess.n : 0, b: sess ? sess.b : 0, s: sess ? Math.max(0, Math.round((now - sess.t0) / 1000)) : 0, narrow: false, ...(observe ? { mode: 'observe' } : {}) } });
-  }
-
-  _mazeSession(sid, now) {
-    const N = this._mz;
-    let sess = N.sess.get(sid);
-    if (!sess) {
-      if (N.sess.size >= MAZE_TRACK) N.sess.delete(N.sess.keys().next().value);
-      sess = { n: 0, b: 0, t0: now };
-      N.sess.set(sid, sess);
-    }
-    return sess;
-  }
-
-  // Decides a request under the path of the follow-up pages. Returns a page, the ordinary refusal when a limit is
-  // reached, or null: the request goes on as if this did not exist (which, for a quarantined address, is the
-  // ordinary refusal one step later).
-  _mazeGate(mz, method, pl, ip, scope, narrow, req, test, stream) {
-    const tok = this._mazeParse(pl, mz.plen);
-    if (!tok || test) return null;
-    const wall = Math.trunc(this._mzWall());
-    if (tok.t > wall + 300 || wall - tok.t > MAZE_TOKEN_TTL_S) return null;
-    // The same order as every rule: private addresses, the allow-list, known crawlers and `isProtected` callers first.
-    if (!ip || isProtectedIp(ip) || !this._mayAct('maze', ip, scope, pl, req, false)) return null;
-    const N = this._mz;
-    const now = this._mzClock();
-    if (narrow) return null;
-    const own = tok.orig === this._orig(ip);
-    // Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
-    const held = this._qHeld(quarantineKey(ip)) || (own && wall - tok.t < (this._escalate ? 120 : this.quarantineTtlMs / 1000));
-    if (!held) {
-      // Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
-      if (!own) { N.rotated++; this._mazeTell('maze_rotate', ip, tok, tok.layer, N.sess.get(tok.sid), now, false); }
-      return null;
-    }
-    if (method !== 'GET' && method !== 'HEAD') return null;
-    const sess = this._mazeSession(tok.sid, now);
-    if (!own) { N.rotated++; this._mazeTell('maze_rotate', ip, tok, tok.layer, sess, now, false); }
-    if (mz.mode !== 'on' || this.mode !== 'enforce' || this.mirageMode !== 'deceive') {
-      N.observed++;
-      sess.n++;
-      this._mazeTell('maze_step', ip, tok, tok.layer, sess, now, true);
-      return null;
-    }
-    // Limits, cheapest first. Over any of them: the ordinary refusal.
-    const lim = mz.lim;
-    const sec = N.second;
-    const min = N.minute;
-    if (now - sec.t >= 1000) { sec.t = now; sec.n = 0; }
-    if (now - min.t >= 60_000) { min.t = now; min.n = 0; }
-    let per = N.perIp.get(ip);
-    if (!per || now - per.t >= 60_000) {
-      if (!per && N.perIp.size >= MAZE_TRACK) N.perIp.delete(N.perIp.keys().next().value);
-      per = { t: now, n: 0 };
-      N.perIp.set(ip, per);
-    }
-    let page = null;
-    if (sec.n < mz.startsS && min.n < lim.global_min && per.n < lim.per_ip_min && sess.n < lim.session_reqs) {
-      page = mazeRender(mz, {
-        tok, stream: stream && mz.slow, prefix: mz.prefix,
-        hb: (label) => crypto.createHmac('sha256', this._ck).update(label).digest(),
-        mint: (from, layer, cur) => this._mazeToken(from.t, from.orig, from.sid, layer, cur),
-        canary: (x3) => this._canaryFor(ip, '2', x3),
-        world: this._decoyWorld().words,
-      });
-    }
-    if (page && page.drip && method === 'GET' && N.active >= lim.conc) page = null;
-    if (!page) { N.refused++; N.win.refused_cap++; return this._forbidden; }
-    sec.n++; min.n++; per.n++; sess.n++;
-    const bytes = page.drip ? page.drip.total : Buffer.byteLength(page.body);
-    sess.b += bytes;
-    N.served++; N.win.served++;
-    if (!page.drip) { N.bytes += bytes; N.win.bytes += bytes; }
-    this._mazeTell('maze_step', ip, tok, page.layer, sess, now, false);
-    if (page.drip) return { status: 200, contentType: page.contentType, body: '', headers: { ...MAZE_HEADERS, 'Content-Disposition': `attachment; filename="${page.label}"` }, drip: page.drip };
-    return { status: 200, contentType: page.contentType, body: page.body, headers: MAZE_HEADERS };
-  }
-
-  // A slow download: one piece a second, written from a timer, so nothing waits and no worker is held. A piece is
-  // written only when the previous one has left the buffer; the timer and the count are released the moment the
-  // connection closes, and the response is cut off shortly after the time limit whatever the client does.
-  _mazeDrip(req, res, dec) {
-    const N = this._mz;
-    const d = dec.drip;
-    res.statusCode = dec.status;
-    res.setHeader('Content-Type', dec.contentType);
-    if (req.method === 'HEAD' || d.total <= 0) return res.end();
-    const rng = mazeRng(d.seed);
-    let sent = 0;
-    let timer = null;
-    let stalled = false;
-    let over = false;
-    const finish = (how) => {
-      if (over) return;
-      over = true;
-      if (timer) clearTimeout(timer);
-      clearTimeout(limit);
-      N.active--;
-      N.drips.delete(stop);
-      res.removeListener('close', onClose);
-      res.removeListener('drain', onDrain);
-      try { if (how === 'end') res.end(); else if (how === 'cut') res.destroy(); } catch { /* the connection is gone */ }
-    };
-    const stop = () => finish('cut');
-    const onClose = () => finish('gone');
-    const arm = () => { timer = setTimeout(step, 1000); timer.unref?.(); };
-    const onDrain = () => { if (stalled && !over) { stalled = false; arm(); } };
-    const step = () => {
-      timer = null;
-      if (over) return;
-      try {
-        if (res.destroyed || res.writableEnded) return finish('gone');
-        const n = Math.min(d.bps, d.total - sent);
-        const buf = mazeBytes(rng, n);
-        sent += n;
-        N.bytes += n; N.win.bytes += n;
-        const flowing = res.write(buf);
-        if (sent >= d.total) return finish('end');
-        if (flowing) arm(); else stalled = true;
-      } catch { finish('cut'); }
-    };
-    const limit = setTimeout(() => finish('cut'), d.ms + 2000);
-    limit.unref?.();
-    N.active++;
-    N.drips.add(stop);
-    res.on('close', onClose);
-    res.on('drain', onDrain);
-    step();
-    return undefined;
-  }
-
-  // The call-back host in an attack request (see callbackHost), counted.
-  _callback(pl, q) {
-    let cb = null;
-    try { cb = callbackHost(pl, q, this._chain.oast); } catch { cb = null; }
-    if (cb) this._chainN.callbacks++;
-    return cb;
-  }
-
-  _dlpBuild(value, mode, vault, envSwap = this._dlpEnvSwap) {
-    if (!this._dlpKey) Object.defineProperty(this, '_dlpKey', { value: crypto.createHmac('sha256', this._ck).update('redme-shield/v1/dlp-fill').digest(), enumerable: false });
-    return new DlpEngine(value, mode, { key: this._dlpKey, pfxU: this._pfxU, canaryIn: (t) => this._canaryIn(t), mint: (ip) => this.mintCanary(ip, 'dlp'), vault, envSwap, allow: this._dlpAllow, limits: this._dlpLocal, ctMay: this._dlpCtMay });
-  }
-
   // The words a report holds about the headers of a request: for tests.
   _headerShape(headers) { return headerShape(headers); }
-
-  // Runs the response check over `pieces` (strings or Buffers) the way the middleware does, without a server: for
-  // tests. `section` is a `dlp` policy section as the rule server sends it, `mode` the local setting. Returns
-  // { reason } when the section is refused, else { out: Buffer[], hits, why, partial }.
-  _dlpTry(section, pieces, { mode = 'swap', ip = '', env = null, envNames = null, envSwap = true, clock, releaseAfter = [] } = {}) {
-    const v = validateDlp(section);
-    if (v.reason) return { reason: v.reason };
-    const eff = DLP_MODES[Math.min(DLP_MODES.indexOf(mode), DLP_MODES.indexOf(v.value.mode))];
-    if (eff === 'off') return { out: pieces.map((p) => Buffer.from(p)), hits: [], why: 'off', partial: 0 };
-    const eng = this._dlpBuild(v.value, eff, env ? new DlpVault(env, [], envNames || Object.keys(env).filter((k) => /KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL/i.test(k))) : null, envSwap);
-    const st = eng.begin(ip, clock);
-    const out = [];
-    const hits = [];
-    const note = () => { if (st.found) { for (const h of st.found.values()) hits.push(h); st.found = null; } };
-    pieces.forEach((p, idx) => {
-      out.push(eng.feed(st, Buffer.isBuffer(p) ? p : Buffer.from(p), false));
-      note();
-      if (releaseAfter.includes(idx)) { const c = eng.release(st); if (c) out.push(c); }
-    });
-    const last = eng.feed(st, null, true);
-    if (last && last.length) out.push(last);
-    note();
-    return { out, hits, why: st.why, partial: st.partial };
-  }
-
-  // A validated `dlp` section comes into force at the lower of the local setting and the mode it names.
-  _dlpApply(value) {
-    let mode = DLP_MODES[Math.min(DLP_MODES.indexOf(this._dlpCap), DLP_MODES.indexOf(value.mode))];
-    // An engine that only observes changes no response: values are counted, never replaced.
-    if (mode === 'swap' && this.mode !== 'enforce') mode = 'detect';
-    this._dlp = mode === 'off' ? null : this._dlpBuild(value, mode, this._dlpVault);
-  }
-
-  // What a response check found: counted, told to `onEvent` and reported, at most once per rule and path shape
-  // in ten minutes. Neither the value nor the address the response went to is part of any of it.
-  _dlpNote(st, pl, status) {
-    const N = this._dlpN;
-    let shape = shapePath(pl, false);
-    if (!DLP_SHAPE_RX.test(shape)) shape = '/';
-    const now = nowMs();
-    for (const h of st.found.values()) {
-      N.hits += h.n; N.win.hits += h.n;
-      if (h.act === 'swap') { N.swapped += h.n; N.win.swapped += h.n; } else if (h.act === 'untracked') { N.untracked += h.n; N.win.swapped += h.n; } else if (h.act === 'mask') N.masked += h.n;
-      N.byClass[h.cls] = (N.byClass[h.cls] || 0) + h.n;
-      const key = `${h.rule}|${h.act}|${shape}`;
-      let e = this._dlpSeen.get(key);
-      if (!e) {
-        if (this._dlpSeen.size >= 256) this._dlpSeen.clear();
-        e = { at: -Infinity, n: 0 };
-        this._dlpSeen.set(key, e);
-      }
-      e.n += h.n;
-      if (now - e.at < 600_000) continue;
-      e.at = now;
-      const n = Math.min(e.n, 1_000_000);
-      e.n = 0;
-      this._notify({ type: 'dlp_hit', class: h.cls, rule: h.rule, act: h.act, n, path: plainPath(pl), status });
-      if (!this.cloudEnabled) continue;
-      this._evTokens = Math.min(20, this._evTokens + ((now - this._evRefill) / 1000));
-      this._evRefill = now;
-      if (this._evTokens < 1 + EVENT_RESERVE || !this._cloudReady()) { this._c.droppedEvents++; continue; }
-      this._evTokens -= 1;
-      this.event('dlp_hit', { detail: { class: h.cls, rule: h.rule, act: h.act, n, status, path: shape } });
-    }
-    st.found = null;
-  }
-
-  // Puts the response check between the application and the socket for one response. Whether the response is
-  // looked at is decided once, when its first body bytes arrive and the headers are final. Everything here fails
-  // open: whatever goes wrong, the application's bytes are written as they are.
-  _dlpWrap(res, pathname, ip, headers, long = false) {
-    const eng = this._dlp;
-    const pl = (pathname.length > MAX_PATH ? pathname.slice(0, MAX_PATH) : pathname).toLowerCase();
-    // As with allowPaths, a path that is not settled (see UNSETTLED_PATH_RX) or was cut is under no prefix.
-    if (eng.skip.length && !long && pathname.length <= MAX_PATH && !UNSETTLED_PATH_RX.test(pl)) {
-      for (let i = 0; i < eng.skip.length; i++) if (pl.startsWith(eng.skip[i])) return;
-    }
-    if (this._testDigest !== null && this._isTest(headers)) return;
-    const ext = DLP_STATIC_RX.exec(pl);
-    const fileType = ext ? DLP_STATIC_CT[ext[1]] : null;
-    const ow = res.write;
-    const oe = res.end;
-    const oh = res.writeHead;
-    if (typeof ow !== 'function' || typeof oe !== 'function') return;
-    const N = this._dlpN;
-    let st = null;     // null: not decided yet, false: this response is not looked at
-    let given = null;  // headers handed straight to writeHead
-    let timer = null;
-    let ending = false; // end() was called: a write() that end itself makes carries bytes that were already looked at
-    const header = (name) => {
-      let v = given ? given[name] : undefined;
-      if (v === undefined && typeof res.getHeader === 'function') v = res.getHeader(name);
-      return v === undefined || v === null ? '' : String(v).toLowerCase();
-    };
-    const decide = () => {
-      st = false;
-      const sc = res.statusCode;
-      if (!(sc >= 200) || sc === 204 || sc === 206 || sc === 304) return;
-      const ct = header('content-type');
-      if (!ct || (fileType !== null && fileType.test(ct)) || !eng.ct.some((p) => ct.startsWith(p)) || /charset=["']?(?:utf-?16|utf-?32|ucs)/.test(ct)) return;
-      const ce = header('content-encoding');
-      // Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
-      if (ce && ce !== 'identity') { N.skipped.encoded++; return; }
-      if (header('content-range') || header('content-disposition').startsWith('attachment')) return;
-      st = eng.begin(ip);
-      N.scanned++; N.win.scanned++;
-    };
-    const toBuf = (chunk, enc) => {
-      if (typeof chunk === 'string') return Buffer.from(chunk, typeof enc === 'string' && Buffer.isEncoding(enc) ? enc : 'utf8');
-      if (Buffer.isBuffer(chunk)) return chunk;
-      return chunk instanceof Uint8Array ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : null;
-    };
-    const after = () => {
-      try {
-        if (st.found) this._dlpNote(st, pl, res.statusCode);
-        if (st.changed && !st.noted) {
-          st.noted = true;
-          // A response with a made-up value in it is for this client only, and a validator computed from the body
-          // the application wrote no longer describes the bytes that go out (it would also tell values apart that
-          // were replaced by the same text). Possible while the headers are not out yet.
-          if (!res.headersSent) {
-            if (this._dlpNoStore) res.setHeader('Cache-Control', 'private, no-store');
-            for (const name of DLP_VALIDATORS) res.removeHeader(name);
-          }
-        }
-        if (st.done && !st.counted) { st.counted = true; if (st.why === 'budget') N.win.skipped_budget++; if (hasOwn(N.skipped, st.why)) N.skipped[st.why]++; }
-      } catch { /* never break the host app */ }
-    };
-    const letGo = (self) => {
-      try { const c = eng.release(st); st.done = true; if (c && c.length) ow.call(self, c); } catch { /* never break the host app */ }
-    };
-    const onTime = () => {
-      timer = null;
-      try {
-        if (!st || res.writableEnded || res.destroyed) return;
-        const c = eng.release(st);
-        if (c && c.length) { N.partial++; ow.call(res, c); }
-      } catch { /* never break the host app */ }
-    };
-    if (typeof oh === 'function') {
-      res.writeHead = function writeHead(...a) {
-        try {
-          const h = typeof a[1] === 'string' ? a[2] : a[1];
-          if (h && typeof h === 'object') {
-            given = Object.create(null);
-            if (!Array.isArray(h)) for (const k of Object.keys(h)) given[k.toLowerCase()] = h[k];
-            else if (Array.isArray(h[0])) for (const kv of h) given[String(kv[0]).toLowerCase()] = kv[1];
-            else for (let i = 0; i + 1 < h.length; i += 2) given[String(h[i]).toLowerCase()] = h[i + 1];
-          }
-        } catch { given = null; }
-        return oh.apply(this, a);
-      };
-    }
-    res.write = function write(chunk, enc, cb) {
-      if (ending) return ow.apply(this, arguments);
-      let out = null;
-      try {
-        if (st === null) decide();
-        if (st && !st.done) {
-          if (timer) { clearTimeout(timer); timer = null; }
-          const buf = toBuf(chunk, enc);
-          if (buf) {
-            out = eng.feed(st, buf, false);
-            after();
-            if (st.carry) { timer = setTimeout(onTime, DLP_HOLD_MS); if (timer.unref) timer.unref(); }
-          } else letGo(this);
-        }
-      } catch { /* the bytes below are the application's own */ }
-      if (out === null) return ow.apply(this, arguments);
-      return ow.call(this, out, typeof enc === 'function' ? enc : cb);
-    };
-    res.end = function end(chunk, enc, cb) {
-      let out = null;
-      let used = false;
-      ending = true;
-      try {
-        if (st === null) decide();
-        if (st && !st.done) {
-          if (timer) { clearTimeout(timer); timer = null; }
-          let data = chunk;
-          let done = cb;
-          if (typeof data === 'function') { done = data; data = null; } else if (typeof enc === 'function') done = enc;
-          const buf = data === null || data === undefined ? null : toBuf(data, enc);
-          if (buf || data === null || data === undefined) {
-            out = eng.feed(st, buf, true);
-            used = true;
-            cb = done;
-            after();
-          } else letGo(this);
-        }
-      } catch { /* the bytes below are the application's own */ }
-      if (!used) return oe.apply(this, arguments);
-      return out && out.length ? oe.call(this, out, cb) : oe.call(this, cb);
-    };
-  }
 
   // A snapshot for dashboards, `npx redme-shield doctor`, and the observe -> enforce decision.
   stats() {
@@ -4885,18 +2830,6 @@ export class Shield {
       overhead: { samples: n, p50Us: pick(0.5), p99Us: pick(0.99), maxUs: n ? Number(sorted[n - 1].toFixed(2)) : null },
       quarantine: { ips: this._quarantine.size, scoped: this._quarantineScoped.size, ttlMs: this.quarantineTtlMs },
       quarantineWide: this._quarantineWideStats(now),
-      fleet: { enabled: this._fleetOn, addresses: this._fleet.size, refused: this._fleetN.refused },
-      dlp: {
-        enabled: this._dlpOn, local: this._dlpCap, mode: this._dlp ? this._dlp.mode : 'off', rules: this._dlp ? this._dlp.rules : 0,
-        envValues: this._dlpVault ? this._dlpVault.size : 0, envNamesRefused: this._dlpVault ? this._dlpVault.refused : 0, envNeedsNames: this._dlpEnvAll, envSwap: this._dlpEnvSwap, responses: this._dlpN.scanned, hits: this._dlpN.hits, swapped: this._dlpN.swapped,
-        swappedUntracked: this._dlpN.untracked, masked: this._dlpN.masked, partial: this._dlpN.partial, skipped: { ...this._dlpN.skipped }, byClass: { ...this._dlpN.byClass },
-      },
-      maze: {
-        enabled: this._mazeOn, local: this._mazeCap, mode: this._maze ? this._maze.mode : 'off', templates: this._maze ? this._maze.templates : 0,
-        prefix: this._maze ? this._maze.prefix : null, limits: this._maze ? { ...this._maze.lim } : { ...this._mazeLocal },
-        served: this._mz.served, bytes: this._mz.bytes, refusedCap: this._mz.refused, observed: this._mz.observed, rotations: this._mz.rotated, active: this._mz.active, sessions: this._mz.sess.size,
-      },
-      chain: { enabled: this._chainOn, active: this._chain !== null, suffixes: this._chain ? this._chain.oast.length : 0, callbacks: this._chainN.callbacks },
       crawlers: this._crawlerStats(),
       clientIp: { observed: { singleHop: this._obs.single, chain: this._obs.chain, distinctClients: this._obs.distinct.size, cdnHeaders: this._obs.cdn }, explicit: this._explicitProxy, trustProxy: this.trustProxy, hops: this.trustProxyHops, trustedProxies: this._trustedProxies ? this._trustedProxies.size : 0, header: this.clientIpHeader || null },
       cloud: {
@@ -4913,7 +2846,6 @@ export class Shield {
         droppedEvents: this._c.droppedEvents,
         policy: this._policyStats(),
         usage: { enabled: this._use.on, reports: this._use.sent },
-        tailored: { enabled: this._tailoredOn, watch: this._lists.tailored.watch, decoys: this._lists.tailored.decoys, rejected: this._lists.tailored.rejected, observed: this._tailoredN.observed },
       },
       warnings: [...this._warned].filter((c) => c !== 'rules_rejected'), // that one is a note, counted in cloud.rejectedRules
     };
@@ -4954,34 +2886,6 @@ export class Shield {
       ts: now, n: 1, ip: cip, stage, method: String(method || 'GET').slice(0, 10),
       host: String(host || '').slice(0, 120), path: pClean, query_keys: qKeys,
       status_code: Number(statusCode || 0), ua: String(ua || '').slice(0, 180),
-      ...(sig ? { hdr_sig: sig } : {}),
-    });
-  }
-
-  // What the application answered on a path the rule server asked to look at: the path as the server wrote it
-  // (never as it was requested), whether the request differed from it in letter case, the method and the class of
-  // the status. One line per address, method, path and class a minute; such lines take at most a quarter of the
-  // queue. An installation that sends no path words (`telemetryPaths: 'shape'`) sends none of these.
-  _recordWatch(watch, method, status, clientIp, headers) {
-    if (!this.cloudEnabled || !this._pathWords) return;
-    const cip = cleanIp(clientIp);
-    if (!cip || isProtectedIp(cip)) return;
-    const sc = Number(status) || 0;
-    const [cls, code] = sc >= 200 && sc < 300 ? ['2xx', 200] : sc >= 300 && sc < 400 ? ['3xx', 300] : sc === 401 || sc === 403 ? ['auth', 401] : sc === 404 ? ['404', 404] : ['other', 500];
-    const now = Math.trunc(Date.now() / 1000);
-    const m = String(method || 'GET').toUpperCase().slice(0, 10);
-    const key = `${Math.floor(now / 60)}|${cip}|decoy_observe|${m}|${watch.p}|${cls}|${watch.cv ? 1 : 0}`;
-    const cur = this._pendingProbes.get(key);
-    if (cur) { cur.n++; return; }
-    let held = 0;
-    for (const it of this._pendingProbes.values()) if (it.stage === 'decoy_observe') held++;
-    if (held >= 64) { this._tailoredN.dropped++; return; }
-    if (this._pendingProbes.size >= 256) this._pendingProbes.delete(this._pendingProbes.keys().next().value);
-    const sig = headerShape(headers);
-    this._tailoredN.observed++;
-    this._pendingProbes.set(key, {
-      ts: now, n: 1, ip: cip, stage: 'decoy_observe', method: m, path: watch.p, cv: watch.cv === true,
-      status_class: cls, status_code: code, ua: String(firstValue(headers['user-agent']) || '').slice(0, 180),
       ...(sig ? { hdr_sig: sig } : {}),
     });
   }
@@ -5248,7 +3152,7 @@ export class Shield {
     p.applied = applied;
     p.okAt = now;
     p.confirmable = true;
-    if (this._dlpOn && !applied.includes('dlp') && !hasOwn(rejected, 'dlp')) this._log('info', 'dlp_no_policy', `REDME_SHIELD_DLP / dlp=${this._dlpCap} is set, but the policy of the workspace holds no response rules right now (its plan, or a setting in the console): responses are not looked at.`);
+    if (r.ent && ['pro', 'ultra'].includes(r.ent.plan)) this._log('warn', 'pro_engine_plan', `The plan of the workspace (${r.ent.plan}) has features that this open-source engine does not have. Run \`npx redme-shield init\` to install the Redme Shield Pro engine; your code stays the same.`);
     this._policyNote(rejected);
   }
 
@@ -5285,8 +3189,7 @@ export class Shield {
     const now = Math.trunc(Date.now() / 1000);
     u.nextAt = nowMs() + USAGE_EVERY_MS;
     const total = this._c.requests - u.skipped;
-    // `dlp_local`: what the operator allows the response check to do here (off, detect or swap).
-    const doc = { inst: u.inst, from: u.from, to: now, req: Math.max(0, total - u.base), hosts: u.hosts.size, dlp_local: this._dlpCap };
+    const doc = { inst: u.inst, from: u.from, to: now, req: Math.max(0, total - u.base), hosts: u.hosts.size };
     u.from = now; u.base = total; u.hosts = new Set(); u.seen = new Set();
     let extra = false;
     for (const name of this._pol.enabled) {
@@ -5323,8 +3226,7 @@ export class Shield {
         const seq = policyInt(doc.seq, 0, POLICY_MAX_INT) ? doc.seq : null;
         if (seq !== null && this._pol.seq !== null && seq < this._pol.seq) throw new Error('STALE_LISTS_REJECTED');
         if (seq !== null && doc.__signed) this._pol.seq = seq;
-        // Tailored paths are taken from a signed document only, whatever `requireSignedLists` says.
-        this._lists = compileLists(doc, this._tailoredOn && Boolean(doc.__signed));
+        this._lists = compileLists(doc);
         // The version comes back in a request header: anything that is not a short printable token is not kept.
         this._etag = typeof doc.version === 'string' && ETAG_RX.test(doc.version) ? doc.version : '';
         cl.signedLists = Boolean(doc.__signed);

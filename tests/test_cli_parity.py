@@ -16,7 +16,7 @@ NODE, GO = shutil.which("node"), shutil.which("go")
 SELF = {
     "node": r"npx redme-shield",
     "python": r"python -m redme_shield",
-    "go": r"go run github\.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@v\d+\.\d+\.\d+",
+    "go": r"go run github\.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@v\d+\.\d+\.\d+",
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SHARED_AREAS = ("secrets", "pairing", "seed", "mode", "rollback", "client-ip", "self-test", "crawlers", "cloud", "features")
@@ -135,7 +135,7 @@ class CliParity(unittest.TestCase):
             ({}, {"REDME_SHIELD_ALLOW_IPS": "198.51.100.7", "FLY_APP_NAME": "x", "REDME_SHIELD_TRUST_PROXY_HOPS": "0"}),
             # a readable .env holding the secret is a warning; export lines are read; control characters are not shown
             ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nexport REDME_SHIELD_SEED="0123456789abcdef0123456789abcdef"\nREDME_SHIELD_CLIENT_IP_HEADER=x\x1b]0;T\x07y\nREDME_SHIELD_TRUST_PROXY_HOPS=3\x1b[2J\nREDME_SHIELD_CRAWLER_DOMAINS=bad\x1b[2J.co.uk,example-bot.com\nREDME_SHIELD_MODE=obs\x1b[2Jerve\nREDME_SHIELD_MIRAGE=dec\x07eive\n', ".gitignore": ".env\n"}, {}),
-            # the response check, follow-up pages and shared quarantine: set without a paired workspace, an unknown word, switched off
+            # settings of the commercial engine
             ({}, {"REDME_SHIELD_DLP": "swap", "REDME_SHIELD_MAZE": "side\x1b[2Jways"}),
             ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nREDME_SHIELD_DLP=Detect\nREDME_SHIELD_MAZE=on\nREDME_SHIELD_FLEET=off\n', ".gitignore": ".env\n"}, {}),
             ({".env": 'REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"\nREDME_SHIELD_SECRET="shs_x"\nREDME_SHIELD_DLP=swap\nREDME_SHIELD_MAZE=off\n', ".gitignore": ".env\n"}, {"REDME_SHIELD_POLICY": "0"}),
@@ -156,11 +156,10 @@ class CliParity(unittest.TestCase):
             self.assertEqual(rows["node"], rows["python"], files)
             self.assertEqual(rows["node"], rows["go"], files)
             features = [r for r in rows["node"] if r[1] == "features"]
-            self.assertEqual([r[2].split(":")[0] for r in features], ["Response check", "Follow-up pages", "Shared quarantine"])
+            self.assertEqual([r[0] for r in features], ["warn"] if features else [])
+            self.assertNotIn("\x1b", "".join(r[2] for r in features))
             if extra.get("REDME_SHIELD_DLP") == "swap" and not files:
-                self.assertEqual(features[0][0], "warn")
-                self.assertIn("is set, but this engine is not paired", features[0][2])
-                self.assertNotIn("\x1b", features[1][2])
+                self.assertTrue(features[0][2].startswith("REDME_SHIELD_DLP, REDME_SHIELD_MAZE is set, but this is the open-source engine"))
 
 
 if __name__ == "__main__":

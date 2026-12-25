@@ -37,11 +37,11 @@ app.add_middleware(ShieldMiddleware)      # FastAPI / Starlette / 모든 ASGI �
 
 ```bash
 # 빈 폴더라면 먼저 실행: go mod init <모듈 이름>
-go get github.com/ai3inc/redme-shield/go/v6@latest
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+go get github.com/ai3inc/redme-shield/go/v7@latest
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 ```
 ```go
-import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+import redmeshield "github.com/ai3inc/redme-shield/go/v7"
 
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))   // net/http, Chi
 ```
@@ -105,7 +105,7 @@ export function proxy(request) {
 
 **WebSocket (Node.js).** Node.js 서버는 WebSocket 핸드셰이크를 `upgrade` 리스너로 넘기기 때문에 Express·Connect 미들웨어를 거치지 않습니다. 아래 둘 중 하나를 넣지 않으면 차단되거나 격리된 주소도 WebSocket 을 열 수 있습니다. `ws` 를 `{ server }` 로 붙인 경우와 Socket.IO 가 그렇고, 6.4.2 이전에도 그랬습니다.
 
-`ws` 는 핸드셰이크 앞에 `upgradeMiddleware()`(6.4.2부터)를 둡니다. HTTP와 같은 주소 판정이 적용되어, 차단되거나 격리된 주소는 403 을 받고 그 소켓은 닫히며, 핸드셰이크 코드는 실행되지 않습니다. 그 밖의 연결은 그대로 넘어갑니다. 이 어댑터는 거절만 합니다. 이 채널에서는 미끼도 후속 페이지도 내주지 않으며(미끼 경로로 온 핸드셰이크는 애플리케이션으로 넘기고, 그 주소는 그때부터 격리됩니다), 핸드셰이크의 인증과 세션 권한 확인은 그대로 애플리케이션의 몫입니다.
+`ws` 는 핸드셰이크 앞에 `upgradeMiddleware()`(6.4.2부터)를 둡니다. HTTP와 같은 주소 판정이 적용되어, 차단되거나 격리된 주소는 403 을 받고 그 소켓은 닫히며, 핸드셰이크 코드는 실행되지 않습니다. 그 밖의 연결은 그대로 넘어갑니다. 이 어댑터는 거절만 합니다. 이 채널에서는 미끼를 내주지 않으며(미끼 경로로 온 핸드셰이크는 애플리케이션으로 넘기고, 그 주소는 그때부터 격리됩니다), 핸드셰이크의 인증과 세션 권한 확인은 그대로 애플리케이션의 몫입니다.
 
 ```js
 // ws: create it with noServer and let the adapter decide before the handshake
@@ -148,7 +148,7 @@ app.Use(adaptor.HTTPMiddleware(redmeshield.FromEnv().Middleware))
 
 Node.js 패키지는 **ESM 전용**입니다(`import`, `require()`는 Node.js 22부터). 엣지 런타임(Edge 런타임의 Next.js `middleware.js`, Cloudflare Workers, Deno 기반 엣지 함수)은 지원하지 않습니다. 엔진을 Node.js 서버용으로 만들고 시험했기 때문입니다. 이런 런타임에서 패키지를 가져오면 대체 모듈이 로드되어 한 줄(`[redme-shield] NOT ACTIVE …`)을 남기고 모든 요청을 통과시킵니다. Node.js 런타임으로 옮기기 전에는 아무것도 보호되지 않습니다. 이런 런타임에서는 내보낸 `UNSUPPORTED_RUNTIME`이 `true`입니다.
 
-**Go 모듈 경로.** 모듈은 `github.com/ai3inc/redme-shield/go/v6`입니다. Go는 v2부터 메이저 버전을 경로에 넣어야 하므로 `…/go@v6.x`는 받을 수 없습니다. 릴리스 태그는 `go/v6.x.y`입니다. 파일 하나만 복사하는 방식도 쓸 수 있습니다. `npx redme-shield init --stack go --offline`이 `internal/redmeshield/redme_shield.go`를 씁니다.
+**Go 모듈 경로.** 모듈은 `github.com/ai3inc/redme-shield/go/v7`입니다. Go는 v2부터 메이저 버전을 경로에 넣어야 하므로 `…/go@v7.x`는 받을 수 없습니다. 릴리스 태그는 `go/v7.x.y`입니다. 파일 하나만 복사하는 방식도 쓸 수 있습니다. `npx redme-shield init --stack go --offline`이 `internal/redmeshield/redme_shield.go`를 씁니다.
 
 ### PHP와 Ruby
 
@@ -195,7 +195,7 @@ curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googl
 | **Docker** | `docker run --env-file`은 따옴표를 **벗기지 않습니다.** `init`이 쓰는 따옴표 없이 `KEY=value`로 적거나 `-e KEY`로 넘기세요. Compose의 `env_file:`은 따옴표가 있어도 됩니다. 이미지에 `.env`를 `COPY` 하지 마세요. |
 | **systemd** | 유닛에 `EnvironmentFile=/etc/myapp/redme-shield.env`(root 소유·권한 600). 따옴표가 있어도 됩니다. |
 | **Kubernetes** | `Secret`을 만들어 `envFrom.secretRef`로 넣습니다. 프록시 구성도 알려 주세요(아래 2단계). |
-| **Vercel** | Project → Settings → Environment Variables. 엔진은 Node.js 런타임 함수와 라우트 핸들러(Next.js `proxy.js`)에서 돌고, Edge Middleware 에서는 돌지 않습니다. 차단 목록은 함수 인스턴스마다 따로 메모리에 있습니다. 연결하면 인스턴스끼리 차단 목록을 공유합니다. |
+| **Vercel** | Project → Settings → Environment Variables. 엔진은 Node.js 런타임 함수와 라우트 핸들러(Next.js `proxy.js`)에서 돌고, Edge Middleware 에서는 돌지 않습니다. 차단 목록은 함수 인스턴스마다 따로 메모리에 있습니다. 인스턴스끼리 차단을 공유하려면 [Pro 엔진](#유료-플랜-기능)이 필요합니다. |
 | **Netlify** | Project configuration → Environment variables. Functions(Node.js)만 지원합니다. Edge Functions는 Deno 라서 지원하지 않습니다. |
 | **Cloudflare Workers / Pages Functions** | **지원하지 않습니다.** Workers는 `nodejs_compat` 플래그로 Node.js 모듈을 제공할 수 있지만(호환 날짜 2026-08-04부터 기본으로 켜짐)이 엔진은 Node.js 서버용입니다. Workers 에서는 패키지가 모든 요청을 통과시키는 대체 모듈을 로드하고 그 사실을 알립니다. Cloudflare 뒤의 원본 서버에서 엔진을 돌리고 Cloudflare를 프록시로 알려 주세요(아래 2단계). |
 | **CI** | 저장소·조직 시크릿을 작업의 환경 변수로 노출합니다. `npx redme-shield scan`과 `doctor --json`은 환경 변수에서 읽습니다. CI에서 `init`은 필요 없습니다. |
@@ -375,7 +375,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 - **이런 경로를 피해 가는 스캔.** 33개 경로도, 같은 종류의 경로도 한 번도 요청하지 않는 스캐너는 알아보지 못합니다.
 - **링크만 따라가는 크롤러, 그리고 느린 추측.** 한 주소에서 분당 404 응답 120건 미만으로 진행하는 탐색은 보지 못합니다.
 - **템플릿 스캐너는 기본 설정에서 늦게 막힙니다.** 미끼 경로에 닿기 전까지 많은 요청을 보낼 수 있습니다. 기본값에서는 지켜보기만 하는 신호 두 가지를 차단으로 바꾸면 더 일찍 막습니다. `scannerUa: 'block'`은 공개 도구의 기본 User-Agent를 거절하고, `burst: 'quarantine'`은 1분에 404 응답 120건을 낸 주소를 차단합니다. 둘은 따로 판단하세요. `burst: 'quarantine'`은 404를 많이 내는 정상 사용자도 차단할 수 있습니다. 6.4.2부터 브라우저가 만든 요청은 세고 보고하지만 이 차단 쪽으로는 계산하지 않습니다. 페이지 하나가 브라우저에게 없는 경로를 얼마든지 요청하게 만들 수 있기 때문입니다.
-- **차단은 프로세스마다 따로입니다.** 워커가 여럿이면 각자 목록을 갖기 때문에, 차단된 주소는 그 스캔을 본 워커에서만 거절됩니다. 시드는 모든 워커가 카나리를 알아보게 할 뿐 차단 목록을 공유하지는 않습니다(목록 공유는 연결된 엔진에서 됩니다).
+- **차단은 프로세스마다 따로입니다.** 워커가 여럿이면 각자 목록을 갖기 때문에, 차단된 주소는 그 스캔을 본 워커에서만 거절됩니다. 시드는 모든 워커가 카나리를 알아보게 할 뿐 차단 목록을 공유하지는 않습니다(차단 공유는 [Pro 엔진](#유료-플랜-기능)에서 됩니다).
 - **요청 본문 안의 카나리.** 엔진은 요청 본문을 읽지 않습니다. 폼 필드나 JSON 본문에 든 카나리는 코드가 물어봐야만 보입니다(`isDecoyCredential`, [위](#내-데이터에-카나리-심기)).
 - **요청이 앱에 닿기 전에 끝나는 공격.** 웹 서버, TLS 라이브러리, 언어 런타임의 메모리 결함은 요청이 미들웨어에 닿기 전에 이미 끝나 있거나, 아예 요청이 되지 않습니다. 이 패키지로는 막을 수 없습니다. 웹 서버, 런타임, 그 라이브러리를 최신 패치로 유지하는 것이 답입니다.
 - **미끼도 건드리지 않고 카나리도 쓰지 않는 공격자.** 앱 자체의 실수(주입, 잘못된 접근 검사)를 이어 붙인 공격은 평범한 요청처럼 보입니다. 읽힌 데이터 안에 심어 둔 카나리가 있을 때, 그리고 그 값을 썼을 때만 보입니다.
@@ -483,7 +483,7 @@ npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워�
 - 키가 `.env`에만 있고 환경 변수에는 없는지(파일을 읽게 하는 방법과 함께)
 - 프록시 설정(추가할 줄 포함)
 - 시계 오차와 규칙 서버 도달 여부
-- 응답 검사, 후속 페이지, 공유 격리가 지금 어떻게 설정되어 있는지, 그리고 연결된 워크스페이스 없이 켜져 있으면 경고(6.4.2부터)
+- 어떤 엔진인지, 그리고 Pro 엔진의 설정이 켜져 있으면 경고
 - 자가 시험, 그리고 그 장비에서 잰 오버헤드
 
 비밀 값은 출력하지 않고, 포트를 열지 않으며, 텔레메트리를 보내지 않습니다. QA 트래픽은 `REDME_SHIELD_TEST_TOKEN`을 설정한 뒤 `x-redme-shield-test: <토큰>` 헤더를 붙이세요. 규칙은 평소대로 응답하되 차단·통계·보고에서 빠집니다.
@@ -530,14 +530,14 @@ npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워�
 
 ## Redme 클라우드 연결 (선택)
 
-무료 버전은 오프라인에서 얼마든지 계속 쓸 수 있습니다. 유료 기능이 필요하면 같은 미들웨어를 Redme 클라우드에 연결하면 됩니다. 코드는 그대로입니다. 플랜별 차이는 [README의 플랜 비교](README.ko.md#플랜과-가격-비교)를 보세요.
+무료 버전은 오프라인에서 얼마든지 계속 쓸 수 있습니다. 무료로 연결하면 규칙 업데이트, 학습된 미끼, 취약점 알림이 더해집니다. 유료 기능에는 [Redme Shield Pro 엔진](#유료-플랜-기능)도 필요하며, 유료 플랜 워크스페이스라면 `init` 이 내려받습니다. 앱 코드는 그대로입니다. 플랜별 차이는 [README의 플랜 비교](README.ko.md#플랜과-가격-비교)를 보세요.
 
 `--offline` 없이 `init`을 실행하고 브라우저에서 한 번 승인하세요.
 
 ```bash
 npx redme-shield init                                                       # Node.js
 python -m redme_shield init                                                 # Python
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init    # Go
 ```
 
 결제하기 전에 무료로 연결해 볼 수 있습니다(도메인 2개까지).
@@ -557,70 +557,23 @@ go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init    # Go
 
 ---
 
-## 유료 플랜 기능 (6.4.0, Node.js·Python·Go)
+## 유료 플랜 기능
 
-워크스페이스에 연결해야 하고, 기능마다 그 기능이 포함된 플랜이 필요합니다([플랜 비교](README.ko.md#플랜과-가격-비교)). PHP·Ruby 엔진에는 아직 없습니다. 연결하지 않은 엔진은 이전과 똑같이 동작합니다.
+7.0.0부터 유료 기능의 코드는 이 패키지에 들어 있지 않습니다. 유료 기능은 **Redme Shield Pro 엔진**에서 동작합니다. Shield Pro와 Shield Ultra 워크스페이스를 위한 별도의 상용 패키지입니다([플랜 비교](README.ko.md#플랜과-가격-비교)). Node.js·Python·Go용이 있고, PHP와 Ruby는 오픈소스 엔진만 있습니다.
 
-| 기능 | 연결했을 때 기본값 | 스위치 |
-| :--- | :--- | :--- |
-| 한 번 막으면 모든 서버에 적용 | 켜짐(플랜에 포함된 경우) | `REDME_SHIELD_FLEET=off` |
-| 콘솔용 요청 수 합계 | 켜짐 | `REDME_SHIELD_USAGE=0` |
-| 돌아온 카나리가 누구에게 준 것인지 | 켜짐(플랜에 포함된 경우) | `REDME_SHIELD_CHAIN=off` |
-| 응답 검사 | **꺼짐** | `REDME_SHIELD_DLP=detect` 또는 `swap` |
-| 응답 검사에 환경 변수 값 추가 | **꺼짐** | `REDME_SHIELD_DLP_ENV=이름1,이름2` |
-| 후속 페이지 | **꺼짐** | `REDME_SHIELD_MAZE=observe` 또는 `on` |
-| 차단 목록 외에 규칙 서버가 보내는 모든 것 | 켜짐 | `REDME_SHIELD_POLICY=off` |
-| 워크스페이스에 맞춘 경로(6.4.3) | 켜짐 | `REDME_SHIELD_TAILORED=off` |
+| 기능 | 플랜 |
+| :--- | :--- |
+| 같은 워크스페이스의 서버끼리 차단 공유 | Pro, Ultra |
+| 응답에 섞여 나가는 키 찾기, 고른 종류는 바꾸기 | Pro, Ultra |
+| 내 서비스에 맞춰 바뀌는 미끼 | Pro, Ultra |
+| 가짜 페이지를 더 보여 주며 공격 AI 붙잡기 | Ultra |
+| 주소를 바꾸는 공격자 추적 | Ultra |
 
-무엇을 찾을지는 규칙 서버가 단순한 데이터(정해진 종류, 숫자, 짧은 글자)로 보내며, 응답 서명이 유효할 때만 받고, 쓰기 전에 검사합니다. 규칙 서버는 여러분의 설정을 낮출 수만 있고 올릴 수는 없습니다.
+**받는 방법.** 유료 플랜에서 `npx redme-shield init`을 실행합니다(Python: `redme-shield init`, Go: `go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init`). 브라우저에서 승인하면 프로젝트에 맞는 Pro 엔진을 내려받아 SHA-256을 확인하고 `redme-shield-pro/`에 넣습니다. [콘솔](https://redme.ai/app?tab=shield)에서 직접 받아도 됩니다. 이름·함수·설정이 이 패키지와 같고 그 자리에 들어가므로, 코드는 바꾸지 않습니다.
 
-**Go: 이번 버전부터 연결된 워크스페이스의 규칙이 실제로 적용됩니다.** 6.3.1 까지 Go 엔진은 규칙 서버의 규칙 갱신(차단 목록, 학습된 미끼, `User-Agent` 규칙)을 적용하지 못하고 내장 규칙으로만 동작했습니다. 연결된 Go 엔진을 쓰고 있다면 6.4.0 을 `REDME_SHIELD_MODE=observe` 로 먼저 띄워 무엇을 막게 되는지 본 뒤 집행으로 바꾸세요.
+**이 패키지를 쓰는 동안에는** `REDME_SHIELD_DLP`와 `REDME_SHIELD_MAZE` 설정이 아무 일도 하지 않으며, 엔진이 로그 한 줄(`pro_engine`)로 알립니다. 유료 플랜 워크스페이스에 연결돼 있을 때도 한 줄(`pro_engine_plan`)로 알립니다. 이 문서의 나머지는 모두 플랜 없이 동작합니다. 6.4.0부터 6.5.2까지의 버전은 계속 MIT 라이선스로 쓸 수 있습니다.
 
-### 한 번 막으면 모든 서버에 적용
-
-워크스페이스의 한 서버가 어떤 주소를 격리하면 다른 서버도 보통 1분 안에 그 주소를 거절하고, 그 격리가 끝날 때 함께 끝납니다. 주소만으로 격리한 경우에만, 그리고 임대 서버의 주소만 공유됩니다. 통신사 망이나 가정 회선의 주소는 공유되지 않습니다. 알려진 크롤러, 허용 목록, `isProtected` 호출자, 사설 주소, QA 토큰 요청은 이 방식으로 거절되지 않으며, 선언하지 않은 프록시를 거쳐 온 요청도 마찬가지입니다.
-
-### 응답 검사
-
-`REDME_SHIELD_DLP=detect` 로 켜면 엔진이 텍스트 응답에서 API 키, 개인 키, DB 비밀번호처럼 보이는 값을 세고, 콘솔에 종류·건수·경로의 모양이 보입니다. 모양으로 세기 때문에 원래 공개하려던 값(공개 키 ID, 웹 페이지에 일부러 넣은 키)도 함께 셉니다. `swap` 은 여기에 더해 워크스페이스가 지정한 종류(기본은 개인 키 블록)를 같은 길이의 가짜 값으로 바꿉니다. 처음 1~2주는 `detect` 로 시작하세요. 응답 검사는 연결된 워크스페이스의 정책이 있어야 동작합니다. 연결되지 않은 엔진이거나 워크스페이스가 응답 규칙을 보내지 않으면 아무것도 검사하지 않습니다. 6.4.2부터는 엔진이 이 사실을 로그 한 줄(`dlp_unpaired`, `dlp_no_policy`)로 알리고 `doctor` 에도 보입니다.
-
-- **동작하는 곳.** 미들웨어를 지나는 응답만 봅니다: `middleware()`(Express, Connect, Fastify, Koa, `node:http`), `ShieldMiddleware`(ASGI: FastAPI, Starlette), `ShieldWSGIMiddleware`(Flask 등 WSGI 앱), `Middleware()`(Go `net/http`, Gin, Echo). `decideRequest()` 를 직접 부르는 연결(Next.js `proxy.js`, Hono 예시)과 Fiber 에는 **적용되지 않습니다.**
-- **보지 않는 것.** 앱이 압축한 응답(아래), `HEAD`, `206`, `304`, 내려받기(`Content-Disposition: attachment`), `Content-Type` 이 그 종류의 파일인 `.js`·`.mjs`·`.css`·`.svg` 응답(6.4.2부터 경로만으로는 검사를 끄지 않습니다. 이미지·글꼴·미디어·압축 파일은 텍스트가 아니어서 원래 보지 않습니다), 이진 바이트가 나온 뒤, UTF-16/32, `REDME_SHIELD_DLP_ALLOW_PATHS` 로 뺀 경로.
-- **압축.** 압축 미들웨어가 Shield 뒤에서 돌면 Shield 가 볼 때 응답은 이미 압축돼 있어서 아무것도 보지 않습니다. 압축을 Shield *앞*(바깥)에 두거나 프록시가 압축하게 하세요. 이 이유로 건너뛴 응답 수는 `stats().dlp.skipped.encoded` 에 나옵니다.
-- **큰 응답은 앞부분만.** 응답 하나에 CPU 시간 최대 2 ms, 최대 1 MiB 까지만 봅니다. Node.js 와 Python 에서 2 ms 는 텍스트 약 100 KB(Node.js 의 단순한 마크업은 더 많이)이고, 그 뒤는 검사 없이 나갑니다. 둘 다 올릴 수 있습니다(`REDME_SHIELD_DLP_BUDGET_US` 최대 10000, `REDME_SHIELD_DLP_MAX_SCAN` 최대 4194304).
-- **비용.** 텍스트 응답마다 CPU 시간이 더 듭니다. 시험 기기 한 대에서 잰 값으로 16 KB 에 약 0.07 ms(Node.js)·0.2 ms(Python)·0.03 ms(Go), 100 KB 에 약 0.3 ms·1.8 ms·0.2 ms 입니다. 이미 CPU 가 꽉 찬 프로세스는 큰 텍스트 응답을 덜 처리합니다(같은 시험의 100 KB 페이지 기준: Go 약 절반, Express 약 4분의 1, FastAPI·Flask 10분의 1~6분의 1). 검사를 끄면 비용이 없습니다.
-- **스트림.** 바이트는 같지만 조각이 끝나는 자리가 달라질 수 있습니다. 조각이 키일 수도 있는 값의 첫 글자들로 끝나면 그 꼬리를 다음 조각까지 최대 100 ms 쥡니다(WSGI 는 다음 조각이 올 때까지). SSE(server-sent events)는 영향이 없습니다. `swap` 일 때 이 대기가 개인 키 블록 중간에서 끝나면, 앞부분은 원문 그대로 나갔고 키의 나머지는 줄 단위로 바뀝니다. base64 글자로만 된 줄만, 줄 끝을 본 뒤에 바꿉니다(줄 중간에서 대기가 다시 끝나면 그 줄을 24자 이상 읽었을 때만 바꿉니다). 예시 키 뒤의 문장, 점으로 줄인 예시, END 줄은 원문 그대로 둡니다(6.4.2부터).
-- **`swap` 은 응답을 바꿉니다.** 서비스가 사용자에게 개인 키를 내주는 경우(서비스 계정 파일, 발급해 주는 SSH 키, 문서에 실은 키)에는 먼저 그 경로를 `REDME_SHIELD_DLP_ALLOW_PATHS` 로 빼세요. 그러지 않으면 사용자가 못 쓰는 키를 받습니다. 6.4.2부터는 이전 버전이 키로 보지 않던 짧은 키(Ed25519, X25519, X448, Ed448)도 여기에 해당합니다. 값이 바뀐 응답에는 `Cache-Control: private, no-store` 가 붙습니다(`dlpNoStore: false` 면 원래 값 유지. 본문보다 헤더를 먼저 보내는 앱은 원래 헤더가 그대로 나갑니다). 6.4.2부터 이런 응답에서는 `ETag`, `Content-MD5`, `Digest`, `Content-Digest`, `Repr-Digest` 도 뺍니다. 앱이 쓴 본문으로 계산한 값이기 때문입니다. 이미 나간 헤더는 되돌릴 수 없습니다(스트리밍 응답, 뒤 조각에 든 값, `writeHead(status, { ETag })` 로 바로 넘긴 헤더). 비밀이 들어갈 수 있는 응답에는 본문으로 계산한 검증 값을 붙이지 마세요. `REDME_SHIELD_MODE=observe` 에서는 바꾸지 않고 세기만 합니다.
-- **환경 변수 값.** `REDME_SHIELD_DLP_ENV=STRIPE_SECRET_KEY,DATABASE_PASSWORD` 처럼 이름을 적은 변수의 값도 찾습니다. 이름을 하나씩 적어야 합니다. `=1` 은 받지 않습니다. 이름에 `KEY` 가 든 변수 중에는 공개 키가 많기 때문입니다. 이름이 공개 값이거나 비밀이 아님을 말하는 변수(`PUBLIC`, `PUBLISHABLE`, `SITE_KEY`, `ANON`, `CLIENT_ID`, `VITE_`·`REACT_APP_`·`GATSBY_` 로 시작하는 이름, 이름 마디 `ID`·`NAME`·`REALM`·`PATH`·`URL`)와 값이 `pk_` 로 시작하는 변수는 적어도 넣지 않습니다. 이렇게 찾은 값은 세기만 하고, `REDME_SHIELD_DLP_ENV_SWAP=1` 까지 설정해야 바꿉니다. **브라우저로 내려가는 값(지도·검색·Firebase·Mapbox 키 같은 공개 키)의 변수는 이름을 적지 마세요.** 엔진은 이름만으로는 그 값이 공개인지 알 수 없습니다. 적은 이름이 환경에 없으면(오타, 대소문자 차이) 알림 없이 건너뜁니다. 찾고 있는 값의 수는 `stats().dlp.envValues` 에 나오며, 이 수에는 엔진 자신의 키도 들어 있습니다.
-
-### 후속 페이지
-
-`REDME_SHIELD_MAZE=on` 이면 미끼를 받아 가서 그 안의 링크를 따라오는 클라이언트에게 단순 거절 대신 만들어 낸 페이지를 계속 내줍니다. 자동화된 도구가 미끼에 요청·토큰·시간을 더 쓰게 됩니다. `observe` 는 응답했을 요청을 세기만 합니다. 격리된 주소가 자기 앞으로 서명된 링크를 가져올 때만 페이지를 받습니다. 알려진 크롤러, 허용 목록, `isProtected` 호출자, 사설 주소는 받지 않으며, 링크를 따라갔다고 격리되지도 않습니다. 페이지는 글과 페이지 안으로 돌아오는 링크뿐이고, 여러분의 앱을 부르지 않으며 스크립트가 없습니다.
-
-| 상한 | 기본값 | 설정할 수 있는 최대(`mazeLimits`) |
-| :--- | :--- | :--- |
-| 동시에 진행되는 느린 내려받기 | 8 | 64 |
-| 주소당 분당 페이지 | 30 | 120 |
-| 프로세스당 분당 페이지 | 600 | 6000 |
-| 페이지당 바이트 | 65536 | 262144 |
-| 느린 내려받기: 시간, 속도 | 20초, 512 B/s | 60초, 2048 B/s |
-| 미끼 링크 하나당 페이지 | 400 | 2000 |
-| 프로세스당 초당 페이지 | 100 | 고정 |
-| 링크가 유효한 시간 | 24시간 | 고정 |
-
-상한을 넘으면 평소의 거절로 답합니다. 느린 내려받기는 Node.js 미들웨어, Go `net/http`, ASGI 미들웨어에서만 내보냅니다. WSGI 와 `decideRequest()` 를 직접 부르는 연결에서는 그 링크에 보통 페이지로 답합니다.
-
-### 돌아온 카나리가 누구에게 준 것인지
-
-카나리가 다른 주소에서 돌아오면, 보고에 그것을 어느 주소에 줬는지(주소가 아니라 키로 만든 표식)와 카나리의 종류가 실립니다. 공격 도구가 덫에 직접 닿으면 콘솔이 바뀌는 주소들 뒤의 실제 서버를 보여 줄 수 있습니다. 규칙이 이미 작동한 요청에 알려진 공격 형식으로 콜백 호스트가 들어 있으면 그 호스트 이름이 보고됩니다.
-
-### 워크스페이스에 맞춘 경로(6.4.3)
-
-규칙 서버는 스캐너가 내 서비스에 요청했지만 내 서비스에는 없는 경로를 내 워크스페이스의 미끼로 만들 수 있습니다. 그 전에 엔진에게 그 경로를 먼저 지켜봐 달라고 할 수 있습니다. 지켜보는 경로로 온 요청은 앱에 그대로 넘어갑니다(미끼 없음, 차단 없음, 응답에 더하는 것 없음). 엔진은 앱이 답한 상태의 분류(`2xx`, `3xx`, 401·403 은 `auth`, `404`, `other`), 메서드, 요청이 경로와 대소문자만 달랐는지, 클라이언트 주소를 보고합니다. 그래서 어떤 호출자에게든 앱이 실제로 내주는 경로는 미끼가 되지 않습니다. 내장 미끼 경로 33개와 직접 설정한 미끼 경로(`extraDecoys`)는 지켜보기 대상으로 바꿀 수 없습니다. 계속 미끼입니다. 맞춤 경로는 서명이 유효한 규칙 문서에서만 받습니다. 서명 없는 규칙 갱신을 허용해 둔 설치에서도 그렇습니다. 엔진은 물어본 경로에 대해서만 답하고 다른 경로에 대해서는 아무것도 보고하지 않으므로, 규칙 서버가 내 경로 목록을 받는 일은 없습니다. 맞춤 미끼는 적힌 그대로(대소문자 포함) 일치할 때만, 그리고 항목이 다른 메서드를 적지 않았다면 `GET` 과 `HEAD` 에만 걸립니다. 맞춤이 아닌 규칙 서버의 미끼 경로와 내장 33개는 이전과 같이 일치합니다.
-
-`decideRequest()` 를 직접 부르는 곳에서는 엔진이 응답을 볼 수 없으므로, 지켜보는 경로는 넘기기만 하고 보고하지 않습니다. `REDME_SHIELD_TELEMETRY_PATHS=shape` 이면 이 보고도 보내지 않습니다. `REDME_SHIELD_TAILORED=off` 는 이 기능 전체를 끄고, `REDME_SHIELD_POLICY=off` 도 그렇습니다.
-
-연결된 엔진이 보내는 것은 모두 [SECURITY.md](../SECURITY.md#what-leaves-your-server)에 있습니다.
+무료 연결로 더해지는 것(차단 규칙 업데이트, 학습된 미끼, 취약점 알림)은 이 패키지에 들어 있습니다. 관련 스위치는 두 가지입니다. `REDME_SHIELD_USAGE=0`은 콘솔용 요청 수 합계를 보내지 않게 하고, `REDME_SHIELD_POLICY=off`는 차단 목록·학습된 미끼·`User-Agent` 규칙 외에 규칙 서버가 보내는 것을 모두 무시합니다.
 
 ---
 

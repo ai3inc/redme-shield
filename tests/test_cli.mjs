@@ -2,12 +2,13 @@
 // fetch are replaced. tests/cli_vectors.json is shared with the Python and Go command-line tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, upsertEnvBytes, ensureSeed, replaceFile, rewriteInPlace, checkEnvWritable, installBundledSdk, detectPackageManager, installCommand, detectProjectStack, mountGuide, sameOriginAddress, validPairedKey, serverSeconds, browserCommand, findOnWindowsPath, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
+import { TAGLINE, proEngineFile, fetchProEngine, proInstallCommand, runCli, sanitizeSlug, checkBaseUrl, lockPairedUrl, printable, upsertEnvFile, upsertEnvBytes, ensureSeed, replaceFile, rewriteInPlace, checkEnvWritable, installBundledSdk, detectPackageManager, installCommand, detectProjectStack, mountGuide, sameOriginAddress, validPairedKey, serverSeconds, browserCommand, findOnWindowsPath, ENV_LOAD_NOTE } from '../cli/redme-shield.mjs';
 
 for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k];
 const V = JSON.parse(fs.readFileSync(new URL('./cli_vectors.json', import.meta.url), 'utf8'));
@@ -339,13 +340,104 @@ test('init: asks once, installs this exact version with the project\'s package m
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ---- the Pro engine of a workspace on a paid plan --------------------------------------------------------------------
+
+const PRO_FILE = Buffer.from('made-up package');
+const proOffer = (origin, over = {}, stack = 'node', name = 'redme-shield-pro-7.0.0.tgz') => ({ version: '7.0.0', files: { [stack]: { name, url: `${origin}/api/shield/pro/file?t=TOKEN_do_not_print`, sha256: crypto.createHash('sha256').update(PRO_FILE).digest('hex'), size: PRO_FILE.length, ...over } } });
+
+async function initWithOffer(offer, { files = {}, args = [], body = PRO_FILE, status = 200, io = {} } = {}) {
+  const dir = tmp(Object.fromEntries(Object.entries({ 'package.json': '{"name":"demo","dependencies":{"express":"^4","redme-shield":"7.0.0"}}', 'node_modules/.keep': '', '.gitignore': '.env\n', ...files }).filter(([, v]) => v !== null)));
+  const got = [];
+  const installs = [];
+  const pair = fakeFetch([], { paired: { pro_engine: offer } });
+  const fake = async (url, init) => {
+    if (!String(url).includes('/api/shield/pro/file')) return pair(url, init);
+    got.push({ url: String(url), redirect: init.redirect });
+    return new Response(body, { status });
+  };
+  const r = await withFetch(fake, () => capture(() => runCli(['node', 'redme-shield', 'init', '--no-browser', '--url', 'http://127.0.0.1:8787', ...args], dir, { ...IO, isInteractive: () => true, ask: async () => true, install: async (inst) => { installs.push(inst); return { ok: true }; }, ...io })));
+  const at = path.join(dir, 'redme-shield-pro');
+  const kept = fs.existsSync(at) && fs.statSync(at).isDirectory() ? fs.readdirSync(at) : [];
+  const env = fs.readFileSync(path.join(dir, '.env'), 'utf8');
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { ...r, got, installs, kept, env };
+}
+
+test('init on a paid plan: the Pro engine is downloaded, checked, stored in the project and installed after asking', async () => {
+  const r = await initWithOffer(proOffer('http://127.0.0.1:8787'));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.got.length, 1);
+  assert.equal(r.got[0].redirect, 'error');
+  assert.deepEqual(r.kept, ['redme-shield-pro-7.0.0.tgz']);
+  assert.deepEqual(r.installs, [{ cmd: 'npm', args: ['install', './redme-shield-pro/redme-shield-pro-7.0.0.tgz'] }]);
+  assert.match(r.out, /The Pro engine is installed\. Restart the app/);
+  assert.ok(!r.out.includes('TOKEN_do_not_print'));
+  const no = await initWithOffer(proOffer('http://127.0.0.1:8787'), { args: ['--no-install'] });
+  assert.deepEqual([no.installs, no.kept.length], [[], 1], '--no-install: stored, the command is printed');
+  assert.match(no.out, /Install it: npm install \.\/redme-shield-pro\/redme-shield-pro-7\.0\.0\.tgz/);
+  const free = await initWithOffer(undefined);
+  assert.deepEqual([free.got, free.kept, free.installs], [[], [], []], 'no offer: nothing is asked for');
+  assert.ok(!/Install it/.test(free.out));
+});
+
+test('init on a paid plan: a file that is not the one described is not stored or installed, and the pairing stays', async () => {
+  const at = 'http://127.0.0.1:8787';
+  for (const [offer, o, said] of [
+    [proOffer(at), { body: Buffer.from('made-up pAckage') }, /does not match its SHA-256/],
+    [proOffer(at), { body: Buffer.alloc(5000) }, /larger than announced/],
+    [proOffer(at), { body: Buffer.from('short') }, /does not match its SHA-256/],
+    [proOffer(at), { status: 403 }, /HTTP 403/],
+    [proOffer(at), { files: { 'redme-shield-pro': 'a file' } }, /is not a folder/],
+    [proOffer('https://elsewhere.example'), {}, /not described in a form/],
+    [proOffer(at, { name: '../evil.tgz' }), {}, /not described in a form/],
+    [proOffer(at, { size: 9e9 }), {}, /not described in a form/],
+    ['text', {}, /not described in a form/],
+  ]) {
+    const r = await initWithOffer(offer, o);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, said);
+    assert.deepEqual([r.kept, r.installs], [[], []]);
+    assert.match(r.env, /REDME_SHIELD_KEY_ID="sk_demo-app_0123456789ab"/);
+  }
+});
+
+test('Pro engine: no package manager without a package.json here, the question of an app without node_modules, the import of the package', async () => {
+  const at = 'http://127.0.0.1:8787';
+  const bare = await initWithOffer(proOffer(at), { files: { 'package.json': null }, args: ['--yes', '--stack', 'node'] });
+  assert.deepEqual([bare.installs, bare.kept.length], [[], 1], 'a parent project is not changed');
+  assert.match(bare.out, /Install it in the folder of your package\.json: npm install/);
+  const asked = [];
+  const fresh = await initWithOffer(proOffer(at), { files: { 'node_modules/.keep': null }, io: { ask: async (q, d) => { asked.push([q, d]); return d; } } });
+  assert.deepEqual(fresh.installs, []);
+  assert.equal(asked.at(-1)[1], false);
+  assert.match(asked.at(-1)[0], /installs all of the project's dependencies and runs their install scripts/);
+  const copied = await initWithOffer(proOffer(at), { args: ['--copy-sdk', '--yes'], files: { 'package.json': '{"name":"demo","dependencies":{"express":"^4"}}' } });
+  assert.equal(copied.installs.length, 1);
+  assert.match(copied.out, /Import the engine from the package as shown below, not from \.\/redme-shield\.mjs/);
+  assert.match(copied.out, /import \{ redmeShield \} from 'redme-shield';/);
+  const old = await initWithOffer(proOffer(at, {}, 'go', 'redme-shield-pro-go-7.0.0.tar.gz'), { files: { 'package.json': null, 'go.mod': 'module demo\nrequire github.com/ai3inc/redme-shield/go/v6 v6.5.2\n' } });
+  assert.match(old.out, /Change the import in your code to github\.com\/ai3inc\/redme-shield\/go\/v7 first/);
+});
+
+test('Pro engine: the install command of every stack and package manager', () => {
+  const rel = 'redme-shield-pro/x.tgz';
+  assert.deepEqual(proInstallCommand('node', rel, '7.0.0', 'pnpm'), { cmd: 'pnpm', args: ['add', `./${rel}`] });
+  assert.deepEqual(proInstallCommand('node', rel, '7.0.0', 'bun'), { cmd: 'bun', args: ['add', `./${rel}`] });
+  assert.deepEqual(proInstallCommand('node', rel, '7.0.0', 'yarn'), { cmd: 'yarn', args: ['add', '--exact', `file:./${rel}`] });
+  assert.match(proInstallCommand('python', 'redme-shield-pro/x.whl', '7.0.0').lines[0], /^pip install --force-reinstall \.\/redme-shield-pro\/x\.whl$/);
+  assert.match(proInstallCommand('go', 'redme-shield-pro/x.tar.gz', '7.0.0').lines[1], /go mod edit -replace=github\.com\/ai3inc\/redme-shield\/go\/v7=\.\/redme-shield-pro\/go-7\.0\.0 /);
+  assert.equal(proEngineFile(proOffer('https://redme.ai', {}, 'python', 'redme_shield-7.0.0+pro-py3-none-any.whl'), 'python', 'https://redme.ai').version, '7.0.0');
+  assert.equal(proEngineFile(proOffer('https://redme.ai'), 'python', 'https://redme.ai'), null, 'no file for this stack');
+  assert.equal(typeof fetchProEngine, 'function');
+});
+
 test('help shows the three plans of the README with their prices, the pointer to the latest prices, and the plain one-line description', async () => {
   const dir = tmp({ 'package.json': '{"name":"demo","dependencies":{"redme-shield":"6.4.0"}}' });
   try {
     const help = await capture(() => runCli(['node', 'redme-shield', '--help'], dir, { ...IO }));
     const init = await capture(() => runCli(['node', 'redme-shield', 'init', '--offline'], dir, { ...IO, isInteractive: () => false }));
     for (const want of ['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back']) assert.ok(help.out.includes(want), want);
-    assert.match(help.out, /^Redme Shield CLI v6\.5\.2 — open-source AI hacking shield\n/);
+    assert.match(help.out, /^Redme Shield CLI v7\.0\.0 — .+\n/);
     assert.match(help.out, /\n  Latest prices: https:\/\/redme\.ai\n\nCommands:/);
     assert.match(help.out, /Cloud connection: see https:\/\/redme\.ai\n?$/);
     for (const { out } of [help, init]) assert.doesNotMatch(out, /Starter|15 domains|trial|Harness/);
@@ -738,7 +830,7 @@ test('entry: version, help, no command, an unknown command or option: no file, n
       const so = out.join('\n').replace(/\x1b\[[0-9;]*m/g, '');
       const label = JSON.stringify(c.args);
       if (c.result === 'version') { assert.equal(code, 0, label); assert.equal(so, PKG.version, label); assert.deepEqual(err, [], label); }
-      else if (c.result === 'help') { assert.equal(code, 0, label); assert.ok(so.startsWith(`Redme Shield CLI v${PKG.version} — open-source AI hacking shield\n`), label); assert.deepEqual(err, [], label); }
+      else if (c.result === 'help') { assert.equal(code, 0, label); assert.ok(so.startsWith(`Redme Shield CLI v${PKG.version} — ${TAGLINE}\n`), label); assert.deepEqual(err, [], label); }
       else { assert.equal(code, 2, label); assert.equal(so, '', label); assert.deepEqual(err, [`${c.msg} Run \`npx redme-shield --help\`.`], label); }
       assert.deepEqual(fs.readdirSync(dir), [], `${label}: nothing is written`);
     }
@@ -767,7 +859,7 @@ if (globalThis.fetch) globalThis.fetch = () => { mark('fetch'); return Promise.r
       const label = JSON.stringify(c.args);
       const so = r.stdout.replace(/\x1b\[[0-9;]*m/g, '');
       if (c.result === 'version') { assert.equal(r.status, 0, label); assert.equal(so, `${PKG.version}\n`, label); assert.equal(r.stderr, '', label); }
-      else if (c.result === 'help') { assert.equal(r.status, 0, label); assert.ok(so.startsWith(`Redme Shield CLI v${PKG.version} — open-source AI hacking shield\n`), label); assert.equal(r.stderr, '', label); }
+      else if (c.result === 'help') { assert.equal(r.status, 0, label); assert.ok(so.startsWith(`Redme Shield CLI v${PKG.version} — ${TAGLINE}\n`), label); assert.equal(r.stderr, '', label); }
       else { assert.equal(r.status, 2, label); assert.equal(so, '', label); assert.equal(r.stderr.replace(/\x1b\[[0-9;]*m/g, ''), `${c.msg} Run \`npx redme-shield --help\`.\n`, label); }
       assert.deepEqual(fs.readdirSync(work), [], `${label}: nothing is written`);
       assert.equal(fs.existsSync(trace), false, `${label}: no connection, lookup or child process`);

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Redme Shield
  * Description: Answers vulnerability scanners with decoys and quarantines them. WordPress's own paths (login, admin, REST API, cron, uploads) and existing files are never decoys.
- * Version: 6.5.2
+ * Version: 7.0.0
  * Author: AI3 Inc.
  * License: MIT
  *

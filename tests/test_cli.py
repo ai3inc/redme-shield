@@ -2,6 +2,8 @@
 are replaced. tests/cli_vectors.json is shared with the Node.js and Go command-line tests."""
 import contextlib
 import errno
+import hashlib
+import http.client
 import io
 import json
 import os
@@ -177,13 +179,68 @@ class CliInit(unittest.TestCase):
             self.assertEqual(env2.count("REDME_SHIELD_KEY_ID="), 1)
             self.assertIn("sk_demo-app_aaaaaaaaaaaa", env2)
 
+    def test_init_on_a_paid_plan_downloads_checks_and_stores_the_pro_engine(self):
+        at, good, name = "http://127.0.0.1:8787", b"made-up package", "redme_shield-7.0.0+pro-py3-none-any.whl"
+
+        def offer(origin=at, **over):
+            f = {"name": name, "url": f"{origin}/api/shield/pro/file?t=TOKEN_do_not_print", "sha256": hashlib.sha256(good).hexdigest(), "size": len(good)}
+            return {"version": "7.0.0", "files": {"python": {**f, **over}}}
+
+        class Server(FakeServer):
+            def open(self, req, timeout=None):
+                if "/api/shield/pro/file" not in req.full_url:
+                    return super().open(req, timeout)
+                self.got = getattr(self, "got", 0) + 1
+                if self.status != 200:
+                    raise urllib.error.HTTPError(req.full_url, self.status, "x", {}, io.BytesIO(b""))
+                r = _Resp(200, {})
+                r.read = io.BytesIO(self.body).read
+                if self.body == b"cut":
+                    def cut(n):
+                        raise http.client.IncompleteRead(b"c", 5)
+                    r.read = cut
+                return r
+
+        for label, off, body, status, block, want, stored, calls in (
+            ("stored", offer(), good, 200, False, f"Redme Shield Pro engine 7.0.0 : redme-shield-pro/{name}", True, 1),
+            ("no offer", None, good, 200, False, "", False, 0),
+            ("another file", offer(), b"made-up pAckage", 200, False, "does not match its SHA-256", False, 1),
+            ("larger", offer(), bytes(5000), 200, False, "larger than announced", False, 1),
+            ("shorter", offer(), b"short", 200, False, "does not match its SHA-256", False, 1),
+            ("broken off", offer(), b"cut", 200, False, "was not downloaded (IncompleteRead)", False, 1),
+            ("refused", offer(), good, 403, False, "HTTP 403", False, 1),
+            ("not a folder", offer(), good, 200, True, "is not a folder", False, 1),
+            ("elsewhere", offer("https://elsewhere.example"), good, 200, False, "not described in a form", False, 0),
+            ("name", offer(name="../evil.whl"), good, 200, False, "not described in a form", False, 0),
+            ("name with a line break", offer(name=name + "\n"), good, 200, False, "not described in a form", False, 0),
+            ("size", offer(size=9 * 10 ** 9), good, 200, False, "not described in a form", False, 0),
+            ("size as a truth value", offer(size=True), good, 200, False, "not described in a form", False, 0),
+            ("text", "text", good, 200, False, "not described in a form", False, 0),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as d:
+                if block:
+                    with open(os.path.join(d, "redme-shield-pro"), "w") as f:
+                        f.write("a file")
+                srv = Server(paired={"pro_engine": off})
+                srv.body, srv.status = body, status
+                code, out = run(["init", "--no-browser", "--url", at], d, srv)
+                self.assertEqual(code, 0, out)
+                self.assertIn(want, out)
+                if not want:
+                    self.assertNotIn("Install it", out)
+                self.assertNotIn("TOKEN_do_not_print", out)
+                self.assertEqual(getattr(srv, "got", 0), calls)
+                self.assertEqual(os.path.isfile(os.path.join(d, "redme-shield-pro", name)), stored)
+                with open(os.path.join(d, ".env"), encoding="utf-8") as f:
+                    self.assertIn("REDME_SHIELD_KEY_ID=", f.read())
+
     def test_help_shows_the_three_plans_of_the_readme_with_their_prices_and_the_pointer_to_the_latest_prices(self):
         with tempfile.TemporaryDirectory() as d:
             _, help_out = run(["--help"], d)
             _, init_out = run(["init", "--offline"], d)
             for want in ("Open source", "$0, free forever", "Stopping common scans", "Shield Pro", "$49/mo", "$490/yr (2 months free)", "Live services that handle customer data", "Shield Ultra", "$199/mo", "$1,990/yr (2 months free)", "Attacks that keep coming back"):
                 self.assertIn(want, help_out)
-            self.assertTrue(help_out.startswith("Redme Shield CLI v6.5.2 — open-source AI hacking shield\n"))
+            self.assertTrue(help_out.startswith(f"Redme Shield CLI v7.0.0 — {cli.TAGLINE}\n"))
             self.assertIn("\n  Latest prices: https://redme.ai\n\nCommands:", help_out)
             self.assertRegex(help_out, r"Cloud connection: see https://redme\.ai\n?$")
             for out in (help_out, init_out):
@@ -957,7 +1014,7 @@ class CliEntry(unittest.TestCase):
             self.assertEqual((code, out, err), (0, PKG_VERSION + "\n", ""), label)
         elif c["result"] == "help":
             self.assertEqual(code, 0, label)
-            self.assertTrue(out.startswith(f"Redme Shield CLI v{PKG_VERSION} \u2014 open-source AI hacking shield\n"), label)
+            self.assertTrue(out.startswith(f"Redme Shield CLI v{PKG_VERSION} \u2014 {cli.TAGLINE}\n"), label)
             self.assertEqual(err, "", label)
         else:
             self.assertEqual((code, out), (2, ""), label)

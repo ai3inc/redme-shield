@@ -29,7 +29,7 @@ final class Shield
     /** Wire-compatible family tag sent in payloads. */
     public const VERSION = '6-oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '6.5.2';
+    public const SDK_VERSION = '7.0.0';
 
     // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
     // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed

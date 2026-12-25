@@ -1,4 +1,5 @@
-"""Redme Shield — open-source AI hacking shield (Python 3.9+, zero dependencies, MIT License).
+"""Redme Shield for Python 3.9+ (zero dependencies).
+Open-source AI hacking shield, MIT License.
 Security & Responsible Disclosure: support@redme.ai (https://redme.ai/.well-known/security.txt)
 
 Zero-Copy 1-Command Setup (Auto-pairs with Redme Shield Pro / Ultra via Browser OAuth):
@@ -28,8 +29,10 @@ from __future__ import annotations
 
 import base64
 import bisect
+import difflib
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
 import os
@@ -50,14 +53,16 @@ from email.utils import formatdate, parsedate_to_datetime
 
 __all__ = [
     "Shield", "ShieldMiddleware", "ShieldWSGIMiddleware", "canonical_email", "collect_runtime_sbom", "email_hash",
-    "rule_is_too_broad", "callback_host", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
-    "__version__",
+    "rule_is_too_broad", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
+    "__version__", "EDITION",
 ]
 # VERSION is the wire-compatible family tag sent in payloads since 6.0.0; SDK_VERSION is the exact release,
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "6.5.2"
+SDK_VERSION = "7.0.0"
+# Which engine this is: "pro" (commercial, from the Redme console) or "oss" (MIT, the public package).
+EDITION = "oss"
 __version__ = SDK_VERSION
 
 _MAX_RESP_BYTES = 4 * 1024 * 1024
@@ -1114,70 +1119,7 @@ class _SystemResolver:
 
 
 
-# Paths the rule server tailors to one workspace (the key `tailored` of the rules document, version 1):
-#   watch   paths to look at only. A request to one is passed to the application untouched, whatever other list of
-#           the rule server names the path, and the middleware reports the class of status the application answered
-#           with. A built-in decoy path, or one of the operator's own (`extra_decoys`), stays a decoy;
-#   decoys  decoy paths that match as written (`cs: false` asks for the lower-case comparison of the other lists)
-#           and only for the methods named (`m`, by default GET and HEAD).
-# An entry that fails a check, or carries a field this engine does not know, is dropped by itself; a version this
-# engine does not know, or a section over 16 KiB, drops the whole key. The map goes from the lower-case path to
-# `[watch path or None, [(p, k, cs, methods), ...]]`.
-_TAILORED_CAP = "td1"
-_TAILORED_MAX = 64
-_TAILORED_BYTES = 16 * 1024
-_TAILORED_PATH_RX = re.compile(r"/[\x21-\x7e]{3,255}\Z")
-_TAILORED_BAD_RX = re.compile(r"[?#%]|//")
-_TAILORED_METHOD_RX = re.compile(r"[A-Z]{1,10}\Z")
-_TAILORED_METHODS = ("GET", "HEAD")
-_TAILORED_NONE = {"map": {}, "watch": 0, "decoys": 0, "rejected": 0}
-
-
-def _tailored_path(p) -> bool:
-    return isinstance(p, str) and _TAILORED_PATH_RX.match(p) is not None and _TAILORED_BAD_RX.search(p) is None and not p.endswith("/")
-
-
-def _compile_tailored(sec) -> dict:
-    out: dict = {"map": {}, "watch": 0, "decoys": 0, "rejected": 0}
-    if not isinstance(sec, dict) or type(sec.get("v")) not in (int, float) or sec.get("v") != 1:
-        return out
-    try:
-        size = len(json.dumps(sec, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass"))
-    except Exception:
-        return out
-    if size > _TAILORED_BYTES:
-        return out
-    tmap = out["map"]
-    for it in _as_list(sec.get("watch"))[:_TAILORED_MAX]:
-        # A built-in decoy path is never one to look at: nothing the rule server sends switches a built-in decoy off.
-        if not isinstance(it, dict) or len(it) != 1 or not _tailored_path(it.get("p")) or it["p"].lower() in _EDGE_DECOYS:
-            out["rejected"] += 1
-            continue
-        e = tmap.setdefault(it["p"].lower(), [None, []])
-        if e[0] is None:
-            e[0] = it["p"]
-            out["watch"] += 1
-    for it in _as_list(sec.get("decoys"))[:_TAILORED_MAX]:
-        if not isinstance(it, dict) or not _tailored_path(it.get("p")) or rule_is_too_broad("decoy", it["p"]):
-            out["rejected"] += 1
-            continue
-        k, cs, m = it.get("k"), it.get("cs"), it.get("m")
-        ok = all(name in ("p", "k", "cs", "m") for name in it)
-        if "k" in it and not isinstance(k, str):
-            ok = False
-        if "cs" in it and not isinstance(cs, bool):
-            ok = False
-        if "m" in it and not (isinstance(m, list) and 1 <= len(m) <= 8 and all(isinstance(x, str) and _TAILORED_METHOD_RX.match(x) for x in m)):
-            ok = False
-        if not ok:
-            out["rejected"] += 1
-            continue
-        tmap.setdefault(it["p"].lower(), [None, []])[1].append((it["p"], str(k or "env")[:16], cs is not False, tuple(m) if m else _TAILORED_METHODS))
-        out["decoys"] += 1
-    return out
-
-
-def _compile_lists(doc: dict, tailored: bool = False) -> dict:
+def _compile_lists(doc: dict) -> dict:
     block = _IpSet()
     rejected = 0
     for raw in _as_list(doc.get("ip"))[:50000]:
@@ -1225,7 +1167,6 @@ def _compile_lists(doc: dict, tailored: bool = False) -> dict:
         "dynamic_uas": tuple(dyn_uas),
         # One printable line only: the notice is embedded in decoy bodies.
         "server_notice": re.sub(r"[^\x20-\x7e]", " ", str(doc.get("server_notice") or ""))[:400].strip(),
-        "tailored": _compile_tailored(doc.get("tailored")) if tailored else _TAILORED_NONE,
         "rejected": rejected,
         "rejected_ranges": rejected_ranges,
     }
@@ -1250,9 +1191,6 @@ _POLICY_NAME_RX = re.compile(r"[a-z][a-z0-9_]{0,23}")
 # Control characters (C0, DEL, C1), the Unicode line and paragraph separators, the replacement character and lone surrogates.
 _POLICY_BAD_CHAR_RX = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufffd\ud800-\udfff]")
 _POLICY_BAD_TEXT_RX = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufffd\ud800-\udfff]")
-_FLEET_MAX = 2000                # addresses shared between the servers of one workspace
-_FLEET_PER_SUBNET = 64           # of them in one IPv4 /24 (the same number as the local quarantine)
-_FLEET_MAX_TTL_S = 86_400
 _REFRESH_MIN_S = 15
 _REFRESH_MAX_S = 300
 _USAGE_EVERY_S = 300.0
@@ -1348,1889 +1286,6 @@ def _check_ent(ent):
     }
 
 
-def _validate_fleet(sec, now: int) -> dict:
-    """The `fleet` section: addresses another server of the same workspace has quarantined, each with the time it ends.
-    Single public addresses only: a range, a private or reserved address, a malformed entry, more than _FLEET_MAX
-    entries or more than _FLEET_PER_SUBNET in one IPv4 /24 rejects the whole section. Entries that have already ended
-    are skipped, and an end time further away than a day is cut to a day. Value: [[address, end_unix_seconds], ...]."""
-    if not isinstance(sec, dict):
-        return {"reason": "bad_type"}
-    if "ttl_s" in sec and _policy_int(sec["ttl_s"], 1, _FLEET_MAX_TTL_S) is None:
-        return {"reason": "bad_ttl"}
-    q = sec.get("q", [])
-    if not isinstance(q, list):
-        return {"reason": "bad_type"}
-    if len(q) > _FLEET_MAX:
-        return {"reason": "too_many"}
-    out = []
-    seen = set()
-    subnets: dict = {}
-    for row in q:
-        if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str):
-            return {"reason": "bad_entry"}
-        until = _policy_int(row[1], 1, _POLICY_MAX_INT)
-        if until is None:
-            return {"reason": "bad_entry"}
-        raw = row[0]
-        # Exactly one address in its canonical spelling: no range, port, zone, brackets or padding.
-        if len(raw) > 45 or "%" in raw:
-            return {"reason": "bad_entry"}
-        try:
-            a = ipaddress.ip_address(raw)
-        except ValueError:
-            return {"reason": "bad_entry"}
-        if (a.version == 6 and a.ipv4_mapped) or str(a) != raw:
-            return {"reason": "bad_entry"}
-        if _is_protected_ip(a):
-            return {"reason": "private_address"}
-        if raw in seen:
-            return {"reason": "bad_entry"}
-        seen.add(raw)
-        if a.version == 4:
-            sub = raw[:raw.rfind(".") + 1]
-            n = subnets.get(sub, 0) + 1
-            if n > _FLEET_PER_SUBNET:
-                return {"reason": "subnet_cap"}
-            subnets[sub] = n
-        if until <= now:
-            continue
-        out.append([raw, min(until, now + _FLEET_MAX_TTL_S)])
-    return {"value": out}
-
-
-def _fleet_usage(s):
-    n = s._fleet_n["window"]
-    s._fleet_n["window"] = 0
-    return {"applied": n} if n else None
-
-
-# ---- Response check (the `dlp` policy section) ----------------------------------------------------------------------
-# Looks at the text responses of the application for values that should not leave the server (an API key, a private
-# key, a database password) and either counts them ("detect") or replaces them with a made-up value of exactly the
-# same length ("swap"). It is off unless the operator switches it on locally (`dlp=` / REDME_SHIELD_DLP), and a
-# policy can only lower what the operator chose. What to look for is described by the policy as plain data: a
-# literal prefix, a character set from a fixed list, lengths. There are no patterns in a policy; the matchers below
-# are fixed, and each reads a response once, left to right, with a hard length limit. (The expressions compiled
-# here are built by the engine from literal text, escaped, and from fixed character classes: none of them can
-# backtrack for longer than the length limits.) A response is never collected: a piece is passed on as soon as it
-# is seen, and only an unfinished candidate at the very end of a piece (at most a few hundred bytes) waits for the
-# next one. Any error, an exhausted time budget or binary content passes the response through unchanged.
-_DLP_CAP = "dlp1"
-_DLP_MODES = ("off", "detect", "swap")
-_DLP_MAX_RULES = 64
-_DLP_PEM_MAX = 8192          # a private key block longer than this is not looked at
-_DLP_URI_SPAN = 256          # bytes read after `scheme://` when looking for a password
-_DLP_HOLD_S = 0.1            # an unfinished candidate waits this long for the next piece (ASGI)
-_DLP_VAULT_MAX = 64
-_DLP_VAULT_MIN_LEN = 20
-_DLP_TOKEN_MAX = 512
-_DLP_CT_DEFAULT = ("text/", "application/json", "application/xml", "application/x-ndjson")
-# A static file is not looked at. What says so is the response: its Content-Type must be the type the extension of
-# the path stands for. (Images, fonts, media and archives need no entry: their types are never looked at.)
-_DLP_STATIC_RX = re.compile(r"\.(m?js|css|svg)\Z")
-_DLP_STATIC_CT_RX = {
-    "js": re.compile(r"(?:text|application)/(?:x-)?(?:javascript|ecmascript)\s*(?:;|\Z)"),
-    "mjs": re.compile(r"(?:text|application)/(?:x-)?(?:javascript|ecmascript)\s*(?:;|\Z)"),
-    "css": re.compile(r"text/css\s*(?:;|\Z)"),
-    "svg": re.compile(r"image/svg\+xml\s*(?:;|\Z)"),
-}
-# Headers that describe the bytes of a body. They are taken off a response in which a value was replaced.
-_DLP_VALIDATORS = frozenset(("etag", "content-md5", "digest", "content-digest", "repr-digest"))
-_DLP_SHAPE_RX = re.compile(r"(?:/(?:~[0-9]{1,3})?){1,12}")   # what a reported path looks like: `/~7/~5`
-_DLP_ID_RX = re.compile(r"[A-Za-z0-9_.-]{1,24}")
-_DLP_SCHEME_RX = re.compile(r"[a-z][a-z0-9+.-]{1,15}")
-_DLP_CT_RX = re.compile(r"(?:text|application)/[a-z0-9.+*-]{0,60}")
-_DLP_PRINT_RX = re.compile(r"[\x21-\x7e]+")
-_DLP_PATH_RX = re.compile(r"/[\x21-\x7e]*")
-_DLP_SALT_RX = re.compile(r"[A-Za-z0-9_.-]{0,64}")
-_DLP_UTF16_RX = re.compile(r"charset=[\"']?(?:utf-?16|utf-?32|ucs)")
-_B62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-_DLP_ALPHABETS = {
-    "b64url": (_B62 + "-_").encode(),
-    "alnum_dash_us": (_B62 + "-_").encode(),
-    "b64": (_B62 + "+/").encode(),
-    "b62": _B62.encode(),
-    "hex": b"0123456789abcdef",
-    "b32upper": b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
-}
-# Extra characters a value of the set may contain although a made-up value never uses them.
-_DLP_ALSO = {"b64": b"=", "hex": b"ABCDEF"}
-# Prefixes that ordinary text starts with. A rule anchored on one of them (or on a word of them with punctuation
-# around it) is refused together with its whole section.
-_DLP_BROAD = frozenset((
-    "http https ftp ws wss file data mailto tel javascript about blob urn bearer basic token tokens secret secrets password passwd "
-    "apikey api_key api-key key keys auth authorization session cookie user users admin test tests null true false undefined function return class "
-    "const import export select insert update delete from where error errors message content application text json html xml doctype script style "
-    "width height color title name value type www com charset utf-8 static assets public private default index http: https: data: text/ id uuid "
-    "href src link meta body head div span form input button label table image img video audio font the and for with this that "
-    # names of fields and path parts that the answers of a login or an API carry
-    "access_token refresh_token id_token token_type expires_in expires_at csrf csrftoken csrf_token xsrf xsrf_token sessionid session_id sid jwt "
-    "nonce state code scope email username login logout account accounts profile phone address client_id client_secret redirect_uri grant_type "
-    "api_secret secret_key access_key private_key public_key signature hash result results status success item items list page next cursor total "
-    "count created_at updated_at timestamp description url uri path version api api/v1 api/v2 api/v3 v1 v2 v3 rest graphql oauth oauth2 callback "
-    "redirect").split(" "))
-# What one response may cost at most, whatever a policy says: name -> lowest, fixed maximum, value in force when the
-# operator names none (`dlp_limits`). A policy can lower a limit, never raise it.
-_DLP_LIMITS = {
-    "budget_us": (100, 10000, 2000),        # processor time spent on one response, in microseconds
-    "max_scan": (1024, 4194304, 1048576),   # bytes of one response that are looked at
-}
-# The kinds of content a policy may name. An entry of a policy outside them is left out; the operator can add kinds
-# locally (`dlp_content_types`).
-_DLP_CT_MAY = ("text/", "application/json", "application/xml", "application/x-ndjson", "application/ld+json", "application/problem+json",
-               "application/yaml", "application/x-yaml", "application/xhtml+xml")
-_DLP_BROAD_SCHEMES = frozenset("http https ftp ftps ws wss file data mailto tel javascript about blob urn chrome git ssh".split(" "))
-
-
-def _dlp_table(chars: bytes) -> bytes:
-    t = bytearray(256)
-    for c in chars:
-        t[c] = 1
-    return bytes(t)
-
-
-_DLP_SETS = {k: _dlp_table(v + _DLP_ALSO.get(k, b"")) for k, v in _DLP_ALPHABETS.items()}
-_DLP_RUNS = {k: re.compile(b"[" + re.escape(v + _DLP_ALSO.get(k, b"")) + b"]*") for k, v in _DLP_ALPHABETS.items()}
-_DLP_ALNUM = _dlp_table(_B62.encode())
-_DLP_B64 = _dlp_table(_DLP_ALPHABETS["b64"])
-# Bytes before a digit that rule out a card number: letters, digits and . - _ / = + # % & (a decimal, an identifier, a path, a query).
-_DLP_NOT_BEFORE_CARD = bytes(1 if (c >= 128 or chr(c) in _B62 + ".-_/=+#%&") else 0 for c in range(256))
-
-
-def _dlp_run_rx(table: bytes):
-    """The longest run of bytes of a table, from where a search starts (it may be empty)."""
-    return re.compile(b"[" + re.escape(bytes(c for c in range(256) if table[c])) + b"]*")
-
-
-# Bytes a value can go on with after a piece of it was let go (see _DlpEngine.release). A prefixed value goes on in
-# the characters its rule names (the rule's own set); a key block has rules of its own (_dlp_pem_go).
-_DLP_GOES_ON = _dlp_run_rx(bytes(1 if 33 <= c < 127 and chr(c) not in "\"'<>\\`@,;&(){}[]" else 0 for c in range(256)))
-_DLP_PEM_LINE = 24
-_DLP_PEM_SHORT = 64     # the shortest body of a key block that is looked at (and then only a whole structure)
-
-
-def _dlp_key_whole(body: bytes) -> bool:
-    """Whether a base64 body (its characters only) is a whole private key in the common wrapping (PKCS#8): its first
-    eight characters say "a structure of exactly this many bytes, version 0 or 1, then the name of an algorithm"
-    (version 1 is the same wrapping with room for the public key)."""
-    head = base64.b64decode(body[:8])
-    return head[0] == 0x30 and head[1] < 0x80 and head[1] + 2 == len(body) * 3 // 4 and head[2:] in (b"\x02\x01\x00\x30", b"\x02\x01\x01\x30")
-_DLP_PEM_OPEN = 80
-_DLP_PEM_WAIT = 120
-_DLP_DIGIT_RX = re.compile(rb"[0-9]")
-_DLP_PORT_RX = re.compile(rb"[0-9]{1,5}[^A-Za-z0-9]")
-_DLP_B64_RUN_RX = re.compile(rb"[A-Za-z0-9+/]*")
-# The @ that ends the user name and password of an address: one with a host after it (a name, or an address in
-# brackets) and then the end of the address, a port, or the next host of a list.
-_DLP_URI_AT_RX = re.compile(rb"@(?:\[[^\]@]{0,48}\]|[A-Za-z0-9._-]+)(?:\Z|[,;]|:[0-9]{1,5}(?![A-Za-z0-9@]))")
-_DLP_LETTER_RX = re.compile(rb"[A-Za-z]")
-_DLP_LOWER_RX = re.compile(rb"[a-z]")
-_DLP_UPPER_RX = re.compile(rb"[A-Z]")
-_DLP_OTHER_RX = re.compile(rb"[^A-Za-z0-9]")
-_DLP_URI_RUN_RX = re.compile(rb"[^\x00-\x20\x7f-\xff\"'<>\\`/?#]*")
-_DLP_LABEL_RX = re.compile(rb"[A-Z ]*")
-_DLP_PEM_PART_RX = re.compile(rb"[A-Za-z0-9+/=\n\r\\ \-]*")
-_DLP_ESC_RX = re.compile(rb"\\.?", re.S)
-_DLP_BINARY_CLASS = rb"\x00-\x08\x0b\x0e-\x1a\x1c-\x1f\xc0\xc1\xf5-\xff"
-# Every byte as its kind: d a digit, s a space or hyphen, b a byte that text never holds, x anything else. A piece is
-# translated once; a card number can only start where thirteen digits, or four digits, a separator and four digits,
-# stand in a row.
-_DLP_KIND = bytes(98 if (c < 32 and c not in (9, 10, 12, 13, 27)) or c in (0xC0, 0xC1) or c >= 0xF5 else 100 if 48 <= c <= 57 else 115 if c in (32, 45) else 120 for c in range(256))
-_DLP_CARD_SHAPES = (b"d" * 13, b"ddddsdddd")
-_DLP_STAR = 42
-
-
-def dlp_anchor_is_too_broad(anchor: str) -> bool:
-    """True when a literal prefix is too common in ordinary text to anchor a response rule on."""
-    a = str(anchor)
-    if len(a) < 4 or len(a) > 32 or not _DLP_PRINT_RX.fullmatch(a):
-        return True
-    # A quote, a colon, a slash, a bracket, an equals sign: the prefix is shaped like a field name, a path or markup,
-    # not like the start of a value.
-    if not re.fullmatch(r"[A-Za-z0-9_.+-]+", a):
-        return True
-    if re.fullmatch(r"[a-z0-9]+", a) and len(a) < 6:
-        return True
-    if len(re.findall(r"[A-Za-z0-9]", a)) < 3:
-        return True
-    if len(set(a)) == 1 or a.isdigit():
-        return True
-    if a.startswith("eyJ"):  # the start of every signed web token: never matched by shape
-        return True
-    low = a.lower()
-    core = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", low)
-    return low in _DLP_BROAD or core in _DLP_BROAD
-
-
-def _validate_dlp(sec, now: int = 0) -> dict:
-    """The `dlp` section. Returns {"value": cleaned section} or {"reason": code}. A rule of a kind, action, character
-    set or scheme this release does not know is left out (so later releases can add some); anything malformed, too
-    many rules, a prefix that ordinary text starts with or a length outside the limits rejects the whole section."""
-    if not isinstance(sec, dict):
-        return {"reason": "bad_type"}
-    mode = sec.get("mode")
-    if not isinstance(mode, str) or mode not in _DLP_MODES:
-        return {"reason": "bad_mode"}
-    out: dict = {"mode": mode, "ct": list(_DLP_CT_DEFAULT), "max_scan": 1048576, "budget_us": 2000, "skip": [], "salt": "", "rules": [], "dropped": 0}
-    if "ct" in sec:
-        ct = sec["ct"]
-        if not isinstance(ct, list) or len(ct) > 16 or any(not isinstance(x, str) or not _DLP_CT_RX.fullmatch(x) for x in ct):
-            return {"reason": "bad_ct"}
-        out["ct"] = list(ct)
-    if "max_scan" in sec:
-        v = _policy_int(sec["max_scan"], 1024, 16777216)
-        if v is None:
-            return {"reason": "bad_limit"}
-        out["max_scan"] = v
-    if "budget_us" in sec:
-        v = _policy_int(sec["budget_us"], 100, 50000)
-        if v is None:
-            return {"reason": "bad_limit"}
-        out["budget_us"] = v
-    if "skip_prefixes" in sec:
-        sp = sec["skip_prefixes"]
-        if not isinstance(sp, list) or len(sp) > 32 or any(not isinstance(x, str) or len(x) > 128 or not _DLP_PATH_RX.fullmatch(x) for x in sp):
-            return {"reason": "bad_prefix"}
-        out["skip"] = [x.lower() for x in sp]
-    if "salt" in sec:
-        if not isinstance(sec["salt"], str) or not _DLP_SALT_RX.fullmatch(sec["salt"]):
-            return {"reason": "bad_salt"}
-        out["salt"] = sec["salt"]
-    rules = sec.get("rules", [])
-    if not isinstance(rules, list):
-        return {"reason": "bad_type"}
-    if len(rules) > _DLP_MAX_RULES:
-        return {"reason": "too_many"}
-    ids: set = set()
-    anchors: set = set()
-    single: set = set()
-    for r in rules:
-        if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not _DLP_ID_RX.fullmatch(r["id"]) or not isinstance(r.get("kind"), str) or not isinstance(r.get("act"), str):
-            return {"reason": "bad_rule"}
-        if "class" in r and (not isinstance(r["class"], str) or not _POLICY_NAME_RX.fullmatch(r["class"])):
-            return {"reason": "bad_rule"}
-        if r["id"] in ids:
-            return {"reason": "dup_id"}
-        ids.add(r["id"])
-        kind, act = r["kind"], r["act"]
-        rule: dict = {"id": r["id"], "kind": kind, "cls": r.get("class") or "secret", "act": act}
-        known = act in ("detect", "swap", "mask")
-        if kind in ("prefix_token", "fixed_token"):
-            anchor, charset = r.get("anchor"), r.get("charset")
-            if not isinstance(anchor, str) or not isinstance(charset, str):
-                return {"reason": "bad_rule"}
-            if len(anchor) < 4 or len(anchor) > 32 or not _DLP_PRINT_RX.fullmatch(anchor):
-                return {"reason": "bad_anchor"}
-            if dlp_anchor_is_too_broad(anchor):
-                return {"reason": "broad_anchor"}
-            # Lengths count the whole value, prefix included, and leave at least 8 characters after the prefix.
-            lo = _policy_int(r.get("len" if kind == "fixed_token" else "min"), 16, _DLP_TOKEN_MAX)
-            hi = None if lo is None else _policy_int(r.get("len" if kind == "fixed_token" else "max"), lo, _DLP_TOKEN_MAX)
-            if lo is None or hi is None or lo < len(anchor) + 8:
-                return {"reason": "bad_length"}
-            if anchor in anchors:
-                return {"reason": "dup_anchor"}
-            anchors.add(anchor)
-            if not known or charset not in _DLP_ALPHABETS:
-                out["dropped"] += 1
-                continue
-            rule.update(anchor=anchor, charset=charset, min=lo, max=hi)
-        elif kind == "uri_password":
-            schemes = r.get("schemes")
-            if not isinstance(schemes, list) or len(schemes) < 1 or len(schemes) > 16:
-                return {"reason": "bad_rule"}
-            for sc in schemes:
-                if not isinstance(sc, str) or not _DLP_SCHEME_RX.fullmatch(sc):
-                    return {"reason": "bad_rule"}
-                if sc in _DLP_BROAD_SCHEMES:
-                    return {"reason": "broad_anchor"}
-                if sc + "://" in anchors:
-                    return {"reason": "dup_anchor"}
-                anchors.add(sc + "://")
-            if not known:
-                out["dropped"] += 1
-                continue
-            rule["schemes"] = list(schemes)
-        elif kind in ("pem_block", "luhn_card", "vault"):
-            if kind in single:
-                return {"reason": "dup_rule"}
-            single.add(kind)
-            if not known:
-                out["dropped"] += 1
-                continue
-            if kind == "luhn_card" and act == "swap":  # a card number is only ever counted or masked
-                rule["act"] = "mask"
-        else:
-            # `checksum_id` (no scheme implemented in this release) and kinds added later.
-            out["dropped"] += 1
-            continue
-        out["rules"].append(rule)
-    return {"value": out}
-
-
-# A named variable is still left out when its name says the value is public or is not a secret at all (a publishable
-# or site key, a client id, a name, a path, an address), or when the value starts like a publishable key.
-_DLP_ENV_NOT_RX = re.compile(r"PUBLIC|PUBLISHABLE|SITE_?KEY|ANON|CLIENT_?ID|^(?:VITE|REACT_APP|GATSBY)_|(?:^|_)(?:ID|NAME|REALM|PATH|URL)(?:_|$)", re.I)
-_DLP_ENV_NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
-_DLP_ENV_SECRETISH_RX = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL", re.I)
-
-
-def _dlp_env_names(v) -> tuple:
-    """`dlp_env` / REDME_SHIELD_DLP_ENV: the names of the variables, never "all of them". Returns (names, all)."""
-    items = list(v) if isinstance(v, (list, tuple)) else [x.strip() for x in v.split(",") if x.strip()] if isinstance(v, str) else []
-    everything = v is True or (len(items) == 1 and str(items[0]).lower() in ("1", "true", "on", "yes", "all", "*"))
-    if everything:
-        return (), True
-    return tuple(dict.fromkeys(x for x in items if isinstance(x, str) and _DLP_ENV_NAME_RX.fullmatch(x)))[:_DLP_VAULT_MAX], False
-
-
-class _DlpVault:
-    """Values taken from the process environment for the `vault` rule. Nothing that prints, serialises or reports an
-    engine shows them. `names`: the variables the operator named. `extra`: the engine's own secrets."""
-
-    __slots__ = ("_v", "size", "refused")
-
-    def __init__(self, env, extra=(), names=()):
-        self.refused = 0
-        found: list = []
-        seen: set = set()
-
-        def take(v) -> None:
-            s = str(v or "")
-            if len(s) < _DLP_VAULT_MIN_LEN or len(s) > _DLP_TOKEN_MAX or s in seen or len(found) >= _DLP_VAULT_MAX:
-                return
-            if not _DLP_PRINT_RX.fullmatch(s) or s[0] in "/.~" or "://" in s or len(set(s)) < 10:
-                return
-            seen.add(s)
-            found.append(s.encode("latin1"))
-
-        for v in extra:
-            take(v)
-        for name in sorted(names):
-            value = env.get(name)
-            if value is None or value == "":
-                continue
-            if _DLP_ENV_NOT_RX.search(name) or str(value).startswith("pk_"):
-                self.refused += 1
-                continue
-            take(value)
-        self._v = tuple(found)
-        self.size = len(found)
-
-    def __repr__(self) -> str:
-        return "[vault]"
-
-    __str__ = __repr__
-
-    def __reduce__(self):
-        raise TypeError("not serialisable")
-
-
-class _DlpEnt:
-    __slots__ = ("a", "type", "rule", "set", "run", "mixed", "canary", "alpha")
-
-    def __init__(self, a: bytes, typ: str, rule: dict, charset: str = ""):
-        self.a = a
-        self.type = typ
-        self.rule = rule
-        self.set = _DLP_SETS.get(charset)
-        self.run = _DLP_RUNS.get(charset)
-        self.mixed = charset not in ("hex", "b32upper")
-        self.canary = charset in ("b64url", "alnum_dash_us")
-        self.alpha = _DLP_ALPHABETS.get(charset, b"")
-
-    def __repr__(self) -> str:
-        return f"[{self.type} rule]"
-
-    def __reduce__(self):
-        raise TypeError("not serialisable")
-
-
-_DLP_CARD_ENT = _DlpEnt(b"", "card", None)   # what is held when the candidate is a card number (it has no entry of its own)
-
-
-class _DlpCont:
-    """What a value that was let go before it was whole needs from the piece that follows (see _DlpEngine.release)."""
-
-    __slots__ = ("rule", "ok", "alpha", "mask", "len", "min", "left", "rest", "at", "esc", "pem", "ln", "skip", "pad", "clear", "wait_at", "stop", "last")
-
-    def __init__(self, rule: dict, ok, alpha: bytes, mask: bool, length: int, least: int, left: int, rest=None, esc: bool = False):
-        self.rule = rule
-        self.ok = ok            # the bytes the value can go on with (a compiled run)
-        self.alpha = alpha
-        self.mask = mask
-        self.len = length       # bytes of the value that were let go, and then replaced
-        self.min = least        # the shortest value of the rule (prefix and fixed rules)
-        self.left = left        # bytes that may still be replaced
-        self.rest = rest        # a value the operator named is known: the value itself, of which `at` bytes have gone out
-        self.at = length
-        self.esc = esc          # the last byte that went out was a backslash: the byte after it stays
-        # a key block (see _dlp_pem_go)
-        self.pem = False
-        self.ln = 0             # characters of the line being read that earlier pieces held
-        self.skip = False       # the line being read began to go out as written: the rest of it does too
-        self.pad = False        # padding was read on this line
-        self.clear = False      # the line being read began to go out as written before it counted as key material
-        self.wait_at = -1       # where a line that has only just begun starts: it waits for the next piece
-        self.stop = False
-        self.last = False       # what waits is a short line that has ended
-
-
-def _dlp_pem_go(ct: "_DlpCont", buf, frm: int, lim: int, final: bool, ranges: list, dry: bool = False, let_go: bool = False) -> int:
-    """Key material that follows a first part that went out (see _DlpEngine.release). Only lines of base64 characters
-    are replaced, and a line counts only when its end has been seen: a line end (CR, LF, or the two characters \\n, \\r
-    of a key inside a JSON string). A line shorter than _DLP_PEM_LINE characters counts only as the last one, with the
-    END line after it. A space, a hyphen, a dot or any other character ends the continuation, and the line it stands
-    on stays as written: the sentence after an example key, an example cut short, and the END line are not key
-    material. A line whose end is not in the piece waits for the next piece (`ct.wait_at`; `ct.last` when it is a
-    short line that has ended), unless it is longer than any line of a key block (_DLP_PEM_OPEN): then it is replaced
-    as it comes. `dry` reads bytes that have gone out already: nothing waits. `let_go` reads what waited when the wait
-    has ended: a line of which _DLP_PEM_LINE characters have been read is replaced as far as it has come; a shorter
-    start of a line, and more of a line that began as written (`ct.clear`), goes out as written, and the rest of
-    that line with it. Positions of the bytes to replace are
-    added to `ranges` in pairs. Returns how many bytes of `buf` were read as key material; `ct.stop` says that the
-    continuation is over."""
-    ln, skip, esc, pad = ct.ln, ct.skip, ct.esc, ct.pad
-    rs = -1        # where the line being read starts in this piece, -1 when nothing of it has been read
-    cnt = 0
-    ss = se = -1   # a short line that has ended, and where it ended
-    stop_at = -1
-    ct.wait_at = -1
-    ct.stop = False
-    ct.last = False
-    b64 = _DLP_B64
-    j = frm
-    while j < lim:
-        b = buf[j]
-        end = -1   # this byte ends a line: where the line's characters end
-        if esc:
-            esc = False
-            if b == 110 or b == 114:
-                end = j - 1 if j > frm else frm
-            elif b == 47 and not pad and ss < 0:
-                if rs < 0:
-                    rs = j - 1 if j > frm else j + 1
-                cnt += 1
-                j += 1
-                continue
-            else:
-                stop_at = j - 1 if j > frm else frm
-                break
-        elif b == 92:
-            esc = True
-            j += 1
-            continue
-        elif b == 10 or b == 13:
-            end = j
-        if end >= 0:
-            if rs >= 0 and not skip:
-                if ln + cnt >= _DLP_PEM_LINE:
-                    ranges.append(rs)
-                    ranges.append(end)
-                else:
-                    ss, se = rs, end
-            rs = -1
-            cnt = 0
-            ln = 0
-            skip = False
-            pad = False
-            ct.clear = False
-            j += 1
-            continue
-        if ss >= 0:
-            # after a short line only the END line can follow
-            if b == 45:
-                ranges.append(ss)
-                ranges.append(se)
-                ss = -1
-            stop_at = j
-            break
-        if b64[b] and not pad:
-            if rs < 0:
-                rs = j
-            cnt += 1
-            j += 1
-            continue
-        if b == 61:
-            if rs < 0:
-                rs = j
-            pad = True
-            j += 1
-            continue
-        stop_at = j
-        break
-    if stop_at >= 0:
-        # not key material: the line stays as written, and the rules look at it again
-        ct.stop = True
-        if 0 <= rs < stop_at:
-            stop_at = rs
-        return ss if 0 <= ss < stop_at else stop_at
-    if lim < len(buf):
-        # the longest key that is followed has been read
-        ct.stop = True
-        return min(rs, lim) if rs >= 0 and not skip else lim
-    if rs >= 0 and not skip and not dry:
-        if (not ct.clear and ln + cnt >= _DLP_PEM_LINE) if let_go else ln + cnt >= _DLP_PEM_OPEN:
-            ranges.append(rs)
-            ranges.append(lim - 1 if esc else lim)
-        elif let_go:
-            skip = True
-        elif not final:
-            ct.wait_at = rs if rs < lim else lim
-            esc = False
-            pad = False
-            cnt = 0
-    elif ss >= 0 and not final and not let_go:
-        ct.wait_at = ss
-        ct.last = True
-        esc = False
-    # What waits is never more than a line and a half: beyond that it is not a line of a key block.
-    if ct.wait_at >= 0 and lim - ct.wait_at > _DLP_PEM_WAIT:
-        at = ct.wait_at
-        ct.wait_at = -1
-        ct.stop = True
-        return at
-    if dry:
-        ct.clear = ln + cnt > 0   # the line that was being written when the wait ended began as written
-    ct.ln = ln + cnt
-    ct.skip = skip
-    ct.esc = esc
-    ct.pad = pad
-    return ct.wait_at if ct.wait_at >= 0 else lim
-
-
-class _DlpState:
-    __slots__ = ("ip", "clock", "carry", "held", "cont", "tail", "scanned", "spent", "done", "changed", "found", "partial", "why", "counted", "m")
-
-    def __init__(self, ip: str, clock):
-        self.ip = ip
-        self.clock = clock
-        self.carry = b""
-        self.held = None              # the entry whose candidate is the carry
-        self.cont = None              # a value that went out in part: what follows of it is replaced
-        self.tail = b"\x00\x00\x00\x00"   # the last four bytes passed on (context for the checks at the start of a piece)
-        self.scanned = 0
-        self.spent = 0.0
-        self.done = False
-        self.changed = False
-        self.found: dict | None = None
-        self.partial = 0
-        self.why = ""
-        self.counted = False
-        self.m = (0, 0, 0)            # the span of the last hit, and where to go on
-
-
-_DLP_NO, _DLP_NEED, _DLP_HIT = 0, 1, 2
-
-
-class _DlpEngine:
-    """A policy section made ready for use."""
-
-    __slots__ = ("mode", "swap", "ct", "max_scan", "budget_s", "skip", "rules", "_salt", "_key", "_pfx_u", "_canary_in", "_mint", "_by_first",
-                 "_pairs", "_luhn", "_literals", "_first_rx", "_maxlen", "_fill", "skipped")
-
-    def __init__(self, value: dict, mode: str, key: bytes, pfx_u: str, canary_in, mint, vault=None, allow=(), limits=None, ct_may=_DLP_CT_MAY, env_swap=False):
-        self.mode = mode
-        self.swap = mode == "swap"
-        self.skipped = None
-        # The lower of what the policy says and what is allowed here; a kind of content outside the allowed ones is left out.
-        lim = limits or {k: v[2] for k, v in _DLP_LIMITS.items()}
-        self.ct = tuple(x for x in value["ct"] if x.startswith(tuple(ct_may)))
-        self.max_scan = min(value["max_scan"], lim["max_scan"])
-        self.budget_s = min(value["budget_us"], lim["budget_us"]) / 1e6
-        self.skip = tuple(dict.fromkeys(list(value["skip"]) + list(allow)))
-        self.rules = len(value["rules"])
-        self._salt = value["salt"]
-        self._key = key
-        self._pfx_u = pfx_u.encode()
-        self._canary_in = canary_in
-        self._mint = mint
-        self._luhn = None
-        self._fill: dict = {}
-        exact: list = []
-        anchored: list = []
-        for r in value["rules"]:
-            k = r["kind"]
-            if k == "vault":
-                if vault is not None:
-                    # An environment value is counted; it is replaced only where the operator asked for that as well.
-                    vr = r if env_swap else dict(r, act="detect")
-                    exact.extend(_DlpEnt(v, "vault", vr) for v in vault._v)
-            elif k in ("prefix_token", "fixed_token"):
-                anchored.append(_DlpEnt(r["anchor"].encode(), "fixed" if k == "fixed_token" else "prefix", r, r["charset"]))
-            elif k == "uri_password":
-                anchored.extend(_DlpEnt((sc + "://").encode(), "uri", r) for sc in r["schemes"])
-            elif k == "pem_block":
-                anchored.append(_DlpEnt(b"-----BEGIN ", "pem", r))
-            elif k == "luhn_card":
-                self._luhn = r
-        # Exact values first, then the longest prefix first; the order rules were given in breaks ties.
-        anchored.sort(key=lambda e: -len(e.a))
-        ents = exact + anchored
-        by_first: list = [None] * 256
-        for e in ents:
-            if by_first[e.a[0]] is None:
-                by_first[e.a[0]] = []
-            by_first[e.a[0]].append(e)
-        self._by_first = by_first
-        self._pairs = frozenset(e.a[:2] for e in ents)
-        # How far from the end of a piece a candidate can start and still be unfinished there.
-        self._maxlen = max([len(e.a) for e in ents] + [4] + ([40] if self._luhn is not None else []))
-        self._literals = tuple(sorted({e.a for e in ents}))
-        firsts = bytes(sorted({e.a[0] for e in ents}))
-        self._first_rx = re.compile(b"[" + re.escape(firsts) + (b"2-6" if self._luhn is not None else b"") + _DLP_BINARY_CLASS + b"]")
-
-    def __repr__(self) -> str:
-        return f"[dlp {self.mode}, {self.rules} rule(s)]"
-
-    __str__ = __repr__
-
-    def __reduce__(self):
-        raise TypeError("not serialisable")
-
-    def begin(self, ip: str, clock=time.perf_counter) -> _DlpState:
-        return _DlpState(ip, clock)
-
-    def _filler(self, rule: dict, n: int, alpha: bytes) -> bytes:
-        """Deterministic for (salt, rule, length); the value being replaced is never an input."""
-        k = (rule["id"], n, len(alpha))
-        out = self._fill.get(k)
-        if out is not None:
-            return out
-        buf = bytearray()
-        ctr = 0
-        m = len(alpha)
-        while len(buf) < n:
-            blk = hmac.new(self._key, f"{self._salt}|{rule['id']}|{n}|{ctr}".encode(), hashlib.sha256).digest()
-            buf.extend(alpha[b % m] for b in blk)
-            ctr += 1
-        out = bytes(buf[:n])
-        if len(self._fill) >= 256:
-            self._fill.clear()
-        self._fill[k] = out
-        return out
-
-    @staticmethod
-    def _back(st: _DlpState, buf, i: int, k: int) -> int:
-        """Byte `k` places before position i (k >= 1), 0 when there is none."""
-        p = i - k
-        if p >= 0:
-            return buf[p]
-        return st.tail[4 + p] if p >= -4 else 0
-
-    @staticmethod
-    def _anchor(buf, i: int, n: int, final: bool, a: bytes) -> int:
-        have = n - i
-        if have < len(a):
-            if buf[i:n] != a[:have]:
-                return _DLP_NO
-            return _DLP_NO if final else _DLP_NEED
-        return _DLP_HIT if buf.startswith(a, i) else _DLP_NO
-
-    def _token(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
-        r = self._anchor(buf, i, n, final, ent.a)
-        if r != _DLP_HIT:
-            return r
-        p = self._back(st, buf, i, 1)
-        if _DLP_ALNUM[p] or ent.set[p]:
-            return _DLP_NO
-        rule = ent.rule
-        limit = i + rule["max"]
-        j0 = i + len(ent.a)
-        j = ent.run.match(buf, j0, min(n, limit + 1)).end()
-        if j > limit:
-            return _DLP_NO           # longer than any value of this rule
-        if j == n and not final:
-            return _DLP_NEED
-        if j - i < rule["min"]:
-            return _DLP_NO
-        # A real key mixes letters and digits; a word or an identifier made of letters only is not one.
-        if ent.mixed and not (_DLP_DIGIT_RX.search(buf, j0, j) and _DLP_LETTER_RX.search(buf, j0, j)):
-            return _DLP_NO
-        st.m = (i, j, j)
-        return _DLP_HIT
-
-    def _uri(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
-        r = self._anchor(buf, i, n, final, ent.a)
-        if r != _DLP_HIT:
-            return r
-        p = self._back(st, buf, i, 1)
-        if _DLP_ALNUM[p] or p in (43, 45, 46):
-            return _DLP_NO
-        s = i + len(ent.a)
-        j = _DLP_URI_RUN_RX.match(buf, s, min(n, s + _DLP_URI_SPAN)).end()
-        if j == n and j - s < _DLP_URI_SPAN and not final:
-            return _DLP_NEED
-        colon = buf.find(b":", s, j)
-        last = buf.rfind(b"@", s, j)
-        if last < 0 or colon < 0 or colon > last:
-            return _DLP_NO
-        # The password ends at the @ that has a host after it. In a list of hosts a later @ belongs to another host,
-        # so the first such @ is tried first; a password can hold an @ itself, so the last @ is tried after it.
-        m = _DLP_URI_AT_RX.search(buf, colon + 1, j)
-        at = m.start() if m is not None else -1
-        if at >= 0 and at != last and not self._password(buf, colon, at, j, _DLP_URI_SPAN):
-            at = -1
-        if at < 0:
-            at = last
-            if not self._password(buf, colon, at, j, 128):
-                return _DLP_NO
-        elif at == last and not self._password(buf, colon, at, j, _DLP_URI_SPAN):
-            return _DLP_NO
-        st.m = (colon + 1, at, at)
-        return _DLP_HIT
-
-    @staticmethod
-    def _password(buf, colon: int, at: int, j: int, most: int) -> bool:
-        """Whether the bytes between `colon` and `at` read like a password: 8 to `most` bytes, no placeholder, no plain
-        word, and something after the @."""
-        ln = at - colon - 1
-        if at + 1 >= j or ln < 8 or ln > most:
-            return False
-        if buf[colon + 1] in (36, 123, 37, 91, 42, 40):   # a placeholder: $VAR {x} %s [x] *** (x)
-            return False
-        # so long, it may be a list of hosts with a user name at its end: a port is one to five digits and then
-        # anything but a letter or a digit
-        if ln > 128 and _DLP_PORT_RX.match(buf, colon + 1, at + 1):
-            return False
-        if ln < 16:
-            classes = ((1 if _DLP_LOWER_RX.search(buf, colon + 1, at) else 0) | (2 if _DLP_UPPER_RX.search(buf, colon + 1, at) else 0)
-                       | (4 if _DLP_DIGIT_RX.search(buf, colon + 1, at) else 0) | (8 if _DLP_OTHER_RX.search(buf, colon + 1, at) else 0))
-            if classes in (1, 2, 4, 8):                   # a plain word
-                return False
-        return True
-
-    def _pem(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
-        r = self._anchor(buf, i, n, final, ent.a)
-        if r != _DLP_HIT:
-            return r
-        j0 = i + 11
-        j = _DLP_LABEL_RX.match(buf, j0, min(n, j0 + 49)).end()
-        if j == n:
-            return _DLP_NO if final else _DLP_NEED
-        if buf[j] != 45 or j - j0 < 11 or j - j0 > 48:
-            return _DLP_NO
-        if buf[j - 11:j] != b"PRIVATE KEY":
-            return _DLP_NO
-        for k in range(5):
-            if j + k >= n:
-                return _DLP_NO if final else _DLP_NEED
-            if buf[j + k] != 45:
-                return _DLP_NO
-        body = j + 5
-        cap = i + _DLP_PEM_MAX
-        # The end is looked for within the longest block that is looked at, never to the end of the piece.
-        e = buf.find(b"-----END ", body, min(n, cap + 9))
-        if e < 0 or e + 9 > cap:
-            if e < 0 and n < cap and not final:
-                # Not complete yet. Give up early when what has arrived cannot be the body of a key.
-                return _DLP_NEED if _DLP_PEM_PART_RX.match(buf, body, n).end() == n else _DLP_NO
-            return _DLP_NO
-        plain = _DLP_ESC_RX.sub(b"", bytes(buf[body:e]))   # without escaped line breaks (a key inside a JSON string)
-        rest = plain.translate(None, b"=\n\r ")
-        if rest.translate(None, _DLP_ALPHABETS["b64"]):
-            return _DLP_NO
-        # A body of 100 characters or more is a key. A shorter one (the keys of the short curves: 64 characters) is
-        # one only when it is a whole key: see _dlp_key_whole.
-        if len(rest) < 100 and not (len(rest) >= _DLP_PEM_SHORT and _dlp_key_whole(rest)):
-            return _DLP_NO
-        st.m = (body, e, e)
-        return _DLP_HIT
-
-    def _vault(self, st, buf, i: int, n: int, final: bool, ent: _DlpEnt) -> int:
-        r = self._anchor(buf, i, n, final, ent.a)
-        if r == _DLP_HIT:
-            st.m = (i, i + len(ent.a), i + len(ent.a))
-        return r
-
-    def _card(self, st, buf, i: int, n: int, final: bool) -> int:
-        """A payment card number: 13 to 19 digits, alone or in groups divided by single spaces or hyphens, that passes
-        the check-digit test. A bare number in JSON (an id, a timestamp) is not looked at."""
-        first = buf[i]
-        if first < 50 or first > 54 or _DLP_NOT_BEFORE_CARD[self._back(st, buf, i, 1)]:
-            return _DLP_NO
-        j = i
-        ds: list = []
-        sizes: list = []
-        sep_ch = 0
-        group = 0
-        groups_ok = True
-        same = True
-        stop = min(n, i + 40)
-        while j < stop:
-            b = buf[j]
-            if 48 <= b <= 57:
-                if len(ds) >= 20:
-                    return _DLP_NO
-                ds.append(b - 48)
-                if b != first:
-                    same = False
-                group += 1
-            elif b == 32 or b == 45:
-                if j + 1 >= n:
-                    if not final:
-                        return _DLP_NEED
-                    break
-                nb = buf[j + 1]
-                if not 48 <= nb <= 57:
-                    break
-                if sep_ch and sep_ch != b:
-                    groups_ok = False
-                sep_ch = b
-                sizes.append(group)
-                group = 0
-            else:
-                break
-            j += 1
-        if j == n and not final:
-            return _DLP_NEED
-        if j == i + 40 and j < n:
-            return _DLP_NO
-        if j < n:
-            b = buf[j]
-            if _DLP_ALNUM[b] or b == 95 or b >= 128:
-                return _DLP_NO
-        digits = len(ds)
-        if digits < 13 or digits > 19 or same:
-            return _DLP_NO
-        if sizes:
-            sizes.append(group)
-            if not groups_ok or len(sizes) > 5:
-                return _DLP_NO
-            fours = all(x == 4 for x in sizes[:-1]) and 1 <= sizes[-1] <= 4
-            amex = len(sizes) == 3 and sizes[0] == 4 and sizes[1] == 6 and sizes[2] in (4, 5)
-            if not (fours or amex):
-                return _DLP_NO
-        else:
-            # No separators: a number right after `:`, `,` or `[` is a JSON number, not text.
-            q = 0
-            for k in range(1, 5):
-                q = self._back(st, buf, i, k)
-                if q not in (32, 9, 10, 13):
-                    break
-            if q in (58, 44, 91):
-                return _DLP_NO
-        total = 0
-        dbl = False
-        for d in reversed(ds):
-            if dbl:
-                d *= 2
-                if d > 9:
-                    d -= 9
-            total += d
-            dbl = not dbl
-        if total % 10:
-            return _DLP_NO
-        st.m = (i, j, j)
-        return _DLP_HIT
-
-    def _replacement(self, st, buf, ent, rule: dict, s: int, e: int):
-        """(made-up bytes or None when the value is only counted, what was done)."""
-        act = rule["act"] if self.swap else "detect"
-        if act == "detect":
-            return None, "detect"
-        n = e - s
-        typ = ent.type if ent is not None else "card"
-        rep = bytearray(buf[s:e])
-        if typ == "card":
-            total = sum(1 for b in rep if 48 <= b <= 57)
-            seen = 0
-            for k in range(n):
-                if 48 <= rep[k] <= 57:
-                    if 6 <= seen < total - 4:
-                        rep[k] = _DLP_STAR
-                    seen += 1
-            return rep, "mask"
-        if typ == "pem":
-            fill = None if act == "mask" else self._filler(rule, n, _DLP_ALPHABETS["b64"])
-            k = 0
-            while k < n:
-                if rep[k] == 92:
-                    k += 2
-                    continue
-                if _DLP_B64[rep[k]]:
-                    rep[k] = fill[k] if fill is not None else _DLP_STAR
-                k += 1
-            return rep, ("mask" if act == "mask" else "untracked")
-        head = len(ent.a) if typ in ("prefix", "fixed") else 0
-        body = n - head
-        if act == "mask":
-            keep = 4 if head else 0
-            for k in range(head, n - keep):
-                rep[k] = _DLP_STAR
-            return rep, "mask"
-        alpha = ent.alpha if head else _DLP_ALPHABETS["b62"]
-        if body >= 37 and (ent.canary if head else True):
-            canary = self._mint(st.ip).encode("latin1")
-            if len(canary) != 37:
-                return None, "detect"
-            rep[head:head + 37] = canary
-            rep[head + 37:] = self._filler(rule, body - 37, alpha)
-            return rep, "swap"
-        rep[head:] = self._filler(rule, body, alpha)
-        return rep, "untracked"
-
-    def _candidates(self, buf, lo: int, hi: int, lim: int) -> list:
-        """Positions in [lo, hi) where something may start, in order: a whole prefix, the shape of a card number, or a
-        byte that text never holds (nothing after the first of those)."""
-        found: set = set()
-        kinds = bytes(buf[lo:lim]).translate(_DLP_KIND)
-        b = kinds.find(b"b")
-        if 0 <= b < hi - lo:
-            hi = lo + b + 1
-            found.add(lo + b)
-        find = buf.find
-        for a in self._literals:
-            j = find(a, lo, lim)
-            while 0 <= j < hi:
-                found.add(j)
-                j = find(a, j + 1, lim)
-        if self._luhn is not None:
-            for shape in _DLP_CARD_SHAPES:
-                j = kinds.find(shape)
-                while 0 <= j < hi - lo:
-                    found.add(lo + j)
-                    j = kinds.find(shape, j + 1)
-        return sorted(found)
-
-    def _match_at(self, st, buf, i: int, n: int, final: bool):
-        """What starts at position i: (_DLP_NO | _DLP_NEED | _DLP_HIT, entry). The checks run in a fixed order and
-        the first that does not say no decides."""
-        b = buf[i]
-        ents = self._by_first[b]
-        if ents is not None and (i + 1 >= n or bytes(buf[i:i + 2]) in self._pairs):
-            for ent in ents:
-                t = ent.type
-                res = (self._vault if t == "vault" else self._uri if t == "uri" else self._pem if t == "pem" else self._token)(st, buf, i, n, final, ent)
-                if res != _DLP_NO:
-                    return res, ent
-        if self._luhn is not None and 48 <= b <= 57:
-            return self._card(st, buf, i, n, final), None
-        return _DLP_NO, None
-
-    def feed(self, st: _DlpState, chunk, final: bool):
-        """One piece of a response. Returns the bytes to pass on now (the very object that was given when nothing was
-        held or replaced). `final` ends the response."""
-        if st.done:
-            return chunk
-        raw = chunk
-        try:
-            t0 = st.clock()
-            buf = chunk
-            if st.carry:
-                raw = buf = (st.carry + chunk) if chunk else st.carry
-                st.carry = b""
-            if not buf:
-                return buf
-            st.held = None
-            # The first part of a value went out when the wait for the rest ended (see release). What follows of that
-            # value is replaced here, so that the two parts do not add up to the value.
-            cont = st.cont
-            frm = 0        # bytes read as the rest of a key block: the rules below do not look at them again
-            wait_at = -1   # a line of a key block that has only just begun waits for the next piece
-            if cont is not None and cont.pem:
-                ranges: list = []
-                frm = _dlp_pem_go(cont, buf, 0, min(len(buf), cont.left), final, ranges)
-                if ranges:
-                    if not isinstance(buf, bytearray):
-                        buf = bytearray(buf)
-                    fill = None if cont.mask else self._filler(cont.rule, frm, cont.alpha)
-                    b64 = _DLP_B64
-                    for r in range(0, len(ranges), 2):
-                        k = ranges[r]
-                        e = ranges[r + 1]
-                        while k < e:
-                            if buf[k] == 92:
-                                k += 1
-                            elif b64[buf[k]]:
-                                buf[k] = _DLP_STAR if fill is None else fill[k]
-                            k += 1
-                    st.changed = True
-                cont.left -= frm
-                wait_at = cont.wait_at
-                if cont.stop or cont.left <= 0:
-                    st.cont = None
-                    wait_at = -1
-            elif cont is not None:
-                lim = min(len(buf), cont.left)
-                rest = cont.rest
-                if rest is not None:
-                    # A value the operator named is known: only its own remaining bytes are replaced.
-                    j = 0
-                    at = cont.at
-                    while j < lim and buf[j] == rest[at + j]:
-                        j += 1
-                    cont.at = at + j
-                else:
-                    j = cont.ok.match(buf, 0, lim).end()
-                is_open = j == len(buf)   # the end of the value is not in this piece
-                if j > 0 and ((is_open or cont.at == len(rest)) if rest is not None else (is_open or cont.len + j >= cont.min)):
-                    if not isinstance(buf, bytearray):
-                        buf = bytearray(buf)
-                    fill = None if cont.mask else self._filler(cont.rule, j, cont.alpha)
-                    # White space stays, and so does a backslash with the character after it (a line end inside a JSON string).
-                    esc = cont.esc
-                    for k in range(j):
-                        if esc:
-                            esc = False
-                        elif buf[k] == 92:
-                            esc = True
-                        elif buf[k] > 32:
-                            buf[k] = _DLP_STAR if fill is None else fill[k]
-                    cont.esc = esc
-                    st.changed = True
-                cont.len += j
-                cont.left -= j
-                if not is_open or cont.left <= 0:
-                    st.cont = None
-            total = len(buf)
-            n = total
-            as_end = final
-            # Past the size limit the rest of the response is not looked at.
-            if st.scanned + n > self.max_scan:
-                n = max(0, self.max_scan - st.scanned)
-                as_end = True
-                st.done = True
-                st.why = "size"
-            if wait_at >= 0 and not st.done:
-                n = wait_at
-            hold = -1
-            pos = frm
-            check = 16384
-            looked = 0
-            maxlen = self._maxlen
-            tail_start = max(0, n - (maxlen - 1))
-            tail_it = None
-            cands: list = []
-            ci = 0
-            w_end = 0
-            while pos < n:
-                # Where the next candidate is. Up to `tail_start` a candidate is a whole prefix (or the shape of a card
-                # number), found by plain searches over a window of the piece; in the last bytes of the piece half a
-                # prefix counts too, so every position is asked.
-                if pos < tail_start:
-                    if ci >= len(cands):
-                        if pos >= check:
-                            check = pos + 16384
-                            if st.spent + (st.clock() - t0) > self.budget_s:
-                                st.done = True
-                                st.why = "budget"
-                                break
-                        if pos < w_end:
-                            pos = w_end
-                            continue
-                        w_end = min(tail_start, pos + 65536)
-                        cands = self._candidates(buf, pos, w_end, min(n, w_end + maxlen))
-                        ci = 0
-                        continue
-                    i = cands[ci]
-                    ci += 1
-                    if i < pos:
-                        continue
-                else:
-                    if tail_it is None:
-                        tail_it = self._first_rx.finditer(buf, pos, n)
-                    m = next(tail_it, None)
-                    if m is None:
-                        break
-                    i = m.start()
-                    if i < pos:
-                        continue
-                b = buf[i]
-                if b < 32 and b not in (9, 10, 12, 13, 27) or b in (0xC0, 0xC1) or b >= 0xF5:
-                    st.done = True
-                    st.why = "binary"
-                    break
-                # The time spent on this response is looked at every 16 KiB and every 32 candidates, inside a piece too.
-                looked += 1
-                if i >= check or looked >= 32:
-                    looked = 0
-                    check = i + 16384
-                    if st.spent + (st.clock() - t0) > self.budget_s:
-                        st.done = True
-                        st.why = "budget"
-                        break
-                res, ent = self._match_at(st, buf, i, n, as_end)
-                if res == _DLP_NO:
-                    pos = i + 1
-                    continue
-                if res == _DLP_NEED:
-                    hold = i
-                    st.held = ent if ent is not None else _DLP_CARD_ENT
-                    break
-                rule = ent.rule if ent is not None else self._luhn
-                s, e, nxt = st.m
-                # A value this engine issued itself (a canary from a decoy or from an earlier swap) is left alone.
-                mine = ent is not None and ent.type != "pem" and buf.find(self._pfx_u, s, e) >= 0 and self._canary_in(bytes(buf[s:e]).decode("latin1")) != ""
-                if not mine:
-                    rep, act = self._replacement(st, buf, ent, rule, s, e)
-                    if rep is not None and len(rep) == e - s:
-                        if not isinstance(buf, bytearray):
-                            buf = bytearray(buf)
-                        buf[s:e] = rep
-                        st.changed = True
-                    else:
-                        act = "detect"
-                    if st.found is None:
-                        st.found = {}
-                    key = (rule["id"], act)
-                    cur = st.found.get(key)
-                    if cur is not None:
-                        cur["n"] += 1
-                    else:
-                        st.found[key] = {"rule": rule["id"], "cls": rule["cls"], "act": act, "n": 1}
-                pos = nxt if nxt > i else i + 1
-            st.scanned += n
-            st.spent += st.clock() - t0
-            if not st.done and st.spent > self.budget_s:
-                st.done = True
-                st.why = "budget"
-            if st.done or hold < 0:
-                hold = wait_at if wait_at >= 0 and not st.done else total
-            if hold < total:
-                st.carry = bytes(buf[hold:])
-            if hold == total and buf is chunk:
-                out = chunk
-            else:
-                out = bytes(buf[:hold]) if hold < total or isinstance(buf, bytearray) else buf
-            if hold:
-                st.tail = (st.tail + bytes(buf[max(0, hold - 4):hold]))[-4:]
-            return out
-        except Exception:
-            st.done = True
-            st.why = "error"
-            st.carry = b""
-            return raw
-
-    @staticmethod
-    def _started(held, c: bytes) -> bool:
-        """Whether what waited (`c`) is the start of a value beyond doubt, not text that mentions one or begins like one:
-        a key block with its first line, a line end and 32 characters of key material (small letters, capitals and digits among them); a prefixed value with its prefix
-        and eight characters of more than one kind; a value the operator named with twelve characters; an address with
-        eight characters of a password that is no plain word, port number or placeholder. A card number is never taken
-        as begun: its check digit comes last."""
-        typ = held.type
-        if typ == "pem":
-            j = c.find(b"PRIVATE KEY-----")
-            if j < 11:
-                return False
-            j += 16
-            body = j
-            n = len(c)
-            # the line end: CR, LF, or the two characters \r, \n of a key inside a JSON string
-            while j < n:
-                if c[j] == 13 or c[j] == 10:
-                    j += 1
-                elif c[j] == 92 and j + 1 < n and (c[j + 1] == 110 or c[j + 1] == 114):
-                    j += 2
-                else:
-                    break
-            if j == body:
-                return False
-            # key material mixes small letters, capitals and digits; a row of x, a hash in hex, a path or words do not
-            k = _DLP_B64_RUN_RX.match(c, j, min(n, j + 128)).end()
-            return k - j >= 32 and _DLP_LOWER_RX.search(c, j, k) is not None and _DLP_UPPER_RX.search(c, j, k) is not None and _DLP_DIGIT_RX.search(c, j, k) is not None
-        if typ == "vault":
-            return 12 <= len(c) < len(held.a)
-        if typ == "prefix" or typ == "fixed":
-            a = len(held.a)
-            if len(c) < a + 8:
-                return False
-            # a word or a name in one kind of letter is not a value: two of lower case, upper case and digits are needed
-            return ((1 if _DLP_LOWER_RX.search(c, a) else 0) + (1 if _DLP_UPPER_RX.search(c, a) else 0) + (1 if _DLP_DIGIT_RX.search(c, a) else 0)) >= 2
-        if typ == "uri":
-            at = c.find(b"://")
-            # a host in brackets is an IPv6 address: the colons in it divide numbers, not a user name from a password
-            colon = -1 if at < 0 or c[at + 3:at + 4] == b"[" else c.find(b":", at + 3)
-            # with the @ in what waited, the password was whole and has been looked at
-            if colon < 0 or c.find(b"@", colon) >= 0:
-                return False
-            ln = len(c) - colon - 1
-            if ln < 8 or c[colon + 1] in (36, 123, 37, 91, 42, 40):   # a placeholder: $VAR {x} %s [x] *** (x)
-                return False
-            # a port: one to five digits and then anything but a letter or a digit (the next host of a list of hosts)
-            if _DLP_PORT_RX.match(c, colon + 1):
-                return False
-            if ln < 16:
-                classes = ((1 if _DLP_LOWER_RX.search(c, colon + 1) else 0) | (2 if _DLP_UPPER_RX.search(c, colon + 1) else 0)
-                           | (4 if _DLP_DIGIT_RX.search(c, colon + 1) else 0) | (8 if _DLP_OTHER_RX.search(c, colon + 1) else 0))
-                return classes not in (1, 2, 4, 8)
-            return True
-        return False
-
-    def release(self, st: _DlpState):
-        """What is still waiting goes out (the next piece did not come in time). It is looked at as if the response
-        ended here, and when its rule replaces values, the rest of the value is replaced when it comes (see feed): a
-        value written in two pieces with a pause between them does not go out whole. Never raises."""
-        c = st.carry
-        held = st.held
-        st.carry = b""
-        st.held = None
-        if not c:
-            return c
-        st.partial += 1
-        try:
-            rule = (held.rule or self._luhn) if held is not None else None
-            # The start of a line of a key block waited (see _dlp_pem_go, `let_go`).
-            if held is None and st.cont is not None and st.cont.pem:
-                ct = st.cont
-                if ct.last or st.done:
-                    st.cont = None
-                else:
-                    ranges: list = []
-                    _dlp_pem_go(ct, c, 0, len(c), False, ranges, False, True)
-                    if ranges:
-                        fill = None if ct.mask else self._filler(ct.rule, len(c), ct.alpha)
-                        out_c = bytearray(c)
-                        b64 = _DLP_B64
-                        for r in range(0, len(ranges), 2):
-                            k = ranges[r]
-                            e = ranges[r + 1]
-                            while k < e:
-                                if out_c[k] == 92:
-                                    k += 1
-                                elif b64[out_c[k]]:
-                                    out_c[k] = _DLP_STAR if fill is None else fill[k]
-                                k += 1
-                        c = bytes(out_c)
-                        st.changed = True
-                    ct.left -= len(c)
-                    if ct.stop or ct.left <= 0:
-                        st.cont = None
-            # Digits that waited are let go as they are: whether they are a card number depends on the digits still to come.
-            if rule is None or not self.swap or rule["act"] == "detect" or st.done or held.type == "card":
-                st.tail = (st.tail + c[-4:])[-4:]
-                return c
-            st.carry = c
-            out = self.feed(st, b"", True)
-            waited = out   # what waited, as the last look left it (the Node.js engine looks at the same bytes: a value it replaced is read as replaced)
-            if st.carry:
-                out = (out + st.carry) if out else st.carry
-                st.carry = b""
-            st.held = None
-            # What follows is replaced only when what waited is the start of a value beyond doubt: a piece that merely
-            # ends with the first characters of a rule (a hyphen, the first letter of a prefix) is ordinary text.
-            if not st.done and self._started(held, waited):
-                typ = held.type
-                if typ == "pem":
-                    # What waited is read once more the way what follows will be read: when it already ends in
-                    # something that is not key material (a sentence, the END line), nothing follows.
-                    # A key block is followed as far as a whole one is looked at, no further.
-                    ct = _DlpCont(rule, None, _DLP_ALPHABETS["b64"], rule["act"] == "mask", len(c), 0, _DLP_PEM_MAX - len(c))
-                    ct.pem = True
-                    _dlp_pem_go(ct, waited, waited.find(b"PRIVATE KEY-----") + 16, len(waited), False, [], True)
-                    if not ct.stop and not ct.last and ct.left > 0:
-                        st.cont = ct
-                    return out
-                # a prefixed value goes on in the characters its rule names, nothing else
-                st.cont = _DlpCont(rule, held.run if (typ == "prefix" or typ == "fixed") and held.run is not None else _DLP_GOES_ON,
-                                   held.alpha or _DLP_ALPHABETS["b62"],
-                                   rule["act"] == "mask", len(c),
-                                   (rule.get("min") or 0) if typ in ("prefix", "fixed") else 0,
-                                   # as far as the longest value of the rule goes, no further
-                                   len(held.a) - len(c) if typ == "vault" else _DLP_URI_SPAN if typ == "uri" else max(0, (rule.get("max") or 0) - len(c)),
-                                   held.a if typ == "vault" else None,
-                                   len(waited) > 0 and waited[-1] == 92 and not (len(waited) > 1 and waited[-2] == 92))
-            return out
-        except Exception:
-            st.done = True
-            st.why = "error"
-            st.carry = b""
-            st.cont = None
-            return c
-
-
-def _dlp_target(eng: _DlpEngine, status: int, header, path: str = "") -> bool:
-    """Whether a response is looked at, decided once from its status line and headers (`header(name)` -> lower-case
-    value or ''). `path` is the request path: a script, a style sheet or an SVG image is left alone when the
-    response says it is one. The path alone decides nothing, because whoever sends the request chooses it."""
-    if status < 200 or status in (204, 206, 304):
-        return False
-    ct = header("content-type")
-    if not ct or not ct.startswith(eng.ct) or _DLP_UTF16_RX.search(ct):
-        return False
-    if path and len(path) <= _MAX_PATH:
-        m = _DLP_STATIC_RX.search(path.lower())
-        if m is not None and _DLP_STATIC_CT_RX[m.group(1)].match(ct.strip()):
-            return False
-    ce = header("content-encoding")
-    if ce and ce != "identity":
-        # Compressed by the application (a compression middleware mounted after this one): not looked at, and counted.
-        if eng.skipped is not None:
-            eng.skipped["encoded"] = eng.skipped.get("encoded", 0) + 1
-        return False
-    if header("content-range") or header("content-disposition").startswith("attachment"):
-        return False
-    return True
-
-
-def _dlp_usage(s):
-    w = s._dlp_n["win"]
-    s._dlp_n["win"] = {"scanned": 0, "hits": 0, "swapped": 0, "skipped_budget": 0}
-    return w if (w["scanned"] or w["hits"]) else None
-
-
-def _dlp_clear(s) -> None:
-    s._dlp = None
-
-
-# ---- Follow-up pages for a quarantined client (the `maze` policy section) ---------------------------------------------
-# A decoy can carry one more line: a link, signed for the address that was given the decoy. When that address
-# (already quarantined by then) follows the link, it gets another made-up document with more links, and so on: a
-# client that keeps following them spends its requests and its time on pages that lead nowhere. That is all this
-# does. It only ever answers a request that reached this server; it connects to nothing and sends nothing anywhere.
-#
-# Who gets such a page: a quarantined address, alone (not narrowed to a forwarded client or a User-Agent), holding
-# a link this installation signed in the last 24 hours. "Quarantined" is the local quarantine of this process, or
-# the link itself while it is younger than a quarantine lasts and signed for this very address: it is only ever
-# put into a decoy for an address that was quarantined in the same moment, so it says that another worker with the
-# same seed holds that quarantine. Known crawlers, the allow-list, `is_protected` callers, private addresses and
-# requests with the QA token never get a page, and a link that does not verify is passed to the application
-# without a trace. Following a link quarantines nobody.
-#
-# It is off unless the operator switches it on (`maze` / REDME_SHIELD_MAZE) and the rule server sends the section,
-# and a policy can only lower what the operator chose. A policy describes pages as data: a shape and a format from
-# the fixed lists below, field names and field kinds. The renderers below are the only code that writes a page;
-# there is no markup, script or address in a policy, and a link in a page can only point back into these pages.
-# Every limit has a fixed maximum here (_MAZE_LIMITS); over a limit the answer is the ordinary refusal.
-# A slow download is written only where a waiting response holds no worker (the ASGI middleware, on asyncio). The
-# WSGI middleware never writes one: a link to one gets an ordinary page there.
-_MAZE_CAP = "maze1"
-_CHAIN_CAP = "chain1"
-_MAZE_MODES = ("off", "observe", "on")
-_MAZE_TPL_MAX = 64
-_MAZE_FIELDS_MAX = 24
-_MAZE_WORDS_MAX = 512
-_MAZE_CENTRAL_MAX = 32
-_MAZE_SECTION_BYTES = 64 * 1024
-# name: (lowest, fixed maximum, value used when the operator names none)
-_MAZE_LIMITS = {
-    "conc": (1, 64, 8),                    # slow downloads in progress at once
-    "per_ip_min": (1, 120, 30),            # pages per address per minute
-    "global_min": (1, 6000, 600),          # pages per process per minute
-    "max_bytes": (1024, 262144, 65536),    # bytes in one answer
-    "drip_ms": (0, 60000, 20000),          # how long a slow download may last
-    "drip_bps": (64, 2048, 512),           # its bytes per second
-    "session_reqs": (1, 2000, 400),        # pages per decoy link
-}
-_MAZE_STARTS_PER_S = 100                   # pages per process per second, whatever the minute limit says
-_MAZE_TOKEN_LEN = 47
-_MAZE_TOKEN_TTL_S = 86400
-_MAZE_TRACK = 4096                         # addresses and links counted at once
-_MAZE_TOKEN_RX = re.compile(r"[0-9a-f]{24}[1-4][0-9a-f]{22}")
-_MAZE_TAIL_RX = re.compile(r"/[a-z0-9_.-]{1,40}")
-_MAZE_NAME_RX = re.compile(r"[A-Za-z0-9_.-]{1,40}")
-_MAZE_ID_RX = re.compile(r"[A-Za-z0-9_.-]{1,24}")
-_MAZE_WORD_RX = re.compile(r"[a-z]{1,16}")
-_MAZE_SALT_RX = re.compile(r"[0-9a-z]{8,32}")
-_MAZE_TITLE_RX = re.compile(r"[A-Za-z0-9 _.,:()/#+-]{1,80}")
-_MAZE_NOTICE_RX = re.compile(r"[\x20-\x7e]{0,400}")
-_MAZE_CENTRAL_RX = re.compile(r"(https://[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?(?::[0-9]{1,5})?)/c/tr1_[0-9a-f]{10}_[0-9a-f]{8}_[0-9a-f]{8}_zc_[0-9a-f]{16}")
-_MAZE_SHAPE_CTS = {"list": ("json", "yaml", "xml", "html"), "kv": ("dotenv", "ini", "yaml", "json", "xml"), "doc": ("html", "json", "yaml", "xml"), "drip": ("bin",)}
-_MAZE_CTS = {"json": "application/json; charset=utf-8", "dotenv": "text/plain; charset=utf-8", "yaml": "text/plain; charset=utf-8",
-             "ini": "text/plain; charset=utf-8", "xml": "application/xml; charset=utf-8", "html": "text/html; charset=utf-8", "bin": "application/octet-stream"}
-_MAZE_STACKS = ("any", "node", "python", "go", "php", "ruby", "java")
-_MAZE_KINDS = ("id", "word2", "ts", "int", "link", "canary_key", "canary_uri", "central", "hex")
-_MAZE_ARG = {"link": (1, 4), "hex": (4, 64), "int": (1, 10 ** 9)}
-_MAZE_TPL_KEYS = {"list": ("fields", "n", "wrap", "next"), "kv": ("keys", "title"), "doc": ("fields", "title"), "drip": ("label",)}
-_MAZE_BASE_KEYS = ("id", "layer", "ct", "shape", "st")
-_MAZE_SECTION_KEYS = ("mode", "salt", "limits", "notice", "tpl", "words", "central")
-# Path words: two of them, chosen by the installation's own key, make the path under which these pages live.
-_MAZE_PATH_WORDS = (
-    "ops svc core data sync mgmt node pool vault stage build batch queue store cache relay audit index meta state shard backup export report "
-    "config deploy cluster service internal private system console control gateway storage archive records account billing project release runtime monitor metrics "
-    "events tasks jobs logs bucket volume portal manage panel tools infra platform registry secrets settings staging support tenant").split(" ")
-# Which decoys get the link line, and how a comment starts in each ('=' is a NAME=value line).
-_MAZE_DECOY_LINK = {"env": "=", "aws_credentials": "# ", "ci": "# ", "kube": "# ", "npmrc": "# ", "php": "// ", "sql": "-- ", "ssh": "# ", "git_config": "# "}
-# {W0}…{W5}: the names the decoys of this installation agree on (see Shield._decoy_world).
-_MAZE_URI_FORMS = ("postgres://{W1}:{T}@{W0}:5432/{W2}", "redis://default:{T}@cache.internal:6379/0",
-                   "https://{W5}:{T}@{W3}/{W4}.git", "amqp://svc:{T}@queue.internal:5672/main")
-_MAZE_HEADERS = (("Cache-Control", "private, no-store"), ("X-Robots-Tag", "noindex, nofollow"), ("Content-Security-Policy", "default-src 'none'"),
-                 ("X-Content-Type-Options", "nosniff"))
-
-
-def _maze_json_len(v) -> int:
-    """The length of a value as compact JSON with every character outside ASCII written as an escape: the size a
-    section is measured by, the same number in every engine and on the rule server."""
-    if v is None:
-        return 4
-    if v is True:
-        return 4
-    if v is False:
-        return 5
-    if isinstance(v, int):
-        return len(str(v))
-    if isinstance(v, float):
-        return len(str(int(v))) if v.is_integer() else len(repr(v))
-    if isinstance(v, str):
-        n = 2
-        for ch in v:
-            c = ord(ch)
-            if c == 34 or c == 92:
-                n += 2
-            elif c < 32:
-                n += 2 if c in (8, 9, 10, 12, 13) else 6
-            elif c <= 127:
-                n += 1
-            else:
-                n += 6 if c <= 0xFFFF else 12
-        return n
-    if isinstance(v, list):
-        return 2 + max(0, len(v) - 1) + sum(_maze_json_len(x) for x in v)
-    return 2 + max(0, len(v) - 1) + sum(_maze_json_len(k) + 1 + _maze_json_len(x) for k, x in v.items())
-
-
-def _maze_pairs_fault(v) -> str:
-    """A list of [name, kind] or [name, kind, n]: '' when well formed, 'drop' when a kind is not known, else a reason."""
-    if not isinstance(v, list) or not v or len(v) > _MAZE_FIELDS_MAX:
-        return "bad_fields"
-    seen = set()
-    for p in v:
-        if not isinstance(p, list) or len(p) not in (2, 3) or not isinstance(p[0], str) or not isinstance(p[1], str):
-            return "bad_fields"
-        if not _MAZE_NAME_RX.fullmatch(p[0]) or p[0] in seen:
-            return "bad_name"
-        seen.add(p[0])
-        if p[1] not in _MAZE_KINDS:
-            return "drop"
-        if len(p) == 3:
-            rng = _MAZE_ARG.get(p[1])
-            if rng is None or _policy_int(p[2], rng[0], rng[1]) is None:
-                return "bad_fields"
-    return ""
-
-
-def _maze_tpl_fault(t) -> str:
-    """One page description: '' when usable, 'drop' when it names a kind this release does not know (it is left out
-    and the section stays), else the reason the whole section is refused."""
-    if not isinstance(t, dict):
-        return "bad_tpl"
-    if not isinstance(t.get("id"), str) or not _MAZE_ID_RX.fullmatch(t["id"]):
-        return "bad_name"
-    if _policy_int(t.get("layer"), 1, 4) is None:
-        return "bad_tpl"
-    shape, ct, st = t.get("shape"), t.get("ct"), t.get("st", "any")
-    if not isinstance(shape, str) or not isinstance(ct, str) or not isinstance(st, str):
-        return "bad_tpl"
-    if shape not in _MAZE_SHAPE_CTS or ct not in _MAZE_CTS or st not in _MAZE_STACKS:
-        return "drop"
-    if ct not in _MAZE_SHAPE_CTS[shape]:
-        return "bad_tpl"
-    for k in t:
-        if k not in _MAZE_BASE_KEYS and k not in _MAZE_TPL_KEYS[shape]:
-            return "bad_key"
-    if shape == "drip":
-        return "" if isinstance(t.get("label"), str) and _MAZE_NAME_RX.fullmatch(t["label"]) else "bad_name"
-    if "title" in t and (not isinstance(t["title"], str) or not _MAZE_TITLE_RX.fullmatch(t["title"])):
-        return "bad_name"
-    for k in ("wrap", "next"):
-        if k in t and (not isinstance(t[k], str) or not _MAZE_NAME_RX.fullmatch(t[k])):
-            return "bad_name"
-    f = _maze_pairs_fault(t.get("keys") if shape == "kv" else t.get("fields"))
-    if f:
-        return f
-    if shape == "list":
-        n = t.get("n")
-        if not isinstance(n, list) or len(n) != 2:
-            return "bad_tpl"
-        n0, n1 = _policy_int(n[0], 1, 64), _policy_int(n[1], 1, 64)
-        if n0 is None or n1 is None or n0 > n1:
-            return "bad_tpl"
-    if shape == "doc" and "title" not in t:
-        return "bad_tpl"
-    return ""
-
-
-def _validate_maze(sec, now: int = 0) -> dict:
-    """The `maze` section. One fault refuses the whole section; a page description with an unknown kind is left out
-    alone. A limit above this engine's fixed maximum is cut to it.
-    Value: {mode, salt, limits, notice, tpl, words, central}."""
-    if not isinstance(sec, dict):
-        return {"reason": "bad_type"}
-    for k in sec:
-        if k not in _MAZE_SECTION_KEYS:
-            return {"reason": "bad_key"}
-    if _maze_json_len(sec) > _MAZE_SECTION_BYTES:
-        return {"reason": "too_large"}
-    if sec.get("mode") not in ("observe", "on"):
-        return {"reason": "bad_mode"}
-    if not isinstance(sec.get("salt"), str) or not _MAZE_SALT_RX.fullmatch(sec["salt"]):
-        return {"reason": "bad_salt"}
-    if not isinstance(sec.get("limits"), dict):
-        return {"reason": "bad_limits"}
-    limits = {}
-    for k, v in sec["limits"].items():
-        if k not in _MAZE_LIMITS:
-            return {"reason": "bad_limits"}
-        iv = _policy_int(v, _MAZE_LIMITS[k][0], _POLICY_MAX_INT)
-        if iv is None:
-            return {"reason": "bad_limits"}
-        limits[k] = min(iv, _MAZE_LIMITS[k][1])
-    notice = sec.get("notice", "")
-    if not isinstance(notice, str) or not _MAZE_NOTICE_RX.fullmatch(notice):
-        return {"reason": "bad_notice"}
-    if not isinstance(sec.get("tpl"), list):
-        return {"reason": "bad_tpl"}
-    if len(sec["tpl"]) > _MAZE_TPL_MAX:
-        return {"reason": "too_many"}
-    tpl, ids = [], set()
-    for t in sec["tpl"]:
-        f = _maze_tpl_fault(t)
-        if f == "drop":
-            continue
-        if f:
-            return {"reason": f}
-        if t["id"] in ids:
-            return {"reason": "bad_tpl"}
-        ids.add(t["id"])
-        rows = t.get("keys") if t["shape"] == "kv" else t.get("fields")
-        n = t.get("n")
-        tpl.append({
-            "id": t["id"], "layer": int(t["layer"]), "ct": t["ct"], "shape": t["shape"], "st": t.get("st", "any"),
-            "title": t["title"] if isinstance(t.get("title"), str) else "", "wrap": t["wrap"] if isinstance(t.get("wrap"), str) else "items",
-            "next": t["next"] if isinstance(t.get("next"), str) else "next", "label": t["label"] if isinstance(t.get("label"), str) else "",
-            "n": (int(n[0]), int(n[1])) if isinstance(n, list) else (1, 1),
-            "fields": [(p[0], p[1], int(p[2]) if len(p) == 3 else 0) for p in rows] if isinstance(rows, list) else [],
-        })
-    if not tpl:
-        return {"reason": "no_templates"}
-    words = sec.get("words")
-    if not isinstance(words, list) or not (8 <= len(words) <= _MAZE_WORDS_MAX) or any(not isinstance(w, str) or not _MAZE_WORD_RX.fullmatch(w) for w in words):
-        return {"reason": "bad_words"}
-    central = sec.get("central", [])
-    if not isinstance(central, list) or len(central) > _MAZE_CENTRAL_MAX:
-        return {"reason": "bad_central"}
-    for u in central:
-        if not isinstance(u, str) or len(u) > 200 or not _MAZE_CENTRAL_RX.fullmatch(u):
-            return {"reason": "bad_central"}
-    if len(set(central)) != len(central):
-        return {"reason": "bad_central"}
-    return {"value": {"mode": sec["mode"], "salt": sec["salt"], "limits": limits, "notice": notice, "tpl": tpl, "words": list(words), "central": list(central)}}
-
-
-# The `chain` section: literal host-name endings, each with a leading dot, at least two labels and a first label of
-# three characters or more. Used only to recognise a call-back host in a request a rule has already acted on.
-_CHAIN_MAX = 64
-_CHAIN_SUFFIX_RX = re.compile(r"\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}")
-
-
-def _validate_chain(sec, now: int = 0) -> dict:
-    if not isinstance(sec, dict):
-        return {"reason": "bad_type"}
-    for k in sec:
-        if k != "oast":
-            return {"reason": "bad_key"}
-    o = sec.get("oast", [])
-    if not isinstance(o, list):
-        return {"reason": "bad_type"}
-    if len(o) > _CHAIN_MAX:
-        return {"reason": "too_many"}
-    for s in o:
-        if not isinstance(s, str) or len(s) > 100 or not _CHAIN_SUFFIX_RX.fullmatch(s) or len(s[1:].split(".")[0]) < 3:
-            return {"reason": "bad_entry"}
-    if len(set(o)) != len(o):
-        return {"reason": "bad_entry"}
-    return {"value": {"oast": list(o)}}
-
-
-# A host name as it may be reported: lower-case labels and a top-level name of letters, or a public IPv4 address.
-_CB_HOST_RX = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}")
-_CB_IPV4_RX = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}")
-_CB_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-.")
-_CB_PCT_RX = re.compile(r"%([0-9a-fA-F]{2})")
-
-
-def _cb_host_ok(h: str) -> bool:
-    if not h or len(h) > 253:
-        return False
-    if _CB_IPV4_RX.fullmatch(h):
-        a = _parse_ip(h)
-        return a is not None and str(a) == h and not _is_protected_ip(a)
-    return _CB_HOST_RX.fullmatch(h) is not None
-
-
-def _cb_host_at(t: str, i: int) -> str:
-    j = i
-    n = len(t)
-    while j < n and j - i <= 253 and t[j] in _CB_HOST_CHARS:
-        j += 1
-    h = t[i:j].rstrip(".")
-    return h if _cb_host_ok(h) else ""
-
-
-def _cb_unescape(m) -> str:
-    c = int(m.group(1), 16)
-    if 32 <= c < 127:
-        return chr(c)
-    return "\n" if c in (10, 13) else m.group(0)
-
-
-def callback_host(path: str, query: str = "", suffixes=()) -> dict | None:
-    """The call-back host named in an attack request, or None. Looked for only in the path and query of a request a
-    rule has already acted on, and only in three fixed forms: a `${jndi:<scheme>://host` lookup, a host under one of
-    the endings in `suffixes` (from the `chain` policy section), and `curl` / `wget` followed by a host right after a
-    shell separator. An ordinary parameter that carries an address (`?url=`, `?redirect_uri=`) is never read.
-    Returns {"h": host, "k": "jndi" | "oast" | "cmdi"}."""
-    t = f"{str(path or '')[:_MAX_PATH]}?{str(query or '')[:_MAX_QUERY]}"
-    if "%" in t:
-        t = _CB_PCT_RX.sub(_cb_unescape, t)
-    t = _ascii_lower(t)
-    n = len(t)
-    i = t.find("${jndi:")
-    tries = 0
-    while i >= 0 and tries < 4:
-        j = i + 7
-        s0 = j
-        while j < n and j - s0 < 8 and "a" <= t[j] <= "z":
-            j += 1
-        if j - s0 >= 2 and t.startswith("://", j):
-            h = _cb_host_at(t, j + 3)
-            if h:
-                return {"h": h, "k": "jndi"}
-        i = t.find("${jndi:", i + 7)
-        tries += 1
-    for sfx in list(suffixes)[:_CHAIN_MAX]:
-        at = t.find(sfx)
-        tries = 0
-        while at >= 0 and tries < 4:
-            end = at + len(sfx)
-            if end >= n or t[end] not in _CB_HOST_CHARS:
-                b = at
-                while b > 0 and at - b < 200 and t[b - 1] in _CB_HOST_CHARS:
-                    b -= 1
-                h = t[b:end].lstrip(".-")
-                if len(h) > len(sfx) - 1 and _cb_host_ok(h):
-                    return {"h": h, "k": "oast"}
-            at = t.find(sfx, at + 1)
-            tries += 1
-    for tool in ("curl", "wget"):
-        at = t.find(tool)
-        tries = 0
-        while at >= 0 and tries < 4:
-            b = at
-            while b > 0 and t[b - 1] in " +":
-                b -= 1
-            lead = t[b - 1] if b > 0 else ""
-            sep = lead in (";", "|", "`", "\n") or (lead == "(" and b > 1 and t[b - 2] == "$") or (lead == "&" and b > 1 and t[b - 2] == "&")
-            j = at + 4
-            j0 = j
-            while True:
-                if j < n and t[j] in " +":
-                    j += 1
-                elif t.startswith("${ifs}", j):
-                    j += 6
-                elif t.startswith("$ifs", j):
-                    j += 4
-                else:
-                    break
-            if sep and j > j0:
-                if t.startswith("http://", j):
-                    j += 7
-                elif t.startswith("https://", j):
-                    j += 8
-                h = _cb_host_at(t, j)
-                if h:
-                    return {"h": h, "k": "cmdi"}
-            at = t.find(tool, at + 4)
-            tries += 1
-    return None
-
-
-_ASCII_LOWER = {c: c + 32 for c in range(65, 91)}
-
-
-def _ascii_lower(s: str) -> str:
-    """Lower case for A-Z only, so that positions in the text stay what they are in every engine."""
-    return s.lower() if s.isascii() else s.translate(_ASCII_LOWER)
-
-
-class _MazeRng:
-    """Numbers for a page: a small generator seeded from the installation key, the policy salt and the link, so that
-    a page is the same on every worker and in every engine, and different for every installation and every link."""
-    __slots__ = ("a",)
-
-    def __init__(self, seed: bytes):
-        self.a = int.from_bytes(seed[:4], "big")
-
-    def next(self) -> int:
-        a = self.a = (self.a + 0x6D2B79F5) & 0xFFFFFFFF
-        t = ((a ^ (a >> 15)) * (a | 1)) & 0xFFFFFFFF
-        t ^= (t + (((t ^ (t >> 7)) * (t | 61)) & 0xFFFFFFFF)) & 0xFFFFFFFF
-        return (t ^ (t >> 14)) & 0xFFFFFFFF
-
-    def take(self, n: int) -> bytes:
-        """The next `n` bytes of a slow download: four from every number, a last incomplete group cut short."""
-        out = bytearray()
-        while len(out) < n:
-            out += self.next().to_bytes(4, "big")
-        return bytes(out[:n])
-
-
-_MAZE_TEXT_ESC = {ord("&"): "&#38;", ord("<"): "&#60;", ord(">"): "&#62;", ord('"'): "&#34;", ord("'"): "&#39;"}
-_MAZE_JSON_ESC = {ord('"'): '\\"', ord("\\"): "\\\\"}
-
-
-def _maze_render(m: dict, tok: dict, stream: bool, hb, mint, canary_for, world):
-    """Writes one page. `m` is the section in force (see Shield._maze_apply), `tok` the link. Returns None when there
-    is no page for the link, else {id, layer, content_type, body} or, for a slow download,
-    {id, layer, content_type, label, drip: {total, bps, ms, seed}}."""
-    pick = m["pick"][1 if stream else 0]
-    cands = pick[tok["layer"]]
-    if not cands:
-        return None
-    tp = cands[tok["cur"] % len(cands)]
-    lim = m["lim"]
-    seed = hb(f"mr|{m['salt']}|{tok['head']}")
-    if tp["shape"] == "drip":
-        return {"id": tp["id"], "layer": tp["layer"], "content_type": _MAZE_CTS["bin"], "label": tp["label"],
-                "drip": {"total": min(lim["max_bytes"], (lim["drip_ms"] * lim["drip_bps"]) // 1000), "bps": lim["drip_bps"], "ms": lim["drip_ms"], "seed": seed}}
-    rng = _MazeRng(seed).next
-    words = m["words"]
-    nwords = len(words)
-    prefix = m["prefix"]
-    central = m["central"]
-
-    def link(layer: int, cur: int) -> str:
-        cc = pick[layer]
-        to = cc[cur % len(cc)] if cc else None
-        return prefix + mint(tok, layer, cur) + (("/" + to["label"].lower()) if to is not None and to["shape"] == "drip" else "")
-
-    def canary() -> str:
-        return canary_for("%03x" % (rng() & 0xFFF))
-
-    def uri() -> str:
-        form = _MAZE_URI_FORMS[rng() % len(_MAZE_URI_FORMS)].replace("{T}", canary())
-        for i in range(6):
-            form = form.replace("{W%d}" % i, world[i])
-        return form
-
-    def value(kind: str, n: int):
-        # (text, is a number)
-        if kind == "id":
-            return str(100000 + rng() % 900000), True
-        if kind == "int":
-            return str(rng() % ((n or 10000) + 1)), True
-        if kind == "word2":
-            a = words[rng() % nwords]
-            return a + "-" + words[rng() % nwords], False
-        if kind == "ts":
-            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(tok["t"] - rng() % 7776000)), False
-        if kind == "hex":
-            want = n or 16
-            s = ""
-            while len(s) < want:
-                s += "%08x" % rng()
-            return s[:want], False
-        if kind == "link":
-            layer = n or min(tp["layer"] + 1, 4)
-            return link(layer, rng() & 0xFFFFFF), False
-        if kind == "canary_key":
-            return canary(), False
-        if kind == "central" and central:
-            return central[rng() % len(central)] + "/" + tok["orig"], False
-        if kind in ("central", "canary_uri"):  # without a usable central address the field is filled like `canary_uri`
-            return uri(), False
-        return "", False
-
-    def row(fields):
-        out = []
-        for f in fields:
-            v = value(f[1], f[2])
-            out.append((f[0], v[0], v[1], f[1] == "link"))
-        return out
-
-    ct = tp["ct"]
-    notice = "" if tp["shape"] == "list" else m["notice"]
-    cap = lim["max_bytes"]
-
-    def json_pair(p):
-        return f'"{p[0]}":{p[1]}' if p[2] else f'"{p[0]}":"{p[1]}"'
-
-    def yaml_pair(p):
-        return f"{p[0]}: {p[1]}" if p[2] else f'{p[0]}: "{p[1]}"'
-
-    def cell(p):
-        return f'<a href="{p[1]}" rel="nofollow">{p[1]}</a>' if p[3] else p[1]
-
-    def html_head(title):
-        return f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>{title}</title></head><body>\n<h1>{title}</h1>\n'
-
-    if tp["shape"] == "list":
-        count = tp["n"][0] + rng() % (tp["n"][1] - tp["n"][0] + 1)
-        items = []
-        size = 0
-        for k in range(count):
-            r = row(tp["fields"])
-            if ct == "json":
-                one = "{" + ",".join(json_pair(p) for p in r) + "}"
-            elif ct == "yaml":
-                one = "".join(("    " if x else "  - ") + yaml_pair(p) + "\n" for x, p in enumerate(r))
-            elif ct == "xml":
-                one = "  <item>\n" + "".join(f'    <entry name="{p[0]}">{p[1]}</entry>\n' for p in r) + "  </item>\n"
-            else:
-                one = "<tr>" + "".join(f"<td>{cell(p)}</td>" for p in r) + "</tr>\n"
-            if k and size + len(one) > cap - 512:
-                break
-            size += len(one) + 1
-            items.append(one)
-        more = link(tp["layer"], (tok["cur"] + len(cands)) & 0xFFFFFF)
-        if ct == "json":
-            body = f'{{"{tp["wrap"]}":[{",".join(items)}],"{tp["next"]}":"{more}"}}\n'
-        elif ct == "yaml":
-            body = f'{tp["wrap"]}:\n{"".join(items)}{tp["next"]}: "{more}"\n'
-        elif ct == "xml":
-            body = f'<?xml version="1.0" encoding="UTF-8"?>\n<list name="{tp["wrap"]}">\n{"".join(items)}  <next name="{tp["next"]}">{more}</next>\n</list>\n'
-        else:
-            body = (html_head(tp["wrap"]) + "<table>\n<tr>" + "".join(f"<th>{f[0]}</th>" for f in tp["fields"]) + "</tr>\n" + "".join(items)
-                    + f'</table>\n<p><a href="{more}" rel="nofollow">{tp["next"]}</a></p>\n</body></html>\n')
-    else:
-        r = row(tp["fields"])
-        title = tp["title"]
-        if ct == "json":
-            names = {f[0] for f in tp["fields"]}
-            parts = []
-            if title and "title" not in names:
-                parts.append(f'"title":"{title}"')
-            if notice and "notice" not in names:
-                parts.append(f'"notice":"{notice.translate(_MAZE_JSON_ESC)}"')
-            parts.extend(json_pair(p) for p in r)
-            body = "{" + ",".join(parts) + "}\n"
-        elif ct == "yaml":
-            body = (f"# {title}\n" if title else "") + (f"# {notice}\n" if notice else "") + "".join(yaml_pair(p) + "\n" for p in r)
-        elif ct == "dotenv":
-            body = (f"# {title}\n" if title else "") + (f"# {notice}\n" if notice else "") + "".join(f"{p[0]}={p[1]}\n" for p in r)
-        elif ct == "ini":
-            body = (f"; {notice}\n" if notice else "") + f"[{title or 'default'}]\n" + "".join(f"{p[0]} = {p[1]}\n" for p in r)
-        elif ct == "xml":
-            body = ('<?xml version="1.0" encoding="UTF-8"?>\n<document' + (f' title="{title}"' if title else "") + ">\n"
-                    + (f"  <notice>{notice.translate(_MAZE_TEXT_ESC)}</notice>\n" if notice else "")
-                    + "".join(f'  <entry name="{p[0]}">{p[1]}</entry>\n' for p in r) + "</document>\n")
-        else:
-            body = (html_head(title) + (f"<p>{notice.translate(_MAZE_TEXT_ESC)}</p>\n" if notice else "") + "<ul>\n"
-                    + "".join(f"<li>{p[0]}: {cell(p)}</li>\n" for p in r) + "</ul>\n</body></html>\n")
-    if len(body) > cap:
-        body = body[:cap]
-    return {"id": tp["id"], "layer": tp["layer"], "content_type": _MAZE_CTS[ct], "body": body.encode("ascii", "replace")}
-
-
-def _maze_usage(s):
-    w = s._mz["win"]
-    s._mz["win"] = {"served": 0, "bytes": 0, "refused_cap": 0}
-    return w if (w["served"] or w["refused_cap"]) else None
-
-
-def _maze_clear(s) -> None:
-    s._maze = None
-
-
-def _chain_apply(s, value) -> None:
-    s._chain = {"oast": tuple(value["oast"])}
-
-
-def _chain_clear(s) -> None:
-    s._chain = None
-
-
 # The sections this engine can enforce. A handler is the only code that reads its section:
 #   cap       what the engine tells the rule server it understands (sent as `x-shield-caps`);
 #   enabled   (shield) -> bool: the local switch. A section that is off is neither announced nor applied;
@@ -3241,37 +1296,6 @@ def _chain_clear(s) -> None:
 #   text      optional: strings of this section may contain line breaks and tabs.
 # A section name that is not in this table is ignored without being looked at.
 _POLICY_SECTIONS = {
-    "fleet": {
-        "cap": "fleet1",
-        "enabled": lambda s: s._fleet_on,
-        "validate": _validate_fleet,
-        "apply": lambda s, value: s._fleet_apply(value),
-        "clear": lambda s: s._fleet_clear(),
-        "usage": _fleet_usage,
-    },
-    "dlp": {
-        "cap": _DLP_CAP,
-        "enabled": lambda s: s._dlp_on,
-        "validate": _validate_dlp,
-        "apply": lambda s, value: s._dlp_apply(value),
-        "clear": _dlp_clear,
-        "usage": _dlp_usage,
-    },
-    "maze": {
-        "cap": _MAZE_CAP,
-        "enabled": lambda s: s._maze_on,
-        "validate": _validate_maze,
-        "apply": lambda s, value: s._maze_apply(value),
-        "clear": _maze_clear,
-        "usage": _maze_usage,
-    },
-    "chain": {
-        "cap": _CHAIN_CAP,
-        "enabled": lambda s: s._chain_on,
-        "validate": _validate_chain,
-        "apply": _chain_apply,
-        "clear": _chain_clear,
-    },
 }
 
 
@@ -3397,6 +1421,13 @@ def _env_list(name: str) -> list[str]:
 _RULES = ("canary", "quarantine", "blocklist", "ua", "decoy")
 
 
+# Options of the commercial engine. An application that passes one keeps running here; the engine says that it does nothing.
+_PRO_OPTIONS = frozenset((
+    "fleet", "dlp", "dlp_allow_paths", "dlp_env", "dlp_no_store", "dlp_env_swap", "dlp_limits", "dlp_content_types",
+    "maze", "maze_limits", "chain", "tailored",
+))
+
+
 class Shield:
     """The zero-dependency Redme Shield engine."""
 
@@ -3426,19 +1457,7 @@ class Shield:
         lists_max_stale: float | None = None,
         require_signed_lists: bool | None = None,
         policy: str | None = None,
-        fleet: str | None = None,
         usage: bool | None = None,
-        dlp: str | None = None,
-        dlp_allow_paths: list[str] | None = None,
-        dlp_env: bool | None = None,
-        dlp_no_store: bool = True,
-        dlp_env_swap: bool | None = None,
-        dlp_limits: dict | None = None,
-        dlp_content_types: list[str] | None = None,
-        maze: str | None = None,
-        maze_limits: dict | None = None,
-        chain: str | None = None,
-        tailored: str | bool | None = None,
         test_token: str | None = None,
         bypass_token: str | None = None,
         telemetry_paths: str | None = None,
@@ -3462,7 +1481,12 @@ class Shield:
         crawler_dns_timeout: float = 0.3,
         crawler_dns_resolver=None,
         crawlers_file: str | None = None,
+        **other,
     ):
+        for name in other:
+            if name not in _PRO_OPTIONS:   # a misspelt option stops the start, as it does without **other
+                near = difflib.get_close_matches(name, inspect.signature(Shield.__init__).parameters, 1)
+                raise TypeError(f"Shield.__init__() got an unexpected keyword argument '{name}'" + (f". Did you mean '{near[0]}'?" if near else ""))
         self.base = (url or "https://redme.ai").rstrip("/")
         self.key_id = (key_id or "").strip()
         self._sec = (secret or "").strip()
@@ -3600,87 +1624,23 @@ class Shield:
         raw_sbom = (os.environ.get("REDME_SHIELD_SBOM") or "1").strip().lower()
         self._sbom_enabled: bool = raw_sbom not in ("0", "false", "off", "no")
         # Signed policy (see _POLICY_SECTIONS). REDME_SHIELD_POLICY=off ignores plan and policy altogether;
-        # REDME_SHIELD_FLEET=off ignores the addresses other servers of the workspace quarantined; REDME_SHIELD_USAGE=0
+        # REDME_SHIELD_USAGE=0
         # sends no request totals.
 
         def _is_off(v, env: str) -> bool:
             return str(v if v is not None else (os.environ.get(env) or "")).strip().lower() in _OFF_WORDS
 
-        self._fleet: dict[str, float] = {}
-        self._fleet_n = {"refused": 0, "window": 0}
         policy_on = self.cloud_enabled and not _is_off(policy, "REDME_SHIELD_POLICY")
-        scope_ua = (quarantine_scope if quarantine_scope is not None else (os.environ.get("REDME_SHIELD_QUARANTINE_SCOPE") or "")).strip().lower() == "ip+ua"
-        # Shared quarantine names an address only. Where local quarantine was narrowed to address + User-Agent, it stays off.
-        self._fleet_on = policy_on and not scope_ua and not _is_off(fleet, "REDME_SHIELD_FLEET")
-        # Response check (see _DlpEngine): off unless switched on here. dlp="detect" counts, dlp="swap" also replaces;
-        # a policy can lower this, never raise it. `dlp_allow_paths` are paths whose responses are never looked at
-        # (a page that shows a user their own new key, for instance). `dlp_env` adds the secrets found in this
-        # process's environment to what is looked for. `dlp_no_store=False` leaves the caching headers of a response
-        # alone when a value in it was replaced.
-        want = (dlp if dlp is not None else (os.environ.get("REDME_SHIELD_DLP") or "")).strip().lower()
-        self._dlp_cap = want if want in _DLP_MODES else "off"
-        self._dlp_on = policy_on and self._dlp_cap != "off"
-        self._dlp_allow = [p.lower() for p in (dlp_allow_paths if dlp_allow_paths is not None else _env_list("REDME_SHIELD_DLP_ALLOW_PATHS")) if isinstance(p, str) and p.startswith("/")][:64]
-        self._dlp_no_store = dlp_no_store is not False
-        # `dlp_limits` lowers or raises what one response may cost, each within its fixed maximum (_DLP_LIMITS);
-        # `dlp_content_types` adds kinds of content that a policy may name.
-        given = dlp_limits if isinstance(dlp_limits, dict) else {}
-        self._dlp_local: dict = {}
-        for _k, (_lo, _hi, _dflt) in _DLP_LIMITS.items():
-            _raw = given.get(_k)
-            if _raw is None:
-                _e = (os.environ.get("REDME_SHIELD_" + ("DLP_BUDGET_US" if _k == "budget_us" else "DLP_MAX_SCAN")) or "").strip()
-                _raw = int(_e) if re.fullmatch(r"[0-9]{1,12}", _e) else None
-            _v = _policy_int(_raw, _lo, _POLICY_MAX_INT)
-            self._dlp_local[_k] = min(_v, _hi) if _v is not None else _dflt
-        _more = dlp_content_types if dlp_content_types is not None else _env_list("REDME_SHIELD_DLP_CONTENT_TYPES")
-        self._dlp_ct_may = _DLP_CT_MAY + tuple([x for x in _more if isinstance(x, str) and _DLP_CT_RX.fullmatch(x)][:16])
-        # `dlp_env`: the names of environment variables whose values are looked for as well. They are named one by
-        # one; "all of them" is not taken (a public key in the environment would be treated as a secret). A value found
-        # this way is counted; it is replaced only with `dlp_env_swap` on top of dlp="swap".
-        _env_names, self._dlp_env_all = _dlp_env_names((os.environ.get("REDME_SHIELD_DLP_ENV") or "") if dlp_env is None else ("" if dlp_env is False else dlp_env))
-        self._dlp_env_swap = _env_flag("REDME_SHIELD_DLP_ENV_SWAP") if dlp_env_swap is None else dlp_env_swap is True
-        self._dlp_vault = _DlpVault(os.environ, (self._sec, seed_v), _env_names) if (self._dlp_on and _env_names) else None
-        if self._dlp_cap != "off" and not self._dlp_on:
-            self._log("warn", "dlp_unpaired", f"REDME_SHIELD_DLP / dlp={self._dlp_cap} is set, but this engine is not paired (or REDME_SHIELD_POLICY is off). The response check works only with the policy of a paired workspace: responses are not looked at.")
-        if self._dlp_on and self._dlp_env_all:
-            self._log("warn", "dlp_env_names", "REDME_SHIELD_DLP_ENV / dlp_env must name the environment variables to look for (for example STRIPE_SECRET_KEY,DATABASE_PASSWORD). \"All of them\" is not taken, so no environment value is looked for.")
-        if self._dlp_vault is not None and self._dlp_vault.refused:
-            self._log("warn", "dlp_env_public", f"{self._dlp_vault.refused} of the variables named in REDME_SHIELD_DLP_ENV / dlp_env look public or are not secrets (a publishable or site key, an id, a name, an address) and are not looked for.")
-        self._dlp: _DlpEngine | None = None
-        self._dlp_key: bytes | None = None
-        self._dlp_n: dict = {"scanned": 0, "hits": 0, "swapped": 0, "untracked": 0, "masked": 0, "partial": 0,
-                             "skipped": {"budget": 0, "binary": 0, "size": 0, "error": 0, "encoded": 0}, "by_class": {}, "win": {"scanned": 0, "hits": 0, "swapped": 0, "skipped_budget": 0}}
-        self._dlp_seen: dict = {}
-        # Follow-up pages (see _maze_render): off unless switched on here. maze="observe" only counts the requests
-        # that would have been answered, maze="on" answers them; a policy can lower this, never raise it.
-        # `maze_limits` lowers or raises single limits, each within its fixed maximum (_MAZE_LIMITS). Where quarantine
-        # is narrowed to address + User-Agent nobody qualifies, so it stays off.
-        want = (maze if maze is not None else (os.environ.get("REDME_SHIELD_MAZE") or "")).strip().lower()
-        self._maze_cap = want if want in _MAZE_MODES else "off"
-        self._maze_on = policy_on and self._maze_cap != "off" and not scope_ua
-        given = maze_limits if isinstance(maze_limits, dict) else {}
-        self._maze_local: dict = {}
-        for _k, (_lo, _hi, _dflt) in _MAZE_LIMITS.items():
-            _v = _policy_int(given.get(_k), _lo, _POLICY_MAX_INT)
-            self._maze_local[_k] = min(_v, _hi) if _v is not None else _dflt
-        self._maze: dict | None = None
-        self._mz: dict = {"active": 0, "served": 0, "bytes": 0, "refused": 0, "observed": 0, "rotated": 0, "sess": {}, "per_ip": {},
-                          "minute": [0.0, 0], "second": [0.0, 0], "told": {}, "tokens": 10.0, "refill": 0.0,
-                          "win": {"served": 0, "bytes": 0, "refused_cap": 0}}
+        # Settings of the commercial engine do nothing here. Said once, so that nobody believes a feature is on.
+        set_here = [k for k in ("REDME_SHIELD_DLP", "REDME_SHIELD_MAZE") if (os.environ.get(k) or "").strip().lower() not in ("", *_OFF_WORDS)]
+        set_here += [k for k, v in other.items() if k != "dlp_no_store" and v and str(v).strip().lower() not in ("", *_OFF_WORDS)]
+        if set_here:
+            self._log("warn", "pro_engine", f"{', '.join(set_here)} is set, but this is the open-source engine, which does not have that feature. It is part of the Redme Shield Pro engine (Pro and Ultra plans): run `python -m redme_shield init` to install it.")
         # What signup_risk() remembers: keyed hashes, newest last.
         self._signup_lock = threading.Lock()
         self._signup_clock = time.time    # Unix seconds; the tests set it
         self._signup_nets: dict[str, list] = {}
         self._signup_counters: dict[str, list] = {}
-        self._mz_clock = time.monotonic   # seconds, monotonic
-        self._mz_wall = time.time         # Unix seconds
-        self._mz_stack = "python"
-        # Reports that tie addresses together (see callback_host and the `chain` section): which address a returned
-        # canary had been given to, and the call-back host in an attack request. REDME_SHIELD_CHAIN=off switches it off.
-        self._chain_on = policy_on and not _is_off(chain, "REDME_SHIELD_CHAIN")
-        self._chain: dict | None = None
-        self._chain_n = {"callbacks": 0}
         self._pol: dict = {"on": policy_on, "enabled": [], "rev": None, "seq": None, "ok_at": 0.0, "confirmable": False, "ent": None,
                            "applied": [], "rejected": {}, "refresh": 0.0}
         caps = []
@@ -3693,12 +1653,6 @@ class Shield:
         usage_on = self.cloud_enabled and not _is_off("off" if usage is False else ("" if usage is True else usage), "REDME_SHIELD_USAGE")
         if usage_on:
             caps.append(_USAGE_CAP)
-        # Paths the rule server tailors to this workspace (see _compile_tailored). REDME_SHIELD_TAILORED=off: the key
-        # is not read and not announced.
-        self._tailored_on = policy_on and not _is_off("off" if tailored is False else ("" if tailored is True else tailored), "REDME_SHIELD_TAILORED")
-        if self._tailored_on:
-            caps.append(_TAILORED_CAP)
-        self._tailored_n = {"observed": 0, "dropped": 0}
         self._caps = ";".join(caps)
         # Request totals for the paired console: a count of requests and of distinct site names, never the names.
         self._use: dict = {"on": usage_on, "inst": secrets.token_hex(16) if usage_on else "", "from": int(time.time()), "base": 0, "skipped": 0,
@@ -3864,30 +1818,10 @@ class Shield:
         """A canary is `<prefix>_<nonce><mac>`: the prefix and the MAC key come from the seed (different for every
         installation), the nonce from the requester and the path (so each requester gets its own stable value, and
         the token says nothing about when it was issued)."""
-        # While the `chain` section is in force a canary also says who it was given to (see _canary_for).
-        if self._chain is not None and ip:
-            return self._canary_for(ip, "1" if path == "dlp" else "0", self._h(f"n|{ip}|{path}")[:3])
         nonce = self._h(f"n|{ip}|{path}")[:12]
         if ip:
             self._issue(nonce, ip)
-        # A canary put into a response in place of a real value is signed under a label of its own, so that every
-        # worker can tell, when it comes back, that it is one of those (reported as `kind: "dlp"`).
-        return self._pfx_u + nonce + self._h(f"{'md' if path == 'dlp' else 'm'}|{nonce}")[:20]
-
-    def _orig(self, ip: str) -> str:
-        """The mark of an address: the first 8 characters of a keyed hash. It says "the same address as before" to
-        this installation and nothing to anyone else."""
-        return self._h("o|" + ip)[:8]
-
-    def _canary_for(self, ip: str, kind: str, x3: str) -> str:
-        """The second canary form, `<prefix>_<mark of the address it is given to><kind><3 characters><mac>`: any
-        worker that shares the seed can tell who received it without a table. Kinds: 0 decoy, 1 replaced value,
-        2 follow-up page."""
-        nonce = self._orig(ip) + kind + x3
-        # (The canaries of follow-up pages are many, and each names its receiver itself: they are not put into the table.)
-        if kind != "2":
-            self._issue(nonce, ip)
-        return self._pfx_u + nonce + self._h("m2|" + nonce)[:20]
+        return self._pfx_u + nonce + self._h(f"m|{nonce}")[:20]
 
     def mint_canary(self, ip: str | None, kind: str = "env") -> str:
         a = _parse_ip(ip)
@@ -3930,9 +1864,7 @@ class Shield:
     def _canary_in(self, text: str, budget: list | None = None) -> str:
         """Searched for by position: every `<prefix>_` occurrence (up to 32 within the first 64 KB) is checked.
         Returns the nonce of a valid token, or ''. The nonce has 12 characters and may be followed by one more:
-        `d` a token that replaced a value in a response; `o`, `p`, `z` a token of the second form (it starts with the
-        mark of the address it was given to) from a decoy, a replaced value, a follow-up page; `t` a planted canary
-        (see plant_canary), followed by its label when the label is intact."""
+        `t` a planted canary (see plant_canary), followed by its label when the label is intact."""
         t = text[:_CANARY_SCAN_BYTES] if len(text) > _CANARY_SCAN_BYTES else text
         pu = self._pfx_u
         i = t.find(pu)
@@ -3953,10 +1885,6 @@ class Shield:
                 nonce = body[:12]
                 if hmac.compare_digest(body[12:], self._h(f"m|{nonce}")[:20]):
                     return nonce
-                if hmac.compare_digest(body[12:], self._h(f"md|{nonce}")[:20]):
-                    return nonce + "d"
-                if hmac.compare_digest(body[12:], self._h(f"m2|{nonce}")[:20]):
-                    return nonce + ("p" if nonce[8] == "1" else "z" if nonce[8] == "2" else "o")
                 if hmac.compare_digest(body[12:], self._h(f"mp|{nonce}")[:20]):
                     return nonce + "t" + self._planted_label(nonce, t[i + 37:i + 87])
             i = t.find(pu, i + 5)
@@ -4261,11 +2189,8 @@ class Shield:
             self._q_delete(store, key)
         return False
 
-    def _ip_rule(self, a, sa: str, sc, ssc: str, fleet: bool = False) -> str:
-        """Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'fleet' | 'blocklist' | ''.
-
-        `fleet` is False where the shared quarantine must not apply: the address may be a shared intermediary (a
-        forwarded client is known for it), or the request carries the QA token."""
+    def _ip_rule(self, a, sa: str, sc, ssc: str) -> str:
+        """Why (if at all) this address would be refused, regardless of mode: 'quarantine' | 'blocklist' | ''."""
         block = self._lists["block"]
         scope_ok = sc is not None and not _is_protected_ip(sc)
         if a is None or _is_protected_ip(a):
@@ -4276,42 +2201,11 @@ class Shield:
             return "quarantine"
         if sc is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{_q_key(a, sa)}|{_q_key(sc, ssc)}"):
             return "quarantine"
-        if fleet and self._fleet and self._fleet_hit(sa):
-            return "fleet"
         if block.has(a, sa):
             return "blocklist"
         if scope_ok and block.has(sc, ssc):
             return "blocklist"
         return ""
-
-    def _fleet_hit(self, sa: str) -> bool:
-        until = self._fleet.get(sa)
-        if until is None:
-            return False
-        if until > time.monotonic():
-            return True
-        self._fleet.pop(sa, None)
-        return False
-
-    def _fleet_apply(self, rows: list) -> None:
-        """Addresses quarantined by another server of the same workspace, in force until their own end time. They are
-        treated exactly like a local quarantine: the allow-list, known crawlers and `is_protected` come first."""
-        wall = time.time()
-        mono = time.monotonic()
-        nxt: dict[str, float] = {}
-        al = self._allow_ips
-        for ip, until in rows:
-            if len(al) and al.has(ipaddress.ip_address(ip), ip):
-                continue
-            nxt[ip] = mono + (until - wall)
-        self._fleet = nxt
-        if "fleet" not in self._by_rule:
-            self._by_rule["fleet"] = 0
-            self._would_by_rule["fleet"] = 0
-
-    def _fleet_clear(self) -> None:
-        if self._fleet:
-            self._fleet = {}
 
     def _local_hit(self, ip: str | None = None, email: str | None = None, scope: str | None = None) -> bool:
         hit = False
@@ -4320,7 +2214,7 @@ class Shield:
             sa = str(a)
             if not (len(self._allow_ips) and self._allow_ips.has(a, sa)):
                 sc = _parse_ip(scope) if scope else None
-                rule = self._ip_rule(a, sa, sc, str(sc) if sc is not None else "", not scope)
+                rule = self._ip_rule(a, sa, sc, str(sc) if sc is not None else "")
                 if rule:
                     crawler = self._crawler_of(a, sa) if self._crw["on"] else ""
                     if crawler:
@@ -4368,7 +2262,7 @@ class Shield:
             self._world = w
         return w
 
-    def _render_decoy(self, kind: str, ip: str, path: str, link: bool = False):
+    def _render_decoy(self, kind: str, ip: str, path: str):
         k = kind if kind in _DECOY_KINDS else _LEGACY_KINDS.get(kind, "env")
         content_type, variants = _DECOY_KINDS[k]
         w = self._decoy_world()
@@ -4401,10 +2295,6 @@ class Shield:
             # Last, so that nothing in the operator's notice is taken for a placeholder.
             if "{N}" in body:
                 body = body.replace("{N}", f"{_NOTICE_PREFIX[k]}{self._decoy_notice}\n" if self._decoy_notice and k in _NOTICE_PREFIX else "")
-        # The link goes only to an address that is in the quarantine at this moment.
-        mz = self._maze
-        if link and mz is not None and k in _MAZE_DECOY_LINK and self._q_held(ip):
-            body += self._maze_link(mz, k, ip, path)
         raw_body = body.encode("utf-8")
         # Served the way a static file is: a validator made from the body and a modification date (the same on every
         # request and on every instance that shares the seed). `private` keeps shared caches and CDNs from storing it.
@@ -5053,7 +2943,7 @@ class Shield:
 
     def decide_request(
         self, method: str, path: str, query: str = "", host: str = "", client_ip: str | None = None,
-        headers: dict | None = None, *, client_scope: str | None = None, req=None, _lower: bool = False, _pre=None, _stream: bool = False, _watch: list | None = None,
+        headers: dict | None = None, *, client_scope: str | None = None, req=None, _lower: bool = False, _pre=None,
     ) -> tuple[int, str, bytes] | None:
         if self.disabled:
             return None
@@ -5062,18 +2952,16 @@ class Shield:
         c["requests"] = n + 1
         if _pre is None:
             _pre = (_parse_ip(client_ip), _parse_ip(client_scope) if client_scope else None)
-        # `_stream` is set by the ASGI middleware of this module only: it can write a response piece by piece.
-        # `_watch`, from the middleware too: a list that is told when the path is one the rule server asked to look at.
         if n & 31:
-            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower, _stream, _watch)
+            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower)
         t0 = time.perf_counter_ns()
         try:
-            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower, _stream, _watch)
+            return self._decide(method, path, query, host, _pre[0], _pre[1], headers, req, _lower)
         finally:
             self._samples[c["sample_n"] & 511] = (time.perf_counter_ns() - t0) / 1000.0
             c["sample_n"] += 1
 
-    def _decide(self, method, path, query, host, a, sc, headers, req, lower, stream=False, watch=None):
+    def _decide(self, method, path, query, host, a, sc, headers, req, lower):
         c = self._c
         hdr = headers or {}
         if not lower and hdr:
@@ -5082,7 +2970,6 @@ class Shield:
         long_path = len(pl) > _MAX_PATH
         if long_path:
             pl = pl[:_MAX_PATH]
-        written = pl
         pl = pl.lower()
         # A path with a `..` or `.` segment, a doubled slash or a control character is never exempt, and neither is
         # one longer than the part that is looked at: what the application (or a server behind it) makes of such a
@@ -5121,22 +3008,11 @@ class Shield:
                     c["blocked"] += 1
                 return self._forbidden
 
-        # 1b. A follow-up page for a quarantined address that follows the link out of a decoy (see _maze_gate).
-        mz = self._maze
-        if mz is not None and len(pl) >= mz["plen"] + _MAZE_TOKEN_LEN and pl.startswith(mz["prefix"]):
-            page = self._maze_gate(mz, method, pl, a, sa, sc, ssc, narrow, req, test, stream)
-            if page is not None:
-                return page
-
         # 2. Local quarantine and the paired blocklist.
-        ip_rule = self._ip_rule(a, sa, sc, ssc, not ssc and not test)
+        ip_rule = self._ip_rule(a, sa, sc, ssc)
         if not ip_rule and q_scope and not ssc and a is not None and self._scoped_quarantine and self._q_hit(self._scoped_quarantine, f"{_q_key(a, sa)}|{q_scope}"):
             ip_rule = "quarantine"
         if ip_rule and self._may_act(ip_rule, a, sa, sc, ssc, pl, req, test):
-            if ip_rule == "fleet":
-                self._fleet_n["window"] += 1
-                if enforce:
-                    self._fleet_n["refused"] += 1
             self._count(ip_rule, pl, hdr, test, enforce)
             if enforce:
                 if not test:
@@ -5201,23 +3077,10 @@ class Shield:
                         self._by_rule["ua"] += 1
                         return self._forbidden
 
-        # 4. Mirage decoys. A path the rule server asked to look at is passed on untouched, whatever else of the rule
-        # server names it; a decoy path of the operator's own stays a decoy.
-        tmap = L["tailored"]["map"]
-        tl = tmap.get(pl) if tmap else None
-        if tl is not None and tl[0] is not None and pl not in self.extra_decoys:
-            if watch is not None and not test:
-                watch.append(tl[0])
-                watch.append(written != tl[0])
-        elif self.mirage_mode != "off":
+        # 4. Mirage decoys.
+        if self.mirage_mode != "off":
             kind = self.extra_decoys.get(pl)
             shown_as = pl
-            if not kind and tl is not None:
-                m_up = str(method or "GET").upper()
-                for d_p, d_k, d_cs, d_m in tl[1]:
-                    if (d_p == written or not d_cs) and m_up in d_m:
-                        kind, shown_as = d_k, d_p
-                        break
             if not kind:
                 kind = L["dynamic_decoys"].get(pl) or _EDGE_DECOYS.get(pl)
             exact_decoy = bool(kind)
@@ -5247,9 +3110,6 @@ class Shield:
                               "ua": ua[:160], "narrow": narrow or via_browser}
                     if via_browser:
                         detail["browser"] = True
-                    cb = self._callback(pl, q) if self._chain is not None else None
-                    if cb:
-                        detail["cb"] = cb
                     sig = _header_shape(hdr) if self.cloud_enabled else ""
                     if sig:
                         detail["hdr_sig"] = sig
@@ -5259,7 +3119,7 @@ class Shield:
                 if deceive:
                     if not test:
                         c["deceived"] += 1
-                    return self._render_decoy(kind, sa, pl, mz is not None and not test and not narrow)
+                    return self._render_decoy(kind, sa, pl)
         c["passed"] += 1
         u = self._use
         if u["on"] and host and len(u["hosts"]) < _USAGE_MAX_HOSTS and host not in u["seen"]:
@@ -5279,51 +3139,31 @@ class Shield:
         if test:
             return True
         issued = self._issued.get(canary[0][:12])
-        # With the `chain` section in force a report also says which address the canary had been given to (its
-        # mark, never the address), what kind of canary it is, and the call-back host if the request names one.
         tag = canary[0][12:13]
         # A planted canary was given to nobody: it names itself (the label the operator chose), never an address.
         planted = f"planted:{canary[0][13:] or '?'}" if tag == "t" else ""
-        tie = None
-        if self._chain is not None:
-            orig = canary[0][:8] if tag in ("o", "p", "z") else (self._orig(issued) if issued else "")
-            tie = {"orig": orig, "kind": "dlp" if tag in ("d", "p") else "maze" if tag == "z" else "decoy"} if orig else {}
-            cb = self._callback(pl, q)
-            if cb:
-                tie["cb"] = cb
         if canary[1] == "credential":
             if self._quarantine_ip(sa, min(self.quarantine_ttl * 2, 86400.0), q_scope):
                 self._seen("quarantine", sa, pl, "canary")
             self._seen("canary_trip", sa, pl, planted or ((f"issued to {'a requester' if self._mask_ips else issued}") if issued else "canary"))
             detail = {"path": shape_path(pl, self._path_words), "ua": ua[:160], "narrow": narrow}
-            if tag in ("d", "p"):  # the canary is one that replaced a value in a response of this application
-                detail["kind"] = "dlp"
-            elif tag == "t":      # one the operator planted (its label stays here: it is in the local event only)
+            if tag == "t":      # one the operator planted (its label stays here: it is in the local event only)
                 detail["kind"] = "planted"
-            if tie:
-                detail.update(tie)
             self._auto_event("canary_trip", sa, detail)
         else:
             # Not proof that this caller is the one who took the canary: refuse this request, quarantine nobody.
             self._cv["canary_seen"] += 1
             self._seen("canary_seen", sa, pl, f"{canary[1]} ({planted})" if planted else canary[1])
             if canary[1] == "browser":
-                # A canary in a credential header of a request a browser assembled: reported with that mark,
-                # and without what ties addresses together (a visitor is not part of anything).
+                # A canary in a credential header of a request a browser assembled: reported with that mark.
                 if self.cloud_enabled:
                     detail = {"path": shape_path(pl, self._path_words), "where": "browser", "ua": ua[:160], "narrow": True, "browser": True}
-                    if tag in ("d", "p"):
-                        detail["kind"] = "dlp"
-                    elif tag == "t":
+                    if tag == "t":
                         detail["kind"] = "planted"
                     sig = _header_shape(hdr)
                     if sig:
                         detail["hdr_sig"] = sig
                     self._auto_event("canary_seen", sa, detail)
-            elif canary[1] != "body" and tie and tie.get("orig") and not _sent_by_browser(hdr):
-                # Otherwise reported to the rule server only when it ties two addresses together and no
-                # browser assembled the request (a page can make a visitor's browser send a canary).
-                self._auto_event("canary_seen", sa, {"path": shape_path(pl, self._path_words), "where": canary[1], "narrow": narrow, **tie})
         return True
 
     def is_decoy_credential(self, value, request=None) -> bool:
@@ -5537,20 +3377,6 @@ class Shield:
             "overhead": {"samples": n, "p50_us": pick(0.5), "p99_us": pick(0.99), "max_us": round(srt[-1], 2) if n else None},
             "quarantine": {"ips": len(self._local_quarantine), "scoped": len(self._scoped_quarantine), "ttl_s": self.quarantine_ttl},
             "quarantine_wide": self._q_wide_stats(now),
-            "fleet": {"enabled": self._fleet_on, "addresses": len(self._fleet), "refused": self._fleet_n["refused"]},
-            "dlp": {"enabled": self._dlp_on, "local": self._dlp_cap, "mode": self._dlp.mode if self._dlp is not None else "off",
-                    "rules": self._dlp.rules if self._dlp is not None else 0, "env_values": self._dlp_vault.size if self._dlp_vault is not None else 0,
-                    "env_names_refused": self._dlp_vault.refused if self._dlp_vault is not None else 0, "env_needs_names": self._dlp_env_all, "env_swap": self._dlp_env_swap,
-                    "responses": self._dlp_n["scanned"], "hits": self._dlp_n["hits"], "swapped": self._dlp_n["swapped"],
-                    "swapped_untracked": self._dlp_n["untracked"], "masked": self._dlp_n["masked"], "partial": self._dlp_n["partial"],
-                    "skipped": dict(self._dlp_n["skipped"]), "by_class": dict(self._dlp_n["by_class"])},
-            "maze": {"enabled": self._maze_on, "local": self._maze_cap, "mode": self._maze["mode"] if self._maze is not None else "off",
-                     "templates": self._maze["templates"] if self._maze is not None else 0, "prefix": self._maze["prefix"] if self._maze is not None else None,
-                     "limits": dict(self._maze["lim"]) if self._maze is not None else dict(self._maze_local),
-                     "served": self._mz["served"], "bytes": self._mz["bytes"], "refused_cap": self._mz["refused"], "observed": self._mz["observed"],
-                     "rotations": self._mz["rotated"], "active": self._mz["active"], "sessions": len(self._mz["sess"])},
-            "chain": {"enabled": self._chain_on, "active": self._chain is not None, "suffixes": len(self._chain["oast"]) if self._chain is not None else 0,
-                      "callbacks": self._chain_n["callbacks"]},
             "crawlers": self._crawler_stats(),
             "client_ip": {"observed": {"single_hop": self._obs["single"], "chain": self._obs["chain"], "distinct_clients": len(self._obs["distinct"]), "cdn_headers": self._obs["cdn"]}, "explicit": self._explicit_proxy, "trust_proxy": self.trust_proxy, "hops": self.trust_proxy_hops,
                           "trusted_proxies": len(self._trusted_proxies) if self._trusted_proxies is not None else 0,
@@ -5569,8 +3395,6 @@ class Shield:
                 "dropped_events": c["dropped_events"],
                 "policy": self._policy_stats(),
                 "usage": {"enabled": self._use["on"], "reports": self._use["sent"]},
-                "tailored": {"enabled": self._tailored_on, "watch": self._lists["tailored"]["watch"], "decoys": self._lists["tailored"]["decoys"],
-                             "rejected": self._lists["tailored"]["rejected"], "observed": self._tailored_n["observed"]},
             },
             "warnings": sorted(self._warned - {"rules_rejected"}),  # that one is a note, counted in cloud.rejected_rules
         }
@@ -5601,40 +3425,6 @@ class Shield:
             }
             if sig:
                 self._pending_probes[same]["hdr_sig"] = sig
-
-    def _record_watch(self, watch: list, method: str, status: int, client_ip: str | None, hdr: dict) -> None:
-        """What the application answered on a path the rule server asked to look at: the path as the server wrote it
-        (never as it was requested), whether the request differed from it in letter case, the method and the class
-        of the status. One line per address, method, path and class a minute; such lines take at most a quarter of
-        the queue. An installation that sends no path words (`telemetry_paths="shape"`) sends none of these."""
-        if not self.cloud_enabled or not self._path_words:
-            return
-        a = _parse_ip(client_ip)
-        if a is None or _is_protected_ip(a):
-            return
-        sc = int(status or 0)
-        cls, code = ("2xx", 200) if 200 <= sc < 300 else ("3xx", 300) if 300 <= sc < 400 else ("auth", 401) if sc in (401, 403) else ("404", 404) if sc == 404 else ("other", 500)
-        now = int(time.time())
-        cip = str(a)
-        m = str(method or "GET").upper()[:10]
-        same = (now // 60, cip, "decoy_observe", m, watch[0], cls, bool(watch[1]))
-        with self._lock:
-            waiting = self._pending_probes.get(same)
-            if waiting is not None:
-                waiting["n"] += 1
-                return
-            if sum(1 for it in self._pending_probes.values() if it["stage"] == "decoy_observe") >= 64:
-                self._tailored_n["dropped"] += 1
-                return
-            if len(self._pending_probes) >= 256:
-                del self._pending_probes[next(iter(self._pending_probes))]
-            self._tailored_n["observed"] += 1
-            line = {"ts": now, "n": 1, "ip": cip, "stage": "decoy_observe", "method": m, "path": watch[0], "cv": bool(watch[1]),
-                    "status_class": cls, "status_code": code, "ua": str(hdr.get("user-agent", ""))[:180]}
-            sig = _header_shape(hdr)
-            if sig:
-                line["hdr_sig"] = sig
-            self._pending_probes[same] = line
 
     # ---- cloud link ----------------------------------------------------------------------------------------------
 
@@ -5675,375 +3465,6 @@ class Shield:
             self._warned.discard("cloud_recovered")
             self._log("warn", "cloud_degraded", f"Cloud unreachable ({detail}). Local decoys, canaries, quarantine and the last received lists stay enforced; telemetry is paused and the connection is re-tested with backoff.")
             self._notify({"type": "cloud_degraded", "reason": str(detail)})
-
-    # ---- follow-up pages -----------------------------------------------------------------------------------------
-
-    def _maze_apply(self, value: dict) -> None:
-        """A validated `maze` section comes into force at the lower of the local setting and the mode it names, with
-        every limit the lowest of the local value, the policy's and the fixed maximum."""
-        mode = _MAZE_MODES[min(_MAZE_MODES.index(self._maze_cap), _MAZE_MODES.index(value["mode"]))]
-        if mode == "off":
-            self._maze = None
-            return
-        lim = {k: min(self._maze_local[k], value["limits"].get(k, self._maze_local[k]), _MAZE_LIMITS[k][1]) for k in _MAZE_LIMITS}
-        # A central address is used only when it is on the rule server this engine is connected to.
-        origin = ""
-        try:
-            u = urllib.parse.urlsplit(self.base)
-            if u.scheme == "https" and u.hostname:
-                host = u.hostname.lower()
-                if ":" in host:
-                    host = f"[{host}]"
-                origin = f"https://{host}" + (f":{u.port}" if u.port and u.port != 443 else "")
-        except Exception:
-            origin = ""
-        central = [u for u in value["central"] if _MAZE_CENTRAL_RX.fullmatch(u).group(1) == origin] if origin else []
-        # Which page descriptions answer a link of each layer: the layer itself, else the nearest lower one, else the
-        # nearest higher one. [0] where a response cannot be written piece by piece (no slow download), [1] where it can.
-        slow = lim["drip_ms"] >= 1000 and (lim["drip_ms"] * lim["drip_bps"]) // 1000 >= 1
-        pick = []
-        for stream in (False, slow):
-            out: list = [[], [], [], [], []]
-            for layer in range(1, 5):
-                for cand in [layer] + list(range(layer - 1, 0, -1)) + list(range(layer + 1, 5)):
-                    c = [t for t in value["tpl"] if t["layer"] == cand and t["st"] in ("any", self._mz_stack) and (stream or t["shape"] != "drip")]
-                    if c:
-                        out[layer] = c
-                        break
-            pick.append(out)
-        b = hmac.new(self._ck, b"maze-prefix", hashlib.sha256).digest()
-        w1 = _MAZE_PATH_WORDS[b[0] % len(_MAZE_PATH_WORDS)]
-        w2 = _MAZE_PATH_WORDS[b[1] % len(_MAZE_PATH_WORDS)]
-        prefix = f"/{w1}/{w2}/"
-        self._maze = {"mode": mode, "salt": value["salt"], "notice": value["notice"], "words": value["words"], "central": central, "lim": lim,
-                      "pick": pick, "slow": slow, "templates": len(value["tpl"]), "prefix": prefix, "plen": len(prefix), "w1": w1, "w2": w2,
-                      "starts_s": min(_MAZE_STARTS_PER_S, -(-lim["global_min"] // 6))}
-
-    def _maze_try(self, section, mode: str = "on", stack: str = "python", chain=None) -> dict:
-        """For tests: puts a `maze` section in force the way a signed policy would, without a rule server. `mode` is
-        the local setting, `stack` the runtime mark page descriptions are chosen by. Returns {reason} when the
-        section is refused, else {mode, prefix} (mode 'off' when the local setting or the section switches it off)."""
-        v = _validate_maze(section)
-        if "reason" in v:
-            return {"reason": v["reason"]}
-        self._maze_cap = mode if mode in _MAZE_MODES else "off"
-        self._mz_stack = stack
-        self._maze_apply(v["value"])
-        if chain:
-            c = _validate_chain(chain)
-            if "reason" in c:
-                return {"reason": c["reason"]}
-            self._chain = {"oast": tuple(c["value"]["oast"])}
-        return {"mode": self._maze["mode"] if self._maze is not None else "off", "prefix": self._maze["prefix"] if self._maze is not None else None}
-
-    def _maze_drip_head(self, drip: dict, n: int) -> bytes:
-        """For tests: the first `n` bytes a slow download decided by decide_request() would send."""
-        return _MazeRng(drip["seed"]).take(n)
-
-    def _maze_token(self, t: int, orig: str, sid: str, layer: int, cur: int) -> str:
-        """A link: `<issued (8 hex, Unix seconds)><mark of the address (8)><session (8)><layer (1)><cursor (6 hex)><mac (16)>`."""
-        head = "%08x%s%s%d%06x" % (t, orig, sid, layer, cur)
-        return head + self._h("mt|" + head)[:16]
-
-    def _maze_parse(self, pl: str, at: int):
-        seg = pl[at:at + _MAZE_TOKEN_LEN]
-        if not _MAZE_TOKEN_RX.fullmatch(seg):
-            return None
-        if len(pl) > at + _MAZE_TOKEN_LEN and not _MAZE_TAIL_RX.fullmatch(pl[at + _MAZE_TOKEN_LEN:]):
-            return None
-        head = seg[:31]
-        if not hmac.compare_digest(seg[31:], self._h("mt|" + head)[:16]):
-            return None
-        return {"t": int(head[:8], 16), "orig": head[8:16], "sid": head[16:24], "layer": ord(head[24]) - 48, "cur": int(head[25:31], 16), "head": head}
-
-    def _maze_link(self, mz: dict, k: str, ip: str, path: str) -> str:
-        """The line a decoy gets: a link signed for the address the decoy is given to, with the time it was given."""
-        t = int(self._mz_wall())
-        sid = self._h(f"ms|{ip}|{path}|{t}")[:8]
-        href = mz["prefix"] + self._maze_token(t, self._orig(ip), sid, 1, int(self._h("mc|" + sid)[:6], 16))
-        lead = _MAZE_DECOY_LINK[k]
-        return f"{mz['w1'].upper()}_{mz['w2'].upper()}_URL={href}\n" if lead == "=" else f"{lead}{mz['w1']} {mz['w2']}: {href}\n"
-
-    def _maze_tell(self, kind: str, ip: str, tok: dict, layer: int, sess, now: float, observe: bool) -> None:
-        """Told to `on_event` and reported, at most once per address in ten seconds: which link, how far, how much so
-        far. Nothing of a page is part of it. These reports have a budget of their own (10, one more a second), so
-        that they cannot use up the budget of decoy and canary reports."""
-        N = self._mz
-        key = f"{kind}|{ip}"
-        last = N["told"].get(key)
-        if last is not None and now - last < 10.0:
-            return
-        if len(N["told"]) >= 1024:
-            N["told"].clear()
-        N["told"][key] = now
-        shown = ip
-        if self._mask_ips and ip:
-            shown = re.sub(r"\.\d+$", ".x", ip) if ":" not in ip else ":".join(ip.split(":")[:3]) + "::x"
-        evt = {"type": kind, "ip": shown, "session": tok["sid"], "layer": layer, "requests": sess[0] if sess else 0}
-        if observe:
-            evt["mode"] = "observe"
-        self._notify(evt)
-        N["tokens"] = min(10.0, N["tokens"] + (now - N["refill"]))
-        N["refill"] = now
-        if N["tokens"] < 1.0 or not self.cloud_enabled or not self._cloud_ready():
-            if self.cloud_enabled:
-                self._c["dropped_events"] += 1
-            return
-        N["tokens"] -= 1.0
-        detail = {"orig": tok["orig"], "sid": tok["sid"], "layer": layer, "n": sess[0] if sess else 0, "b": sess[1] if sess else 0,
-                  "s": max(0, int(round(now - sess[2]))) if sess else 0, "narrow": False}
-        if observe:
-            detail["mode"] = "observe"
-        self.event(kind, ip=ip, detail=detail)
-
-    def _maze_session(self, sid: str, now: float) -> list:
-        sessions = self._mz["sess"]
-        sess = sessions.get(sid)
-        if sess is None:
-            if len(sessions) >= _MAZE_TRACK:
-                sessions.pop(next(iter(sessions)), None)
-            sess = sessions[sid] = [0, 0, now]   # pages, bytes, first seen
-        return sess
-
-    def _maze_gate(self, mz: dict, method: str, pl: str, a, sa: str, sc, ssc: str, narrow: bool, req, test: bool, stream: bool):
-        """Decides a request under the path of the follow-up pages. Returns a page, the ordinary refusal when a limit
-        is reached, or None: the request goes on as if this did not exist (which, for a quarantined address, is the
-        ordinary refusal one step later)."""
-        tok = self._maze_parse(pl, mz["plen"])
-        if tok is None or test:
-            return None
-        wall = int(self._mz_wall())
-        if tok["t"] > wall + 300 or wall - tok["t"] > _MAZE_TOKEN_TTL_S:
-            return None
-        # The same order as every rule: private addresses, the allow-list, known crawlers and `is_protected` callers first.
-        if a is None or _is_protected_ip(a) or not self._may_act("maze", a, sa, sc, ssc, pl, req, False):
-            return None
-        N = self._mz
-        now = self._mz_clock()
-        if narrow:
-            return None
-        own = tok["orig"] == self._orig(sa)
-        # Quarantined here, or (the link being this address's own and younger than a quarantine lasts) by the worker that signed it.
-        held = self._q_live(a, sa) or (own and wall - tok["t"] < (120.0 if self._escalate else self.quarantine_ttl))
-        if not held:
-            # Not a quarantined address. When the link was signed for another address, that is worth a report; nothing else happens.
-            if not own:
-                N["rotated"] += 1
-                self._maze_tell("maze_rotate", sa, tok, tok["layer"], N["sess"].get(tok["sid"]), now, False)
-            return None
-        if method != "GET" and method != "HEAD":
-            return None
-        with self._lock:
-            sess = self._maze_session(tok["sid"], now)
-        if not own:
-            N["rotated"] += 1
-            self._maze_tell("maze_rotate", sa, tok, tok["layer"], sess, now, False)
-        if mz["mode"] != "on" or self.mode != "enforce" or self.mirage_mode != "deceive":
-            N["observed"] += 1
-            sess[0] += 1
-            self._maze_tell("maze_step", sa, tok, tok["layer"], sess, now, True)
-            return None
-        # Limits, cheapest first. Over any of them: the ordinary refusal.
-        lim = mz["lim"]
-        with self._lock:
-            sec, minute = N["second"], N["minute"]
-            if now - sec[0] >= 1.0:
-                sec[0], sec[1] = now, 0
-            if now - minute[0] >= 60.0:
-                minute[0], minute[1] = now, 0
-            per = N["per_ip"].get(sa)
-            if per is None or now - per[0] >= 60.0:
-                if per is None and len(N["per_ip"]) >= _MAZE_TRACK:
-                    N["per_ip"].pop(next(iter(N["per_ip"])), None)
-                per = N["per_ip"][sa] = [now, 0]
-            ok = sec[1] < mz["starts_s"] and minute[1] < lim["global_min"] and per[1] < lim["per_ip_min"] and sess[0] < lim["session_reqs"]
-            if ok:
-                # counted before the page is written, so that requests arriving together cannot all pass
-                sec[1] += 1
-                minute[1] += 1
-                per[1] += 1
-                sess[0] += 1
-        page = None
-        if ok:
-            page = _maze_render(
-                mz, tok, bool(stream and mz["slow"]),
-                lambda label: hmac.new(self._ck, label.encode("utf-8"), hashlib.sha256).digest(),
-                lambda frm, layer, cur: self._maze_token(frm["t"], frm["orig"], frm["sid"], layer, cur),
-                lambda x3: self._canary_for(sa, "2", x3), self._decoy_world()["words"])
-            if page is not None and "drip" in page and method == "GET":
-                # Counted as in progress from here on (the ASGI middleware releases it when the response is over).
-                with self._lock:
-                    if N["active"] >= lim["conc"]:
-                        page = None
-                    else:
-                        N["active"] += 1
-                        page["drip"]["held"] = True
-            if page is None:
-                with self._lock:
-                    sec[1] -= 1
-                    minute[1] -= 1
-                    per[1] -= 1
-                    sess[0] -= 1
-        if page is None:
-            N["refused"] += 1
-            N["win"]["refused_cap"] += 1
-            return self._forbidden
-        size = page["drip"]["total"] if "drip" in page else len(page["body"])
-        sess[1] += size
-        N["served"] += 1
-        N["win"]["served"] += 1
-        if "drip" not in page:
-            N["bytes"] += size
-            N["win"]["bytes"] += size
-        self._maze_tell("maze_step", sa, tok, page["layer"], sess, now, False)
-        if "drip" in page:
-            d = _decision(200, page["content_type"], b"", list(_MAZE_HEADERS) + [("Content-Disposition", f'attachment; filename="{page["label"]}"')])
-            d.drip = page["drip"]
-            return d
-        return _decision(200, page["content_type"], page["body"], list(_MAZE_HEADERS))
-
-    def _callback(self, pl: str, q: str):
-        """The call-back host in an attack request (see callback_host), counted."""
-        try:
-            cb = callback_host(pl, q, self._chain["oast"])
-        except Exception:
-            cb = None
-        if cb:
-            self._chain_n["callbacks"] += 1
-        return cb
-
-    def _dlp_build(self, value: dict, mode: str, vault, env_swap=None) -> _DlpEngine:
-        if self._dlp_key is None:
-            self._dlp_key = hmac.new(self._ck, b"redme-shield/v1/dlp-fill", hashlib.sha256).digest()
-        eng = _DlpEngine(value, mode, self._dlp_key, self._pfx_u, self._canary_in, lambda ip: self.mint_canary(ip, "dlp"), vault, self._dlp_allow, self._dlp_local, self._dlp_ct_may,
-                          self._dlp_env_swap if env_swap is None else env_swap)
-        eng.skipped = self._dlp_n["skipped"]
-        return eng
-
-    def _dlp_apply(self, value: dict) -> None:
-        """A validated `dlp` section comes into force at the lower of the local setting and the mode it names."""
-        mode = _DLP_MODES[min(_DLP_MODES.index(self._dlp_cap), _DLP_MODES.index(value["mode"]))]
-        if mode == "swap" and self.mode != "enforce":
-            mode = "detect"   # an engine that only observes changes no response: values are counted, never replaced
-        self._dlp = None if mode == "off" else self._dlp_build(value, mode, self._dlp_vault)
-
-    def _dlp_try(self, section, pieces, mode: str = "swap", ip: str = "", env=None, clock=None, release_after=(), env_names=None, env_swap=True) -> dict:
-        """Runs the response check over `pieces` (bytes) the way the middleware does, without a server: for tests.
-        `section` is a `dlp` policy section as the rule server sends it, `mode` the local setting."""
-        v = _validate_dlp(section)
-        if "reason" in v:
-            return {"reason": v["reason"]}
-        eff = _DLP_MODES[min(_DLP_MODES.index(mode), _DLP_MODES.index(v["value"]["mode"]))]
-        if eff == "off":
-            return {"out": list(pieces), "hits": [], "why": "off", "partial": 0}
-        if env and env_names is None:
-            env_names = [k for k in env if _DLP_ENV_SECRETISH_RX.search(str(k))]
-        eng = self._dlp_build(v["value"], eff, _DlpVault(env, (), env_names) if env else None, env_swap)
-        st = eng.begin(ip, clock) if clock else eng.begin(ip)
-        out: list = []
-        hits: list = []
-
-        def note() -> None:
-            if st.found:
-                hits.extend(st.found.values())
-                st.found = None
-
-        for idx, p in enumerate(pieces):
-            out.append(eng.feed(st, p, False))
-            note()
-            if idx in release_after:
-                c = eng.release(st)
-                if c:
-                    out.append(c)
-        last = eng.feed(st, b"", True)
-        if last:
-            out.append(last)
-        note()
-        return {"out": out, "hits": hits, "why": st.why, "partial": st.partial}
-
-    def _dlp_begin(self, method: str, path: str, hdr: dict):
-        """The engine to use for the response to this request, or None when the response is not looked at whatever
-        it turns out to be: the check is off, a HEAD request, an excluded path or a request with the test token.
-        (An `Upgrade` header of the request decides nothing, and neither does the extension of the path: whoever
-        sends the request could switch the check off with either. See _dlp_target for static files.)"""
-        eng = self._dlp
-        if eng is None or method == "HEAD":
-            return None
-        # An excluded path counts only in a settled form (see _UNSETTLED_PATH_RX) and within the length limit.
-        pl = path or "/"
-        if eng.skip and len(pl) <= _MAX_PATH:
-            pl = pl.lower()
-            if pl.startswith(eng.skip) and not _UNSETTLED_PATH_RX.search(pl):
-                return None
-        if self._test_digest is not None:
-            got = hdr.get("x-redme-shield-test")
-            if got and len(got) <= 256 and hmac.compare_digest(hashlib.sha256(got.encode("utf-8", "replace")).digest(), self._test_digest):
-                return None
-        return eng
-
-    def _dlp_start(self, eng: _DlpEngine, ip: str) -> _DlpState:
-        n = self._dlp_n
-        n["scanned"] += 1
-        n["win"]["scanned"] += 1
-        return eng.begin(ip)
-
-    def _dlp_after(self, st: _DlpState, path: str, status: int) -> None:
-        """Bookkeeping after a piece was looked at. Never raises."""
-        try:
-            if st.found:
-                self._dlp_note(st, (path or "/")[:_MAX_PATH].lower(), status)
-            if st.done and not st.counted:
-                st.counted = True
-                n = self._dlp_n
-                if st.why == "budget":
-                    n["win"]["skipped_budget"] += 1
-                if st.why in n["skipped"]:
-                    n["skipped"][st.why] += 1
-        except Exception:
-            pass
-
-    def _dlp_note(self, st: _DlpState, pl: str, status: int) -> None:
-        """What a response check found: counted, told to `on_event` and reported, at most once per rule and path
-        shape in ten minutes. Neither the value nor the address the response went to is part of any of it."""
-        n = self._dlp_n
-        shape = shape_path(pl, False)
-        if not _DLP_SHAPE_RX.fullmatch(shape):
-            shape = "/"
-        now = time.monotonic()
-        for h in st.found.values():
-            n["hits"] += h["n"]
-            n["win"]["hits"] += h["n"]
-            if h["act"] == "swap":
-                n["swapped"] += h["n"]
-                n["win"]["swapped"] += h["n"]
-            elif h["act"] == "untracked":
-                n["untracked"] += h["n"]
-                n["win"]["swapped"] += h["n"]
-            elif h["act"] == "mask":
-                n["masked"] += h["n"]
-            n["by_class"][h["cls"]] = n["by_class"].get(h["cls"], 0) + h["n"]
-            key = (h["rule"], h["act"], shape)
-            e = self._dlp_seen.get(key)
-            if e is None:
-                if len(self._dlp_seen) >= 256:
-                    self._dlp_seen.clear()
-                e = self._dlp_seen[key] = [float("-inf"), 0]
-            e[1] += h["n"]
-            if now - e[0] < 600.0:
-                continue
-            e[0] = now
-            count, e[1] = min(e[1], 1_000_000), 0
-            self._notify({"type": "dlp_hit", "class": h["cls"], "rule": h["rule"], "act": h["act"], "n": count, "path": _event_path(pl), "status": status})
-            if not self.cloud_enabled:
-                continue
-            self._ev_tokens = min(20.0, self._ev_tokens + (now - self._ev_refill))
-            self._ev_refill = now
-            if self._ev_tokens < 1.0 + _EV_RESERVE or not self._cloud_ready():
-                self._c["dropped_events"] += 1
-                continue
-            self._ev_tokens -= 1.0
-            self.event("dlp_hit", detail={"class": h["cls"], "rule": h["rule"], "act": h["act"], "n": count, "status": status, "path": shape})
-        st.found = None
 
     def _auto_event(self, kind: str, ip: str, detail: dict) -> None:
         """Automatic telemetry (decoy / canary hits) is coalesced per address and budgeted, so a probe flood can never
@@ -6299,8 +3720,8 @@ class Shield:
         p["applied"] = applied
         p["ok_at"] = time.monotonic()
         p["confirmable"] = True
-        if self._dlp_on and "dlp" not in applied and "dlp" not in rejected:
-            self._log("info", "dlp_no_policy", f"REDME_SHIELD_DLP / dlp={self._dlp_cap} is set, but the policy of the workspace holds no response rules right now (its plan, or a setting in the console): responses are not looked at.")
+        if ent and ent["plan"] in ("pro", "ultra"):
+            self._log("warn", "pro_engine_plan", f"The plan of the workspace ({ent['plan']}) has features that this open-source engine does not have. Run `python -m redme_shield init` to install the Redme Shield Pro engine; your code stays the same.")
         self._policy_note(rejected)
 
     def _policy_stats(self) -> dict:
@@ -6338,8 +3759,7 @@ class Shield:
         now = int(time.time())
         u["next_at"] = time.monotonic() + _USAGE_EVERY_S
         total = self._c["requests"] - u["skipped"]
-        # `dlp_local`: what the operator allows the response check to do here (off, detect or swap).
-        doc: dict = {"inst": u["inst"], "from": u["from"], "to": now, "req": max(0, total - u["base"]), "hosts": len(u["hosts"]), "dlp_local": self._dlp_cap}
+        doc: dict = {"inst": u["inst"], "from": u["from"], "to": now, "req": max(0, total - u["base"]), "hosts": len(u["hosts"])}
         u["from"], u["base"], u["hosts"], u["seen"] = now, total, set(), set()
         extra = False
         for name in self._pol["enabled"]:
@@ -6392,8 +3812,7 @@ class Shield:
                     raise RuntimeError("stale_lists_rejected")
                 if seq is not None and signed:
                     self._pol["seq"] = seq
-                # Tailored paths are taken from a signed document only, whatever `require_signed_lists` says.
-                compiled = _compile_lists(doc, self._tailored_on and bool(signed))
+                compiled = _compile_lists(doc)
                 # The version comes back in a request header: anything that is not a short printable token is not kept.
                 ver = doc.get("version")
                 with self._lock:
@@ -6513,7 +3932,7 @@ class Shield:
             # A cache older than the staleness limit is ignored: nobody could retract those rules meanwhile.
             if age < -86400 or (self.lists_max_stale and age > self.lists_max_stale):
                 return
-            self._lists = _compile_lists(doc, self._tailored_on and box.get("signed") is True)
+            self._lists = _compile_lists(doc)
             self._cloud["lists_ok"] = time.monotonic() - max(0.0, age)
         except Exception:
             pass
@@ -6583,16 +4002,6 @@ class Shield:
 _REASONS = {200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 503: "Service Unavailable"}
 
 
-def _on_asyncio() -> bool:
-    """True when the caller runs on an asyncio event loop (a slow download is written with its timers only)."""
-    try:
-        import asyncio
-        asyncio.get_running_loop()
-        return True
-    except Exception:
-        return False
-
-
 def _decoy_held(method: str, headers: dict, extra) -> bool:
     """True when a GET or HEAD request for a decoy says it already holds this very file: its If-None-Match names the
     validator (in a list, or as a weak one, or `*`), or, without If-None-Match, its If-Modified-Since is the date of
@@ -6641,7 +4050,6 @@ class ShieldMiddleware:
         headers: dict = {}
         pre = (None, None)
         decision = None
-        watch = None
         # Only the decision is inside the fail-open `try`. Once the engine has decided to answer a request itself,
         # the application is not called for it, also when sending that answer fails.
         try:
@@ -6657,9 +4065,7 @@ class ShieldMiddleware:
             path = scope.get("path", "/")
             query = (scope.get("query_string") or b"").decode("latin1")
             host = headers.get("host", "")
-            watch = [] if sh._lists["tailored"]["watch"] else None
-            decision = sh.decide_request(method, path, query, host, None, headers, req=scope, _lower=True, _pre=pre,
-                                         _stream=sh._maze is not None and _on_asyncio(), _watch=watch)
+            decision = sh.decide_request(method, path, query, host, None, headers, req=scope, _lower=True, _pre=pre)
         except Exception:
             decision = None
         if decision is not None:
@@ -6667,8 +4073,6 @@ class ShieldMiddleware:
                 code, ct, body = decision
                 extra = getattr(decision, "headers", None) or []
                 out = [(k.lower().encode("latin1"), v.encode("latin1")) for k, v in extra]
-                if getattr(decision, "drip", None) is not None:
-                    return await self._maze_drip(decision, out, method, receive, send)
                 if code == 200 and _decoy_held(method, headers, extra):
                     await send({"type": "http.response.start", "status": 304, "headers": out})
                     await send({"type": "http.response.body", "body": b""})
@@ -6679,36 +4083,22 @@ class ShieldMiddleware:
             except Exception:
                 pass  # the connection is gone; the request stays answered by the engine
             return
-        eng = None
-        try:
-            eng = sh._dlp_begin(method, path, headers) if sh._dlp is not None else None
-        except Exception:
-            eng = None
-        if eng is None and not sh.cloud_enabled and sh._burst == "off":
+        if not sh.cloud_enabled and sh._burst == "off":
             return await self.app(scope, receive, send)
         status_holder = [200]
-        if eng is None:
-            async def _send_wrap(msg):
-                if msg.get("type") == "http.response.start":
-                    status_holder[0] = int(msg.get("status", 200))
-                await send(msg)
-
-            await self.app(scope, receive, _send_wrap)
-        else:
-            await self._dlp_run(eng, scope, receive, send, status_holder, client_ip, path)
+        
+        async def _send_wrap(msg):
+            if msg.get("type") == "http.response.start":
+                status_holder[0] = int(msg.get("status", 200))
+            await send(msg)
+        
+        await self.app(scope, receive, _send_wrap)
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
                 sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _sent_by_browser(headers))
             except Exception:
                 pass
-        # A watched path is reported under the name the rule server gave it, and only so.
-        watched = bool(watch) and sh._path_words
-        if watched:
-            try:
-                sh._record_watch(watch, method, status_holder[0], client_ip, headers)
-            except Exception:
-                pass
-        if status_holder[0] == 404 and sh.cloud_enabled and not watched:
+        if status_holder[0] == 404 and sh.cloud_enabled:
             try:
                 sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""), _header_shape(headers))
             except Exception:
@@ -6731,7 +4121,7 @@ class ShieldMiddleware:
             pre = sh._resolve((scope.get("client") or ("", 0))[0], headers)
             decision = sh.decide_request("GET", scope.get("path", "/"), (scope.get("query_string") or b"").decode("latin1"),
                                          headers.get("host", ""), None, headers, req=scope, _lower=True, _pre=pre)
-            # A refusal is the engine's refusal (status 400-599); a decoy or a follow-up page is a 200 answer.
+            # A refusal is the engine's refusal (status 400-599); a decoy is a 200 answer.
             refuse = decision is not None and (decision is sh._forbidden or int(decision[0]) >= 400)
         except Exception:
             refuse = False
@@ -6743,183 +4133,6 @@ class ShieldMiddleware:
                 await send({"type": "websocket.close", "code": 1008})
         except Exception:
             pass  # the connection is gone
-
-    async def _maze_drip(self, decision, out, method, receive, send):
-        """A slow download: one piece a second from the event loop, so nothing waits in a thread and no worker is
-        held. It ends the moment the client is gone, and is given up shortly after the time limit whatever the client
-        does (a client that does not read makes `send` wait; that wait has the same limit)."""
-        import asyncio
-        sh = self.shield
-        N = sh._mz
-        d = decision.drip
-        watch = None
-        try:
-            loop = asyncio.get_running_loop()
-            end_at = loop.time() + d["ms"] / 1000.0 + 2.0
-            await asyncio.wait_for(send({"type": "http.response.start", "status": decision[0], "headers": out + [(b"content-type", decision[1].encode("latin1"))]}), d["ms"] / 1000.0 + 2.0)
-            if method == "HEAD" or d["total"] <= 0:
-                await send({"type": "http.response.body", "body": b""})
-                return
-
-            async def gone():
-                while True:
-                    msg = await receive()
-                    if msg.get("type") == "http.disconnect":
-                        return
-
-            watch = asyncio.ensure_future(gone())
-            rng = _MazeRng(d["seed"])
-            sent = 0
-            while sent < d["total"]:
-                piece = rng.take(min(d["bps"], d["total"] - sent))
-                sent += len(piece)
-                await asyncio.wait_for(send({"type": "http.response.body", "body": piece, "more_body": True}), max(0.05, end_at - loop.time()))
-                N["bytes"] += len(piece)
-                N["win"]["bytes"] += len(piece)
-                if sent >= d["total"]:
-                    break
-                done, _pending = await asyncio.wait({watch}, timeout=1.0)
-                if done or loop.time() >= end_at:
-                    return
-            await asyncio.wait_for(send({"type": "http.response.body", "body": b"", "more_body": False}), max(0.05, end_at - loop.time()))
-        except Exception:
-            pass  # the connection is gone, or the time is up
-        finally:
-            if d.get("held"):
-                d["held"] = False
-                with sh._lock:
-                    N["active"] -= 1
-            if watch is not None:
-                watch.cancel()
-
-    async def _dlp_run(self, eng, scope, receive, send, status_holder, client_ip, path):
-        """Runs the application with the response check between it and the server. Whether the response is looked at
-        is decided when its status and headers arrive. Everything here fails open: whatever goes wrong, the
-        application's messages are passed on as they are.
-
-        The start message of a response that has a Content-Length waits for the first body message (which follows at
-        once), so that `Cache-Control: private, no-store` can be set, and a validator of the old bytes (ETag,
-        Content-MD5, a digest header) taken off, when a value in it is replaced. A streamed
-        response is never made to wait. An unfinished candidate at the end of a piece is passed on as it is when no
-        next piece comes within 100 ms (asyncio only; on another event loop it waits for the next piece)."""
-        sh = self.shield
-        state = {"st": None, "start": None, "timer": None, "lock": None, "closed": False}
-
-        def cancel_timer():
-            t = state["timer"]
-            if t is not None:
-                state["timer"] = None
-                try:
-                    t.cancel()
-                except Exception:
-                    pass
-
-        async def flush_start(changed=False):
-            msg = state["start"]
-            if msg is None:
-                return
-            state["start"] = None
-            if changed:
-                # A value in the body was replaced: a validator the application made from the old bytes does not go
-                # out with the new ones, and (unless dlp_no_store is off) the response is not to be stored.
-                try:
-                    drop = _DLP_VALIDATORS | {"cache-control"} if sh._dlp_no_store else _DLP_VALIDATORS
-                    hs = [h for h in (msg.get("headers") or []) if bytes(h[0]).decode("latin1").lower() not in drop]
-                    if sh._dlp_no_store:
-                        hs.append((b"cache-control", b"private, no-store"))
-                    msg = dict(msg)
-                    msg["headers"] = hs
-                except Exception:
-                    pass
-            await send(msg)
-
-        async def late():
-            # The next piece did not come in time: what waits goes out as it is.
-            try:
-                async with state["lock"]:
-                    st = state["st"]
-                    if state["closed"] or not st or st.done:
-                        return
-                    c = eng.release(st)
-                    sh._dlp_after(st, path, status_holder[0])   # it was looked at as if the response ended here
-                    if c:
-                        sh._dlp_n["partial"] += 1
-                        await send({"type": "http.response.body", "body": c, "more_body": True})
-            except Exception:
-                pass
-
-        def arm_timer():
-            try:
-                import asyncio
-                loop = asyncio.get_running_loop()
-                if state["lock"] is None:
-                    state["lock"] = asyncio.Lock()
-                state["timer"] = loop.call_later(_DLP_HOLD_S, lambda: loop.create_task(late()))
-            except Exception:
-                state["timer"] = None
-
-        async def _send_wrap(msg):
-            typ = msg.get("type")
-            if typ == "http.response.start":
-                status_holder[0] = int(msg.get("status", 200))
-                try:
-                    hs = {}
-                    for hk, hv in (msg.get("headers") or []):
-                        hs[bytes(hk).decode("latin1").lower()] = bytes(hv).decode("latin1").lower()
-                    if state["st"] is None and _dlp_target(eng, status_holder[0], lambda name: hs.get(name, ""), path):
-                        state["st"] = sh._dlp_start(eng, client_ip)
-                        if eng.swap and "content-length" in hs:
-                            state["start"] = msg
-                            return
-                    elif state["st"] is None:
-                        state["st"] = False
-                except Exception:
-                    state["st"] = False
-                await send(msg)
-                return
-            st = state["st"]
-            if typ != "http.response.body" or not st:
-                if state["start"] is not None:
-                    await flush_start()
-                await send(msg)
-                return
-            cancel_timer()
-            lock = state["lock"]
-            if lock is not None:
-                await lock.acquire()
-            try:
-                more = bool(msg.get("more_body", False))
-                out = None
-                if not st.done:
-                    try:
-                        body = msg.get("body", b"")
-                        if not isinstance(body, bytes):
-                            body = bytes(body)
-                        out = eng.feed(st, body, not more)
-                        sh._dlp_after(st, path, status_holder[0])
-                    except Exception:
-                        out = None
-                if state["start"] is not None:
-                    await flush_start(st.changed)
-                if out is not None and out is not msg.get("body"):
-                    msg = dict(msg)
-                    msg["body"] = out
-                if not more:
-                    state["closed"] = True
-                await send(msg)
-                if more and st.carry:
-                    arm_timer()
-            finally:
-                if lock is not None:
-                    lock.release()
-
-        try:
-            await self.app(scope, receive, _send_wrap)
-        finally:
-            state["closed"] = True
-            cancel_timer()
-        if state["start"] is not None:
-            await flush_start()
 
 
 class ShieldWSGIMiddleware:
@@ -6943,7 +4156,6 @@ class ShieldWSGIMiddleware:
         headers = {}
         pre = (None, None)
         decision = None
-        watch = None
         # Only the decision is inside the fail-open `try`. Once the engine has decided to answer a request itself,
         # the application is not called for it: an error while the answer is handed to the server goes to the server.
         try:
@@ -6957,8 +4169,7 @@ class ShieldWSGIMiddleware:
             pre = sh._resolve(environ.get("REMOTE_ADDR", "") or "", headers)
             # The address every decision for this request uses; what is reported about the request names the same one.
             client_ip = str(pre[0]) if pre[0] is not None else ""
-            watch = [] if sh._lists["tailored"]["watch"] else None
-            decision = sh.decide_request(method, path, query, host, None, headers, req=environ, _lower=True, _pre=pre, _watch=watch)
+            decision = sh.decide_request(method, path, query, host, None, headers, req=environ, _lower=True, _pre=pre)
         except Exception:
             decision = None
         if decision is not None:
@@ -6969,165 +4180,29 @@ class ShieldWSGIMiddleware:
                 return [b""]
             start_response(f"{code} {_REASONS.get(code, 'Error')}", extra + [("Content-Type", ct), ("Content-Length", str(len(body)))])
             return [b"" if method == "HEAD" else body]
-        eng = None
-        try:
-            eng = sh._dlp_begin(method, path, headers) if sh._dlp is not None else None
-        except Exception:
-            eng = None
-        if eng is None and not sh.cloud_enabled and sh._burst == "off":
+        if not sh.cloud_enabled and sh._burst == "off":
             return self.app(environ, start_response)
         status_holder = [200]
-        # Response check: `st` is None until the application has given status and headers, then a state or False.
-        # The call to the server's start_response waits for the first piece of a response that has a Content-Length,
-        # so that `Cache-Control: private, no-store` can be set, and a validator of the old bytes (ETag, Content-MD5,
-        # a digest header) taken off, when a value in it is replaced.
-        d = {"st": None, "pending": None, "write": None} if eng is not None else None
-
-        def _dlp_flush(changed=False):
-            pend = d["pending"]
-            if pend is None:
-                return
-            d["pending"] = None
-            status, hs, exc_info = pend
-            if changed:
-                # A value in the body was replaced: a validator the application made from the old bytes does not go
-                # out with the new ones, and (unless dlp_no_store is off) the response is not to be stored.
-                drop = _DLP_VALIDATORS | {"cache-control"} if sh._dlp_no_store else _DLP_VALIDATORS
-                hs = [h for h in hs if str(h[0]).lower() not in drop]
-                if sh._dlp_no_store:
-                    hs.append(("Cache-Control", "private, no-store"))
-            d["write"] = start_response(status, hs, exc_info) if exc_info else start_response(status, hs)
-
-        def _dlp_write(data):
-            # The legacy write() callable: what goes through it is not looked at, and neither is the rest.
-            _dlp_flush()
-            if d["st"]:
-                d["st"].done = True
-            return d["write"](data)
-
+        
         def _sr_wrap(status, response_headers, exc_info=None):
             try:
                 status_holder[0] = int(str(status).split(" ", 1)[0])
             except Exception:
                 pass
-            if d is not None:
-                try:
-                    hs = {str(k).lower(): str(v).lower() for k, v in response_headers}
-                    d["pending"] = None
-                    if _dlp_target(eng, status_holder[0], lambda name: hs.get(name, ""), path):
-                        if not d["st"]:
-                            d["st"] = sh._dlp_start(eng, client_ip)
-                        if eng.swap and "content-length" in hs:
-                            d["pending"] = (status, list(response_headers), exc_info)
-                            return _dlp_write
-                    else:
-                        d["st"] = False
-                except Exception:
-                    d["st"] = False
-                    d["pending"] = None
             return start_response(status, response_headers, exc_info)
-
+        
         resp = self.app(environ, _sr_wrap)
-        if d is not None:
-            try:
-                wrapper = environ.get("wsgi.file_wrapper")
-                if wrapper is not None and isinstance(wrapper, type) and isinstance(resp, wrapper):
-                    _dlp_flush()            # a file handed to the server to send: not looked at
-                elif isinstance(resp, (list, tuple)) and d["st"]:
-                    resp = _dlp_whole(sh, eng, d, _dlp_flush, resp, path, status_holder)
-                elif not isinstance(resp, (list, tuple)):
-                    resp = _DlpIter(sh, eng, d, _dlp_flush, resp, path, status_holder)
-                else:
-                    _dlp_flush()
-            except Exception:
-                _dlp_flush()
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
                 sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _sent_by_browser(headers))
             except Exception:
                 pass
-        # A watched path is reported under the name the rule server gave it, and only so.
-        watched = bool(watch) and sh._path_words
-        if watched:
-            try:
-                sh._record_watch(watch, method, status_holder[0], client_ip, headers)
-            except Exception:
-                pass
-        if status_holder[0] == 404 and sh.cloud_enabled and not watched:
+        if status_holder[0] == 404 and sh.cloud_enabled:
             try:
                 sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""), _header_shape(headers))
             except Exception:
                 pass
         return resp
-
-
-def _dlp_whole(sh, eng, d, flush, resp, path, status_holder):
-    """A response the application returned as a list: looked at here and now, and returned as a list of the same length."""
-    st = d["st"]
-    out = []
-    last = len(resp) - 1
-    for i, piece in enumerate(resp):
-        out.append(eng.feed(st, piece, i == last) if isinstance(piece, bytes) and not st.done else piece)
-    if st.carry:  # a piece the check could not read came last
-        out.append(eng.release(st))
-    sh._dlp_after(st, path, status_holder[0])
-    flush(st.changed)
-    return out
-
-
-class _DlpIter:
-    """The response of a WSGI application, piece by piece, with the response check in between. `close()` is passed on.
-    An unfinished candidate at the end of a piece waits for the next piece or the end (a WSGI server asks for
-    pieces; nothing can be sent in between)."""
-
-    def __init__(self, sh, eng, d, flush, resp, path, status_holder):
-        self._sh, self._eng, self._d, self._flush, self._resp, self._path, self._status = sh, eng, d, flush, resp, path, status_holder
-        self._it = None
-        self._ended = False
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        if self._ended:
-            raise StopIteration
-        if self._it is None:
-            self._it = iter(self._resp)
-        d = self._d
-        try:
-            piece = next(self._it)
-        except StopIteration:
-            self._ended = True
-            st = d["st"]
-            tail = b""
-            if st and not st.done:
-                try:
-                    tail = self._eng.feed(st, b"", True)
-                    self._sh._dlp_after(st, self._path, self._status[0])
-                except Exception:
-                    tail = b""
-            self._flush(bool(st) and st.changed)
-            if tail:
-                return tail
-            raise
-        st = d["st"]
-        if st and not st.done and isinstance(piece, bytes):
-            try:
-                piece = self._eng.feed(st, piece, False)
-                self._sh._dlp_after(st, self._path, self._status[0])
-            except Exception:
-                pass
-        if d["pending"] is not None:
-            self._flush(bool(st) and st.changed)
-        return piece
-
-    def close(self):
-        try:
-            self._flush()
-        finally:
-            close = getattr(self._resp, "close", None)
-            if close is not None:
-                close()
 
 
 # ---- command line support: .env, the pairing server address, text that came from the network ------------------------
@@ -7565,7 +4640,7 @@ def _cli_init(argv: list[str], opener=None, sleep=None, clock=None, open_browser
     base_url = re.sub(r"/+$", "", base_url)
     env_path = os.path.join(os.getcwd(), ".env")
 
-    print(f"\n[Redme] Redme Shield v{VERSION} — open-source AI hacking shield (Python)")
+    print(f"\n[Redme] Redme Shield v{SDK_VERSION} (Python)")
     if not standalone:
         base_url = _cli_check_base_url(base_url)
         # The key that pairing issues has to be stored in .env: that is checked now, before anything is started.

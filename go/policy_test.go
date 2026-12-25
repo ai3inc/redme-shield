@@ -1,6 +1,6 @@
 package redmeshield
 
-// Signed policy, shared quarantine and usage totals (Go). Pure in-process: no sockets are opened; the rule server is
+// Signed policy and usage totals (Go). Pure in-process: no sockets are opened; the rule server is
 // a stub RoundTripper that signs its answers with a made-up pairing secret.
 
 import (
@@ -17,7 +17,6 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -43,17 +42,6 @@ type policyVectors struct {
 			RefreshS *int              `json:"refresh_s"`
 			Sections []string          `json:"sections"`
 			Rejected map[string]string `json:"rejected"`
-			Fleet    *[][]any          `json:"fleet"`
-			FleetN   *int              `json:"fleet_size"`
-			Maze     *struct {
-				Mode    string           `json:"mode"`
-				Tpl     []string         `json:"tpl"`
-				Limits  map[string]int64 `json:"limits"`
-				Words   int              `json:"words"`
-				Central int              `json:"central"`
-				Notice  int              `json:"notice"`
-			} `json:"maze"`
-			Chain json.RawMessage `json:"chain"`
 		} `json:"expect"`
 	} `json:"policy"`
 	Hosts [][2]string `json:"hosts"`
@@ -75,75 +63,12 @@ func loadPolicyVectors(t *testing.T) policyVectors {
 func generatePolicyDoc(doc map[string]any, gen map[string]int, now int64) []byte {
 	if len(gen) > 0 {
 		policy := doc["policy"].(map[string]any)
-		fleet, _ := policy["fleet"].(map[string]any)
-		until := now + 600
-		if n, ok := gen["fleet_count"]; ok {
-			q := make([]any, 0, n)
-			for i := 0; i < n; i++ {
-				q = append(q, []any{fmt.Sprintf("45.%d.%d.%d", (i>>14)&255, (i>>6)&255, (i&63)+1), until})
-			}
-			fleet["q"] = q
-		}
-		if n, ok := gen["fleet_subnet"]; ok {
-			q := make([]any, 0, n)
-			for i := 0; i < n; i++ {
-				q = append(q, []any{fmt.Sprintf("45.9.9.%d", i+1), until})
-			}
-			fleet["q"] = q
-		}
 		if n, ok := gen["pad_bytes"]; ok {
 			pad := []any{}
 			for k := 0; k < n; k += 1000 {
 				pad = append(pad, strings.Repeat("a", 1000))
 			}
 			policy["zz_pad"] = pad
-		}
-		if n, ok := gen["fleet_note"]; ok {
-			fleet["note"] = strings.Repeat("a", n)
-		}
-		if n, ok := gen["fleet_deep"]; ok {
-			var v any = 1
-			for i := 0; i < n; i++ {
-				v = []any{v}
-			}
-			fleet["deep"] = v
-		}
-		maze, _ := policy["maze"].(map[string]any)
-		central := func(i int) string {
-			return fmt.Sprintf("https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_%016x", i)
-		}
-		list := func(n int, one func(i int) any) []any {
-			out := make([]any, 0, n)
-			for i := 0; i < n; i++ {
-				out = append(out, one(i))
-			}
-			return out
-		}
-		if n, ok := gen["maze_tpl_count"]; ok {
-			maze["tpl"] = list(n, func(i int) any {
-				return map[string]any{"id": fmt.Sprintf("t%d", i), "layer": 4, "ct": "bin", "shape": "drip", "label": "made-up.bin"}
-			})
-		}
-		if n, ok := gen["maze_fields"]; ok {
-			maze["tpl"].([]any)[0].(map[string]any)["fields"] = list(n, func(i int) any { return []any{fmt.Sprintf("f%d", i), "id"} })
-		}
-		if n, ok := gen["maze_words"]; ok {
-			maze["words"] = list(n, func(i int) any { return string([]byte{byte(97 + i%26), byte(97 + (i/26)%26), 'x'}) })
-		}
-		if n, ok := gen["maze_central"]; ok {
-			maze["central"] = list(n, func(i int) any { return central(i) })
-		}
-		if n, ok := gen["maze_notice"]; ok {
-			maze["notice"] = strings.Repeat("a", n)
-		}
-		if _, ok := gen["maze_big"]; ok {
-			maze["tpl"] = list(64, func(i int) any {
-				return map[string]any{"id": fmt.Sprintf("t%d", i), "layer": 1, "ct": "json", "shape": "doc", "title": "Made-up",
-					"fields": list(24, func(k int) any { return []any{fmt.Sprintf("f%02d", k) + strings.Repeat("x", 37), "id"} })}
-			})
-		}
-		if n, ok := gen["chain_count"]; ok {
-			policy["chain"].(map[string]any)["oast"] = list(n, func(i int) any { return fmt.Sprintf(".zz%d.example", i) })
 		}
 	}
 	raw, _ := json.Marshal(doc)
@@ -152,7 +77,7 @@ func generatePolicyDoc(doc map[string]any, gen map[string]int, now int64) []byte
 
 func TestPolicyVectors(t *testing.T) {
 	v := loadPolicyVectors(t)
-	if len(v.Policy) < 40 {
+	if len(v.Policy) < 12 {
 		t.Fatalf("only %d policy vectors loaded", len(v.Policy))
 	}
 	for _, c := range v.Policy {
@@ -210,42 +135,6 @@ func TestPolicyVectors(t *testing.T) {
 		}
 		if !reflect.DeepEqual(r.Rejected, wantRej) {
 			t.Errorf("%s: rejected %v, want %v", c.Name, r.Rejected, wantRej)
-		}
-		if e.Maze != nil {
-			m, _ := r.Sections["maze"].(*MazeSection)
-			if m == nil || m.Mode != e.Maze.Mode || !reflect.DeepEqual(m.TemplateIDs(), e.Maze.Tpl) || !reflect.DeepEqual(m.Limits, e.Maze.Limits) ||
-				len(m.Words) != e.Maze.Words || len(m.Central) != e.Maze.Central || len(m.Notice) != e.Maze.Notice {
-				t.Errorf("%s: maze %+v, want %+v", c.Name, m, *e.Maze)
-			}
-		}
-		if e.Chain != nil {
-			ch, _ := r.Sections["chain"].(*ChainSection)
-			var wantN int
-			var wantList []string
-			if ch == nil {
-				t.Errorf("%s: no chain section", c.Name)
-			} else if json.Unmarshal(e.Chain, &wantN) == nil {
-				if len(ch.OAST) != wantN {
-					t.Errorf("%s: %d endings, want %d", c.Name, len(ch.OAST), wantN)
-				}
-			} else if _ = json.Unmarshal(e.Chain, &wantList); !reflect.DeepEqual(append([]string{}, ch.OAST...), append([]string{}, wantList...)) {
-				t.Errorf("%s: chain %v, want %v", c.Name, ch.OAST, wantList)
-			}
-		}
-		rows, _ := r.Sections["fleet"].([]FleetEntry)
-		if e.FleetN != nil && len(rows) != *e.FleetN {
-			t.Errorf("%s: %d addresses, want %d", c.Name, len(rows), *e.FleetN)
-		}
-		if e.Fleet != nil {
-			if len(rows) != len(*e.Fleet) {
-				t.Errorf("%s: fleet %v, want %v", c.Name, rows, *e.Fleet)
-				continue
-			}
-			for i, w := range *e.Fleet {
-				if rows[i].Addr.String() != w[0].(string) || rows[i].Until != int64(w[1].(float64)) {
-					t.Errorf("%s: entry %d is %v, want %v", c.Name, i, rows[i], w)
-				}
-			}
 		}
 	}
 }
@@ -353,414 +242,10 @@ func newRuleServer(o Options) *ruleServer {
 	return h
 }
 
-var fleetDocN int
-
-func fleetDoc(rev int, addresses ...string) map[string]any {
-	fleetDocN++
-	q := []any{}
-	for _, a := range addresses {
-		q = append(q, []any{a, time.Now().Unix() + 600})
-	}
-	return map[string]any{
-		"version": fmt.Sprintf("v%d-%d", rev, fleetDocN), "seq": 1000 + rev,
-		"ent":    map[string]any{"plan": "pro", "features": []any{"fleet"}, "refresh_s": 30},
-		"policy": map[string]any{"rev": rev, "fleet": map[string]any{"ttl_s": 1800, "q": q}},
-	}
-}
-
 func policyGet(sh *Shield, peer string, headers map[string]string) int {
 	w := httptest.NewRecorder()
 	sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(299) })).ServeHTTP(w, mkReq(peer, "/account", "", headers))
 	return w.Code
-}
-
-var capsPartRx = regexp.MustCompile(`^([a-z]{1,12})([0-9]{1,3})$`)
-
-// readCaps is how a rule server reads the capability header (the rule is written out in caps_vectors.json).
-func readCaps(raw []byte) (bool, []string) {
-	zones := []string{}
-	if len(raw) == 0 || len(raw) > 200 {
-		return false, zones
-	}
-	for _, b := range raw {
-		if b < 0x20 || b > 0x7e {
-			return false, zones
-		}
-	}
-	seen := map[string]int{}
-	for _, part := range strings.Split(strings.ToLower(string(raw)), ";") {
-		if m := capsPartRx.FindStringSubmatch(strings.Trim(part, " ")); m != nil {
-			if n, _ := strconv.Atoi(m[2]); n > seen[m[1]] {
-				seen[m[1]] = n
-			}
-		}
-	}
-	if seen["p"] < 2 {
-		return false, zones
-	}
-	for _, z := range []string{"dlp", "maze", "chain", "fleet"} {
-		if seen[z] >= 1 {
-			zones = append(zones, z)
-		}
-	}
-	return true, zones
-}
-
-func TestPolicyEveryCapabilityHeaderThisEngineCanBuildIsReadAsIntended(t *testing.T) {
-	raw, err := os.ReadFile("../tests/caps_vectors.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var file struct {
-		Cases []struct {
-			Hex   string   `json:"hex"`
-			Text  string   `json:"text"`
-			V2    bool     `json:"v2"`
-			Zones []string `json:"zones"`
-		} `json:"cases"`
-	}
-	if err := json.Unmarshal(raw, &file); err != nil || len(file.Cases) < 70 {
-		t.Fatalf("caps vectors: %v, %d cases", err, len(file.Cases))
-	}
-	for _, c := range file.Cases {
-		b, _ := hex.DecodeString(c.Hex)
-		if v2, zones := readCaps(b); v2 != c.V2 || !reflect.DeepEqual(zones, c.Zones) {
-			t.Errorf("%q: read as %v %v, want %v %v", c.Text, v2, zones, c.V2, c.Zones)
-		}
-	}
-	headerRx := regexp.MustCompile(`^(?:[a-z]{1,12}[0-9]{1,3}(?:;[a-z]{1,12}[0-9]{1,3})*)?$`)
-	built := map[string]bool{}
-	// Every combination of the local switches (288).
-	for _, policy := range []string{"", "off"} {
-		for _, fleet := range []string{"", "off"} {
-			for _, dlp := range []string{"off", "detect", "swap"} {
-				for _, maze := range []string{"off", "observe", "on"} {
-					for _, chain := range []string{"", "off"} {
-						for _, usage := range []string{"", "off"} {
-							for _, scope := range []string{"", "ip+ua"} {
-								caps := newRuleServer(Options{Policy: policy, Fleet: fleet, DLP: dlp, Maze: maze, Chain: chain, Usage: usage, QuarantineScope: scope}).sh.caps
-								built[caps] = true
-								want := []string{}
-								if policy != "off" {
-									for _, z := range []struct {
-										name string
-										on   bool
-									}{{"dlp", dlp != "off"}, {"maze", maze != "off" && scope == ""}, {"chain", chain != "off"}, {"fleet", fleet != "off" && scope == ""}} {
-										if z.on {
-											want = append(want, z.name)
-										}
-									}
-								}
-								v2, zones := readCaps([]byte(caps))
-								hasUsage := false
-								for _, p := range strings.Split(caps, ";") {
-									hasUsage = hasUsage || p == "usage1"
-								}
-								if !headerRx.MatchString(caps) || len(caps) > 200 || v2 != (policy != "off") || !reflect.DeepEqual(zones, want) || hasUsage != (usage == "") {
-									t.Errorf("%q: read as %v %v, want %v %v", caps, v2, zones, policy != "off", want)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	if !built["p2;fleet1;dlp1;maze1;chain1;usage1;td1"] || !built[""] {
-		t.Errorf("the full and the empty header were not among the %d built", len(built))
-	}
-}
-
-func TestPolicyCapabilitiesFollowTheLocalSwitches(t *testing.T) {
-	h := newRuleServer(Options{})
-	h.sh.RefreshNow()
-	h.sh.sendEvent(eventItem{kind: "login", ip: "45.1.2.3"})
-	if h.listCaps[0] != "p2;fleet1;chain1;usage1;td1" {
-		t.Fatalf("caps %q", h.listCaps[0])
-	}
-	if len(h.other) != 1 || h.other[0].Header.Get("X-Shield-Caps") != "" {
-		t.Fatalf("capabilities must go with rule updates only: %d other calls", len(h.other))
-	}
-	for _, c := range []struct {
-		o    Options
-		want string
-	}{
-		{Options{Fleet: "off"}, "p2;chain1;usage1;td1"}, {Options{Usage: "off"}, "p2;fleet1;chain1;td1"}, {Options{Usage: "0"}, "p2;fleet1;chain1;td1"}, {Options{Policy: "off"}, "usage1"},
-		{Options{QuarantineScope: "ip+ua"}, "p2;chain1;usage1;td1"}, {Options{Policy: "off", Usage: "off"}, ""},
-		{Options{Chain: "off"}, "p2;fleet1;usage1;td1"}, {Options{Maze: "on"}, "p2;fleet1;maze1;chain1;usage1;td1"}, {Options{Maze: "observe"}, "p2;fleet1;maze1;chain1;usage1;td1"},
-		{Options{Maze: "on", QuarantineScope: "ip+ua"}, "p2;chain1;usage1;td1"},
-	} {
-		h := newRuleServer(c.o)
-		h.sh.RefreshNow()
-		if h.listCaps[0] != c.want {
-			t.Errorf("%+v: caps %q, want %q", c.o, h.listCaps[0], c.want)
-		}
-		if _, sent := h.listHeaders[0]["X-Shield-Caps"]; sent != (c.want != "") {
-			t.Errorf("%+v: header presence %v", c.o, sent)
-		}
-	}
-	t.Setenv("REDME_SHIELD_FLEET", "off")
-	t.Setenv("REDME_SHIELD_USAGE", "0")
-	if o := optionsFromEnv("", "", ""); o.Fleet != "off" || o.Usage != "0" || o.Policy != "" {
-		t.Errorf("environment switches not read: %+v", o)
-	}
-	t.Setenv("REDME_SHIELD_POLICY", "off")
-	if o := optionsFromEnv("", "", ""); o.Policy != "off" {
-		t.Errorf("REDME_SHIELD_POLICY not read")
-	}
-}
-
-func TestFleetRefusedLikeALocalQuarantine(t *testing.T) {
-	h := newRuleServer(Options{})
-	h.doc = fleetDoc(1, "45.1.2.3")
-	if !h.sh.RefreshNow() {
-		t.Fatal("refresh failed")
-	}
-	local := NewWithOptions(Options{})
-	serve(local, "45.1.2.3", "/.env", "")
-	body := func(sh *Shield) string {
-		w := httptest.NewRecorder()
-		sh.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(299) })).ServeHTTP(w, mkReq("45.1.2.3", "/account", "", nil))
-		return fmt.Sprintf("%d|%v|%s", w.Code, w.Header(), w.Body.String())
-	}
-	if got, want := body(h.sh), body(local); got != want || !strings.HasPrefix(got, "403|") {
-		t.Fatalf("shared quarantine answered %q, local quarantine %q", got, want)
-	}
-	if policyGet(h.sh, "45.1.2.4", nil) != 299 {
-		t.Fatal("an unlisted address was refused")
-	}
-	st := h.sh.Stats()
-	if !st.Fleet.Enabled || st.Fleet.Addresses != 1 || st.Fleet.Refused != 1 || st.ByRule["fleet"] != 1 {
-		t.Fatalf("stats %+v by rule %v", st.Fleet, st.ByRule)
-	}
-	p := st.Cloud.Policy
-	if !reflect.DeepEqual(p.Sections, []string{"fleet"}) || p.Plan != "pro" || p.Rev != 1 || p.RefreshS != 30 {
-		t.Fatalf("policy stats %+v", p)
-	}
-	if !h.sh.BlockedIP("45.1.2.3") {
-		t.Fatal("BlockedIP does not know the shared quarantine")
-	}
-}
-
-func TestFleetUnsignedPlanAndPolicyAreIgnored(t *testing.T) {
-	// With AllowUnsignedLists an unsigned rules document is still taken: its lists, not its plan and policy.
-	h := newRuleServer(Options{AllowUnsignedLists: true})
-	h.sign = false
-	h.doc = fleetDoc(1, "45.1.2.3")
-	h.doc["ip"] = []any{"45.7.7.7"}
-	if !h.sh.RefreshNow() {
-		t.Fatal("refresh failed")
-	}
-	if policyGet(h.sh, "45.1.2.3", nil) != 299 {
-		t.Fatal("an unsigned policy acted")
-	}
-	if policyGet(h.sh, "45.7.7.7", nil) != 403 {
-		t.Fatal("the blocklist of the same document must be in force as before")
-	}
-	st := h.sh.Stats()
-	if p := st.Cloud.Policy; st.Fleet.Addresses != 0 || p.Plan != "" || p.Rev != -1 || len(p.Sections) != 0 || p.RefreshS != 0 {
-		t.Fatalf("unsigned data was taken: %+v", p)
-	}
-	// A signed policy in force is neither replaced nor removed by an unsigned document.
-	h.sign = true
-	h.doc = fleetDoc(2, "45.1.2.3")
-	h.sh.RefreshNow()
-	h.sign = false
-	h.doc = fleetDoc(3, "45.1.2.9")
-	h.doc["ip"] = []any{"45.9.9.9"}
-	if !h.sh.RefreshNow() {
-		t.Fatal("AllowUnsignedLists: the lists of an unsigned document are taken")
-	}
-	if policyGet(h.sh, "45.9.9.9", nil) != 403 {
-		t.Fatal("the blocklist of an unsigned document is not in force")
-	}
-	if policyGet(h.sh, "45.1.2.3", nil) != 403 || policyGet(h.sh, "45.1.2.9", nil) != 299 || h.sh.Stats().Cloud.Policy.Rev != 2 {
-		t.Fatal("an unsigned document changed the policy in force")
-	}
-}
-
-func TestFleetCrawlersAllowListProtectedQATokenAndSharedAddressesPass(t *testing.T) {
-	token := "qa-token-0123456789abcdef"
-	h := newRuleServer(Options{AllowIPs: []string{"45.1.2.7"}, IsProtected: func(r *http.Request) bool { return r.Header.Get("X-User") != "" }, TestToken: token})
-	h.doc = fleetDoc(1, "66.249.66.1", "45.1.2.7", "45.1.2.3")
-	h.sh.RefreshNow()
-	if h.sh.CrawlerOf("66.249.66.1") != "googlebot" {
-		t.Fatal("test address is not a known crawler")
-	}
-	if policyGet(h.sh, "66.249.66.1", nil) != 299 {
-		t.Fatal("a known crawler was refused")
-	}
-	if h.sh.Stats().Crawlers.ByRule["fleet"] != 1 {
-		t.Fatal("the crawler pass was not counted under the fleet rule")
-	}
-	if policyGet(h.sh, "45.1.2.7", nil) != 299 {
-		t.Fatal("allow-listed address refused")
-	}
-	if policyGet(h.sh, "45.1.2.3", map[string]string{"X-User": "1"}) != 299 || h.sh.Stats().ProtectedHits != 1 {
-		t.Fatal("protected caller refused")
-	}
-	if policyGet(h.sh, "45.1.2.3", map[string]string{"X-Redme-Shield-Test": token}) != 299 {
-		t.Fatal("QA token refused")
-	}
-	if policyGet(h.sh, "45.1.2.3", map[string]string{"X-Forwarded-For": "45.9.9.9"}) != 299 {
-		t.Fatal("an address that may be a shared intermediary was refused")
-	}
-	if policyGet(h.sh, "45.1.2.3", nil) != 403 || h.sh.Stats().Fleet.Refused != 1 {
-		t.Fatalf("refused %d", h.sh.Stats().Fleet.Refused)
-	}
-}
-
-func TestFleetObserveModeCountsAndDoesNotRefuse(t *testing.T) {
-	h := newRuleServer(Options{Mode: "observe"})
-	h.doc = fleetDoc(1, "45.1.2.3")
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.3", nil) != 299 || h.sh.Stats().Observe.ByRule["fleet"] != 1 || h.sh.Stats().Fleet.Refused != 0 {
-		t.Fatal("observe mode")
-	}
-}
-
-func TestFleetEndsAtItsOwnTimeWhenDroppedAndWhenWithdrawn(t *testing.T) {
-	h := newRuleServer(Options{})
-	h.doc = fleetDoc(1, "45.1.2.3", "45.1.2.4", "45.1.2.5")
-	h.doc["policy"].(map[string]any)["fleet"].(map[string]any)["q"].([]any)[0].([]any)[1] = time.Now().Unix() + 2
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.3", nil) != 403 {
-		t.Fatal("not in force")
-	}
-	time.Sleep(2100 * time.Millisecond)
-	if policyGet(h.sh, "45.1.2.3", nil) != 299 {
-		t.Fatal("did not end at its own time")
-	}
-	if policyGet(h.sh, "45.1.2.4", nil) != 403 {
-		t.Fatal("the other entry ended too")
-	}
-	h.doc = fleetDoc(2, "45.1.2.5")
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.4", nil) != 299 || policyGet(h.sh, "45.1.2.5", nil) != 403 {
-		t.Fatal("the list was not replaced")
-	}
-	h.doc = map[string]any{"version": "v-none", "seq": 5000, "ent": map[string]any{"plan": "free"}}
-	h.sh.RefreshNow()
-	if p := h.sh.Stats().Cloud.Policy; policyGet(h.sh, "45.1.2.5", nil) != 299 || len(p.Sections) != 0 || p.Plan != "free" {
-		t.Fatalf("policy withdrawn but still in force: %+v", p)
-	}
-}
-
-func TestPolicyExpiresWithTheListsAndWhenUnconfirmed(t *testing.T) {
-	h := newRuleServer(Options{ListsMaxStale: time.Minute})
-	h.doc = fleetDoc(4, "45.1.2.3")
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.3", nil) != 403 {
-		t.Fatal("not in force")
-	}
-	h.sh.cloud.listsOK = h.sh.cloud.listsOK.Add(-2 * time.Minute)
-	h.sh.expireListsIfStale()
-	if p := h.sh.Stats().Cloud.Policy; policyGet(h.sh, "45.1.2.3", nil) != 299 || p.Plan != "" || p.Rev != -1 || len(p.Sections) != 0 || p.RefreshS != 0 {
-		t.Fatalf("lists expired, policy stayed: %+v", p)
-	}
-	// After expiry there is no mark left: the same revision is accepted again.
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.3", nil) != 403 {
-		t.Fatal("the same revision was not accepted after expiry")
-	}
-	// Updates keep arriving, but an older revision does not replace the policy in force. A signed not-modified
-	// for the current document still confirms it.
-	h.sh.pol.okAt = h.sh.pol.okAt.Add(-2 * time.Minute)
-	h.sign = true
-	h.doc = fleetDoc(3, "45.1.2.9")
-	h.doc["seq"] = 2000
-	h.sh.RefreshNow()
-	if h.sh.Stats().Cloud.Policy.Rejected["policy"] != "rev_rollback" || policyGet(h.sh, "45.1.2.3", nil) != 403 || policyGet(h.sh, "45.1.2.9", nil) != 299 {
-		t.Fatalf("rollback handling: %+v", h.sh.Stats().Cloud.Policy)
-	}
-	h.notModified = true
-	h.unsigned304 = false
-	h.sh.RefreshNow()
-	h.sh.expireListsIfStale()
-	if p := h.sh.Stats().Cloud.Policy; policyGet(h.sh, "45.1.2.3", nil) != 403 || p.Rev != 4 || h.sh.etag == "" {
-		t.Fatalf("a signed not-modified did not confirm the current policy: %+v etag %q", p, h.sh.etag)
-	}
-}
-
-func TestPolicyUnsignedCompatibilityModeKeepsThePolicyConfirmable(t *testing.T) {
-	h := newRuleServer(Options{AllowUnsignedLists: true, ListsMaxStale: time.Minute})
-	h.doc = fleetDoc(6, "45.1.2.3")
-	if !h.sh.RefreshNow() || policyGet(h.sh, "45.1.2.3", nil) != 403 {
-		t.Fatal("the signed policy was not applied")
-	}
-	h.sign = false
-	h.doc = map[string]any{"version": "plain", "seq": 2000}
-	okAt := time.Now().Add(-50 * time.Second)
-	h.sh.cloud.listsOK = time.Now()
-	h.sh.pol.okAt = okAt
-	if !h.sh.RefreshNow() {
-		t.Fatal("the allowed unsigned document was not accepted")
-	}
-	if h.sh.pol.rev != 6 || !h.sh.pol.okAt.Equal(okAt) {
-		t.Fatal("an unsigned document changed the signed policy")
-	}
-	h.notModified = true
-	h.unsigned304 = true
-	listsOK := h.sh.cloud.listsOK.Add(-10 * time.Second)
-	h.sh.cloud.listsOK = listsOK
-	if !h.sh.RefreshNow() {
-		t.Fatal("the allowed unsigned 304 was not accepted")
-	}
-	if !h.sh.cloud.listsOK.After(listsOK) || !h.sh.pol.okAt.After(okAt) || !h.sh.pol.confirmable {
-		t.Fatal("an allowed 304 did not confirm the policy in force")
-	}
-	h.sh.pol.okAt = h.sh.pol.okAt.Add(-2 * time.Minute)
-	h.sh.cloud.listsOK = time.Now()
-	h.sh.expireListsIfStale()
-	if policyGet(h.sh, "45.1.2.3", nil) != 299 {
-		t.Fatal("the policy must still have a bounded lifetime when no later 304 confirms it")
-	}
-	h.notModified = false
-	h.sign = false
-	h.doc = fleetDoc(7, "45.1.2.9")
-	if !h.sh.RefreshNow() {
-		t.Fatal("the allowed unsigned document was not accepted")
-	}
-	if h.sh.pol.confirmable {
-		t.Fatal("an unsigned policy body must not confirm the policy already in force")
-	}
-	// ... so a "not modified" answer after it does not make the old policy live longer.
-	h.notModified = true
-	h.sh.pol.mu.Lock()
-	h.sh.pol.okAt = h.sh.pol.okAt.Add(-10 * time.Second)
-	before := h.sh.pol.okAt
-	h.sh.pol.mu.Unlock()
-	if !h.sh.RefreshNow() {
-		t.Fatal("the not-modified answer was not accepted")
-	}
-	h.sh.pol.mu.Lock()
-	aged := h.sh.pol.okAt.Equal(before)
-	h.sh.pol.mu.Unlock()
-	if !aged {
-		t.Fatal("a not-modified answer after an unsigned policy body made the old policy live longer")
-	}
-	h.doc = map[string]any{"version": "plain-2", "seq": 2002}
-	h.notModified = false
-	if !h.sh.RefreshNow() {
-		t.Fatal("the allowed unsigned document was not accepted")
-	}
-	if !h.sh.pol.confirmable {
-		t.Fatal("a later document without policy data restores allowed 304 confirmation")
-	}
-}
-
-func TestPolicyNotModifiedConfirmsThePolicyInForce(t *testing.T) {
-	h := newRuleServer(Options{ListsMaxStale: time.Minute})
-	h.doc = fleetDoc(4, "45.1.2.3")
-	h.sh.RefreshNow()
-	h.sh.pol.okAt = h.sh.pol.okAt.Add(-50 * time.Second)
-	h.notModified = true
-	h.sh.RefreshNow()
-	h.sh.pol.okAt = h.sh.pol.okAt.Add(-50 * time.Second)
-	h.sh.expireListsIfStale()
-	if policyGet(h.sh, "45.1.2.3", nil) != 403 {
-		t.Fatal("a confirmed policy was dropped")
-	}
 }
 
 func TestRulesDocumentWithAFieldInAnotherFormIsStillApplied(t *testing.T) {
@@ -848,54 +333,6 @@ func TestRulesDocumentOlderThanTheOneInUseIsRefusedAsAWhole(t *testing.T) {
 	}
 }
 
-func TestPolicyFailedSectionIsDroppedAloneReportedOnceAndComesBack(t *testing.T) {
-	h := newRuleServer(Options{})
-	h.doc = fleetDoc(1, "45.1.2.3")
-	h.sh.RefreshNow()
-	h.doc = fleetDoc(2, "45.1.2.3", "10.0.0.1")
-	h.doc["ip"] = []any{"45.7.7.7"}
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.3", nil) != 299 {
-		t.Fatal("the whole section must be dropped, not only the bad entry")
-	}
-	if policyGet(h.sh, "45.7.7.7", nil) != 403 {
-		t.Fatal("everything else must work as before")
-	}
-	p := h.sh.Stats().Cloud.Policy
-	if !reflect.DeepEqual(p.Rejected, map[string]string{"fleet": "private_address"}) || len(p.Sections) != 0 || p.Rev != 2 || p.Plan != "pro" {
-		t.Fatalf("policy stats %+v", p)
-	}
-	count := func() (ev, logs int) {
-		for _, e := range h.events {
-			if e.Type == "policy_rejected" && e.Section == "fleet" && e.Reason == "private_address" {
-				ev++
-			}
-			if e.Type == "log" && e.Code == "policy_rejected" {
-				logs++
-			}
-		}
-		return
-	}
-	if ev, logs := count(); ev != 1 || logs != 1 {
-		t.Fatalf("%d events, %d log lines", ev, logs)
-	}
-	h.sh.RefreshNow()
-	if ev, _ := count(); ev != 1 {
-		t.Fatal("reported again on the next update")
-	}
-	h.doc = fleetDoc(3, "45.1.2.3")
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.3", nil) != 403 || len(h.sh.Stats().Cloud.Policy.Rejected) != 0 {
-		t.Fatal("a valid section did not come back")
-	}
-	// A policy refused as a whole turns every section off.
-	h.doc = map[string]any{"version": "bad", "seq": 9000, "policy": "on"}
-	h.sh.RefreshNow()
-	if policyGet(h.sh, "45.1.2.3", nil) != 299 || !reflect.DeepEqual(h.sh.Stats().Cloud.Policy.Rejected, map[string]string{"policy": "bad_type"}) {
-		t.Fatalf("%+v", h.sh.Stats().Cloud.Policy)
-	}
-}
-
 func TestPolicyCallbackMayReadStats(t *testing.T) {
 	h := newRuleServer(Options{})
 	done := make(chan struct{})
@@ -905,7 +342,7 @@ func TestPolicyCallbackMayReadStats(t *testing.T) {
 			close(done)
 		}
 	}
-	h.doc = fleetDoc(1, "10.0.0.1")
+	h.doc = map[string]any{"version": "bad", "policy": "on"}
 	go h.sh.RefreshNow()
 	select {
 	case <-done:
@@ -934,8 +371,7 @@ func TestRefreshIntervalFollowsTheSignedSuggestion(t *testing.T) {
 		{map[string]any{"plan": "pro", "refresh_s": 15}, false, 300, "an unsigned suggestion changes nothing"},
 		{nil, true, 30, "no suggestion: the built-in interval"},
 	} {
-		fleetDocN++
-		h.doc = map[string]any{"version": fmt.Sprintf("r%d", fleetDocN)}
+		h.doc = map[string]any{"version": fmt.Sprintf("r%d-%v-%d", c.want, c.sign, len(h.listCaps))}
 		if c.ent != nil {
 			h.doc["ent"] = c.ent
 		}
@@ -955,14 +391,13 @@ func TestRefreshIntervalFollowsTheSignedSuggestion(t *testing.T) {
 
 func TestUsageTotalsOnlyAndAFailedReportChangesNothing(t *testing.T) {
 	h := newRuleServer(Options{AllowPaths: []string{"/healthz"}})
-	h.doc = fleetDoc(1, "45.1.2.3")
 	h.sh.RefreshNow()
 	for i := 0; i < 5; i++ {
 		policyGet(h.sh, "45.1.2.9", map[string]string{"Host": fmt.Sprintf("shop%d.example.com:8443", i%2)})
 	}
 	policyGet(h.sh, "45.1.2.9", map[string]string{"Host": "www.example.co.kr"})
 	policyGet(h.sh, "45.1.2.9", map[string]string{"Host": "203.0.113.7"})
-	policyGet(h.sh, "45.1.2.3", nil)
+	serve(h.sh, "45.1.2.3", "/.env", "") // counted as a request, and a refused or decoyed one adds no site name
 	for i := 0; i < 3; i++ {
 		serve(h.sh, "45.1.2.9", "/healthz", "")
 	}
@@ -977,16 +412,13 @@ func TestUsageTotalsOnlyAndAFailedReportChangesNothing(t *testing.T) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if !reflect.DeepEqual(keys, []string{"dlp_local", "fleet", "from", "hosts", "inst", "policy_rejected", "req", "to"}) {
+	if !reflect.DeepEqual(keys, []string{"from", "hosts", "inst", "policy_rejected", "req", "to"}) {
 		t.Fatalf("report keys %v", keys)
-	}
-	if u["dlp_local"] != "off" {
-		t.Errorf("dlp_local is %v: what the operator allows the response check to do here", u["dlp_local"])
 	}
 	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(u["inst"].(string)) || u["req"].(float64) != 8 || u["hosts"].(float64) != 2 {
 		t.Fatalf("report %s", raw)
 	}
-	if !reflect.DeepEqual(u["fleet"], map[string]any{"applied": float64(1)}) || !strings.Contains(raw, `"policy_rejected":[]`) {
+	if !strings.Contains(raw, `"policy_rejected":[]`) {
 		t.Fatalf("report %s", raw)
 	}
 	if strings.Contains(raw, "example") {
@@ -1031,10 +463,10 @@ func TestUsageTotalsOnlyAndAFailedReportChangesNothing(t *testing.T) {
 
 func TestUsageRejectedSectionsAreNamedAndTheSwitchSendsNothing(t *testing.T) {
 	h := newRuleServer(Options{})
-	h.doc = fleetDoc(1, "10.0.0.1")
+	h.doc = map[string]any{"version": "bad", "policy": "on"}
 	h.sh.RefreshNow()
 	h.sh.usageFlush()
-	if len(h.usage) != 1 || !strings.Contains(h.usage[0]["_raw"].(string), `"policy_rejected":[{"r":"private_address","s":"fleet"}]`) || h.usage[0]["fleet"] != nil {
+	if len(h.usage) != 1 || !strings.Contains(h.usage[0]["_raw"].(string), `"policy_rejected":[{"r":"bad_type","s":"policy"}]`) {
 		t.Fatalf("report %v", h.usage)
 	}
 	h = newRuleServer(Options{Usage: "off"})
@@ -1095,9 +527,6 @@ func TestWithoutPlanOrPolicyEverythingIsWhatItWas(t *testing.T) {
 	if !reflect.DeepEqual(dSt.ByRule, pSt.ByRule) || !reflect.DeepEqual(dSt.Observe.ByRule, pSt.Observe.ByRule) || dSt.Blocked != pSt.Blocked || dSt.Deceived != pSt.Deceived || dSt.Passed != pSt.Passed || dQueued != pQueued {
 		t.Fatalf("counters differ: %+v / %+v", dSt.ByRule, pSt.ByRule)
 	}
-	if _, has := dSt.ByRule["fleet"]; has {
-		t.Fatal("a new rule key without a policy")
-	}
 	if dUsage != 0 {
 		t.Fatal("a usage report was sent without being due")
 	}
@@ -1120,7 +549,7 @@ func TestNotPairedMakesNoCallAndCountsNothing(t *testing.T) {
 		policyGet(sh, "45.1.2.9", nil)
 	}
 	st := sh.Stats()
-	if sh.usageFlush() || calls != 0 || st.Fleet.Enabled || st.Cloud.Policy.Enabled || st.Cloud.Policy.Caps != "" || st.Cloud.Usage.Enabled || sh.use.win.Load() != nil {
+	if sh.usageFlush() || calls != 0 || st.Cloud.Policy.Enabled || st.Cloud.Policy.Caps != "" || st.Cloud.Usage.Enabled || sh.use.win.Load() != nil {
 		t.Fatalf("an engine that is not paired did something: %+v", st.Cloud.Policy)
 	}
 }
@@ -1185,7 +614,7 @@ func TestSignedRuleUpdatesAreTheDefaultAnUnsignedDocumentIsRefusedFromTheFirstAn
 
 func TestNotModifiedAnUnsignedAnswerConfirmsNothingAndTheWholeDocumentIsAskedForAgain(t *testing.T) {
 	h := newRuleServer(Options{ListsMaxStale: time.Minute})
-	h.doc = fleetDoc(4, "45.1.2.3")
+	h.doc = map[string]any{"version": "p4", "seq": 1004, "policy": map[string]any{"rev": 4}}
 	if !h.sh.RefreshNow() {
 		t.Fatal("the document was refused")
 	}
@@ -1304,7 +733,7 @@ func TestADecoyReportCarriesThePathAsWrittenOnlyForADecoyPathAndMarksWhatABrowse
 		t.Errorf("the visitor that asked for the decoy itself is not quarantined: %d", got)
 	}
 	by := map[string]map[string]any{}
-	for _, e := range dlpDrainEvents(h) {
+	for _, e := range drainEvents(h) {
 		if e["kind"] == "decoy_hit" {
 			by[fmt.Sprint(e["ip"])], _ = e["detail"].(map[string]any)
 		}
@@ -1346,7 +775,7 @@ func TestADecoyReportCarriesThePathAsWrittenOnlyForADecoyPathAndMarksWhatABrowse
 		t.Errorf("the tool is not quarantined: %d", got)
 	}
 	var seen, trip []map[string]any
-	for _, e := range dlpDrainEvents(h) {
+	for _, e := range drainEvents(h) {
 		if e["kind"] == "canary_seen" {
 			seen = append(seen, e)
 		} else if e["kind"] == "canary_trip" {

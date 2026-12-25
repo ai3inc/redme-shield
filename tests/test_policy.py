@@ -1,4 +1,4 @@
-"""Signed policy, shared quarantine and usage totals (Python). Pure in-process: no sockets are opened; the rule
+"""Signed policy and usage totals (Python). Pure in-process: no sockets are opened; the rule
 server is a stubbed opener that signs its answers with a made-up pairing secret."""
 import copy
 import email.message
@@ -7,7 +7,6 @@ import hmac
 import io
 import json
 import os
-import re
 import sys
 import time
 import unittest
@@ -46,36 +45,8 @@ def generate(doc, gen):
     d = copy.deepcopy(doc)
     if not gen:
         return d
-    until = V["now"] + 600
-    if "fleet_count" in gen:
-        d["policy"]["fleet"]["q"] = [[f"45.{(i >> 14) & 255}.{(i >> 6) & 255}.{(i & 63) + 1}", until] for i in range(gen["fleet_count"])]
-    if "fleet_subnet" in gen:
-        d["policy"]["fleet"]["q"] = [[f"45.9.9.{i + 1}", until] for i in range(gen["fleet_subnet"])]
     if "pad_bytes" in gen:
         d["policy"]["zz_pad"] = ["a" * 1000 for _ in range(0, gen["pad_bytes"], 1000)]
-    if "fleet_note" in gen:
-        d["policy"]["fleet"]["note"] = "a" * gen["fleet_note"]
-    if "fleet_deep" in gen:
-        v = 1
-        for _ in range(gen["fleet_deep"]):
-            v = [v]
-        d["policy"]["fleet"]["deep"] = v
-    maze = d.get("policy", {}).get("maze") if isinstance(d.get("policy"), dict) else None
-    central = "https://rules.example/c/tr1_0123456789_01234567_89abcdef_zc_%016x"
-    if "maze_tpl_count" in gen:
-        maze["tpl"] = [{"id": "t%d" % i, "layer": 4, "ct": "bin", "shape": "drip", "label": "made-up.bin"} for i in range(gen["maze_tpl_count"])]
-    if "maze_fields" in gen:
-        maze["tpl"][0]["fields"] = [["f%d" % i, "id"] for i in range(gen["maze_fields"])]
-    if "maze_words" in gen:
-        maze["words"] = [chr(97 + i % 26) + chr(97 + (i // 26) % 26) + "x" for i in range(gen["maze_words"])]
-    if "maze_central" in gen:
-        maze["central"] = [central % i for i in range(gen["maze_central"])]
-    if "maze_notice" in gen:
-        maze["notice"] = "a" * gen["maze_notice"]
-    if "maze_big" in gen:
-        maze["tpl"] = [{"id": "t%d" % i, "layer": 1, "ct": "json", "shape": "doc", "title": "Made-up", "fields": [["f%02d" % k + "x" * 37, "id"] for k in range(24)]} for i in range(64)]
-    if "chain_count" in gen:
-        d["policy"]["chain"]["oast"] = [".zz%d.example" % i for i in range(gen["chain_count"])]
     return d
 
 
@@ -97,27 +68,14 @@ class TestPolicyVectors(unittest.TestCase):
                     self.assertEqual(r["ent"]["refresh_s"], e["refresh_s"])
                 self.assertEqual(sorted(r["sections"]), sorted(e.get("sections", [])))
                 self.assertEqual(r["rejected"], e.get("rejected", {}))
-                if "fleet" in e:
-                    self.assertEqual(r["sections"]["fleet"], e["fleet"])
-                if "fleet_size" in e:
-                    self.assertEqual(len(r["sections"]["fleet"]), e["fleet_size"])
-                if "maze" in e:
-                    m = r["sections"]["maze"]
-                    self.assertEqual({"mode": m["mode"], "tpl": [t["id"] for t in m["tpl"]], "limits": m["limits"], "words": len(m["words"]),
-                                      "central": len(m["central"]), "notice": len(m["notice"])}, e["maze"])
-                if "chain" in e:
-                    got = r["sections"]["chain"]["oast"]
-                    self.assertEqual(len(got) if isinstance(e["chain"], int) else got, e["chain"])
 
     def test_numbers_that_are_not_finite_are_refused(self):
-        doc = json.loads('{"policy": {"rev": 1, "fleet": {"x": NaN, "q": []}}}')
-        self.assertEqual(inspect_policy(doc, signed=True)["rejected"], {"fleet": "bad_number"})
+        doc = json.loads('{"ent": {"x": NaN}}')
+        self.assertEqual(inspect_policy(doc, signed=True)["rejected"], {"ent": "bad_number"})
         doc = json.loads('{"policy": {"rev": Infinity}}')
         self.assertEqual(inspect_policy(doc, signed=True)["state"], "bad_rev")
         doc = json.loads('{"policy": {"rev": true}}')
         self.assertEqual(inspect_policy(doc, signed=True)["state"], "bad_rev")
-        doc = json.loads('{"policy": {"rev": 1, "fleet": {"q": [["45.1.2.3", true]]}}}')
-        self.assertEqual(inspect_policy(doc, signed=True)["rejected"], {"fleet": "bad_entry"})
 
 
 # ---- a rule server in the test process ------------------------------------------------------------------------------
@@ -204,10 +162,9 @@ class RuleServer:
         return _Resp(200, b'{"ok":true}', {})
 
 
-def fleet_doc(rev, addresses, **extra):
-    now = int(time.time())
-    d = {"version": f"v{rev}-{len(addresses)}-{time.monotonic()}", "seq": 1000 + rev, "ent": {"plan": "pro", "features": ["fleet"], "refresh_s": 30},
-         "policy": {"rev": rev, "fleet": {"ttl_s": 1800, "q": [[a, now + 600] for a in addresses]}}}
+def plan_doc(rev, addresses, **extra):
+    d = {"version": f"v{rev}-{len(addresses)}-{time.monotonic()}", "seq": 1000 + rev, "ent": {"plan": "pro", "features": [], "refresh_s": 30},
+         "ip": list(addresses), "policy": {"rev": rev}}
     d.update(extra)
     return d
 
@@ -227,67 +184,22 @@ class PolicyCase(unittest.TestCase):
         return h
 
 
-def read_caps(raw: bytes):
-    """How a rule server reads the capability header (the rule is written out in caps_vectors.json)."""
-    if not raw or len(raw) > 200 or any(b < 0x20 or b > 0x7E for b in raw):
-        return False, []
-    seen: dict = {}
-    for part in raw.decode("latin-1").lower().split(";"):
-        m = re.fullmatch(r"([a-z]{1,12})([0-9]{1,3})", part.strip(" "))
-        if m:
-            seen[m.group(1)] = max(seen.get(m.group(1), 0), int(m.group(2)))
-    if seen.get("p", 0) < 2:
-        return False, []
-    return True, [z for z in ("dlp", "maze", "chain", "fleet") if seen.get(z, 0) >= 1]
-
-
 class TestCapabilities(PolicyCase):
-    def test_every_header_this_engine_can_build_is_read_as_intended(self):
-        with open(os.path.join(os.path.dirname(__file__), "caps_vectors.json"), encoding="utf-8") as fh:
-            cases = json.load(fh)["cases"]
-        self.assertGreaterEqual(len(cases), 70)
-        for c in cases:
-            self.assertEqual(read_caps(bytes.fromhex(c["hex"])), (c["v2"], c["zones"]), c["text"])
-        built = set()
-        # Every combination of the local switches (288).
-        for policy in ("", "off"):
-            for fleet in ("", "off"):
-                for dlp in ("off", "detect", "swap"):
-                    for maze in ("off", "observe", "on"):
-                        for chain in ("", "off"):
-                            for usage in (True, False):
-                                for scope in ("", "ip+ua"):
-                                    h = self.server(policy=policy, fleet=fleet, dlp=dlp, maze=maze, chain=chain, usage=usage, quarantine_scope=scope)
-                                    h.restore()
-                                    caps = h.s._caps
-                                    built.add(caps)
-                                    self.assertRegex(caps, r"\A(?:[a-z]{1,12}[0-9]{1,3}(?:;[a-z]{1,12}[0-9]{1,3})*)?\Z")
-                                    self.assertLessEqual(len(caps), 200)
-                                    want = [] if policy == "off" else [z for z, on in (("dlp", dlp != "off"), ("maze", maze != "off" and not scope),
-                                                                                         ("chain", chain != "off"), ("fleet", fleet != "off" and not scope)) if on]
-                                    self.assertEqual(read_caps(caps.encode("latin-1")), (policy != "off", want), caps)
-                                    self.assertEqual("usage1" in caps.split(";"), usage)
-        self.assertIn("p2;fleet1;dlp1;maze1;chain1;usage1;td1", built)
-        self.assertIn("", built)
-
     def test_sent_with_rule_updates_only_and_follow_the_local_switches(self):
         h = self.server()
         h.s.refresh_now()
         h.s._call("POST", "/v1/events", b"{}")
-        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;fleet1;chain1;usage1;td1")
+        self.assertEqual(h.list_headers[0].get("x-shield-caps"), "p2;usage1")
         self.assertEqual(len(h.other), 1)
         self.assertNotIn("x-shield-caps", h.other[0][1])
         h.restore()
-        for kw, want in (({"fleet": "off"}, "p2;chain1;usage1;td1"), ({"usage": False}, "p2;fleet1;chain1;td1"), ({"policy": "off"}, "usage1"),
-                         ({"quarantine_scope": "ip+ua"}, "p2;chain1;usage1;td1"), ({"policy": "off", "usage": False}, None),
-                         ({"chain": "off"}, "p2;fleet1;usage1;td1"), ({"maze": "on"}, "p2;fleet1;maze1;chain1;usage1;td1"),
-                         ({"maze": "on", "quarantine_scope": "ip+ua"}, "p2;chain1;usage1;td1")):
+        for kw, want in (({"usage": False}, "p2"), ({"policy": "off"}, "usage1"), ({"quarantine_scope": "ip+ua"}, "p2;usage1"),
+                         ({"policy": "off", "usage": False}, None)):
             h = self.server(**kw)
             h.s.refresh_now()
             self.assertEqual(h.list_headers[0].get("x-shield-caps"), want, kw)
             h.restore()
-        for env, want in (({"REDME_SHIELD_FLEET": "off"}, "p2;chain1;usage1;td1"), ({"REDME_SHIELD_USAGE": "0"}, "p2;fleet1;chain1;td1"), ({"REDME_SHIELD_POLICY": "off"}, "usage1"),
-                          ({"REDME_SHIELD_CHAIN": "off"}, "p2;fleet1;usage1;td1"), ({"REDME_SHIELD_MAZE": "observe"}, "p2;fleet1;maze1;chain1;usage1;td1")):
+        for env, want in (({"REDME_SHIELD_USAGE": "0"}, "p2"), ({"REDME_SHIELD_POLICY": "off"}, "usage1")):
             os.environ.update(env)
             try:
                 h = self.server()
@@ -299,96 +211,10 @@ class TestCapabilities(PolicyCase):
                     del os.environ[k]
 
 
-class TestSharedQuarantine(PolicyCase):
-    def test_refused_like_a_local_quarantine(self):
-        h = self.server()
-        h.doc = fleet_doc(1, ["45.1.2.3"])
-        self.assertTrue(h.s.refresh_now())
-        local = Shield()
-        local.decide_request("GET", "/.env", "", "", "45.1.2.3")
-        want = local.decide_request("GET", "/account", "", "", "45.1.2.3")
-        got = get(h.s, "45.1.2.3")
-        self.assertEqual((tuple(got), got.headers), (tuple(want), want.headers))
-        self.assertIsNone(get(h.s, "45.1.2.4"))
-        st = h.s.stats()
-        self.assertEqual(st["fleet"], {"enabled": True, "addresses": 1, "refused": 1})
-        self.assertEqual(st["by_rule"]["fleet"], 1)
-        self.assertEqual(st["cloud"]["policy"]["sections"], ["fleet"])
-        self.assertEqual(st["cloud"]["policy"]["plan"], "pro")
-        self.assertEqual(st["cloud"]["policy"]["rev"], 1)
-        self.assertTrue(h.s.blocked(ip="45.1.2.3"))
-
-    def test_unsigned_plan_and_policy_are_ignored_the_rest_is_used(self):
-        # With `require_signed_lists=False` an unsigned rules document is still taken (the 6.4.0 behaviour).
-        h = self.server(require_signed_lists=False)
-        h.sign = False
-        h.doc = dict(fleet_doc(1, ["45.1.2.3"]), ip=["45.7.7.7"])
-        self.assertTrue(h.s.refresh_now())  # a rule server that has never signed an answer for this process
-        self.assertIsNone(get(h.s, "45.1.2.3"), "unsigned policy must not act")
-        self.assertEqual(status(get(h.s, "45.7.7.7")), 403)
-        p = h.s.stats()["cloud"]["policy"]
-        self.assertEqual((h.s.stats()["fleet"]["addresses"], p["plan"], p["rev"], p["sections"], p["refresh_s"]), (0, None, None, [], None))
-        # A signed policy in force is neither replaced nor removed by an unsigned document.
-        h.sign = True
-        h.doc = fleet_doc(2, ["45.1.2.3"])
-        h.s.refresh_now()
-        h.sign = False
-        h.doc = dict(fleet_doc(3, ["45.1.2.9"]), ip=["45.9.9.9"])
-        self.assertTrue(h.s.refresh_now(), "require_signed_lists=False: the lists of an unsigned document are taken")
-        self.assertEqual(status(get(h.s, "45.9.9.9")), 403)
-        self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
-        self.assertIsNone(get(h.s, "45.1.2.9"))
-        self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 2)
-
-    def test_crawlers_allow_list_protected_qa_token_and_shared_addresses_pass(self):
-        token = "qa-token-0123456789abcdef"
-        h = self.server(allow_ips=["45.1.2.7"], is_protected=lambda req: bool(req), test_token=token)
-        h.doc = fleet_doc(1, ["66.249.66.1", "45.1.2.7", "45.1.2.3"])
-        h.s.refresh_now()
-        self.assertEqual(h.s.crawler_of("66.249.66.1"), "googlebot")
-        self.assertIsNone(get(h.s, "66.249.66.1"), "a known crawler is never refused")
-        self.assertEqual(h.s.stats()["crawlers"]["by_rule"]["fleet"], 1)
-        self.assertIsNone(get(h.s, "45.1.2.7"), "allow-listed address")
-        self.assertIsNone(get(h.s, "45.1.2.3", req={"user": 1}), "protected caller")
-        self.assertEqual(h.s.stats()["protected_hits"], 1)
-        self.assertIsNone(get(h.s, "45.1.2.3", headers={"x-redme-shield-test": token}), "QA token")
-        self.assertIsNone(get(h.s, "45.1.2.3", client_scope="45.9.9.9"), "the address may be a shared intermediary")
-        self.assertFalse(h.s.blocked(ip="45.1.2.3", scope="45.9.9.9"))
-        self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
-        self.assertEqual(h.s.stats()["fleet"]["refused"], 1)
-
-    def test_observe_mode_counts_and_does_not_refuse(self):
-        h = self.server(mode="observe")
-        h.doc = fleet_doc(1, ["45.1.2.3"])
-        h.s.refresh_now()
-        self.assertIsNone(get(h.s, "45.1.2.3"))
-        self.assertEqual(h.s.stats()["observe"]["by_rule"]["fleet"], 1)
-        self.assertEqual(h.s.stats()["fleet"]["refused"], 0)
-
-    def test_ends_at_its_own_time_when_dropped_and_when_withdrawn(self):
-        h = self.server()
-        h.doc = fleet_doc(1, ["45.1.2.3", "45.1.2.4", "45.1.2.5"])
-        h.doc["policy"]["fleet"]["q"][0][1] = int(time.time()) + 2
-        h.s.refresh_now()
-        self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
-        time.sleep(2.1)
-        self.assertIsNone(get(h.s, "45.1.2.3"), "ended")
-        self.assertEqual(status(get(h.s, "45.1.2.4")), 403)
-        h.doc = fleet_doc(2, ["45.1.2.5"])
-        h.s.refresh_now()
-        self.assertIsNone(get(h.s, "45.1.2.4"), "no longer listed")
-        self.assertEqual(status(get(h.s, "45.1.2.5")), 403)
-        h.doc = {"version": "v-none", "seq": 5000, "ent": {"plan": "free"}}
-        h.s.refresh_now()
-        self.assertIsNone(get(h.s, "45.1.2.5"), "policy withdrawn")
-        self.assertEqual(h.s.stats()["cloud"]["policy"]["sections"], [])
-        self.assertEqual(h.s.stats()["cloud"]["policy"]["plan"], "free")
-
-
 class TestExpiryAndRollback(PolicyCase):
     def test_expired_lists_take_plan_and_policy_and_an_unconfirmed_policy_expires(self):
         h = self.server(lists_max_stale=60.0)
-        h.doc = fleet_doc(4, ["45.1.2.3"])
+        h.doc = plan_doc(4, ["45.1.2.3"])
         h.s.refresh_now()
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
         h.s._cloud["lists_ok"] -= 120.0
@@ -403,16 +229,15 @@ class TestExpiryAndRollback(PolicyCase):
         # for the current document still confirms it.
         h.s._pol["ok_at"] -= 120.0
         h.sign = True
-        h.doc = fleet_doc(3, ["45.1.2.9"], seq=2000)
+        h.doc = plan_doc(3, ["45.1.2.9"], seq=2000)
         h.s.refresh_now()
         self.assertEqual(h.s.stats()["cloud"]["policy"]["rejected"].get("policy"), "rev_rollback")
-        self.assertEqual(status(get(h.s, "45.1.2.3")), 403, "the newer policy stays")
-        self.assertIsNone(get(h.s, "45.1.2.9"), "the older one is not applied")
+        self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 4, "the newer policy stays")
         h.not_modified = True
         h.sign304 = True
         h.s.refresh_now()
         h.s._expire_lists_if_stale()
-        self.assertEqual(status(get(h.s, "45.1.2.3")), 403, "a signed not-modified confirms the current policy")
+        self.assertEqual(status(get(h.s, "45.1.2.9")), 403, "a signed not-modified confirms the rules in use")
         self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 4)
         self.assertIsNotNone(h.s._etag, "the signed not-modified keeps the current version")
 
@@ -431,7 +256,7 @@ class TestExpiryAndRollback(PolicyCase):
 
     def test_unsigned_compatibility_mode_keeps_the_policy_in_force_confirmable(self):
         h = self.server(require_signed_lists=False, lists_max_stale=60.0)
-        h.doc = fleet_doc(6, ["45.1.2.3"])
+        h.doc = plan_doc(6, ["45.1.2.3"])
         self.assertTrue(h.s.refresh_now())
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
         h.sign = False
@@ -449,10 +274,10 @@ class TestExpiryAndRollback(PolicyCase):
         h.s._pol["ok_at"] -= 120.0
         h.s._cloud["lists_ok"] = time.monotonic()
         h.s._expire_lists_if_stale()
-        self.assertIsNone(get(h.s, "45.1.2.3"), "the policy still has a bounded lifetime when no later 304 confirms it")
+        self.assertIsNone(h.s._pol["rev"], "the policy still has a bounded lifetime when no later 304 confirms it")
         h.not_modified = False
         h.sign = False
-        h.doc = fleet_doc(7, ["45.1.2.9"])
+        h.doc = plan_doc(7, ["45.1.2.9"])
         self.assertTrue(h.s.refresh_now())
         self.assertFalse(h.s._pol["confirmable"], "an unsigned policy body is a change, not confirmation of the old policy")
         # ... so a "not modified" answer after it does not make the old policy live longer.
@@ -469,7 +294,7 @@ class TestExpiryAndRollback(PolicyCase):
 
     def test_not_modified_confirms_the_policy_in_force(self):
         h = self.server(lists_max_stale=60.0)
-        h.doc = fleet_doc(4, ["45.1.2.3"])
+        h.doc = plan_doc(4, ["45.1.2.3"])
         h.s.refresh_now()
         h.s._pol["ok_at"] -= 50.0
         h.not_modified = True
@@ -477,6 +302,7 @@ class TestExpiryAndRollback(PolicyCase):
         h.s._pol["ok_at"] -= 50.0
         h.s._expire_lists_if_stale()
         self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
+        self.assertEqual(h.s.stats()["cloud"]["policy"]["rev"], 4)
 
     def test_a_field_in_a_form_this_engine_does_not_use_is_left_out_alone(self):
         h = self.server()
@@ -524,30 +350,6 @@ class TestExpiryAndRollback(PolicyCase):
         h2.doc = {"version": "b", "seq": 1, "ip": ["45.8.8.8"]}
         self.assertTrue(h2.s.refresh_now())
 
-    def test_a_failed_section_is_dropped_alone_reported_once_and_comes_back(self):
-        h = self.server()
-        h.doc = fleet_doc(1, ["45.1.2.3"])
-        h.s.refresh_now()
-        h.doc = fleet_doc(2, ["45.1.2.3", "10.0.0.1"], ip=["45.7.7.7"])
-        h.s.refresh_now()
-        self.assertIsNone(get(h.s, "45.1.2.3"), "the whole section is dropped, not only the bad entry")
-        self.assertEqual(status(get(h.s, "45.7.7.7")), 403, "everything else works as before")
-        p = h.s.stats()["cloud"]["policy"]
-        self.assertEqual((p["rejected"], p["sections"], p["rev"], p["plan"]), ({"fleet": "private_address"}, [], 2, "pro"))
-        self.assertEqual([e for e in h.events if e.get("type") == "policy_rejected"], [{"type": "policy_rejected", "section": "fleet", "reason": "private_address"}])
-        self.assertEqual(len([e for e in h.events if e.get("type") == "log" and e.get("code") == "policy_rejected"]), 1)
-        h.s.refresh_now()
-        self.assertEqual(len([e for e in h.events if e.get("type") == "policy_rejected"]), 1, "not repeated on every update")
-        h.doc = fleet_doc(3, ["45.1.2.3"])
-        h.s.refresh_now()
-        self.assertEqual(status(get(h.s, "45.1.2.3")), 403)
-        self.assertEqual(h.s.stats()["cloud"]["policy"]["rejected"], {})
-        # A policy refused as a whole turns every section off.
-        h.doc = {"version": "bad", "seq": 9000, "policy": "on"}
-        h.s.refresh_now()
-        self.assertIsNone(get(h.s, "45.1.2.3"))
-        self.assertEqual(h.s.stats()["cloud"]["policy"]["rejected"], {"policy": "bad_type"})
-
     def test_refresh_interval_follows_the_signed_suggestion(self):
         h = self.server()
 
@@ -582,7 +384,7 @@ class TestExpiryAndRollback(PolicyCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache = os.path.join(tmp, "lists.json")
             h = self.server(cache_path=cache)
-            h.doc = dict(fleet_doc(1, ["45.1.2.3"]), ip=["45.7.7.7"])
+            h.doc = dict(plan_doc(1, ["45.1.2.3"]), ip=["45.7.7.7"])
             h.s.refresh_now()
             with open(cache, "rb") as fh:
                 kept = read_cache(fh.read())
@@ -594,12 +396,12 @@ class TestExpiryAndRollback(PolicyCase):
             h.restore()
             # A cache file that carries a policy (written by hand, or by someone else) never applies it.
             with open(cache, "wb") as fh:
-                fh.write(cache_blob(dict(fleet_doc(9, ["45.1.2.3"]), ip=["45.7.7.8"])))
+                fh.write(cache_blob(dict(plan_doc(9, ["45.1.2.3"]), ip=["45.7.7.8"])))
             os.chmod(cache, 0o600)
             h2 = self.server(cache_path=cache)
             self.assertEqual(status(get(h2.s, "45.7.7.8")), 403, "the addresses of that file are in force")
             self.assertIsNone(get(h2.s, "45.1.2.3"))
-            self.assertEqual(h2.s.stats()["fleet"]["addresses"], 0)
+            self.assertIsNone(h2.s.stats()["cloud"]["policy"]["rev"])
 
 
 class TestSignedRuleUpdates(PolicyCase):
@@ -674,7 +476,7 @@ class TestSignedRuleUpdates(PolicyCase):
 
     def test_not_modified_an_unsigned_answer_does_not_confirm_signed_rules_and_the_whole_document_is_asked_for_again_after_a_while(self):
         h = self.server(lists_max_stale=60.0)
-        h.doc = fleet_doc(4, ["45.1.2.3"])
+        h.doc = plan_doc(4, ["45.1.2.3"])
         self.assertTrue(h.s.refresh_now())
         ok_at = h.s._pol["ok_at"] = h.s._pol["ok_at"] - 50.0
         lists_ok = h.s._cloud["lists_ok"] = h.s._cloud["lists_ok"] - 50.0
@@ -707,7 +509,7 @@ class TestSignedRuleUpdates(PolicyCase):
         self.assertIn("unexpected_304", h.s.last_error)
         self.assertEqual(h.s.stats()["cloud"]["consecutive_failures"], 1)
         h.not_modified = False
-        h.doc = fleet_doc(1, ["45.1.2.3"])
+        h.doc = plan_doc(1, ["45.1.2.3"])
         self.assertTrue(h.s.refresh_now())
         # A signature that is not the one of this request: a failed call, the rules are not confirmed.
         h.s._cloud["lists_ok"] = lists_ok = h.s._cloud["lists_ok"] - 10.0
@@ -794,7 +596,7 @@ class TestDecoyReport(PolicyCase):
 class TestUsage(PolicyCase):
     def test_totals_only_and_a_failed_report_changes_nothing(self):
         h = self.server(allow_paths=["/healthz"])
-        h.doc = fleet_doc(1, ["45.1.2.3"])
+        h.doc = plan_doc(1, ["45.1.2.3"])
         h.s.refresh_now()
         for i in range(5):
             get(h.s, "45.1.2.9", host=f"shop{i % 2}.example.com:8443")
@@ -806,12 +608,10 @@ class TestUsage(PolicyCase):
         self.assertTrue(h.s._usage_flush())
         self.assertEqual(len(h.usage), 1)
         u = h.usage[0]
-        self.assertEqual(sorted(u), ["dlp_local", "fleet", "from", "hosts", "inst", "policy_rejected", "req", "to"])
-        self.assertEqual(u["dlp_local"], "off", "what the operator allows the response check to do here")
+        self.assertEqual(sorted(u), ["from", "hosts", "inst", "policy_rejected", "req", "to"])
         self.assertRegex(u["inst"], r"^[0-9a-f]{32}$")
         self.assertEqual(u["req"], 8, "requests on allow_paths are not counted")
         self.assertEqual(u["hosts"], 2)
-        self.assertEqual(u["fleet"], {"applied": 1})
         self.assertEqual(u["policy_rejected"], [])
         self.assertTrue(0 <= u["to"] - u["from"] < 60)
         self.assertNotIn("example", json.dumps(u), "no host name leaves the process")
@@ -841,11 +641,10 @@ class TestUsage(PolicyCase):
 
     def test_rejected_sections_are_named_and_the_switch_sends_nothing(self):
         h = self.server()
-        h.doc = fleet_doc(1, ["10.0.0.1"])
+        h.doc = {"version": "bad", "seq": 9000, "policy": "on"}
         h.s.refresh_now()
         h.s._usage_flush()
-        self.assertEqual(h.usage[0]["policy_rejected"], [{"s": "fleet", "r": "private_address"}])
-        self.assertNotIn("fleet", h.usage[0])
+        self.assertEqual(h.usage[0]["policy_rejected"], [{"s": "policy", "r": "bad_type"}])
         h.restore()
         h = self.server(usage=False)
         h.s.refresh_now()
@@ -917,7 +716,6 @@ class TestUnchangedWithoutPolicy(PolicyCase):
             self.assertFalse(s._usage_flush())
             st = s.stats()
             self.assertEqual(Boom.calls, 0)
-            self.assertEqual(st["fleet"], {"enabled": False, "addresses": 0, "refused": 0})
             self.assertEqual((st["cloud"]["policy"]["enabled"], st["cloud"]["policy"]["caps"], st["cloud"]["usage"]["enabled"]), (False, "", False))
             self.assertEqual(len(s._use["hosts"]), 0)
         finally:
@@ -960,12 +758,9 @@ class TestDoctor(unittest.TestCase):
         return Server.caps, [c for c in json.loads(out[out.index("{"):])["checks"] if c["area"] == "plan"]
 
     def test_plan_rows(self):
-        until = int(time.time()) + 600
-        caps, rows = self.ask({"ip": [], "ent": {"plan": "pro"}, "policy": {"rev": 3, "fleet": {"q": [["45.1.2.3", until]]}}}, True)
-        self.assertEqual(caps, "p2;fleet1;dlp1;maze1;chain1")
-        self.assertEqual([(r["level"], r["msg"]) for r in rows], [("info", "Plan: pro. Policy sections received: fleet.")])
-        _, rows = self.ask({"ip": [], "ent": {"plan": "ultra"}, "policy": {"rev": 3, "fleet": {"q": [["10.0.0.1", until]]}}}, True)
-        self.assertEqual([(r["level"], r["msg"]) for r in rows], [("warn", "Plan: ultra. Policy sections received: none. Not applied (failed a local check): fleet (private_address).")])
+        caps, rows = self.ask({"ip": [], "ent": {"plan": "pro"}, "policy": {"rev": 3}}, True)
+        self.assertEqual(caps, "p2")
+        self.assertEqual([(r["level"], r["msg"]) for r in rows], [("info", "Plan: pro. Policy sections received: none.")])
         _, rows = self.ask({"ip": [], "ent": {"plan": "free"}}, True)
         self.assertEqual([(r["level"], r["msg"]) for r in rows], [("info", "Plan: free. Policy sections received: none.")])
         _, rows = self.ask({"ip": [], "ent": {"plan": "pro"}, "policy": {"rev": 3}}, False)

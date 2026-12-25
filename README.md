@@ -66,11 +66,11 @@ app.add_middleware(ShieldMiddleware)      # FastAPI, Starlette, any ASGI app
 
 ```bash
 # In an empty folder, run this first: go mod init <module name>
-go get github.com/ai3inc/redme-shield/go/v6@latest
-go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest init
+go get github.com/ai3inc/redme-shield/go/v7@latest
+go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init
 ```
 ```go
-import redmeshield "github.com/ai3inc/redme-shield/go/v6"
+import redmeshield "github.com/ai3inc/redme-shield/go/v7"
 
 http.ListenAndServe(":8080", redmeshield.FromEnv().Middleware(mux))
 ```
@@ -109,7 +109,7 @@ npx redme-shield selftest     # shows a scanner being blocked and a normal visit
 npx redme-shield doctor       # checks your settings and tells you what to fix
 ```
 
-Python: `python -m redme_shield selftest`. Go: `go run github.com/ai3inc/redme-shield/go/v6/cmd/redme-shield@latest selftest`. PHP: `vendor/bin/redme-shield doctor`. Ruby: `bundle exec redme-shield doctor`.
+Python: `python -m redme_shield selftest`. Go: `go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest selftest`. PHP: `vendor/bin/redme-shield doctor`. Ruby: `bundle exec redme-shield doctor`.
 
 ## Before you turn it on in production
 
@@ -135,23 +135,27 @@ Shield Pro and Shield Ultra cover the new attacks, data leaks and shared blockin
 
 ## Compare plans
 
-<p align="center">
-  <img src="assets/cloud-brain.png" alt="Redme Shield (open source), Shield Pro and Shield Ultra side by side" width="100%" />
-</p>
+The free version blocks common hacking scans on your own server; connect an account and its blocking rules keep getting updated. Choose Pro to protect several servers together and to check for leaking keys, or Ultra to hold attacking AI and trace attackers. The free version is open source (MIT); Pro and Ultra are commercially licensed.
 
-| | **Open source** | **Shield Pro** | **Shield Ultra** |
-| :--- | :--- | :--- | :--- |
-| **Price** | **$0**, free forever | **$49/mo**<br>$490/yr (2 months free) | **$199/mo**<br>$1,990/yr (2 months free) |
-| **Best for** | Stopping common scans | Live services that handle customer data | Attacks that keep coming back |
-| **Coverage** | Unlimited, on your own servers | 5 domains, 5M requests/mo | 15 domains, 20M requests/mo |
-| **Blocking rules** | Built-in rules only | Updated every 60 seconds as new attacks appear | Same as Pro |
-| **Keys leaking in responses** | No | Found and reported; the kinds you choose can be replaced before they leave (reporting: switch it on in the engine; replacing: switch it on in the console and the engine; Node.js, Python, Go) | Pro, plus tracing attackers who use a replaced value |
-| **Blocking across servers** | Each server on its own | A block on one server is shared with your other servers (hosting and rented-server addresses only; Node.js, Python, Go) | Same as Pro |
-| **Decoys** | 33 common paths | Decoys that adapt to your service | A 4-layer maze that runs up the attacking AI's costs (off until you switch it on; Node.js, Python, Go) |
-| **New vulnerability alerts** | Run the `scan` command yourself | Email when a package you use is affected | Same as Pro |
-| **Tracing attackers** | No | No | Finds the real server when an attack tool touches a trap |
-| **Reporting attackers** | No | No | Evidence reports for AWS, Cloudflare and ISPs (only for addresses the Shield server saw itself, not from engine reports alone) |
-| | [Install](#install) | [**Get Shield Pro**](https://redme.ai/en/open-source#brain-upgrade) | [**Get Shield Ultra**](https://redme.ai/en/open-source#brain-upgrade) |
+| Compare | Free open source | Free connected | Shield Pro | Shield Ultra |
+| --- | --- | --- | --- | --- |
+| Price | $0 (No account · free forever) | $0 (With an account (Starter)) | $49/mo ($490/yr · 2 months free) | $199/mo ($1,990/yr · 2 months free) |
+| Licence | MIT open source | MIT open source (the same public packages) | Commercial licence | Commercial licence |
+| Where the code is | Public repository (GitHub · npm · PyPI · Go module · Packagist · RubyGems) | Public repository (Plus your account connection) | Not public · Redme Shield Pro engine (Delivered by the console and redme-shield init) | Not public · Redme Shield Pro engine (Delivered by the console and redme-shield init) |
+| Languages | Node.js · Python · Go · PHP · Ruby | Node.js · Python · Go · PHP · Ruby | Paid features: Node.js · Python · Go (PHP and Ruby do not have them yet) | Paid features: Node.js · Python · Go (PHP and Ruby do not have them yet) |
+| Coverage | Unlimited, on your own servers | 2 domains · 1M requests/mo · 5 keys | 5 domains · 5M requests/mo · 20 keys | 15 domains · 20M requests/mo · 20 keys |
+| Decoys and local blocking | Decoys on 33 common paths and their variants (Search and AI crawlers pass · canary replay blocking · sign-up risk check) | Included | Included | Included |
+| Dependency and Dockerfile scan | Run the `scan` command yourself (On your own machine) | Included | Included | Included |
+| Blocking rules | Built-in rules only | Updated from Redme Cloud (Rules updated automatically as new attacks appear) | Same as free connected | Same as free connected |
+| Console · new vulnerability alerts | — | Email when a package you use is affected | Included | Included |
+| Blocking across servers | Each server on its own | Each server on its own | Servers in the same workspace share their blocks (hosting and rented-server addresses only) (Node.js, Python, Go) | Same as Pro |
+| Keys leaking in responses | — | — | Finds keys that slip into responses and alerts you; kinds you choose can be swapped for a replacement value (chosen kind by kind) (Alert by default · turn on in the engine · replacing is also turned on in the console · Node.js, Python, Go) | Same as Pro |
+| Decoys for your service | — | — | Decoys that adapt to your service | Same as Pro |
+| Holding attacking AI (4 layers) | — | — | — | A tool that follows a link in a decoy gets more fake pages (Works once switched on in the console and the engine · Node.js, Python, Go) |
+| Tracing attackers | — | — | — | Finds the real server when an attack tool touches a trap |
+| Reporting attackers | — | — | — | Evidence reports for AWS, Cloudflare and ISPs (Only for addresses the Shield server saw itself) |
+
+From version 7.0 the paid features (shared blocking, the key check, decoys for your service, holding attacking AI, attacker tracing) are not in the open-source packages. Subscribers get a separate commercial package, the Redme Shield Pro engine, from the console or with npx redme-shield init; your application code does not change. Versions released up to 6.5.2 stay MIT.
 
 You can connect Shield for free before you pay (up to 2 domains). Run `init` without `--offline` and approve it once in the browser. Your code stays the same. A connected engine applies a rule update only when the rule server signed it (the default since 6.4.1).
 
@@ -166,4 +170,4 @@ You can connect Shield for free before you pay (up to 2 domains). Run `init` wit
 
 Want to contribute? Start with [CONTRIBUTING.md](CONTRIBUTING.md). Tests run with `npm test`.
 
-MIT License. Made by AI3 Inc.
+This package is under the MIT License. The Redme Shield Pro engine is a separate package under a commercial license. Made by AI3 Inc.

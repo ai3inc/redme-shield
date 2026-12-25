@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -249,7 +250,7 @@ func TestEnvFileIsRewrittenTheSameWayByEveryCLI(t *testing.T) {
 func TestInitPairsWritesEnv0600AndPrintsNoSecret(t *testing.T) {
 	clearShieldEnv(t)
 	dir := t.TempDir()
-	write(t, dir, "go.mod", "module example.com/acme/Demo_App\n\ngo 1.21\n\nrequire (\n\tgithub.com/ai3inc/redme-shield/go/v6 v6.2.1\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n", 0o644)
+	write(t, dir, "go.mod", "module example.com/acme/Demo_App\n\ngo 1.21\n\nrequire (\n\tgithub.com/ai3inc/redme-shield/go/v7 v7.0.0\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n", 0o644)
 	write(t, dir, ".gitignore", ".env\n", 0o644)
 	srv := &fakeServer{}
 	code, out, err := runCLI(t, srv, dir, "init", "--no-browser", "--url", "http://127.0.0.1:8787")
@@ -302,7 +303,7 @@ func TestHelpShowsTheThreePlansOfTheReadmeWithTheirPricesAndThePointerToTheLates
 			t.Errorf("the help does not show %q:\n%s", want, help)
 		}
 	}
-	if !strings.HasPrefix(help, "Redme Shield CLI v6.5.2 — open-source AI hacking shield\n") {
+	if !strings.HasPrefix(help, "Redme Shield CLI v7.0.0 — "+tagline+"\n") {
 		t.Errorf("first line:\n%s", help)
 	}
 	if !strings.Contains(help, "\n  Latest prices: https://redme.ai\n\nCommands") || !strings.HasSuffix(strings.TrimRight(help, "\n"), "\nCloud connection: see https://redme.ai") {
@@ -401,7 +402,7 @@ func TestDoctorOfflineSelftestAndEnvLoadNote(t *testing.T) {
 	seed := "0123456789abcdef0123456789abcdef"
 	write(t, dir, ".env", "REDME_SHIELD_KEY_ID=\"sk_demo-app_0123456789ab\"\nREDME_SHIELD_SECRET=\""+testSecret+"\"\nREDME_SHIELD_SEED=\""+seed+"\"\n", 0o600)
 	write(t, dir, ".gitignore", ".env\n", 0o644)
-	write(t, dir, "go.mod", "module example.com/demo\n\nrequire "+modulePath+" v6.2.1\n", 0o644)
+	write(t, dir, "go.mod", "module example.com/demo\n\nrequire "+modulePath+" v7.0.0\n", 0o644)
 	type report struct {
 		OK     bool  `json:"ok"`
 		Checks []row `json:"checks"`
@@ -1065,7 +1066,7 @@ func checkEntry(t *testing.T, result, msg string, args []string, code int, out, 
 			t.Errorf("%q: version: code %d, out %q, err %q", label, code, out, errOut)
 		}
 	case "help":
-		if code != 0 || !strings.HasPrefix(out, "Redme Shield CLI v"+version+" — open-source AI hacking shield\n") || errOut != "" {
+		if code != 0 || !strings.HasPrefix(out, "Redme Shield CLI v"+version+" — "+tagline+"\n") || errOut != "" {
 			t.Errorf("%q: help: code %d, err %q, out %q", label, code, errOut, out)
 		}
 	default:
@@ -1236,5 +1237,93 @@ func TestCanaryIsDerivedFromTheSeedOfTheProjectAndWrittenNowhere(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(empty, ".env"), []byte("REDME_SHIELD_SECRET=\"shs_made_up_pairing_secret_0123456789\"\n"), 0o600)
 	if code, out, _ := runCLI(t, nil, empty, "canary", "crm-admin", "--json"); code != 0 || !strings.Contains(out, `"derived_from":"REDME_SHIELD_SECRET"`) || strings.Contains(out, "shs_made_up") {
 		t.Fatalf("without a seed the engines derive the key from the pairing secret: %d %q", code, out)
+	}
+}
+
+// ---- the Pro engine of a workspace on a paid plan --------------------------------------------------------------------
+
+type proServer struct {
+	fakeServer
+	body   []byte
+	status int
+	header http.Header
+	got    []string
+}
+
+func (s *proServer) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.Contains(r.URL.Path, "/api/shield/pro/file") && r.URL.Path != "/moved" {
+		return s.fakeServer.RoundTrip(r)
+	}
+	s.got = append(s.got, r.URL.Path)
+	return &http.Response{StatusCode: s.status, Header: s.header, Body: io.NopCloser(bytes.NewReader(s.body)), Request: r}, nil
+}
+
+func TestInitOnAPaidPlanDownloadsChecksAndStoresTheProEngine(t *testing.T) {
+	clearShieldEnv(t)
+	const at = "http://127.0.0.1:8787"
+	good := []byte("made-up package")
+	sum := sha256.Sum256(good)
+	offer := func(origin string, over map[string]any) map[string]any {
+		f := map[string]any{"name": "redme-shield-pro-go-7.0.0.tar.gz", "url": origin + "/api/shield/pro/file?t=TOKEN_do_not_print", "sha256": hex.EncodeToString(sum[:]), "size": len(good)}
+		for k, v := range over {
+			f[k] = v
+		}
+		return map[string]any{"version": "7.0.0", "files": map[string]any{"go": f}}
+	}
+	for _, c := range []struct {
+		name   string
+		offer  any
+		body   []byte
+		status int
+		block  bool
+		want   string
+		stored bool
+		calls  int
+	}{
+		{"stored", offer(at, nil), good, 200, false, "Redme Shield Pro engine 7.0.0 : redme-shield-pro/redme-shield-pro-go-7.0.0.tar.gz", true, 1},
+		{"its own folder", offer(at, nil), good, 200, false, "=./redme-shield-pro/go-7.0.0 && go mod tidy", true, 1},
+		{"no offer", nil, good, 200, false, "", false, 0},
+		{"another file", offer(at, nil), []byte("made-up pAckage"), 200, false, "does not match its SHA-256", false, 1},
+		{"larger", offer(at, nil), make([]byte, 5000), 200, false, "larger than announced", false, 1},
+		{"shorter", offer(at, nil), []byte("short"), 200, false, "does not match its SHA-256", false, 1},
+		{"refused", offer(at, nil), good, 403, false, "HTTP 403", false, 1},
+		{"redirect", offer(at, nil), good, 302, false, "HTTP 302", false, 1},
+		{"not a folder", offer(at, nil), good, 200, true, "is not a folder", false, 1},
+		{"elsewhere", offer("https://elsewhere.example", nil), good, 200, false, "not described in a form", false, 0},
+		{"name", offer(at, map[string]any{"name": "../evil.tar.gz"}), good, 200, false, "not described in a form", false, 0},
+		{"size", offer(at, map[string]any{"size": 9e9}), good, 200, false, "not described in a form", false, 0},
+		{"fraction", offer(at, map[string]any{"size": 15.5}), good, 200, false, "not described in a form", false, 0},
+		{"text", "text", good, 200, false, "not described in a form", false, 0},
+	} {
+		dir := t.TempDir()
+		write(t, dir, "go.mod", "module example.com/demo\n\nrequire "+modulePath+" v7.0.0\n", 0o644)
+		if c.block {
+			write(t, dir, proDir, "a file", 0o644)
+		}
+		srv := &proServer{fakeServer: fakeServer{paired: map[string]any{"pro_engine": c.offer}}, body: c.body, status: c.status, header: http.Header{"Location": {"/moved"}}}
+		var out bytes.Buffer
+		now := time.Unix(1_800_000_000, 0)
+		e := &env{out: &out, errw: &out, sleep: func(d time.Duration) { now = now.Add(d) }, now: func() time.Time { return now }, openBrowser: func(string) bool { return false },
+			client: &http.Client{Transport: srv, CheckRedirect: realEnv().client.CheckRedirect}}
+		code, err := run(e, []string{"init", "--no-browser", "--url", at}, dir)
+		if code != 0 || err != nil {
+			t.Fatalf("%s: %d %v\n%s", c.name, code, err, out.String())
+		}
+		if c.want == "" && strings.Contains(out.String(), "Install it") || !strings.Contains(out.String(), c.want) {
+			t.Errorf("%s: output lacks %q\n%s", c.name, c.want, out.String())
+		}
+		if strings.Contains(out.String(), "TOKEN_do_not_print") {
+			t.Errorf("%s: the address was printed", c.name)
+		}
+		if len(srv.got) != c.calls {
+			t.Errorf("%s: %d downloads, want %d", c.name, len(srv.got), c.calls)
+		}
+		raw, rerr := os.ReadFile(filepath.Join(dir, proDir, "redme-shield-pro-go-7.0.0.tar.gz"))
+		if (rerr == nil) != c.stored || c.stored && !bytes.Equal(raw, good) {
+			t.Errorf("%s: stored = %v", c.name, rerr == nil)
+		}
+		if envTxt, _ := os.ReadFile(filepath.Join(dir, ".env")); !strings.Contains(string(envTxt), "REDME_SHIELD_KEY_ID=") {
+			t.Errorf("%s: the pairing was lost", c.name)
+		}
 	}
 }

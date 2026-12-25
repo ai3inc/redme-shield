@@ -51,11 +51,9 @@ class HardeningTest < Minitest::Test
     end
     # A limit added to the Node.js engine must be given a counterpart here (or be listed as not applicable).
     not_here = %w[MAX_QUERY INVENTORY_MAX MANIFEST_LIMIT PACKAGE_MANIFEST_LIMIT LOCK_LIMIT_BLOCKING LOCK_LIMIT_YIELDING]
-    # Limits of what only the Node.js, Python and Go engines do so far (signed policy, shared quarantine, request
-    # totals, the response check, follow-up pages, paths tailored to a workspace): this engine announces none of it
-    # and is sent none of it.
-    not_yet = %w[CHAIN_MAX DLP_HIT DLP_HOLD_MS DLP_MAX_RULES DLP_NEED DLP_NO DLP_PEM_LINE DLP_PEM_MAX DLP_PEM_OPEN DLP_PEM_SHORT DLP_PEM_WAIT DLP_TOKEN_MAX DLP_URI_SPAN DLP_VAULT_MAX DLP_VAULT_MIN_LEN FLEET_MAX FLEET_MAX_TTL_S FLEET_PER_SUBNET MAZE_CENTRAL_MAX
-                 MAZE_FIELDS_MAX MAZE_SECTION_BYTES MAZE_STARTS_PER_S MAZE_TOKEN_LEN MAZE_TOKEN_TTL_S MAZE_TPL_MAX MAZE_TRACK MAZE_WORDS_MAX POLICY_MAX_BYTES POLICY_MAX_DEPTH POLICY_MAX_NODES POLICY_MAX_STRING REFRESH_MAX_S REFRESH_MIN_S TAILORED_BYTES TAILORED_MAX USAGE_EVERY_MS USAGE_MAX_HOSTS]
+    # Limits of what only the Node.js, Python and Go engines do so far (signed plan, request totals): this engine
+    # announces none of it and is sent none of it.
+    not_yet = %w[POLICY_MAX_BYTES POLICY_MAX_DEPTH POLICY_MAX_NODES POLICY_MAX_STRING REFRESH_MAX_S REFRESH_MIN_S USAGE_EVERY_MS USAGE_MAX_HOSTS]
     assert_equal [], node.keys - map.keys - not_here - not_yet, 'limits of the Node.js engine without a counterpart'
     assert_equal [], not_yet - node.keys, 'a limit listed as not here yet is no longer a constant of the Node.js engine'
     # Table sizes both engines write inline.

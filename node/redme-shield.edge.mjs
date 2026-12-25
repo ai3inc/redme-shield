@@ -6,11 +6,11 @@
 // lets every request through. Nothing is protected while it is in use — run the engine in a Node.js runtime
 // (Next.js: proxy.js, or a route handler / custom server on the Node.js runtime).
 export const VERSION = '6-oss';
-export const SDK_VERSION = '6.5.2';
+export const EDITION = 'oss';
+export const SDK_VERSION = '7.0.0';
 export const CRAWLER_SNAPSHOT = '';
 export const UNSUPPORTED_RUNTIME = true;
 export const POLICY_CAPS = '';
-export const DLP_BROAD_WORDS = Object.freeze([]);
 
 const MSG = '[redme-shield] NOT ACTIVE: this is an edge/worker runtime without Node.js built-ins, so the engine cannot load and every request passes through unprotected. Run it in a Node.js runtime (Next.js: proxy.js or a Node.js-runtime route handler).';
 let said = false;
@@ -77,8 +77,6 @@ export function canonicalEmail() { return need(); }
 export function emailHash() { return need(); }
 export function mintHeadlessBypass() { return need(); }
 export function ruleIsTooBroad() { return true; }
-export function dlpAnchorIsTooBroad() { return true; }
-export function callbackHost() { return null; }
 export function shapePath() { return '/'; }
 export function inspectPolicy() { return { state: 'none', ent: null, rev: null, sections: {}, rejected: {} }; }
 export function crawlerOperators() { return []; }

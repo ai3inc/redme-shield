@@ -1,28 +1,15 @@
-// Paths a rule server tailors to one workspace (the key `tailored` of the rules document), planted canaries seen by
-// the application, and how a decoy answers a conditional request. Pure in-process: no socket is opened; the rule
-// server is a stubbed fetch. tests/tailored_vectors.json is shared with the Python and Go tests.
+// Planted canaries seen by the application, and how a decoy answers a conditional request. Pure in-process: no
+// socket is opened; the rule server is a stubbed fetch.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import { Shield } from '../node/redme-shield.mjs';
 
 for (const k of Object.keys(process.env)) if (/^REDME_SHIELD_/.test(k)) delete process.env[k];
 process.env.REDME_SHIELD_QUIET = '1';
-const V = JSON.parse(fs.readFileSync(new URL('./tailored_vectors.json', import.meta.url), 'utf8'));
+const V = { seed: 'planted-canary-seed-0123456789abcdef' };
 const SECRET = 'shs_test';
 const settle = () => new Promise((r) => setTimeout(r, 15));
-
-// The large inputs of the shared vectors, built the same way in every language.
-function generate(tailored, gen) {
-  if (!gen) return tailored;
-  const t = JSON.parse(JSON.stringify(tailored));
-  if (gen.long_paths) t.watch = gen.long_paths.map((n) => ({ p: `/${'a'.repeat(n - 1)}` }));
-  if (gen.watch_count) t.watch = Array.from({ length: gen.watch_count }, (_, i) => ({ p: `/made-up/w${i}.yml` }));
-  if (gen.decoy_count) t.decoys = Array.from({ length: gen.decoy_count }, (_, i) => ({ p: `/made-up/d${i}.bak`, k: 'env' }));
-  if (gen.pad_bytes) t.zz_pad = 'a'.repeat(gen.pad_bytes);
-  return t;
-}
 
 // An engine connected to a rule server that answers with `doc`, signed.
 async function connected(doc, opts = {}) {
@@ -57,108 +44,6 @@ function request(mw, { peer, method = 'GET', path, headers = {}, app = 404 }) {
   return { passed, status: res.statusCode, body: res.body, hdr: res.hdr };
 }
 
-for (const c of V.compile) {
-  test(`tailored paths, what is kept: ${c.name}`, async () => {
-    const h = await connected(c.tailored === null ? {} : { tailored: generate(c.tailored, c.gen) });
-    try {
-      const t = h.s.stats().cloud.tailored;
-      assert.deepEqual({ watch: t.watch, decoys: t.decoys, rejected: t.rejected }, { watch: c.watch, decoys: c.decoys, rejected: c.rejected });
-    } finally { h.restore(); }
-  });
-}
-
-for (const sc of V.scenarios) {
-  test(`tailored paths: ${sc.name}`, async () => {
-    const cfg = sc.config || {};
-    const h = await connected(sc.lists, { ...(cfg.tailored ? { tailored: cfg.tailored } : {}), ...(cfg.telemetry_paths ? { telemetryPaths: cfg.telemetry_paths } : {}), ...(cfg.test_token ? { testToken: cfg.test_token } : {}), ...(cfg.extra_decoys ? { extraDecoys: cfg.extra_decoys } : {}) });
-    try {
-      const mw = h.s.expressMiddleware();
-      sc.steps.forEach((step, i) => {
-        const r = request(mw, step);
-        const where = `step ${i} ${step.method} ${step.path}`;
-        if (step.want === 'pass') {
-          assert.equal(r.passed, true, where);
-          assert.deepEqual([r.status, r.body, r.hdr], [step.app ?? 404, `app:${step.app ?? 404}`, {}], `${where}: the application's answer, and nothing added to it`);
-        } else {
-          assert.equal(r.passed, false, where);
-          assert.equal(r.status, step.want, where);
-          if (step.body_contains) assert.ok(String(r.body).includes(step.body_contains), where);
-        }
-      });
-      const queued = [...h.s._pendingProbes.values()];
-      const lines = queued.filter((it) => it.stage === 'decoy_observe');
-      for (const it of lines) assert.deepEqual(Object.keys(it).filter((k) => k !== 'hdr_sig').sort(), ['cv', 'ip', 'method', 'n', 'path', 'stage', 'status_class', 'status_code', 'ts', 'ua']);
-      assert.deepEqual(lines.map(({ ts, ua, ...rest }) => rest), sc.reports.map((r) => ({ n: r.n, ip: r.ip, stage: r.stage, method: r.method, path: r.path, cv: r.cv, status_class: r.status_class, status_code: r.status_code, ...(r.hdr_sig ? { hdr_sig: r.hdr_sig } : {}) })));
-      for (const [stage, path, sig] of sc.probes_have || []) {
-        const it = queued.find((x) => x.stage === stage && x.path === path);
-        assert.ok(it, `${stage} ${path}: ${JSON.stringify(queued.map((x) => [x.stage, x.path]))}`);
-        assert.equal(it.hdr_sig || '', sig, `${stage} ${path}`);
-      }
-      assert.deepEqual([...h.s._quarantine.keys()].sort(), sc.quarantined.slice().sort());
-      await h.s.flushProbes();
-      await settle();
-      const all = JSON.stringify(h.sent);
-      for (const t of sc.never_sent || []) assert.ok(!all.includes(t), `sent: ${t}`);
-      assert.equal(h.s.stats().cloud.tailored.observed, sc.reports.length);
-    } finally { h.restore(); }
-  });
-}
-
-test('tailored paths: the capability is announced unless switched off, and an old rule server changes nothing', async () => {
-  let h = await connected({});
-  try {
-    assert.ok(h.sent.find((x) => x.path === '/v1/lists').caps.split(';').includes('td1'));
-    assert.deepEqual(h.s.stats().cloud.tailored, { enabled: true, watch: 0, decoys: 0, rejected: 0, observed: 0 });
-    const mw = h.s.expressMiddleware();
-    assert.equal(request(mw, { peer: '45.9.20.1', path: '/Team/Deploy.yml', app: 200 }).passed, true);
-    assert.equal(h.s._pendingProbes.size, 0, 'a rule server that sends no such key gets no such report');
-  } finally { h.restore(); }
-  for (const opts of [{ tailored: 'off' }, { tailored: false }, { policy: 'off' }]) {
-    h = await connected({ tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }] } }, opts);
-    try {
-      assert.ok(!String(h.sent.find((x) => x.path === '/v1/lists').caps || '').split(';').includes('td1'), JSON.stringify(opts));
-      assert.equal(h.s.stats().cloud.tailored.watch, 0);
-    } finally { h.restore(); }
-  }
-  process.env.REDME_SHIELD_TAILORED = 'off';
-  h = await connected({});
-  try { assert.ok(!h.sent.find((x) => x.path === '/v1/lists').caps.split(';').includes('td1')); } finally { h.restore(); delete process.env.REDME_SHIELD_TAILORED; }
-});
-
-test('tailored paths: an unsigned rules document brings none, and they go when the rules document goes', async () => {
-  const h = await connected({ tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }], decoys: [{ p: '/made-up/zz.bak', k: 'env' }] } });
-  try {
-    assert.deepEqual([h.s.stats().cloud.tailored.watch, h.s.stats().cloud.tailored.decoys], [1, 1]);
-    // the same checks as for the block lists: a rules document without a valid signature is refused as a whole
-    const inner = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ version: 'v-unsigned', tailored: { v: 1, watch: [{ p: '/made-up/other.yml' }] } }), { status: 200 });
-    assert.equal(await h.s.refreshNow(), false);
-    globalThis.fetch = inner;
-    assert.ok(h.s._lists.tailored.map.has('/team/deploy.yml') && !h.s._lists.tailored.map.has('/made-up/other.yml'));
-    // rules nobody could confirm for too long are dropped, and the tailored paths with them
-    h.s._cloud.listsOk = performance.now() - h.s.listsMaxStaleMs - 1000;
-    h.s._tick();
-    assert.equal(h.s._lists.tailored.map.size, 0);
-    assert.equal(request(h.s.expressMiddleware(), { peer: '45.9.21.1', path: '/made-up/zz.bak' }).passed, true);
-  } finally { h.restore(); }
-});
-
-test('tailored paths: where unsigned rule updates are allowed, an unsigned document still brings no tailored paths', async () => {
-  const h = await connected({}, { requireSignedLists: false });
-  const inner = globalThis.fetch;
-  try {
-    globalThis.fetch = async () => new Response(JSON.stringify({ version: 'v-unsigned', ip: ['45.9.22.9'], dynamic_decoys: { '/made-up/old.bak': 'env' }, tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }], decoys: [{ p: '/made-up/zz.bak', k: 'env' }] } }), { status: 200 });
-    assert.equal(await h.s.refreshNow(), true, 'the unsigned document is taken, as this installation allows');
-    assert.equal(h.s.blocked({ ip: '45.9.22.9' }), true, 'its block list is in force');
-    assert.deepEqual([h.s.stats().cloud.tailored.watch, h.s.stats().cloud.tailored.decoys], [0, 0], 'its tailored paths are not');
-    const mw = h.s.expressMiddleware();
-    assert.equal(request(mw, { peer: '45.9.22.1', path: '/made-up/zz.bak' }).passed, true);
-    assert.equal(request(mw, { peer: '45.9.22.1', path: '/Team/Deploy.yml' }).passed, true);
-    assert.equal(h.s._pendingProbes.size ? [...h.s._pendingProbes.values()].filter((x) => x.stage === 'decoy_observe').length : 0, 0);
-    assert.equal(request(mw, { peer: '45.9.22.2', path: '/made-up/old.bak' }).status, 200, 'the decoy paths of the other lists work as before');
-  } finally { globalThis.fetch = inner; h.restore(); }
-});
-
 test('the label of a planted canary never goes to the rule server, and neither does the value', async () => {
   const h = await connected({});
   try {
@@ -182,44 +67,6 @@ test('the label of a planted canary never goes to the rule server, and neither d
     assert.ok(!all.includes('zz-label-of-mine') && !all.includes(value) && !all.includes(value.slice(-12)), 'neither the label nor the value is in anything that was sent');
     assert.ok(s.stats().recent.some((r) => r.rule === 'planted:zz-label-of-mine'), 'the label is in the local record');
   } finally { h.restore(); }
-});
-
-test('tailored paths: reports of watched paths take at most a quarter of the queue', async () => {
-  const watch = Array.from({ length: 64 }, (_, i) => ({ p: `/made-up/w${i}.yml` }));
-  const h = await connected({ tailored: { v: 1, watch } });
-  try {
-    const mw = h.s.expressMiddleware();
-    for (let k = 0; k < 3; k++) for (let i = 0; i < 64; i++) request(mw, { peer: `45.9.${30 + k}.${i + 1}`, path: `/made-up/w${i}.yml` });
-    const lines = [...h.s._pendingProbes.values()];
-    assert.equal(lines.filter((x) => x.stage === 'decoy_observe').length, 64);
-    assert.equal(lines.filter((x) => x.stage === 'recon_404').length, 0, 'the 404 of a watched path is one line, not two');
-    request(mw, { peer: '45.9.40.1', path: '/made-up/nothing-here' });
-    assert.equal([...h.s._pendingProbes.values()].filter((x) => x.stage === 'recon_404').length, 1, 'other reports still find room');
-  } finally { h.restore(); }
-});
-
-test('tailored paths: where the application is called without the middleware, a watched path is passed on and nothing is reported', async () => {
-  const h = await connected({ dynamic_decoys: { '/team/deploy.yml': 'env' }, tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }] } });
-  try {
-    assert.equal(h.s.decideRequest({ method: 'GET', path: '/team/deploy.yml', clientIp: '45.9.50.1', headers: {} }), null);
-    assert.equal(h.s._pendingProbes.size, 0);
-    assert.equal(h.s._quarantine.size, 0);
-  } finally { h.restore(); }
-});
-
-test('an ordinary request is answered the same with and without tailored paths in force', async () => {
-  const h = await connected({ tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }], decoys: [{ p: '/made-up/zz.bak', k: 'env' }] } });
-  const plain = new Shield({ seed: V.seed });
-  try {
-    const a = h.s.expressMiddleware();
-    const b = plain.expressMiddleware();
-    for (const [method, path, app] of [['GET', '/', 200], ['POST', '/api/orders', 201], ['GET', '/Team/Other.yml', 200], ['GET', '/static/app.js', 304], ['DELETE', '/api/orders/7', 204], ['GET', '/missing', 404]]) {
-      const x = request(a, { peer: '45.9.60.1', method, path, app, headers: { authorization: 'Bearer zz', cookie: 'sid=1' } });
-      const y = request(b, { peer: '45.9.60.1', method, path, app, headers: { authorization: 'Bearer zz', cookie: 'sid=1' } });
-      assert.deepEqual(x, y, `${method} ${path}`);
-      assert.deepEqual([x.passed, x.status, x.body, x.hdr], [true, app, `app:${app}`, {}]);
-    }
-  } finally { h.restore(); plain.close(); }
 });
 
 // ---- a planted canary that reaches the application in a request body ----------------------------------------------
@@ -344,20 +191,6 @@ test('isDecoyCredential: a request object is the request as it was received, and
   assert.equal(s._quarantine.size, 0);
 });
 
-test('tailored paths: a failure while the report about a watched path is made never leaves the handler that runs when the response is finished', async () => {
-  const h = await connected({ tailored: { v: 1, watch: [{ p: '/Team/Deploy.yml' }] } });
-  try {
-    let called = 0;
-    h.s._recordWatch = () => { called++; throw new Error('made-up failure'); };
-    const mw = h.s.expressMiddleware();
-    let r;
-    assert.doesNotThrow(() => { r = request(mw, { peer: '45.9.77.1', path: '/Team/Deploy.yml', app: 200 }); });
-    assert.deepEqual([called, r.passed, r.status, r.body], [1, true, 200, 'app:200'], 'the report was tried, and the response is the application\'s');
-    assert.doesNotThrow(() => { r = request(mw, { peer: '45.9.77.1', path: '/Team/Deploy.yml', app: 404 }); });
-    assert.equal(called, 2);
-  } finally { h.restore(); }
-});
-
 test('isDecoyCredential: never throws, costs nothing for a value that holds no prefix, and does nothing on a disabled engine', () => {
   const s = new Shield({ seed: V.seed });
   let hmacs = 0;
@@ -366,7 +199,7 @@ test('isDecoyCredential: never throws, costs nothing for a value that holds no p
   for (const v of [undefined, null, 7, {}, [], '', 'x'.repeat(36), 'x'.repeat(100_000), Symbol('x'), `${s._pfx}-not-the-form-${'0'.repeat(40)}`]) assert.equal(s.isDecoyCredential(v, { clientIp: '45.9.72.1', headers: TOOL, path: '/' }), false);
   assert.equal(hmacs, 0, 'no keyed hash for a value without the prefix and the form');
   assert.equal(s.isDecoyCredential(`${s._pfxU}${'0'.repeat(32)}`), false);
-  assert.equal(hmacs, 4, 'a look-alike costs the four checks of one candidate');
+  assert.equal(hmacs, 2, 'a look-alike costs the two checks of one candidate');
   const hostile = { clientIp: '45.9.72.9', path: '/', headers: new Proxy({}, { ownKeys() { throw new Error('boom'); }, get() { throw new Error('boom'); } }) };
   for (const bad of [7, 'x', [], { headers: 7 }, { headers: null, socket: null }, { get headers() { throw new Error('boom'); } }, hostile, { clientIp: '45.9.72.9', headers: TOOL, get path() { throw new Error('boom'); } }]) assert.equal(s.isDecoyCredential(s.plantCanary('a'), bad), true);
   assert.equal(s._quarantine.size, 0);

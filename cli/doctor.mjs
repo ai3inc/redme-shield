@@ -141,29 +141,11 @@ function planRow(add, engine, doc, signed) {
   return got;
 }
 
-// What the response check, follow-up pages and shared quarantine are set to here, one line each. They work with the
-// policy of a paired workspace only, so a setting without one is said out loud. `sections`: the policy sections the
-// rule server sent just now (null when it was not asked or did not answer).
 const OFF_WORDS = ['off', '0', 'false', 'no'];
+// Settings of the commercial engine do nothing in this one, so they are said out loud.
 function featureRows(add, get, paired, sections, self) {
-  const policyOff = OFF_WORDS.includes(get('REDME_SHIELD_POLICY').trim().toLowerCase());
-  const row = (label, env, modes, section, idle) => {
-    const raw = get(env).trim().toLowerCase();
-    if (raw && !modes.includes(raw)) add('warn', 'features', `${label}: ${env}=${clean(raw, 20)} is not one of ${modes.join(', ')}. It is off: ${idle}.`, `Set ${env} to one of ${modes.join(', ')}.`);
-    else if (!raw || raw === 'off') add('info', 'features', `${label}: off (${env} is ${raw ? 'off' : 'not set'}): ${idle}.`);
-    else if (!paired) add('warn', 'features', `${label}: ${env}=${raw} is set, but this engine is not paired. It works only with the policy of a paired workspace: ${idle}.`, `Pair the engine (\`${self} init\`), or remove ${env}.`);
-    else if (policyOff) add('warn', 'features', `${label}: ${env}=${raw} is set, but REDME_SHIELD_POLICY is off, so every policy is ignored: ${idle}.`, 'Remove REDME_SHIELD_POLICY=off.');
-    else if (sections && !sections.includes(section)) add('warn', 'features', `${label}: ${env}=${raw} is set, but the policy of the workspace holds no "${section}" section right now (its plan, or a setting in the console): ${idle}.`, 'Switch it on for the workspace in the console.');
-    else add('info', 'features', `${label}: ${env}=${raw}${sections ? `, and the workspace sends the "${section}" section` : ''}. A policy can lower this setting, never raise it; stats() of the running application shows what is in force.`);
-  };
-  row('Response check', 'REDME_SHIELD_DLP', ['off', 'detect', 'swap'], 'dlp', 'responses are not looked at');
-  row('Follow-up pages', 'REDME_SHIELD_MAZE', ['off', 'observe', 'on'], 'maze', 'a decoy carries no link to further pages');
-  const fleetOff = OFF_WORDS.includes(get('REDME_SHIELD_FLEET').trim().toLowerCase());
-  if (!paired) add('info', 'features', 'Shared quarantine: not in use (the engine is not paired). An address is quarantined on the server that saw it.');
-  else if (policyOff || fleetOff) add('info', 'features', `Shared quarantine: off (${policyOff ? 'REDME_SHIELD_POLICY' : 'REDME_SHIELD_FLEET'} is off). Addresses your other servers quarantined are not applied here.`);
-  else if (get('REDME_SHIELD_QUARANTINE_SCOPE').trim().toLowerCase() === 'ip+ua') add('info', 'features', 'Shared quarantine: off, because quarantine is narrowed to address and User-Agent here (REDME_SHIELD_QUARANTINE_SCOPE=ip+ua).');
-  else if (sections && !sections.includes('fleet')) add('info', 'features', 'Shared quarantine: on here, but the policy of the workspace holds no "fleet" section right now (its plan, or a setting in the console): nothing is shared.');
-  else add('info', 'features', `Shared quarantine: on${sections ? ', and the workspace sends the "fleet" section' : ''}. Addresses your other servers quarantined are applied here.`);
+  const set = ['REDME_SHIELD_DLP', 'REDME_SHIELD_MAZE'].filter((k) => !['', ...OFF_WORDS].includes(get(k).trim().toLowerCase()));
+  if (set.length) add('warn', 'features', `${set.join(', ')} is set, but this is the open-source engine, which does not have that feature.`, `Run \`${self} init\` to install the Redme Shield Pro engine (Pro and Ultra plans), or remove the setting.`);
 }
 
 async function probeCloud(url, keyId, secret, caps = '') {
