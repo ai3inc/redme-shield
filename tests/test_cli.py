@@ -240,7 +240,7 @@ class CliInit(unittest.TestCase):
             _, init_out = run(["init", "--offline"], d)
             for want in ("Open source", "$0, free forever", "Stopping common scans", "Shield Pro", "$49/mo", "$490/yr (2 months free)", "Live services that handle customer data", "Shield Ultra", "$199/mo", "$1,990/yr (2 months free)", "Attacks that keep coming back"):
                 self.assertIn(want, help_out)
-            self.assertTrue(help_out.startswith(f"Redme Shield CLI v7.0.0 — {cli.TAGLINE}\n"))
+            self.assertTrue(help_out.startswith(f"Redme Shield CLI v7.0.1 — {cli.TAGLINE}\n"))
             self.assertIn("\n  Latest prices: https://redme.ai\n\nCommands:", help_out)
             self.assertRegex(help_out, r"Cloud connection: see https://redme\.ai\n?$")
             for out in (help_out, init_out):

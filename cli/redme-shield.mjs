@@ -33,7 +33,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
 
-const VERSION = '7.0.0';
+const VERSION = '7.0.1';
 const DEFAULT_BASE = 'https://redme.ai';
 export const TAGLINE = 'open-source AI hacking shield';
 const OFFLINE_NAME = 'Redme Shield (MIT Open-Source Edge)';

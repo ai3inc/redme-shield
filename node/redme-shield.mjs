@@ -26,7 +26,7 @@ import path from 'node:path';
 export const VERSION = '6-oss';
 // Which engine this is: 'pro' (commercial, delivered from the Redme console) or 'oss' (MIT, from the public registries).
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.0.0';
+export const SDK_VERSION = '7.0.1';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -207,6 +207,34 @@ function sentByBrowser(headers, pageLoad = true) {
   if (origin && origin.length <= 300 && ORIGIN_RX.test(origin.trim())) return true;
   return pageLoad && firstValue(headers['upgrade-insecure-requests']).trim() === '1';
 }
+// A program that opens what it was sent and has none of the headers above: a mail program, the preview a chat application
+// makes on the phone, the browser inside an app, a browser from before Sec-Fetch-Site. Somebody else's message or page
+// chose the address, so the request proves as little as a browser's. Not taken for one: a tool that goes by its own name,
+// a robot that calls from servers, and a desktop Chrome or Firefox of today without Accept-Language, which the real ones
+// always send. Of the ones that only have a browser's name, the request must also ask for what a browser asks for when it
+// shows a page or an image: scanners take such names from a list. (A desktop Chrome or Firefox that loads a page has the
+// headers above, so without them only an image counts.) Only the first 512 characters of each header are read.
+const READER_WORDS = ['ms-office', 'msoffice', 'microsoft office', 'microsoft outlook', 'thunderbird/', 'facebot twitterbot', 'whatsapp/', 'microsoft teams', 'viber', 'cfnetwork/', 'dalvik/', 'okhttp/', '(dart:io)'];
+const NOT_READER_WORDS = ['bot/', 'bot;', 'bot)', 'bot ', 'crawl', 'spider', 'compatible;', 'headless', 'phantomjs', 'webdriver', 'python', 'curl/', 'zgrab', 'scan'];
+function readerProgram(headers) {
+  const ua = firstValue(headers['user-agent']).slice(0, 512).toLowerCase();
+  if (!ua) return false;
+  for (const w of READER_WORDS) if (ua.includes(w)) return true;
+  if (!ua.startsWith('mozilla/') || !(ua.includes('applewebkit/') || ua.includes('gecko/') || ua.includes('trident/'))) return false;
+  const accept = firstValue(headers['accept']).slice(0, 512).toLowerCase();
+  if (!accept.includes('text/html') && !accept.includes('image/')) return false;
+  const msie = ua.includes('compatible; msie ') && ua.includes('trident/7.');
+  for (const w of NOT_READER_WORDS) if (ua.includes(w) && !(msie && w === 'compatible;')) return false;
+  if (ua.includes('mobile') || ua.includes('android')) return true;
+  for (const name of ['chrome/', 'firefox/']) {
+    const i = ua.indexOf(name);
+    if (i >= 0 && accept.includes('text/html')) return false;
+    if (i >= 0 && Number(/^\d{0,3}/.exec(ua.slice(i + name.length))[0]) >= 90) return firstValue(headers['accept-language']) !== '';
+  }
+  return true;
+}
+// The request may have been made for somebody who did not choose its address: reported, and nobody is quarantined.
+const chosenByOthers = (headers) => sentByBrowser(headers) || readerProgram(headers);
 // A few words that say how a request was put together, for a report: the kind of Accept it carries (`ac:html`,
 // `ac:json`, `ac:any`, `ac:other`), whether it has Accept-Language (`al`), fetch metadata of a browser (`sf`, or
 // `sf:xsite` for a request from another site or for a part of a page: an image, a script), client hints (`ch`), and
@@ -1575,7 +1603,7 @@ export class Shield {
         // Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser): a header that holds
         // anything besides Basic credentials was not written by a page load.
         const basic = parts !== null && parts.length <= 8 && parts.every((x) => BASIC_RX.test(x.trim()));
-        return { nonce: hit, where: sentByBrowser(headers, basic) ? 'browser' : 'credential' };
+        return { nonce: hit, where: sentByBrowser(headers, basic) || (basic && readerProgram(headers)) ? 'browser' : 'credential' };
       }
       if (k === 'cookie') cookie = { nonce: hit, where: 'cookie' };
       else if (!weak) weak = { nonce: hit, where: k === 'referer' ? k : 'header' };
@@ -2667,15 +2695,15 @@ export class Shield {
       if (!kind && this._neverPaths) {
         kind = neverPath(pl);
         // An upload names a file of the sender's own.
-        if (kind && (!/^(?:get|head|post)$/i.test(method || 'GET') || NEVER_PREVIEW_RX.test(ua) || sentByBrowser(headers))) kind = '';
+        if (kind && (!/^(?:get|head|post)$/i.test(method || 'GET') || NEVER_PREVIEW_RX.test(ua) || chosenByOthers(headers))) kind = '';
       }
       if (kind && this._mayAct('decoy', ip, scope, pl, req, test)) {
         const deceive = this.mirageMode === 'deceive';
         if (!test) {
-          // A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
+          // A request a browser (or a mail program, a chat preview) assembled does not prove who wanted the file: a page on another site, or a post on
           // this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
           // the decoy and is reported, and nobody is quarantined for it.
-          const viaBrowser = sentByBrowser(headers);
+          const viaBrowser = chosenByOthers(headers);
           this._seen('decoy_hit', ip, pl, viaBrowser ? `${kind} (browser)` : kind);
           if (viaBrowser) this._cv.decoyBrowser++;
           else if (this._quarantineIp(ip, this.quarantineTtlMs, qScope)) this._seen('quarantine', ip, pl, 'decoy');
@@ -2741,7 +2769,7 @@ export class Shield {
           res.on('finish', () => {
             const sc = res.statusCode;
             if (sc !== 404 && sc !== 401) return;
-            this._noteStatus(sc, who.ip, who.scope, pathname, sentByBrowser(headers));
+            this._noteStatus(sc, who.ip, who.scope, pathname, chosenByOthers(headers));
             if (sc === 404 && this.cloudEnabled) {
               this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), this.cloudEnabled ? headerShape(headers) : '');
             }

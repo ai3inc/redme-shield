@@ -7,7 +7,7 @@
 // (Next.js: proxy.js, or a route handler / custom server on the Node.js runtime).
 export const VERSION = '6-oss';
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.0.0';
+export const SDK_VERSION = '7.0.1';
 export const CRAWLER_SNAPSHOT = '';
 export const UNSUPPORTED_RUNTIME = true;
 export const POLICY_CAPS = '';

@@ -1,5 +1,24 @@
 # Changelog
 
+## 7.0.1 — a link in a mail or a chat message no longer gets an office blocked
+
+Upgrade is recommended for every install. Nothing has to be configured, and ordinary requests are answered as in 7.0.0.
+
+### Fixed (all five engines)
+
+- **Opening a planted link in a mail program, a chat application, an app's own browser or an older browser no longer
+  blocks the address.** Since 6.4.1 a decoy path asked for by a browser blocks nobody, because a page can make a browser
+  ask for any path. Browsers were told by headers that these programs do not send, so one image in a mail could get the
+  address of a whole office refused for the block period (30 minutes by default). They are now recognised by their
+  `User-Agent` and the form of the request, and handled like a browser: the request gets the decoy, is reported (marked `browser`), and nobody is
+  blocked. The same holds for a canary in a Basic credential, for `burst: 'quarantine'`, and for the paths nobody asks an
+  application for (6.5.0), which such a program now gets from your application.
+- Unchanged: a tool that goes by its own name, a request without a `User-Agent`, a robot that is not at its operator's
+  addresses, and a scanner that only takes the names of browsers from a list are blocked after a decoy as before. A canary
+  in any other credential header still blocks the sender. A tool that imitates a mail program completely is not blocked
+  for a decoy alone, as was already so for one that sets a browser's headers.
+- What stays: a program the engine does not recognise is still handled like a tool ([where that ends](docs/guide.md#what-the-free-version-does)).
+
 ## 7.0.0 — the features of the paid plans move to a package of their own
 
 ### When you upgrade

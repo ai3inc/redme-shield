@@ -29,7 +29,7 @@ final class Shield
     /** Wire-compatible family tag sent in payloads. */
     public const VERSION = '6-oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '7.0.0';
+    public const SDK_VERSION = '7.0.1';
 
     // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
     // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed
@@ -803,6 +803,69 @@ final class Shield
         return $pageLoad && trim($first($headers['upgrade-insecure-requests'] ?? null), $ws) === '1';
     }
 
+    /**
+     * A program that opens what it was sent and has none of the headers above: a mail program, the preview a chat application
+     * makes on the phone, the browser inside an app, a browser from before Sec-Fetch-Site. Somebody else's message or page
+     * chose the address, so the request proves as little as a browser's. Not taken for one: a tool that goes by its own name,
+     * a robot that calls from servers, and a desktop Chrome or Firefox of today without Accept-Language, which the real ones
+     * always send. Of the ones that only have a browser's name, the request must also ask for what a browser asks for when it
+     * shows a page or an image: scanners take such names from a list. (A desktop Chrome or Firefox that loads a page has the
+     * headers above, so without them only an image counts.) Only the first 512 characters of each header are read.
+     */
+    private static function readerProgram(array $headers): bool
+    {
+        $first = static function ($v): string {
+            if (is_array($v)) {
+                $v = reset($v);
+            }
+            return is_string($v) ? $v : '';
+        };
+        $ua = strtolower(substr($first($headers['user-agent'] ?? null), 0, 512));
+        if ($ua === '') {
+            return false;
+        }
+        foreach (self::READER_WORDS as $w) {
+            if (strpos($ua, $w) !== false) {
+                return true;
+            }
+        }
+        if (strncmp($ua, 'mozilla/', 8) !== 0 || (strpos($ua, 'applewebkit/') === false && strpos($ua, 'gecko/') === false && strpos($ua, 'trident/') === false)) {
+            return false;
+        }
+        $accept = strtolower(substr($first($headers['accept'] ?? null), 0, 512));
+        if (strpos($accept, 'text/html') === false && strpos($accept, 'image/') === false) {
+            return false;
+        }
+        $msie = strpos($ua, 'compatible; msie ') !== false && strpos($ua, 'trident/7.') !== false;
+        foreach (self::NOT_READER_WORDS as $w) {
+            if (strpos($ua, $w) !== false && !($msie && $w === 'compatible;')) {
+                return false;
+            }
+        }
+        if (strpos($ua, 'mobile') !== false || strpos($ua, 'android') !== false) {
+            return true;
+        }
+        foreach (['chrome/', 'firefox/'] as $name) {
+            $i = strpos($ua, $name);
+            if ($i !== false && strpos($accept, 'text/html') !== false) {
+                return false;
+            }
+            if ($i !== false && preg_match('/\G[0-9]{1,3}/', $ua, $m, 0, $i + strlen($name)) === 1 && (int) $m[0] >= 90) {
+                return $first($headers['accept-language'] ?? null) !== '';
+            }
+        }
+        return true;
+    }
+
+    /** The request may have been made for somebody who did not choose its address: reported, and nobody is quarantined. */
+    private static function chosenByOthers(array $headers): bool
+    {
+        return self::sentByBrowser($headers) || self::readerProgram($headers);
+    }
+
+    private const READER_WORDS = ['ms-office', 'msoffice', 'microsoft office', 'microsoft outlook', 'thunderbird/', 'facebot twitterbot', 'whatsapp/', 'microsoft teams', 'viber', 'cfnetwork/', 'dalvik/', 'okhttp/', '(dart:io)'];
+    private const NOT_READER_WORDS = ['bot/', 'bot;', 'bot)', 'bot ', 'crawl', 'spider', 'compatible;', 'headless', 'phantomjs', 'webdriver', 'python', 'curl/', 'zgrab', 'scan'];
+
     // Where a replayed canary can arrive, and what it proves. Returns null or [nonce, where]:
     //   'credential' — a header a client fills on purpose (Authorization, X-Api-Key, …). Only this quarantines.
     //   'url' | 'referer' | 'header' | 'browser' — a page on another site can make a visitor's browser send those,
@@ -886,7 +949,7 @@ final class Shield
                 foreach ($parts ?? [] as $part) {
                     $basic = $basic && strncasecmp($part, 'basic ', 6) === 0;
                 }
-                return [$hit, self::sentByBrowser($headers, $basic) ? 'browser' : 'credential'];
+                return [$hit, self::sentByBrowser($headers, $basic) || ($basic && self::readerProgram($headers)) ? 'browser' : 'credential'];
             }
             if ($k === 'cookie') {
                 $cookie = [$hit, 'cookie'];
@@ -2160,7 +2223,7 @@ final class Shield
             if ($kind === null && $this->neverPaths) {
                 $kind = self::neverPath($pl);
                 // An upload names a file of the sender's own.
-                if ($kind !== null && (!in_array(strtoupper($method), ['', 'GET', 'HEAD', 'POST'], true) || preg_match(self::NEVER_PREVIEW_RX, $ua) === 1 || self::sentByBrowser($headers))) {
+                if ($kind !== null && (!in_array(strtoupper($method), ['', 'GET', 'HEAD', 'POST'], true) || preg_match(self::NEVER_PREVIEW_RX, $ua) === 1 || self::chosenByOthers($headers))) {
                     $kind = null;
                 }
                 $fromServer = $fromServer || $kind !== null;     // (the application's own routing is asked first here too)
@@ -2228,7 +2291,7 @@ final class Shield
             // A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
             // this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
             // the decoy and is reported, and nobody is quarantined for it.
-            $viaBrowser = self::sentByBrowser($headers);
+            $viaBrowser = self::chosenByOthers($headers);
             $this->seen('decoy_hit', $ip, $pl, $viaBrowser ? "{$kind} (browser)" : $kind);
             if ($viaBrowser) {
                 $this->bump('cv', 'decoyBrowser');
@@ -2315,7 +2378,7 @@ final class Shield
         }
         $now = $this->nowMs();
         $threshold = $this->burstThreshold;
-        $viaBrowser = $headers !== [] && self::sentByBrowser($headers);
+        $viaBrowser = $headers !== [] && self::chosenByOthers($headers);
         $tell = false;
         $quarantine = false;
         $this->supd('b/' . self::netKey($ip), static function ($b) use ($now, $threshold, $viaBrowser, &$tell, &$quarantine) {

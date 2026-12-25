@@ -52,7 +52,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "7.0.0"
+	SDKVersion = "7.0.1"
 )
 
 // Edition says which engine this is: "pro" (commercial, delivered from the Redme console) or "oss" (MIT, the public module).
@@ -2897,7 +2897,7 @@ func (s *Shield) findCanary(r *http.Request, pl string) (string, string) {
 				// Upgrade-Insecure-Requests counts for a Basic credential only (see sentByBrowser): a header that holds
 				// anything besides Basic credentials was not written by a page load.
 				basic := auth && onlyBasic(vs)
-				if sentByBrowser(r, basic) {
+				if sentByBrowser(r, basic) || (basic && readerProgram(r)) {
 					return hit, "browser"
 				}
 				return hit, "credential"
@@ -3017,6 +3017,86 @@ func sentByBrowser(r *http.Request, pageLoad bool) bool {
 	}
 	return false
 }
+
+// readerProgram: a program that opens what it was sent and has none of the headers above: a mail program, the preview a chat application
+// makes on the phone, the browser inside an app, a browser from before Sec-Fetch-Site. Somebody else's message or page
+// chose the address, so the request proves as little as a browser's. Not taken for one: a tool that goes by its own name,
+// a robot that calls from servers, and a desktop Chrome or Firefox of today without Accept-Language, which the real ones
+// always send. Of the ones that only have a browser's name, the request must also ask for what a browser asks for when it
+// shows a page or an image: scanners take such names from a list. (A desktop Chrome or Firefox that loads a page has the
+// headers above, so without them only an image counts.) Only the first 512 characters of each header are read.
+func readerProgram(r *http.Request) bool {
+	ua := headerStart(r, "User-Agent")
+	if ua == "" {
+		return false
+	}
+	for _, w := range readerWords {
+		if strings.Contains(ua, w) {
+			return true
+		}
+	}
+	if !strings.HasPrefix(ua, "mozilla/") || !(strings.Contains(ua, "applewebkit/") || strings.Contains(ua, "gecko/") || strings.Contains(ua, "trident/")) {
+		return false
+	}
+	accept := headerStart(r, "Accept")
+	if !strings.Contains(accept, "text/html") && !strings.Contains(accept, "image/") {
+		return false
+	}
+	msie := strings.Contains(ua, "compatible; msie ") && strings.Contains(ua, "trident/7.")
+	for _, w := range notReaderWords {
+		if strings.Contains(ua, w) && !(msie && w == "compatible;") {
+			return false
+		}
+	}
+	if strings.Contains(ua, "mobile") || strings.Contains(ua, "android") {
+		return true
+	}
+	for _, name := range [...]string{"chrome/", "firefox/"} {
+		i := strings.Index(ua, name)
+		if i < 0 {
+			continue
+		}
+		if strings.Contains(accept, "text/html") {
+			return false
+		}
+		version := 0
+		for j := i + len(name); j < len(ua) && j < i+len(name)+3 && ua[j] >= '0' && ua[j] <= '9'; j++ {
+			version = version*10 + int(ua[j]-'0')
+		}
+		if version >= 90 {
+			v := r.Header["Accept-Language"]
+			return len(v) > 0 && v[0] != ""
+		}
+	}
+	return true
+}
+
+// headerStart: the first 512 bytes of the first line of a header, its ASCII letters in lower case (as the other engines
+// compare them: strings.ToLower would also turn a few letters outside ASCII into ASCII ones).
+func headerStart(r *http.Request, name string) string {
+	v := r.Header[name]
+	if len(v) == 0 {
+		return ""
+	}
+	s := v[0]
+	if len(s) > 512 {
+		s = s[:512]
+	}
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+var readerWords = []string{"ms-office", "msoffice", "microsoft office", "microsoft outlook", "thunderbird/", "facebot twitterbot", "whatsapp/", "microsoft teams", "viber", "cfnetwork/", "dalvik/", "okhttp/", "(dart:io)"}
+var notReaderWords = []string{"bot/", "bot;", "bot)", "bot ", "crawl", "spider", "compatible;", "headless", "phantomjs", "webdriver", "python", "curl/", "zgrab", "scan"}
+
+// chosenByOthers: the request may have been made for somebody who did not choose its address. It is reported, and
+// nobody is quarantined.
+func chosenByOthers(r *http.Request) bool { return sentByBrowser(r, true) || readerProgram(r) }
 
 // browserSpace: what the pattern's \s and a trim take for white space in a header value (HT, LF, VT, FF, CR, space and
 // the no-break space byte 0xA0, as the Node engine sees the bytes).
@@ -5186,7 +5266,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 		}
 		if kind == "" && !s.neverOff {
 			// An upload names a file of the sender's own.
-			if kind = neverPath(pl); kind != "" && (!neverMethod(r.Method) || neverPreviewRx.MatchString(ua) || sentByBrowser(r, true)) {
+			if kind = neverPath(pl); kind != "" && (!neverMethod(r.Method) || neverPreviewRx.MatchString(ua) || chosenByOthers(r)) {
 				kind = ""
 			}
 		}
@@ -5196,7 +5276,7 @@ func (s *Shield) decide(r *http.Request) (decision, netip.Addr, netip.Addr) {
 				// A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
 				// this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
 				// the decoy and is reported, and nobody is quarantined for it.
-				viaBrowser := sentByBrowser(r, true)
+				viaBrowser := chosenByOthers(r)
 				reported := narrow
 				if viaBrowser {
 					s.seen("decoy_hit", ipStr, pl, kind+" (browser)")
@@ -5313,7 +5393,7 @@ func (s *Shield) Middleware(next http.Handler) http.Handler {
 		if burst && (status == http.StatusNotFound || status == http.StatusUnauthorized) {
 			func() {
 				defer func() { _ = recover() }()
-				s.noteStatus(status, ip, scope, r.URL.Path, sentByBrowser(r, true))
+				s.noteStatus(status, ip, scope, r.URL.Path, chosenByOthers(r))
 			}()
 		}
 	})

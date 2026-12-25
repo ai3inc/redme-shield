@@ -120,7 +120,7 @@ Python: `python -m redme_shield selftest`. Go: `go run github.com/ai3inc/redme-s
 
 You can also exempt signed-in customers, payment webhooks and your office address. See [Never block the wrong caller](docs/guide.md#3-never-block-the-wrong-caller).
 
-A visitor is not blocked for a decoy path that a web page made their browser ask for (a link or an image on another site): the browser gets the decoy, the request is reported, and nobody is blocked. [How a browser request is told apart, and where that ends](docs/guide.md#what-the-free-version-does).
+A visitor is not blocked for a decoy path that a web page made their browser ask for (a link or an image on another site, or in a mail or a chat message): the browser gets the decoy, the request is reported, and nobody is blocked. [How a browser request is told apart, and where that ends](docs/guide.md#what-the-free-version-does).
 
 ## What the free version does not do
 

@@ -413,6 +413,44 @@ module RedmeShield
       page_load && trim_header_value(first_header_value(headers['upgrade-insecure-requests'], BROWSER_HEADER_MAX)) == '1'
     end
 
+    READER_WORDS = ['ms-office', 'msoffice', 'microsoft office', 'microsoft outlook', 'thunderbird/', 'facebot twitterbot', 'whatsapp/', 'microsoft teams', 'viber', 'cfnetwork/', 'dalvik/', 'okhttp/', '(dart:io)'].freeze
+    NOT_READER_WORDS = ['bot/', 'bot;', 'bot)', 'bot ', 'crawl', 'spider', 'compatible;', 'headless', 'phantomjs', 'webdriver', 'python', 'curl/', 'zgrab', 'scan'].freeze
+    private_constant :READER_WORDS, :NOT_READER_WORDS
+
+    # A program that opens what it was sent and has none of the headers above: a mail program, the preview a chat application
+    # makes on the phone, the browser inside an app, a browser from before Sec-Fetch-Site. Somebody else's message or page
+    # chose the address, so the request proves as little as a browser's. Not taken for one: a tool that goes by its own name,
+    # a robot that calls from servers, and a desktop Chrome or Firefox of today without Accept-Language, which the real ones
+    # always send. Of the ones that only have a browser's name, the request must also ask for what a browser asks for when it
+    # shows a page or an image: scanners take such names from a list. (A desktop Chrome or Firefox that loads a page has the
+    # headers above, so without them only an image counts.) Only the first 512 characters of each header are read.
+    def reader_program?(headers)
+      ua = first_header_value(headers['user-agent']).byteslice(0, 512).downcase
+      return false if ua.empty?
+      return true if READER_WORDS.any? { |w| ua.include?(w) }
+      return false unless ua.start_with?('mozilla/') && ['applewebkit/', 'gecko/', 'trident/'].any? { |w| ua.include?(w) }
+      accept = first_header_value(headers['accept']).byteslice(0, 512).downcase
+      return false unless accept.include?('text/html') || accept.include?('image/')
+
+      msie = ua.include?('compatible; msie ') && ua.include?('trident/7.')
+      return false if NOT_READER_WORDS.any? { |w| ua.include?(w) && !(msie && w == 'compatible;') }
+      return true if ua.include?('mobile') || ua.include?('android')
+
+      ['chrome/', 'firefox/'].each do |name|
+        i = ua.index(name)
+        return false if i && accept.include?('text/html')
+        next if i.nil? || ua.byteslice(i + name.bytesize, 3)[/\A[0-9]*/].to_i < 90
+
+        return !first_header_value(headers['accept-language']).empty?
+      end
+      true
+    end
+
+    # The request may have been made for somebody who did not choose its address: reported, and nobody is quarantined.
+    def chosen_by_others?(headers)
+      sent_by_browser?(headers) || reader_program?(headers)
+    end
+
     # Where a replayed canary can arrive, and what it proves. Returns nil or [nonce, where]:
     #   'credential' — a header a client fills on purpose (Authorization, X-Api-Key, …). Only this quarantines.
     #   'url' | 'referer' | 'header' | 'browser' — a page on another site can make a visitor's browser send those,
@@ -479,7 +517,7 @@ module RedmeShield
           # Upgrade-Insecure-Requests counts for a Basic credential only (see sent_by_browser?): a header that
           # holds anything besides Basic credentials was not written by a page load.
           basic = !parts.nil? && parts.length <= 8 && parts.all? { |part| /\Abasic /i.match?(part) }
-          return [hit, sent_by_browser?(headers, basic) ? 'browser' : 'credential']
+          return [hit, sent_by_browser?(headers, basic) || (basic && reader_program?(headers)) ? 'browser' : 'credential']
         end
 
         if k == 'cookie'
@@ -1645,7 +1683,7 @@ module RedmeShield
         if kind.nil? && @never_paths
           kind = never_path(pl)
           # An upload names a file of the sender's own.
-          kind = nil if kind && (!['', 'GET', 'HEAD', 'POST'].include?(method.to_s.upcase) || NEVER_PREVIEW_RX.match?(ua) || sent_by_browser?(headers))
+          kind = nil if kind && (!['', 'GET', 'HEAD', 'POST'].include?(method.to_s.upcase) || NEVER_PREVIEW_RX.match?(ua) || chosen_by_others?(headers))
         end
         if kind && (@real_path || !@public_dir.empty?) && real_path?(raw)
           # The application serves this path itself: no decoy, no quarantine. Counted, and said once.
@@ -1659,7 +1697,7 @@ module RedmeShield
             # A request a browser assembled does not prove who wanted the file: a page on another site, or a post on
             # this one, can make a visitor's browser ask for any path (an image link is enough). Such a request gets
             # the decoy and is reported, and nobody is quarantined for it.
-            via_browser = sent_by_browser?(headers)
+            via_browser = chosen_by_others?(headers)
             seen('decoy_hit', ip, pl, via_browser ? "#{kind} (browser)" : kind)
             if via_browser
               @lock.synchronize { @cv[:decoy_browser] += 1 }
@@ -1742,7 +1780,7 @@ module RedmeShield
     def note_response(status, ip, scope, path, method: 'GET', host: '', query: '', ua: '', headers: nil)
       return if @disabled || (status != 404 && status != 401)
 
-      note_status(status, ip, scope, path, @burst == 'quarantine' && headers.is_a?(Hash) && sent_by_browser?(headers))
+      note_status(status, ip, scope, path, @burst == 'quarantine' && headers.is_a?(Hash) && chosen_by_others?(headers))
       record_probe('recon_404', method, host, path, query, 404, ip, ua) if status == 404 && @cloud_enabled
     rescue StandardError
       nil # fail open

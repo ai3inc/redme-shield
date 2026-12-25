@@ -60,7 +60,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "7.0.0"
+SDK_VERSION = "7.0.1"
 # Which engine this is: "pro" (commercial, from the Redme console) or "oss" (MIT, the public package).
 EDITION = "oss"
 __version__ = SDK_VERSION
@@ -337,6 +337,48 @@ def _sent_by_browser(hdr: dict, page_load: bool = True) -> bool:
     if origin and len(origin) <= 300 and _ORIGIN_RX.fullmatch(origin.strip(_JS_SPACE)):
         return True
     return page_load and _first_value(hdr.get("upgrade-insecure-requests")).strip(_JS_SPACE) == "1"
+
+
+_READER_WORDS = ("ms-office", "msoffice", "microsoft office", "microsoft outlook", "thunderbird/", "facebot twitterbot", "whatsapp/", "microsoft teams", "viber", "cfnetwork/", "dalvik/", "okhttp/", "(dart:io)")
+_NOT_READER_WORDS = ("bot/", "bot;", "bot)", "bot ", "crawl", "spider", "compatible;", "headless", "phantomjs", "webdriver", "python", "curl/", "zgrab", "scan")
+_READER_VERSION_RX = re.compile(r"[0-9]{0,3}")
+
+
+def _reader_program(hdr: dict) -> bool:
+    """A program that opens what it was sent and has none of the headers above: a mail program, the preview a chat application
+    makes on the phone, the browser inside an app, a browser from before Sec-Fetch-Site. Somebody else's message or page
+    chose the address, so the request proves as little as a browser's. Not taken for one: a tool that goes by its own name,
+    a robot that calls from servers, and a desktop Chrome or Firefox of today without Accept-Language, which the real ones
+    always send. Of the ones that only have a browser's name, the request must also ask for what a browser asks for when it
+    shows a page or an image: scanners take such names from a list. (A desktop Chrome or Firefox that loads a page has the
+    headers above, so without them only an image counts.) Only the first 512 characters of each header are read."""
+    ua = _first_value(hdr.get("user-agent"))[:512].lower()
+    if not ua:
+        return False
+    if any(w in ua for w in _READER_WORDS):
+        return True
+    if not ua.startswith("mozilla/") or not ("applewebkit/" in ua or "gecko/" in ua or "trident/" in ua):
+        return False
+    accept = _first_value(hdr.get("accept"))[:512].lower()
+    if "text/html" not in accept and "image/" not in accept:
+        return False
+    msie = "compatible; msie " in ua and "trident/7." in ua
+    if any(w in ua and not (msie and w == "compatible;") for w in _NOT_READER_WORDS):
+        return False
+    if "mobile" in ua or "android" in ua:
+        return True
+    for name in ("chrome/", "firefox/"):
+        i = ua.find(name)
+        if i >= 0 and "text/html" in accept:
+            return False
+        if i >= 0 and int(_READER_VERSION_RX.match(ua, i + len(name)).group() or "0") >= 90:
+            return _first_value(hdr.get("accept-language")) != ""
+    return True
+
+
+def _chosen_by_others(hdr: dict) -> bool:
+    """The request may have been made for somebody who did not choose its address: reported, and nobody is quarantined."""
+    return _sent_by_browser(hdr) or _reader_program(hdr)
 
 
 _CDN_MARKER_HEADERS = ("cf-ray", "cf-connecting-ip", "cdn-loop", "x-amz-cf-id", "x-vercel-id", "fastly-client-ip", "true-client-ip", "x-azure-fdid", "x-akamai-edgescape")
@@ -1987,7 +2029,7 @@ class Shield:
                 # Upgrade-Insecure-Requests counts for a Basic credential only (see _sent_by_browser): a header that
                 # holds anything besides Basic credentials was not written by a page load.
                 basic = parts is not None and len(parts) <= 8 and all(_BASIC_RX.match(x) for x in parts)
-                return (hit, "browser" if _sent_by_browser(hdr, basic) else "credential")
+                return (hit, "browser" if _sent_by_browser(hdr, basic) or (basic and _reader_program(hdr)) else "credential")
             if k == "cookie":
                 cookie = (hit, "cookie")
             elif weak is None:
@@ -3090,7 +3132,7 @@ class Shield:
                 kind = _never_path(pl)
                 # An upload names a file of the sender's own.
                 if kind and (str(method or "GET").upper() not in ("GET", "HEAD", "POST") or _NEVER_PREVIEW_RX.search(ua)
-                             or _sent_by_browser(hdr)):
+                             or _chosen_by_others(hdr)):
                     kind = ""
             if kind and self._may_act("decoy", a, sa, sc, ssc, pl, req, test):
                 deceive = self.mirage_mode == "deceive"
@@ -3098,7 +3140,7 @@ class Shield:
                     # A request a browser assembled does not prove who wanted the file: a page on another site, or a
                     # post on this one, can make a visitor's browser ask for any path (an image link is enough). Such
                     # a request gets the decoy and is reported, and nobody is quarantined for it.
-                    via_browser = _sent_by_browser(hdr)
+                    via_browser = _chosen_by_others(hdr)
                     self._seen("decoy_hit", sa, pl, f"{kind} (browser)" if via_browser else kind)
                     if via_browser:
                         self._cv["decoy_browser"] += 1
@@ -4095,7 +4137,7 @@ class ShieldMiddleware:
         await self.app(scope, receive, _send_wrap)
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
-                sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _sent_by_browser(headers))
+                sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _chosen_by_others(headers))
             except Exception:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
@@ -4194,7 +4236,7 @@ class ShieldWSGIMiddleware:
         resp = self.app(environ, _sr_wrap)
         if status_holder[0] == 404 or status_holder[0] == 401:
             try:
-                sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _sent_by_browser(headers))
+                sh._note_status(status_holder[0], pre[0], pre[1], path, sh._burst == "quarantine" and _chosen_by_others(headers))
             except Exception:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
