@@ -4094,6 +4094,45 @@
     {"peer": "198.51.100.96", "path": "/.env", "headers": {"user-agent": "Dart/3.5 (dart:io)"}, "want": 200},
     {"peer": "198.51.100.96", "path": "/login", "headers": {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36", "sec-fetch-site": "none", "sec-fetch-mode": "navigate"}, "want": "pass"}
    ]
+  },
+  {
+   "name": "deep-prefix encoded traversal to a system file gets a decoy and quarantines; benign relative path passes",
+   "config": {},
+   "steps": [
+    {"peer": "203.0.113.70", "path": "/api/v1/a/b/c/../d/file.txt", "want": "pass"},
+    {"peer": "203.0.113.71", "path": "/api/web/auth/sso/saml/metadata/..%2F..%2Fetc%2Fpasswd", "want": 200},
+    {"peer": "203.0.113.71", "path": "/api/orders", "want": 403},
+    {"peer": "203.0.113.72", "path": "/api/scim/v2/Users/..%2F..%2F..%2Fetc%2Fpasswd", "want": 200},
+    {"peer": "203.0.113.72", "path": "/api/orders", "want": 403}
+   ]
+  },
+  {
+   "name": "overlong UTF-8 path-evasion probes get a decoy and quarantine",
+   "config": {},
+   "steps": [
+    {"peer": "203.0.113.73", "path": "/api/web/byok/%C0%AF..%C0%AFbyok/test", "want": 200},
+    {"peer": "203.0.113.73", "path": "/api/orders", "want": 403},
+    {"peer": "203.0.113.74", "path": "/api/web/byok/%E0%80%AFtest", "want": 200},
+    {"peer": "203.0.113.74", "path": "/api/orders", "want": 403},
+    {"peer": "203.0.113.75", "path": "/api/web/byok/%C1%9Ctest", "want": 200},
+    {"peer": "203.0.113.75", "path": "/api/orders", "want": 403}
+   ]
+  },
+  {
+   "name": "allow_paths: overlong UTF-8 and fullwidth solidus are unsettled and not exempt",
+   "config": {
+    "allow_paths": [
+     "/health/"
+    ]
+   },
+   "steps": [
+    {"peer": "203.0.113.76", "path": "/health/%ef%bc%8fadmin", "want": "pass"},
+    {"peer": "203.0.113.77", "path": "/.env", "want": 200},
+    {"peer": "203.0.113.77", "path": "/health/ok", "want": "pass"},
+    {"peer": "203.0.113.77", "path": "/health/%c0%af../admin", "want": 403},
+    {"peer": "203.0.113.77", "path": "/health/%e0%80%af../admin", "want": 403},
+    {"peer": "203.0.113.77", "path": "/health/%ef%bc%8fadmin", "want": 403}
+   ]
   }
  ],
  "seeded": {

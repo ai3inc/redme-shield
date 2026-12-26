@@ -283,7 +283,7 @@ export interface ShieldDecision {
 /** The answer of `signupRisk()`. */
 export interface SignupRisk {
   level: 'none' | 'review' | 'high';
-  reasons: ('timestamped_mailbox' | 'timestamped_mailbox_old' | 'counter_echo' | 'counter_shared' | 'test_wording' | 'address_burst')[];
+  reasons: ('timestamped_mailbox' | 'timestamped_mailbox_old' | 'counter_echo' | 'counter_shared' | 'token_echo' | 'spoofed_domain' | 'test_wording' | 'address_burst')[];
 }
 
 export type ShieldExpressMiddleware = ((

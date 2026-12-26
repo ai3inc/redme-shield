@@ -63,10 +63,13 @@ const NEVER_FILES = [
   // key files of cloud and AI tools
   ['env', /\/\.config\/gcloud\/|\/application_default_credentials\.json$|\/\.composer\/auth\.json$|\/\.(?:s3cfg|boto)$|\/\.env[0-9]{1,2}$|\/\.claude\/\.credentials\.json$|\/\.codex\/auth\.json$|^\/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$/],
 ];
-const NEVER_ANYWHERE_RX = /^\/etc\/(?:passwd|shadow)-?$|^\/proc\/(?:self\/|[0-9]+\/(?:environ|cmdline|maps)$)|^\/(?:c:\/)?(?:windows\/)?(?:win|boot)\.ini$|^\/run\/secrets\/|(?:169\.254\.169\.254|metadata\.google\.internal)\/(?:latest|computemetadata|metadata|opc|openstack)(?:\/|$)/;
+const NEVER_ANYWHERE_RX = /^\/etc\/(?:passwd|shadow)-?$|^\/proc\/(?:self\/|[0-9]+\/(?:environ|cmdline|maps)$)|^\/(?:c:\/)?(?:windows\/)?(?:win|boot)\.ini$|^\/run\/secrets\/|(?:169\.254\.169\.254|metadata\.google\.internal)\/(?:latest|computemetadata|metadata|opc|openstack)(?:\/|$)|%(?:c0%(?:af|ae|2f)|e0%80%(?:af|ae)|c1%9c)/;
 // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 // HTTP clients send as it stands.
 const NEVER_CLIMB_RX = /\.\.(?:\\|%2f|%5c)|\/etc\/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|\/etc\/(?:nginx|apache2|ssh|mysql)\/|\/proc\/(?:self\/|(?:version|cpuinfo|[0-9]+\/(?:environ|cmdline|maps))$)|\/run\/secrets\/|(?:win|boot)\.ini$/;
+// Traversal inside a deep application prefix targeting a system file (even when the prefix keeps depth >= 0).
+const NEVER_DOTDOT_SEG_RX = /(?:^|[\/\\]|%2f|%5c)\.\.(?:[\/\\;]|%2f|%5c|%3b|$)/;
+const NEVER_SYS_TARGET_RX = /(?:[\/\\]|%2f|%5c)(?:etc(?:[\/\\]|%2f|%5c)(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|etc(?:[\/\\]|%2f|%5c)(?:nginx|apache2|ssh|mysql)(?:[\/\\]|%2f|%5c)|proc(?:[\/\\]|%2f|%5c)(?:self(?:[\/\\]|%2f|%5c)|(?:version|cpuinfo|[0-9]+(?:[\/\\]|%2f|%5c)(?:environ|cmdline|maps))$)|run(?:[\/\\]|%2f|%5c)secrets(?:[\/\\]|%2f|%5c)|(?:win|boot)\.ini$)/;
 // Link previews and search engines fetch whatever address somebody posted.
 const NEVER_PREVIEW_RX = /facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti\/|naverbot|daum|applebot/i;
 // True when the `..` of a path lead above the web root. A `..` that stays inside it can come from a client that joins
@@ -80,10 +83,10 @@ function climbsOut(pl) {
   return false;
 }
 // Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
-const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk/;
+const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk|%c0%|%e0%80%|%c1%9c/;
 function neverPath(pl) {
   if (!NEVER_HINT_RX.test(pl)) return '';
-  if (NEVER_ANYWHERE_RX.test(pl) || (NEVER_CLIMB_RX.test(pl) && climbsOut(pl))) return 'env';
+  if (NEVER_ANYWHERE_RX.test(pl) || (NEVER_CLIMB_RX.test(pl) && climbsOut(pl)) || (NEVER_DOTDOT_SEG_RX.test(pl) && NEVER_SYS_TARGET_RX.test(pl))) return 'env';
   for (let i = 0; i < NEVER_FILES.length; i++) {
     if (NEVER_FILES[i][1].test(pl)) return NEVER_SHOWN_RX.test(pl) ? '' : NEVER_FILES[i][0];
   }
@@ -160,7 +163,7 @@ const PLANTED_TAIL_RX = /^(?:[0-9a-f]{2}){2,25}/;
 const BASIC_RX = /^basic /i;
 // A `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control character,
 // or one of them percent-encoded.
-const UNSETTLED_PATH_RX = /\/\.{1,2}(?:[\/;]|$)|\/\/|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f/;
+const UNSETTLED_PATH_RX = /\/\.{1,2}(?:[\/;]|$)|\/\/|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f|%c0%(?:af|ae|2f)|%e0%80%(?:af|ae)|%c1%9c|%ef%bc%8f|\uff0f/;
 const CONTROL_CHAR_RX = /[\x00-\x1f\x7f]/g;
 const plainPath = (p) => p.slice(0, 120).replace(CONTROL_CHAR_RX, '?');
 const ETAG_RX = /^[\x21-\x7e]{1,128}$/;
@@ -513,6 +516,9 @@ const SIGNUP_MAX_COUNTERS = 4; // counters of one mailbox that are looked at
 // test, tester, qa, demo, hacker, exploit, pentest and its forms, and every short form that is also somebody's initials.
 const SIGNUP_WORDS = new Set(['privesc']);
 const SIGNUP_ROLES = new Set(['victim', 'attacker']); // count only with a number after them
+const SIGNUP_CONSUMER_ROOTS = new Set('gmail.com googlemail.com outlook.com hotmail.com live.com msn.com naver.com daum.net hanmail.net kakao.com nate.com proton.me protonmail.com pm.me icloud.com me.com mac.com yahoo.com ymail.com aol.com gmx.com gmx.net gmx.de qq.com 163.com 126.com mail.ru yandex.ru yandex.com mail.com zohomail.com fastmail.com'.split(' '));
+const SIGNUP_ORDINARY_3D = new Set(['100', '200', '247', '300', '360', '365', '400', '500', '600', '700', '800', '900']);
+const SIGNUP_SEQS = '0123456789012345678909876543210';
 const isDigit = (c) => c >= '0' && c <= '9';
 const isUpper = (c) => c >= 'A' && c <= 'Z';
 const isLower = (c) => c >= 'a' && c <= 'z';
@@ -569,6 +575,103 @@ function signupPlain(text) {
   let out = '';
   for (const c of text) if (isLetter(c) || isDigit(c)) out += c;
   return out.toLowerCase();
+}
+
+function signupAlnumWords(text) {
+  const out = [];
+  let start = -1;
+  for (let i = 0; i <= text.length; i++) {
+    if (i < text.length && (isLetter(text[i]) || isDigit(text[i]))) { if (start < 0) start = i; } else if (start >= 0) { out.push(text.slice(start, i).toLowerCase()); start = -1; }
+  }
+  return out;
+}
+
+function signupHasDigitLetter(s) {
+  for (let i = 0; i + 1 < s.length; i++) if (isDigit(s[i]) && isLetter(s[i + 1])) return true;
+  return false;
+}
+
+function signupOrdinary3(d) {
+  if (new Set(d).size <= 2 || SIGNUP_SEQS.includes(d) || SIGNUP_ORDINARY_3D.has(d)) return true;
+  return d.length === 4 && (d.startsWith('19') || d.startsWith('20'));
+}
+
+function signupRandomToken(tok) {
+  if (tok.length < 6 || !signupHasDigitLetter(tok)) return false;
+  const runs = signupRuns(tok);
+  for (const r of runs) if (r.length === 4 && (r.startsWith('19') || r.startsWith('20'))) return false;
+  let letters = '';
+  for (const c of tok) if (isLetter(c)) letters += c;
+  if (letters.length < 2) return false;
+  if (runs.length >= 2) return true;
+  let vowelsY = 0;
+  let vowels = 0;
+  let cons = 0;
+  let maxCons = 0;
+  for (const c of letters) {
+    if ('aeiou'.includes(c)) { vowels++; vowelsY++; cons = 0; } else if (c === 'y') { vowelsY++; cons = 0; } else { cons++; if (cons > maxCons) maxCons = cons; }
+  }
+  return (letters.length >= 5 && vowelsY === 0) || maxCons >= 5 || (letters.length >= 7 && vowels <= 1 && maxCons >= 4);
+}
+
+function signupTokenEcho(base, fields) {
+  const lp = signupPlain(base);
+  if (lp.length < 6 || !signupRuns(lp).length) return false;
+  let lpHasLetter = false;
+  for (const c of lp) if (isLetter(c)) { lpHasLetter = true; break; }
+  if (!lpHasLetter) return false;
+  for (const f of fields) {
+    const fws = signupAlnumWords(f);
+    if (fws.includes(lp)) continue;
+    for (const fw of fws) {
+      if (fw.length < 6 || fw === lp || !signupRuns(fw).length) continue;
+      let fwHasLetter = false;
+      for (const c of fw) if (isLetter(c)) { fwHasLetter = true; break; }
+      if (!fwHasLetter) continue;
+      for (let i = 0; i <= lp.length - 6;) {
+        if (!fw.includes(lp.slice(i, i + 6))) { i++; continue; }
+        let end = i + 6;
+        while (end < lp.length && fw.includes(lp.slice(i, end + 1))) end++;
+        const tok = lp.slice(i, end);
+        if (signupRandomToken(tok)) return true;
+        if (tok.length >= 8 && lp.endsWith(tok) && fw.endsWith(tok) && lp.length > tok.length && fw.length > tok.length && signupHasDigitLetter(tok)) {
+          const lpPref = lp.slice(0, lp.length - tok.length);
+          const fwPref = fw.slice(0, fw.length - tok.length);
+          const allAlpha = (s) => { for (const c of s) if (!isLetter(c)) return false; return true; };
+          if (lpPref !== fwPref && allAlpha(lpPref) && allAlpha(fwPref) && signupRuns(tok).some((r) => r.length >= 3 && !signupOrdinary3(r))) return true;
+        }
+        i = end - 5;
+      }
+      if (isLetter(fw[0])) {
+        let k = 0;
+        while (1 + k < fw.length && isDigit(fw[1 + k])) k++;
+        if (k >= 4 && k <= 6 && 1 + k < fw.length) {
+          let restAlpha = true;
+          for (let j = 1 + k; j < fw.length; j++) if (!isLetter(fw[j])) { restAlpha = false; break; }
+          const dig = fw.slice(1, 1 + k);
+          const pref = fw.slice(0, 1 + k);
+          if (restAlpha && !signupOrdinary3(dig) && lp.startsWith(pref)) {
+            const tail = lp.slice(1 + k);
+            if (tail.length >= 5 && signupRuns(tail).length > 0 && signupHasDigitLetter(tail)) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function signupSpoofedDomain(mail) {
+  const at = mail.lastIndexOf('@');
+  if (at < 0) return false;
+  let dom = signupTrim(mail.slice(at + 1));
+  while (dom.endsWith('.')) dom = dom.slice(0, -1);
+  dom = dom.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  if (!dom) return false;
+  if (dom.length >= 2 && dom[0] === '[' && dom[dom.length - 1] === ']') return true;
+  const parts = dom.split('.');
+  if (parts.length < 3 || parts.some((p) => !p)) return false;
+  return SIGNUP_CONSUMER_ROOTS.has(`${parts[parts.length - 2]}.${parts[parts.length - 1]}`);
 }
 
 // What in `text` is test wording: '' for one of the words above, the number for a role with a number (added to `out`).
@@ -2543,15 +2646,17 @@ export class Shield {
         burst = signupOthers(this._signupNets, this._h(`su|n|${net64}`).slice(0, 24), me, now, 3) >= 2;
       }
     }
+    const tokenEcho = signupTokenEcho(base, fields);
+    const spoofedDomain = signupSpoofedDomain(mail);
     const words = new Set();
     for (const text of [...fields, local]) signupWording(text, words);
     const wording = words.size > 0;
-    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['test_wording', wording], ['address_burst', burst]];
+    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['token_echo', tokenEcho], ['spoofed_domain', spoofedDomain], ['test_wording', wording], ['address_burst', burst]];
     const reasons = found.filter((r) => r[1]).map((r) => r[0]);
     // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a role
     // and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
     const two = wording && box.size > 0 && new Set([...words, ...box]).size > 1;
-    const high = fresh || two || (burst && (wording || old || echo));
+    const high = fresh || tokenEcho || spoofedDomain || two || (burst && (wording || old || echo));
     return { level: high ? 'high' : reasons.length ? 'review' : 'none', reasons };
   }
 
