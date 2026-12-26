@@ -158,22 +158,18 @@ var neverFiles = []struct {
 	// key files of cloud and AI tools
 	{"env", regexp.MustCompile(`/\.config/gcloud/|/application_default_credentials\.json$|/\.composer/auth\.json$|/\.(?:s3cfg|boto)$|/\.env[0-9]{1,2}$|/\.claude/\.credentials\.json$|/\.codex/auth\.json$|^/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$`)},
 }
-var neverAnywhereRx = regexp.MustCompile(`^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)|%(?:c0%(?:af|ae|2f)|e0%80%(?:af|ae)|c1%9c)`)
+var neverAnywhereRx = regexp.MustCompile(`^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)`)
 
 // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 // HTTP clients send as it stands.
 var neverClimbRx = regexp.MustCompile(`\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))$)|/run/secrets/|(?:win|boot)\.ini$`)
 
-// Traversal inside a deep application prefix targeting a system file (even when the prefix keeps depth >= 0).
-var neverDotDotSegRx = regexp.MustCompile(`(?:^|[/\\]|%2f|%5c)\.\.(?:[/\\;]|%2f|%5c|%3b|$)`)
-var neverSysTargetRx = regexp.MustCompile(`(?:[/\\]|%2f|%5c)(?:etc(?:[/\\]|%2f|%5c)(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|etc(?:[/\\]|%2f|%5c)(?:nginx|apache2|ssh|mysql)(?:[/\\]|%2f|%5c)|proc(?:[/\\]|%2f|%5c)(?:self(?:[/\\]|%2f|%5c)|(?:version|cpuinfo|[0-9]+(?:[/\\]|%2f|%5c)(?:environ|cmdline|maps))$)|run(?:[/\\]|%2f|%5c)secrets(?:[/\\]|%2f|%5c)|(?:win|boot)\.ini$)`)
-
 // Link previews and search engines fetch whatever address somebody posted.
 var neverPreviewRx = regexp.MustCompile(`(?i)(?:facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot)`)
 
 // Every pattern above needs one of these; looking for them is cheaper than running the patterns on ordinary paths.
-// The first seven have no dot.
-var neverHints = []string{"%c0%", "%e0%80%", "%c1%9c", "/id_", "/etc/", "/proc/", "/run/", "/.", "..", ".sql", "wp-config", ".ini", "169.254.", "metadata.", "sftp-config", "credential", "service-account", "service_account", "serviceaccount", "adminsdk"}
+// The first four have no dot.
+var neverHints = []string{"/id_", "/etc/", "/proc/", "/run/", "/.", "..", ".sql", "wp-config", ".ini", "169.254.", "metadata.", "sftp-config", "credential", "service-account", "service_account", "serviceaccount", "adminsdk"}
 
 var neverSep = strings.NewReplacer("\\", "/", "%2f", "/", "%5c", "/")
 
@@ -201,11 +197,11 @@ func neverMethod(m string) bool {
 }
 
 func neverPath(pl string) string {
-	// Most paths have no dot, and then only seven of the hints can stand in them.
+	// Most paths have no dot, and then only four of the hints can stand in them.
 	hint := false
 	hints := neverHints
 	if strings.IndexByte(pl, '.') < 0 {
-		hints = neverHints[:7]
+		hints = neverHints[:4]
 	}
 	for _, h := range hints {
 		if strings.Contains(pl, h) {
@@ -216,7 +212,7 @@ func neverPath(pl string) string {
 	if !hint {
 		return ""
 	}
-	if neverAnywhereRx.MatchString(pl) || (neverClimbRx.MatchString(pl) && climbsOut(pl)) || (neverDotDotSegRx.MatchString(pl) && neverSysTargetRx.MatchString(pl)) {
+	if neverAnywhereRx.MatchString(pl) || (neverClimbRx.MatchString(pl) && climbsOut(pl)) {
 		return "env"
 	}
 	for i := range neverFiles {
@@ -4491,10 +4487,6 @@ func unsettledPath(pl string) bool {
 		switch c {
 		case '\\':
 			return true
-		case 0xef:
-			if i+2 < n && pl[i+1] == 0xbc && pl[i+2] == 0x8f {
-				return true
-			}
 		case '/':
 			if i+1 >= n {
 				return false
@@ -4518,21 +4510,6 @@ func unsettledPath(pl string) bool {
 					return true
 				}
 				if (c == '0' || c == '1') && isHexDigit(d) {
-					return true
-				}
-				if i+5 < n && c == 'c' && d == '0' && pl[i+3] == '%' &&
-					((pl[i+4] == 'a' && (pl[i+5] == 'f' || pl[i+5] == 'e')) || (pl[i+4] == '2' && pl[i+5] == 'f')) {
-					return true
-				}
-				if i+5 < n && c == 'c' && d == '1' && pl[i+3] == '%' && pl[i+4] == '9' && pl[i+5] == 'c' {
-					return true
-				}
-				if i+8 < n && c == 'e' && d == '0' && pl[i+3] == '%' && pl[i+4] == '8' && pl[i+5] == '0' &&
-					pl[i+6] == '%' && pl[i+7] == 'a' && (pl[i+8] == 'f' || pl[i+8] == 'e') {
-					return true
-				}
-				if i+8 < n && c == 'e' && d == 'f' && pl[i+3] == '%' && pl[i+4] == 'b' && pl[i+5] == 'c' &&
-					pl[i+6] == '%' && pl[i+7] == '8' && pl[i+8] == 'f' {
 					return true
 				}
 			}
@@ -4705,22 +4682,6 @@ var signupWords = map[string]bool{"privesc": true}
 // These count only with a number after them.
 var signupRoles = map[string]bool{"victim": true, "attacker": true}
 
-var signupConsumerRoots = map[string]bool{
-	"gmail.com": true, "googlemail.com": true, "outlook.com": true, "hotmail.com": true, "live.com": true,
-	"msn.com": true, "naver.com": true, "daum.net": true, "hanmail.net": true, "kakao.com": true, "nate.com": true,
-	"proton.me": true, "protonmail.com": true, "pm.me": true, "icloud.com": true, "me.com": true, "mac.com": true,
-	"yahoo.com": true, "ymail.com": true, "aol.com": true, "gmx.com": true, "gmx.net": true, "gmx.de": true,
-	"qq.com": true, "163.com": true, "126.com": true, "mail.ru": true, "yandex.ru": true, "yandex.com": true,
-	"mail.com": true, "zohomail.com": true, "fastmail.com": true,
-}
-
-var signupOrdinary3D = map[string]bool{
-	"100": true, "200": true, "247": true, "300": true, "360": true, "365": true,
-	"400": true, "500": true, "600": true, "700": true, "800": true, "900": true,
-}
-
-const signupSeqs = "0123456789012345678909876543210"
-
 // Signup is what an application knows about a registration when it asks SignupRisk. Everything may be left empty.
 type Signup struct {
 	Email string
@@ -4872,196 +4833,6 @@ func signupPlain(text string) string {
 		}
 	}
 	return asciiToLower(string(out))
-}
-
-func signupAlnumWords(text string) (out []string) {
-	start := -1
-	for i := 0; i <= len(text); i++ {
-		if i < len(text) && (asciiLetter(text[i]) || asciiDigit(text[i])) {
-			if start < 0 {
-				start = i
-			}
-		} else if start >= 0 {
-			out = append(out, asciiToLower(text[start:i]))
-			start = -1
-		}
-	}
-	return out
-}
-
-func signupHasDigitLetter(s string) bool {
-	for i := 0; i+1 < len(s); i++ {
-		if asciiDigit(s[i]) && asciiLower(s[i+1]) {
-			return true
-		}
-	}
-	return false
-}
-
-func signupOrdinary3(d string) bool {
-	var seen [10]bool
-	uniq := 0
-	for i := 0; i < len(d); i++ {
-		if asciiDigit(d[i]) && !seen[d[i]-'0'] {
-			seen[d[i]-'0'] = true
-			uniq++
-		}
-	}
-	if uniq <= 2 || strings.Contains(signupSeqs, d) || signupOrdinary3D[d] {
-		return true
-	}
-	return len(d) == 4 && (strings.HasPrefix(d, "19") || strings.HasPrefix(d, "20"))
-}
-
-func signupAllLower(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if !asciiLower(s[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func signupHasLower(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if asciiLower(s[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-func signupRandomToken(tok string) bool {
-	if len(tok) < 6 || !signupHasDigitLetter(tok) {
-		return false
-	}
-	runs := signupRuns(tok)
-	for _, r := range runs {
-		if len(r) == 4 && (strings.HasPrefix(r, "19") || strings.HasPrefix(r, "20")) {
-			return false
-		}
-	}
-	letters := make([]byte, 0, len(tok))
-	for i := 0; i < len(tok); i++ {
-		if asciiLower(tok[i]) {
-			letters = append(letters, tok[i])
-		}
-	}
-	if len(letters) < 2 {
-		return false
-	}
-	if len(runs) >= 2 {
-		return true
-	}
-	vowelsY, vowels, cons, maxCons := 0, 0, 0, 0
-	for _, c := range letters {
-		if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
-			vowels++
-			vowelsY++
-			cons = 0
-		} else if c == 'y' {
-			vowelsY++
-			cons = 0
-		} else {
-			cons++
-			if cons > maxCons {
-				maxCons = cons
-			}
-		}
-	}
-	return (len(letters) >= 5 && vowelsY == 0) || maxCons >= 5 || (len(letters) >= 7 && vowels <= 1 && maxCons >= 4)
-}
-
-func signupTokenEcho(base string, fields []string) bool {
-	lp := signupPlain(base)
-	if len(lp) < 6 || len(signupRuns(lp)) == 0 || !signupHasLower(lp) {
-		return false
-	}
-	for _, f := range fields {
-		fws := signupAlnumWords(f)
-		sameAsLocal := false
-		for _, fw := range fws {
-			if fw == lp {
-				sameAsLocal = true
-				break
-			}
-		}
-		if sameAsLocal {
-			continue
-		}
-		for _, fw := range fws {
-			if len(fw) < 6 || fw == lp || len(signupRuns(fw)) == 0 || !signupHasLower(fw) {
-				continue
-			}
-			for i := 0; i <= len(lp)-6; {
-				if !strings.Contains(fw, lp[i:i+6]) {
-					i++
-					continue
-				}
-				end := i + 6
-				for end < len(lp) && strings.Contains(fw, lp[i:end+1]) {
-					end++
-				}
-				tok := lp[i:end]
-				if signupRandomToken(tok) {
-					return true
-				}
-				if len(tok) >= 8 && strings.HasSuffix(lp, tok) && strings.HasSuffix(fw, tok) && len(lp) > len(tok) && len(fw) > len(tok) && signupHasDigitLetter(tok) {
-					lpPref := lp[:len(lp)-len(tok)]
-					fwPref := fw[:len(fw)-len(tok)]
-					if lpPref != fwPref && signupAllLower(lpPref) && signupAllLower(fwPref) {
-						for _, r := range signupRuns(tok) {
-							if len(r) >= 3 && !signupOrdinary3(r) {
-								return true
-							}
-						}
-					}
-				}
-				i = end - 5
-			}
-			if asciiLower(fw[0]) {
-				k := 0
-				for 1+k < len(fw) && asciiDigit(fw[1+k]) {
-					k++
-				}
-				if k >= 4 && k <= 6 && 1+k < len(fw) && signupAllLower(fw[1+k:]) {
-					dig := fw[1 : 1+k]
-					pref := fw[:1+k]
-					if !signupOrdinary3(dig) && strings.HasPrefix(lp, pref) {
-						tail := lp[1+k:]
-						if len(tail) >= 5 && len(signupRuns(tail)) > 0 && signupHasDigitLetter(tail) {
-							return true
-						}
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
-func signupSpoofedDomain(mail string) bool {
-	at := strings.LastIndexByte(mail, '@')
-	if at < 0 {
-		return false
-	}
-	dom := asciiToLower(strings.TrimRight(strings.TrimFunc(mail[at+1:], signupEdge), "."))
-	if dom == "" {
-		return false
-	}
-	if len(dom) >= 2 && dom[0] == '[' && dom[len(dom)-1] == ']' {
-		return true
-	}
-	parts := strings.Split(dom, ".")
-	if len(parts) < 3 {
-		return false
-	}
-	for _, p := range parts {
-		if p == "" {
-			return false
-		}
-	}
-	return signupConsumerRoots[parts[len(parts)-2]+"."+parts[len(parts)-1]]
 }
 
 // asciiToLower changes A to Z only: the same in every engine.
@@ -5282,8 +5053,6 @@ func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
 			burst = netKey != "" && s.signup.nets.others(netKey, me, now, 3) >= 2
 		}()
 	}
-	tokenEcho := signupTokenEcho(base, []string{name, org})
-	spoofedDomain := signupSpoofedDomain(mail)
 	words := map[string]bool{}
 	for _, text := range []string{name, org, local} {
 		signupWording(text, words)
@@ -5293,7 +5062,7 @@ func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
 	for _, r := range []struct {
 		name string
 		hit  bool
-	}{{"timestamped_mailbox", fresh}, {"timestamped_mailbox_old", old}, {"counter_echo", echo}, {"counter_shared", shared}, {"token_echo", tokenEcho}, {"spoofed_domain", spoofedDomain}, {"test_wording", wording}, {"address_burst", burst}} {
+	}{{"timestamped_mailbox", fresh}, {"timestamped_mailbox_old", old}, {"counter_echo", echo}, {"counter_shared", shared}, {"test_wording", wording}, {"address_burst", burst}} {
 		if r.hit {
 			risk.Reasons = append(risk.Reasons, r.name)
 			risk.Level = "review"
@@ -5305,7 +5074,7 @@ func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
 	for w := range words {
 		two = two || len(box) > 1 || len(box) == 1 && !box[w]
 	}
-	if fresh || tokenEcho || spoofedDomain || two || burst && (wording || old || echo) {
+	if fresh || two || burst && (wording || old || echo) {
 		risk.Level = "high"
 	}
 	return risk

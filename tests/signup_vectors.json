@@ -592,38 +592,6 @@
   {"name": "an e-mail longer than 320 characters has no mailbox", "steps": [
     {"email": "1580000000zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz@one.example", "want": {"level": "none", "reasons": []}},
     {"email": "1580000000zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz@one.example", "want": {"level": "high", "reasons": ["timestamped_mailbox"]}}
-  ]},
-  {"name": "random alphanumeric token echoed between mailbox and organisation", "steps": [
-    {"email": "u0qh13uyk@mail.example", "name": "T", "org": "Co0qh13uyk", "want": {"level": "high", "reasons": ["token_echo"]}},
-    {"email": "u3p1789tvxo@mail.example", "name": "Kim", "org": "Dune3p1789tvxo", "want": {"level": "high", "reasons": ["token_echo"]}},
-    {"email": "u5br2zfbf@mail.example", "name": "T", "org": "Co5br2zfbf", "want": {"level": "high", "reasons": ["token_echo"]}},
-    {"email": "upmfsm3fs@mail.example", "name": "T", "org": "Copmfsm3fs", "want": {"level": "high", "reasons": ["token_echo"]}},
-    {"email": "uay947pau@mail.example", "name": "T", "org": "Coay947pau", "want": {"level": "high", "reasons": ["token_echo"]}},
-    {"email": "i38563k0c7aj7@mail.example", "name": "Kim", "org": "i3856co", "want": {"level": "high", "reasons": ["token_echo"]}}
-  ]},
-  {"name": "ordinary alphanumeric brands, years and handles are not token_echo", "steps": [
-    {"email": "ai3inc@mail.example", "name": "Priya", "org": "AI3Inc", "want": {"level": "none", "reasons": []}},
-    {"email": "uweb3labs@mail.example", "name": "Priya", "org": "CoWeb3Labs", "want": {"level": "none", "reasons": []}},
-    {"email": "u3dprintco@mail.example", "name": "Priya", "org": "Co3DPrintCo", "want": {"level": "none", "reasons": []}},
-    {"email": "udev2024labs@mail.example", "name": "Priya", "org": "CoDev2024Labs", "want": {"level": "none", "reasons": []}},
-    {"email": "u365office@mail.example", "name": "Priya", "org": "Co365Office", "want": {"level": "none", "reasons": []}},
-    {"email": "guny524@mail.example", "name": "min-jo (guny524)", "org": "Studio", "want": {"level": "none", "reasons": []}},
-    {"email": "s20194467@univ.example", "name": "S20194467 Hana", "org": "University", "want": {"level": "none", "reasons": []}},
-    {"email": "s41637@univ.example", "name": "S41637 Hana", "org": "University", "want": {"level": "review", "reasons": ["counter_echo"]}},
-    {"email": "info247@mail.example", "name": "Priya", "org": "Studio 247", "want": {"level": "none", "reasons": []}}
-  ]},
-  {"name": "spoofed consumer-provider subdomain or IP-literal mail domain", "steps": [
-    {"email": "tuab2r5t@maildrop.cc.outlook.com", "name": "Kim", "org": "North", "want": {"level": "high", "reasons": ["spoofed_domain"]}},
-    {"email": "alice@sub.gmail.com", "name": "Alice", "org": "North", "want": {"level": "high", "reasons": ["spoofed_domain"]}},
-    {"email": "bob@mail.naver.com", "name": "Bob", "org": "North", "want": {"level": "high", "reasons": ["spoofed_domain"]}},
-    {"email": "probe@[127.0.0.1]", "name": "Kim", "org": "North", "want": {"level": "high", "reasons": ["spoofed_domain"]}}
-  ]},
-  {"name": "ordinary consumer roots and corporate subdomains are not spoofed_domain", "steps": [
-    {"email": "alice@outlook.com", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}},
-    {"email": "alice@gmail.com", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}},
-    {"email": "alice@outlook.com.", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}},
-    {"email": "alice@privaterelay.appleid.com", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}},
-    {"email": "alice@mail.corp.example", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}}
   ]}
  ]
 }

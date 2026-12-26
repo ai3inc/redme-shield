@@ -167,6 +167,18 @@ bundle exec redme-shield init               # 或:init --offline
 
 Laravel 和 Rails 无需其他操作:包会把 Shield 放在最前面。WordPress 和原生 PHP 由 `init` 告诉你要加到 `wp-config.php` 或 `index.php` 的两行。Sinatra 等 Rack 应用加上 `require 'redme_shield'` 和 `use RedmeShield::Middleware` 两行即可。 Ruby 的 `close` 会先把已经排队的上报发出去再结束(从 6.4.2 起)：没有排队的内容时立即返回，有的话发完就返回；即使连接卡住，约 4 秒后也会返回(仍在处理的请求让进程繁忙时约 5 秒)。调用 `close` 之后，仍在处理的请求新排入的上报不再等待。在 PHP 上,应用自己提供的路径(真实存在的文件、路由、WordPress 自有路径)不会使用诱饵。PHP 在两次请求之间什么都不会记住,所以 Shield 把需要记住的内容保存在专用文件夹里。详情、限制与实测开销:[PHP](php.md) · [Ruby](ruby.md)(英文)。
 
+### 支持的运行时与框架版本
+
+下表列出的版本严格依据本仓库各包清单(`package.json`、`pyproject.toml`、`go/go.mod`、`composer.json`、`ruby/redme-shield.gemspec`)及 CI、集成测试中实际声明和验证的范围。五个引擎均无第三方运行时依赖。
+
+| 语言与最低要求 | CI 测试版本 | 支持的框架与接入方式 | 集成测试基准与支持范围 |
+| :--- | :--- | :--- | :--- |
+| **Node.js** `>= 18.0.0`(仅 ESM；Node.js 22 起可用 `require()`) | Node.js 18、22 | 标准 `node:http`、`(req, res, next)` 中间件(Express、Connect、NestJS)、Fastify(`@fastify/middie`)、Koa(`koa-connect`)、Next.js(Node.js 运行时下 Next.js 16 的 `proxy.js` 或路由处理函数中调用 `decideRequest`)、Hono(`@hono/node-server`)、WebSocket(`ws` 用 `upgradeMiddleware()`，Socket.IO 用 `io.engine.use`) | E2E 测试：`node:http`、Express `^4.21.0`、Fastify `^5.0.0`(`@fastify/middie` `^9.0.0`)、Koa `^2.15.0`(`koa-connect` `^2.1.0`)、Hono `^4.6.0`(`@hono/node-server` `^1.13.0`)；单元测试：`upgradeMiddleware()`；CLI 识别与示例测试：Next.js `16.0.0`、`@nestjs/core` `10.0.0`。**不支持：** 边缘运行时(Next.js Edge `middleware.js`、Cloudflare Workers、基于 Deno 的边缘函数) |
+| **Python** `>= 3.9` | Python 3.9、3.12 | ASGI(`ShieldMiddleware`：FastAPI、Starlette、Django `asgi.py`、Quart、Litestar 等任意 ASGI 应用)、WSGI(`ShieldWSGIMiddleware`：Flask、Django `wsgi.py` 等任意 WSGI 应用) | E2E 测试：FastAPI(`uvicorn`)、Flask(`gunicorn`)、Django(`gunicorn`)；单元测试：ASGI(HTTP 与 WebSocket)及 WSGI 中间件；CLI 识别与示例测试：FastAPI `>= 0.115`、Django `5.1`、Flask、Starlette |
+| **Go** `>= 1.21`(`github.com/ai3inc/redme-shield/go/v7`) | Go 1.21、1.22 | `net/http` 的 `http.Handler`(`Middleware`：标准 `net/http`、Chi、Gin、Echo)、Fiber(通过内置 `github.com/gofiber/fiber/v2/middleware/adaptor` 的 `adaptor.HTTPMiddleware`) | E2E 测试：标准 `net/http`、Gin(`github.com/gin-gonic/gin`)、Echo v4(`github.com/labstack/echo/v4`)、Fiber v2(`github.com/gofiber/fiber/v2`)；CLI 识别与示例测试：Gin `v1.10.0`、Fiber `v2.52.0`、Chi v5(`github.com/go-chi/chi/v5`) |
+| **PHP** `>= 7.4`、`ext-json`(64 位，仅开源引擎) | PHP 7.4、8.1、8.3、8.4 | 原生 PHP(`prepend.php` / `auto_prepend_file`)、WordPress(`wp-config.php` 或 `wordpress-install` MU 插件)、Laravel(`RedmeShieldServiceProvider` 自动发现)、PSR-15(`RedmeShield\Psr15Middleware`：Slim、Mezzio、Laminas、带 PSR 桥接的 Symfony；Symfony 也可在 `public/index.php` 顶部引入 `prepend.php`) | WordPress `7.2`(含 WooCommerce)真实路径与固定链接验证；支持 PHP-FPM 及常驻工作进程(Laravel Octane、Swoole、RoadRunner、FrankenPHP，配合 `REDME_SHIELD_STORE=memory`)。Windows、Apache `mod_php` 和 LiteSpeed 不在测试范围内 |
+| **Ruby** `>= 3.1`(仅开源引擎) | MRI Ruby 3.1、3.2、3.3 | Rack(`RedmeShield::Middleware`：原生 `config.ru`、Sinatra、Hanami、Roda)、Rails(`RedmeShield::Railtie` 自动挂载并跳过真实路由与 `public/` 文件) | MRI Ruby 上的 Rack 中间件(Puma、Unicorn、Passenger)。未在 JRuby 和 TruffleRuby 上测试 |
+
 ### 在自己的机器上验证
 
 ```bash
@@ -183,7 +195,7 @@ curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 之�
 curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googlebot 的地址：请求会到达你的应用(404)
 ```
 
-这样可行，是因为请求来自私有地址(你的机器)，引擎会把它当作添加了该请求头的代理。互联网上的客户端做不到同样的事，除非你的代理配置允许(见下面第 2 步)。已连接的引擎不会上报任何关于回环地址和私有地址客户端的信息，所以直接在本地 `curl` 不会出现在控制台里。上面用的文档专用地址则会像其他扫描器一样被上报。
+这样可行，是因为请求来自私有地址(你的机器)，引擎会把它当作添加了该请求头的代理。互联网上的客户端做不到同样的事，除非你的代理配置允许(见下面第 2 步)。已连接的引擎不会上报任何关于回环地址和私有地址客户端的信息，所以直接在本地 `curl` 不会出现在控制台里。上面用的文档专用地址则会像其他扫描器一样被上报。连接 Redme 云端后，也可以在控制台中通过[在控制台中验证安装](#在控制台中验证安装)，用一行命令确认上报链路是否畅通。
 
 ### 需要自己设置密钥时(服务器、CI、各平台)
 
@@ -554,6 +566,29 @@ go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init    # Go
 在服务器和 CI 上，请改为把同样的值放进你的平台的密钥存储中([需要自己设置密钥时](#需要自己设置密钥时服务器ci各平台))。没有密钥时，引擎以离线的开源引擎运行。
 
 已连接的引擎会向云端发送什么、绝不发送什么，列在 [SECURITY.md](../SECURITY.md) 里。有一个细节需要了解：遥测会保留看起来像 URL 单词的路径片段(`wp-login.php`、`api`)，其余内容都替换为 `~<length>`。因此，在返回 404 的 URL 中，小写的用户名、slug 或短代码会按原样发送。设置 `REDME_SHIELD_TELEMETRY_PATHS=shape` 可以完全不发送路径单词，设置 `REDME_SHIELD_SBOM=0` 可以停止发送依赖清单(包名和版本)。
+
+### 在控制台中验证安装
+
+安装并连接 Shield 之后，除了在本地运行 `npx redme-shield selftest` 和 `npx redme-shield doctor`，还可以在 Redme 控制台([redme.ai/app?tab=shield](https://redme.ai/app?tab=shield))的 Shield 页面使用 **“验证安装”** 流程检查完整的上报链路。复制页面给出的一行终端验证命令，在你自己的机器或服务器上执行，测试事件到达后，控制台会立即切换为 **“已连接”**。
+
+- Redme 服务器绝不会主动向客户 URL 发送未经请求的测试流量或探测请求，只有你自己执行命令时才会发送验证事件。
+- 验证事件仅用于确认连接，会自动排除在检测统计、共享威胁名单以及规则或诱饵学习之外。
+
+### “这个 IP 为什么被拦截”统一查询与立即解除
+
+收到用户“打不开网站 / 无法访问”的反馈时，运维人员可以在控制台 Shield 页面的 **“这个 IP 为什么被拦截”** 查询框中输入任意 IPv4 或 IPv6 地址，在一处查看该地址是否命中了当前工作区的判定记录、共享威胁名单、CIDR/网段规则，或同一工作区其他服务器共享的拦截，并可当场解除拦截或加入允许列表。控制台中的解除或放行会在已连接引擎下一次带签名的规则刷新时生效(如需在代码中立即拉取，可调用 `refreshNow()` / `refresh_now()` / `RefreshNow(ctx)`)。
+
+**需要了解的限制(单进程内存中的临时拦截)。** 只保存在单个应用进程内存中的短时临时拦截，如果引擎处于离线模式、上报尚未发出，或由不向服务器上报的本地规则触发，可能不会出现在控制台查询结果中。
+
+- **如何排查：** 在对应服务器上查看运行中应用的 `shield.blocked({ ip })`(Python 与 Ruby 为 `blocked(ip=…)`，Go 为 `Blocked(…)`，PHP 为 `blocked(['ip' => …])`)、`stats().recent`、`onEvent` 回调，或每分钟一行汇总日志。
+- **如何立即解除：** 将该地址加入 `REDME_SHIELD_ALLOW_IPS`(代码中为 `allowIps`)，或临时切换为 `REDME_SHIELD_MODE=observe` 停止拒绝请求，或重启持有该内存拦截记录的工作进程。对于 PHP 引擎，以及设置了 `REDME_SHIELD_STATE_DIR` 的 Ruby 引擎，本地拦截记录保存在该状态目录的文件中，到期或清理对应文件后即会解除。
+
+### Slack、Teams 通知与 Shield Webhook
+
+在控制台的通知设置中，可以把高优先级的 Shield 检测通知发送到 **Slack**、**Microsoft Teams** 的 Incoming Webhook URL，或发送到你自己的**带签名 HTTP Webhook** 接收地址。
+
+- 遇到突发流量或短时间内大量命中时，通知会自动合并发送，避免刷屏聊天频道或冲垮接收端。
+- 发送到聊天频道的通知只包含摘要与控制台链接，不会在群聊中暴露敏感目标路径、凭据或原始请求证据。
 
 ---
 

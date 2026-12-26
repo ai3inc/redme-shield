@@ -167,6 +167,18 @@ bundle exec redme-shield init               # または: init --offline
 
 Laravel と Rails は追加の作業が不要です。パッケージが Shield を先頭に入れます。WordPress と素の PHP では、`init` が `wp-config.php` または `index.php` に追加する 2 行を表示します。Sinatra などの Rack アプリには `require 'redme_shield'` と `use RedmeShield::Middleware` の 2 行を追加してください。 Ruby の `close` は、すでにキューにある報告を送ってから終わります(6.4.2 から)。キューが空ならすぐに、そうでなければ送り終わりしだい戻り、接続が止まっていても、約 4 秒後には戻ります(処理中のリクエストでプロセスが混んでいるときは 5 秒前後)。`close` を呼んだあとで、処理中のリクエストが新しく積んだ報告は待ちません。PHP では、アプリ自身が提供するパス(実在するファイル、ルート、WordPress 固有のパス)にデコイを使いません。PHP はリクエストの間に何も覚えていられないため、Shield は覚えておく必要のある内容を専用のフォルダに保存します。詳細・制限・計測値: [PHP](php.md) · [Ruby](ruby.md)(英語)。
 
+### 対応ランタイムとフレームワークのバージョン
+
+下の表は、このリポジトリのマニフェスト(`package.json`、`pyproject.toml`、`go/go.mod`、`composer.json`、`ruby/redme-shield.gemspec`)で宣言し、CI と統合テストで実際に検証しているバージョンです。5 つのエンジンとも、外部のランタイム依存パッケージはありません。
+
+| 言語・最小要件 | CI 検証バージョン | 対応フレームワーク・組み込み方式 | 統合テストの基準と対応範囲 |
+| :--- | :--- | :--- | :--- |
+| **Node.js** `>= 18.0.0`(ESM 専用。`require()` は Node.js 22 以降) | Node.js 18、22 | 標準 `node:http`、`(req, res, next)` ミドルウェア(Express、Connect、NestJS)、Fastify(`@fastify/middie`)、Koa(`koa-connect`)、Next.js(Node.js ランタイムの Next.js 16 `proxy.js` またはルートハンドラーで `decideRequest`)、Hono(`@hono/node-server`)、WebSocket(`ws` 向け `upgradeMiddleware()`、Socket.IO `io.engine.use`) | E2E 検証: `node:http`、Express `^4.21.0`、Fastify `^5.0.0`(`@fastify/middie` `^9.0.0`)、Koa `^2.15.0`(`koa-connect` `^2.1.0`)、Hono `^4.6.0`(`@hono/node-server` `^1.13.0`)。単体テスト: `upgradeMiddleware()`。CLI 検出・案内テスト: Next.js `16.0.0`、`@nestjs/core` `10.0.0`。**対象外:** エッジランタイム(Next.js Edge `middleware.js`、Cloudflare Workers、Deno ベースのエッジ関数) |
+| **Python** `>= 3.9` | Python 3.9、3.12 | ASGI(`ShieldMiddleware`: FastAPI、Starlette、Django `asgi.py`、Quart、Litestar など任意の ASGI アプリ)、WSGI(`ShieldWSGIMiddleware`: Flask、Django `wsgi.py` など任意の WSGI アプリ) | E2E 検証: FastAPI(`uvicorn`)、Flask(`gunicorn`)、Django(`gunicorn`)。単体テスト: ASGI(HTTP・WebSocket)と WSGI ミドルウェア。CLI 検出・案内テスト: FastAPI `>= 0.115`、Django `5.1`、Flask、Starlette |
+| **Go** `>= 1.21`(`github.com/ai3inc/redme-shield/go/v7`) | Go 1.21、1.22 | `net/http` の `http.Handler`(`Middleware`: 標準 `net/http`、Chi、Gin、Echo)、Fiber(同梱の `github.com/gofiber/fiber/v2/middleware/adaptor` の `adaptor.HTTPMiddleware`) | E2E 検証: 標準 `net/http`、Gin(`github.com/gin-gonic/gin`)、Echo v4(`github.com/labstack/echo/v4`)、Fiber v2(`github.com/gofiber/fiber/v2`)。CLI 検出・案内テスト: Gin `v1.10.0`、Fiber `v2.52.0`、Chi v5(`github.com/go-chi/chi/v5`) |
+| **PHP** `>= 7.4`、`ext-json`(64 ビット、オープンソースエンジンのみ) | PHP 7.4、8.1、8.3、8.4 | 素の PHP(`prepend.php` / `auto_prepend_file`)、WordPress(`wp-config.php` または `wordpress-install` MU プラグイン)、Laravel(`RedmeShieldServiceProvider` 自動登録)、PSR-15(`RedmeShield\Psr15Middleware`: Slim、Mezzio、Laminas、PSR ブリッジを使った Symfony。Symfony は `public/index.php` の `prepend.php` も可) | WordPress `7.2`(WooCommerce を含む)で実パス・パーマリンクを検証。PHP-FPM、および常駐ワーカー(Laravel Octane、Swoole、RoadRunner、FrankenPHP: `REDME_SHIELD_STORE=memory`)に対応。Windows、Apache `mod_php`、LiteSpeed は検証対象外 |
+| **Ruby** `>= 3.1`(オープンソースエンジンのみ) | MRI Ruby 3.1、3.2、3.3 | Rack(`RedmeShield::Middleware`: 素の `config.ru`、Sinatra、Hanami、Roda)、Rails(`RedmeShield::Railtie` 自動組み込みとルート・`public/` 実パスの除外) | MRI Ruby 上の Rack ミドルウェア(Puma、Unicorn、Passenger)。JRuby と TruffleRuby は未検証 |
+
 ### 手元のマシンで確かめる
 
 ```bash
@@ -183,7 +195,7 @@ curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 以�
 curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googlebot のアドレス: アプリに届く(404)
 ```
 
-リクエストがプライベートアドレス(自分のマシン)から届くため、エンジンはそれを、ヘッダーを追記したプロキシとして扱います。インターネット上のクライアントは、プロキシの構成が許さない限り、同じことはできません(下のステップ 2)。連携済みのエンジンは、ループバックとプライベートのクライアントについて何も報告しないので、ローカルの素の `curl` はコンソールに表示されません。上の文書用アドレスは、ほかのスキャナーと同じように報告されます。
+リクエストがプライベートアドレス(自分のマシン)から届くため、エンジンはそれを、ヘッダーを追記したプロキシとして扱います。インターネット上のクライアントは、プロキシの構成が許さない限り、同じことはできません(下のステップ 2)。連携済みのエンジンは、ループバックとプライベートのクライアントについて何も報告しないので、ローカルの素の `curl` はコンソールに表示されません。上の文書用アドレスは、ほかのスキャナーと同じように報告されます。Redme クラウドに接続している場合は、[コンソールでインストールを確認する](#コンソールでインストールを確認する)の手順でも 1 行のコマンドで疎通を確かめられます。
 
 ### 鍵を自分で設定する場合(サーバー・CI・プラットフォーム)
 
@@ -554,6 +566,29 @@ go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init    # Go
 サーバーや CI では、同じ値を、お使いのプラットフォームのシークレット保管場所に設定してください([鍵を自分で設定する場合](#鍵を自分で設定する場合サーバーciプラットフォーム))。鍵がなければ、エンジンはオフラインのオープンソースエンジンとして動きます。
 
 連携済みのエンジンがクラウドに送る情報と、決して送らない情報は、[SECURITY.md](../SECURITY.md) に記載しています。知っておくべき点が 1 つあります。テレメトリは、URL の単語のように読めるパスのセグメント(`wp-login.php`、`api`)をそのまま残し、それ以外を `~<length>` に置き換えます。そのため、404 を返した URL に含まれる、小文字のユーザー名、スラッグ、短いコードは、書かれたとおりに送信されます。パスの単語を一切送らないようにするには `REDME_SHIELD_TELEMETRY_PATHS=shape` を、依存関係の一覧(パッケージ名とバージョン)の送信を止めるには `REDME_SHIELD_SBOM=0` を設定します。
+
+### コンソールでインストールを確認する
+
+Shield を導入して接続した直後は、`npx redme-shield selftest` や `npx redme-shield doctor` に加え、Redme コンソール([redme.ai/app?tab=shield](https://redme.ai/app?tab=shield))の Shield 画面にある **「インストールを確認」** から報告経路までまとめて確認できます。画面に表示される 1 行の端末用コマンドをコピーして自分のマシンまたはサーバーで実行すると、テストイベントが届きしだい、コンソールの表示がすぐに **「接続しました」** に切り替わります。
+
+- Redme のサーバーから顧客サービスの URL へ勝手にテスト通信やスキャンを送ることはありません。自分で実行したコマンドだけが確認イベントを送ります。
+- 確認用のイベントは疎通の確認だけに使い、検知の統計・共有脅威リスト・ルールやおとりの学習からは自動で除外されます。
+
+### 「この IP はなぜ遮断されたか」の一括照会と即時解除
+
+利用者から「アクセスできない」という問い合わせを受けたときは、コンソールの Shield 画面にある **「この IP はなぜ遮断されたか」** の照会欄に IPv4 または IPv6 アドレスを入力すると、原因を 1 か所で確認できます。ワークスペースの判定、共有脅威 IP リスト、CIDR・レンジのルール、同じワークスペース内の別サーバーから共有された遮断のどれに該当したかが表示され、その場で遮断を解除したり許可リストに追加したりできます。コンソールでの解除・許可は、連携済みエンジンの次回の署名付きルール更新で反映されます(コードからただちに取得したい場合は `refreshNow()` / `refresh_now()` / `RefreshNow(ctx)` を呼べます)。
+
+**知っておくべき制限(プロセス内のメモリ上の一時遮断)。** 個々のアプリプロセスのメモリ上にだけ短時間保持されている一時遮断は、エンジンが未接続の場合、報告がまだ送信される前の場合、またはサーバーに報告しないローカル専用のルールで作動した場合には、コンソールの照会に出ないことがあります。
+
+- **確認する方法:** 稼働中のアプリで `shield.blocked({ ip })`(Python・Ruby は `blocked(ip=…)`、Go は `Blocked(…)`、PHP は `blocked(['ip' => …])`)、`stats().recent`、`onEvent` コールバック、または 1 分ごとの要約ログを確認します。
+- **すぐに解除する方法:** `REDME_SHIELD_ALLOW_IPS`(コードでは `allowIps`)にそのアドレスを追加するか、一時的に `REDME_SHIELD_MODE=observe` に切り替えて拒否を止めるか、メモリ上の遮断を保持しているワーカープロセスを再起動します。PHP エンジンや、`REDME_SHIELD_STATE_DIR` を指定した Ruby エンジンでは、状態フォルダ内のファイルに期限が記録されるため、期限が切れるか該当ファイルを削除すると解除されます。
+
+### Slack・Teams 通知と Shield Webhook
+
+コンソールの通知設定から、優先度の高い Shield の検知通知を **Slack** や **Microsoft Teams** の Incoming Webhook URL、または自社エンドポイント向けの**署名付き HTTP Webhook** に送れます。
+
+- 検知が短時間に集中したときは通知が自動でまとめられるため、チャットチャンネルや受信サーバーが通知であふれることはありません。
+- チャットや通知には要約とコンソールへのリンクだけを送り、機密性の高い対象パス・認証情報・生の証拠データはチャットに出しません。
 
 ---
 

@@ -167,6 +167,18 @@ bundle exec redme-shield init               # or: init --offline
 
 Laravel and Rails need nothing more: the package puts Shield at the front. For WordPress and plain PHP, `init` prints the two lines to add to `wp-config.php` or `index.php`. For Sinatra and other Rack apps, add `require 'redme_shield'` and `use RedmeShield::Middleware`. In Ruby, `close` lets reports that are already queued leave (from 6.4.2): it returns at once when nothing is queued, as soon as they have left otherwise, and after about 4 seconds when the connection hangs (about 5 when requests that are still running keep the process busy). What requests that are still running queue after `close` was called is not waited for. On PHP, a path your own app serves (an existing file, a route, WordPress's own paths) never gets a decoy. PHP forgets everything between requests, so Shield keeps what it must remember in a private folder. Details, limits and measured cost: [PHP](php.md) · [Ruby](ruby.md).
 
+### Supported runtimes and framework versions
+
+The table below reflects the versions declared in this repository's manifests (`package.json`, `pyproject.toml`, `go/go.mod`, `composer.json`, `ruby/redme-shield.gemspec`) and verified in CI and integration tests. None of the five engines has third-party runtime dependencies.
+
+| Language & minimum | Tested in CI | Supported frameworks & mounting | Tested setups & scope |
+| :--- | :--- | :--- | :--- |
+| **Node.js** `>= 18.0.0` (ESM-only; `require()` works from Node.js 22) | Node.js 18, 22 | Standard `node:http`, `(req, res, next)` middleware (Express, Connect, NestJS), Fastify (`@fastify/middie`), Koa (`koa-connect`), Next.js (`decideRequest` in Next.js 16 `proxy.js` or Node.js route handlers), Hono (`@hono/node-server`), WebSocket (`upgradeMiddleware()` for `ws`, `io.engine.use` for Socket.IO) | E2E tested: `node:http`, Express `^4.21.0`, Fastify `^5.0.0` (`@fastify/middie` `^9.0.0`), Koa `^2.15.0` (`koa-connect` `^2.1.0`), Hono `^4.6.0` (`@hono/node-server` `^1.13.0`); unit-tested: `upgradeMiddleware()`; CLI detection & snippet tests: Next.js `16.0.0`, `@nestjs/core` `10.0.0`. **Not supported:** Edge runtimes (Next.js Edge `middleware.js`, Cloudflare Workers, Deno-based edge functions) |
+| **Python** `>= 3.9` | Python 3.9, 3.12 | ASGI (`ShieldMiddleware`: FastAPI, Starlette, Django `asgi.py`, Quart, Litestar and any ASGI app), WSGI (`ShieldWSGIMiddleware`: Flask, Django `wsgi.py` and any WSGI app) | E2E tested: FastAPI (`uvicorn`), Flask (`gunicorn`), Django (`gunicorn`); unit-tested: ASGI (HTTP & WebSocket) and WSGI middleware; CLI detection & snippet tests: FastAPI `>= 0.115`, Django `5.1`, Flask, Starlette |
+| **Go** `>= 1.21` (`github.com/ai3inc/redme-shield/go/v7`) | Go 1.21, 1.22 | `net/http` `http.Handler` (`Middleware`: standard `net/http`, Chi, Gin, Echo), Fiber (`adaptor.HTTPMiddleware` via Fiber's `github.com/gofiber/fiber/v2/middleware/adaptor`) | E2E tested: standard `net/http`, Gin (`github.com/gin-gonic/gin`), Echo v4 (`github.com/labstack/echo/v4`), Fiber v2 (`github.com/gofiber/fiber/v2`); CLI detection & snippet tests: Gin `v1.10.0`, Fiber `v2.52.0`, Chi v5 (`github.com/go-chi/chi/v5`) |
+| **PHP** `>= 7.4`, `ext-json` (64-bit, open-source engine only) | PHP 7.4, 8.1, 8.3, 8.4 | Plain PHP (`prepend.php` / `auto_prepend_file`), WordPress (`wp-config.php` or `wordpress-install` MU plugin), Laravel (`RedmeShieldServiceProvider` auto-discovery), PSR-15 (`RedmeShield\Psr15Middleware`: Slim, Mezzio, Laminas, Symfony with a PSR bridge; Symfony can also load `prepend.php` in `public/index.php`) | WordPress `7.2` (with WooCommerce) real-path & permalink verification; PHP-FPM and long-running workers (Laravel Octane, Swoole, RoadRunner, FrankenPHP with `REDME_SHIELD_STORE=memory`). Windows, Apache `mod_php` and LiteSpeed are not in the tested set |
+| **Ruby** `>= 3.1` (open-source engine only) | MRI Ruby 3.1, 3.2, 3.3 | Rack (`RedmeShield::Middleware`: plain `config.ru`, Sinatra, Hanami, Roda), Rails (`RedmeShield::Railtie` auto-insert and route / `public/` real-path skip) | Rack middleware on MRI Ruby (Puma, Unicorn, Passenger). JRuby and TruffleRuby are not tested |
+
 ### See it work on your machine
 
 ```bash
@@ -183,7 +195,7 @@ curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 403 f
 curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # a Googlebot address: reaches your app (404)
 ```
 
-This works because the request comes from a private address (your machine), so the engine treats it as a proxy that added the header. A client on the internet cannot do the same unless your proxy setup lets it (step 2 below). A connected engine reports nothing about loopback and private clients, so a plain local `curl` does not show up in the console. The documentation address above is reported like any other scanner.
+This works because the request comes from a private address (your machine), so the engine treats it as a proxy that added the header. A client on the internet cannot do the same unless your proxy setup lets it (step 2 below). A connected engine reports nothing about loopback and private clients, so a plain local `curl` does not show up in the console. The documentation address above is reported like any other scanner. Once connected to Redme Cloud, you can also check end-to-end delivery from the console with [Verify the installation in the console](#verify-the-installation-in-the-console).
 
 ### When you set the keys yourself (servers, CI, platforms)
 
@@ -554,6 +566,29 @@ You can connect for free before you pay (up to 2 domains).
 On servers and in CI, put the same values into your platform's secret store instead ([When you set the keys yourself](#when-you-set-the-keys-yourself-servers-ci-platforms)). Without the key, the engine runs as the offline open-source engine.
 
 What a connected engine sends to the cloud, and what it never sends, is listed in [SECURITY.md](../SECURITY.md). One detail to know: telemetry keeps path segments that read like a URL word (`wp-login.php`, `api`) and replaces everything else with `~<length>`. A lower-case user name, slug or short code in a URL that returned 404 would therefore be sent as written. Set `REDME_SHIELD_TELEMETRY_PATHS=shape` to send no path words at all, and `REDME_SHIELD_SBOM=0` to stop the dependency inventory (package names and versions).
+
+### Verify the installation in the console
+
+Right after installing and connecting Shield, besides running `npx redme-shield selftest` and `npx redme-shield doctor` locally, you can check end-to-end reporting from the Shield screen in the Redme console ([redme.ai/app?tab=shield](https://redme.ai/app?tab=shield)) using **"Verify installation"**. Copy and run the one-line terminal verification command from your own machine or server; as soon as the test event arrives, the console switches to **"Connected"**.
+
+- Redme servers never send unsolicited test traffic or probes to customer URLs. Only the command you run yourself sends the check.
+- Verification events are used only to confirm the connection and are automatically excluded from detection statistics, shared threat lists and learning.
+
+### "Why was this IP blocked?" lookup and immediate unblock
+
+When a user reports that they cannot reach your service, enter their IPv4 or IPv6 address in the **"Why was this IP blocked?"** lookup box on the console's Shield screen. It checks in one place whether the address matched a decision recorded in your workspace, the shared threat list, a CIDR/range rule, or a block shared across servers in the same workspace, and lets you unblock or allow-list it immediately. Connected engines pick up the change on their next signed rule refresh (or right away if your code calls `refreshNow()` / `refresh_now()` / `RefreshNow(ctx)`).
+
+**Limit to know (in-memory local blocks).** A short-lived temporary block held only inside an individual application process may not appear in the console if the engine runs offline, if its report has not been flushed yet, or if a local-only rule acted without reporting to the server.
+
+- **How to check:** inspect `shield.blocked({ ip })` (Python and Ruby `blocked(ip=…)`, Go `Blocked(…)`, PHP `blocked(['ip' => …])`), `stats().recent`, your `onEvent` callback, or the per-minute summary log line on that server.
+- **How to clear it right away:** add the address to `REDME_SHIELD_ALLOW_IPS` (`allowIps` in code), switch temporarily to `REDME_SHIELD_MODE=observe` so refusals stop, or restart the worker process holding the in-memory block. For PHP, or Ruby with `REDME_SHIELD_STATE_DIR` set, local block entries live in that state folder until they expire or are removed.
+
+### Slack, Microsoft Teams alerts and Shield webhooks
+
+From the console's notification settings, high-priority Shield detections can be sent to **Slack** or **Microsoft Teams** incoming webhook URLs, or to your own HTTPS endpoint as a **signed HTTP webhook**.
+
+- During bursts of detections, alerts are batched automatically so chat channels and webhook receivers are not flooded.
+- Messages carry a summary and a console link without exposing sensitive target paths, credentials or raw request evidence in chat.
 
 ---
 

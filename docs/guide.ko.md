@@ -167,6 +167,18 @@ bundle exec redme-shield init               # 또는: init --offline
 
 Laravel과 Rails는 더 할 일이 없습니다. 패키지가 Shield를 맨 앞에 넣습니다. WordPress와 일반 PHP는 `init`이 `wp-config.php`나 `index.php`에 추가할 두 줄을 알려 줍니다. Sinatra 같은 Rack 앱은 `require 'redme_shield'`와 `use RedmeShield::Middleware` 두 줄을 추가하세요. Ruby의 `close`는 이미 대기 중인 보고를 내보낸 뒤 끝납니다(6.4.2부터). 대기 중인 것이 없으면 곧바로, 있으면 다 나가는 대로 돌아오고, 연결이 멈춰 있어도 약 4초 뒤에는 돌아옵니다(아직 처리 중인 요청들로 프로세스가 바쁘면 5초 안팎). `close`를 부른 뒤에 아직 처리 중인 요청이 새로 쌓는 보고는 기다리지 않습니다. PHP에서는 앱이 직접 제공하는 경로(실제 파일, 라우트, WordPress 고유 경로)에 미끼를 쓰지 않습니다. PHP는 요청 사이에 아무것도 기억하지 못하므로, Shield는 기억해야 할 내용을 전용 폴더에 보관합니다. 자세한 내용, 한계, 측정값: [PHP](php.md) · [Ruby](ruby.md) (영문).
 
+### 지원 런타임 및 프레임워크 버전
+
+아래 표는 이 저장소의 패키지 매니페스트(`package.json`, `pyproject.toml`, `go/go.mod`, `composer.json`, `ruby/redme-shield.gemspec`)와 CI·통합 테스트에서 실제로 선언하고 시험하는 버전 기준입니다. 다섯 엔진 모두 외부 런타임 의존성이 없습니다.
+
+| 언어 · 최소 요구 사항 | CI 검증 버전 | 지원 프레임워크 · 연결 방식 | 통합 테스트 기준 및 지원 범위 |
+| :--- | :--- | :--- | :--- |
+| **Node.js** `>= 18.0.0` (ESM 전용; `require()`는 Node.js 22부터) | Node.js 18, 22 | 표준 `node:http`, `(req, res, next)` 미들웨어(Express, Connect, NestJS), Fastify(`@fastify/middie`), Koa(`koa-connect`), Next.js(Node.js 런타임의 Next.js 16 `proxy.js` 또는 라우트 핸들러에서 `decideRequest`), Hono(`@hono/node-server`), WebSocket(`ws`용 `upgradeMiddleware()`, Socket.IO `io.engine.use`) | E2E 시험: `node:http`, Express `^4.21.0`, Fastify `^5.0.0`(`@fastify/middie` `^9.0.0`), Koa `^2.15.0`(`koa-connect` `^2.1.0`), Hono `^4.6.0`(`@hono/node-server` `^1.13.0`); 단위 시험: `upgradeMiddleware()`; CLI 감지·안내 시험: Next.js `16.0.0`, `@nestjs/core` `10.0.0`. **미지원:** Edge 런타임(Next.js Edge `middleware.js`, Cloudflare Workers, Deno 기반 엣지 함수) |
+| **Python** `>= 3.9` | Python 3.9, 3.12 | ASGI(`ShieldMiddleware`: FastAPI, Starlette, Django `asgi.py`, Quart, Litestar 등 모든 ASGI 앱), WSGI(`ShieldWSGIMiddleware`: Flask, Django `wsgi.py` 등 모든 WSGI 앱) | E2E 시험: FastAPI(`uvicorn`), Flask(`gunicorn`), Django(`gunicorn`); 단위 시험: ASGI(HTTP·WebSocket) 및 WSGI 미들웨어; CLI 감지·안내 시험: FastAPI `>= 0.115`, Django `5.1`, Flask, Starlette |
+| **Go** `>= 1.21` (`github.com/ai3inc/redme-shield/go/v7`) | Go 1.21, 1.22 | `net/http` `http.Handler`(`Middleware`: 표준 `net/http`, Chi, Gin, Echo), Fiber(내장 `github.com/gofiber/fiber/v2/middleware/adaptor`의 `adaptor.HTTPMiddleware`) | E2E 시험: 표준 `net/http`, Gin(`github.com/gin-gonic/gin`), Echo v4(`github.com/labstack/echo/v4`), Fiber v2(`github.com/gofiber/fiber/v2`); CLI 감지·안내 시험: Gin `v1.10.0`, Fiber `v2.52.0`, Chi v5(`github.com/go-chi/chi/v5`) |
+| **PHP** `>= 7.4`, `ext-json` (64비트, 오픈소스 엔진 전용) | PHP 7.4, 8.1, 8.3, 8.4 | 일반 PHP(`prepend.php` / `auto_prepend_file`), WordPress(`wp-config.php` 또는 `wordpress-install` MU 플러그인), Laravel(`RedmeShieldServiceProvider` 자동 등록), PSR-15(`RedmeShield\Psr15Middleware`: Slim, Mezzio, Laminas, PSR 브리지를 쓴 Symfony; Symfony는 `public/index.php`의 `prepend.php`도 가능) | WordPress `7.2`(WooCommerce 포함) 실경로·퍼머링크 시험; PHP-FPM 및 상주 워커(Laravel Octane, Swoole, RoadRunner, FrankenPHP: `REDME_SHIELD_STORE=memory`). Windows, Apache `mod_php`, LiteSpeed는 시험 대상에 포함되지 않음 |
+| **Ruby** `>= 3.1` (오픈소스 엔진 전용) | MRI Ruby 3.1, 3.2, 3.3 | Rack(`RedmeShield::Middleware`: 일반 `config.ru`, Sinatra, Hanami, Roda), Rails(`RedmeShield::Railtie` 자동 장착 및 라우트·`public/` 실경로 제외) | MRI Ruby의 Rack 미들웨어(Puma, Unicorn, Passenger). JRuby와 TruffleRuby는 시험하지 않음 |
+
 ### 내 컴퓨터에서 확인하기
 
 ```bash
@@ -183,7 +195,7 @@ curl -i -H 'X-Forwarded-For: 203.0.113.10' http://localhost:3000/        # 이�
 curl -i -H 'X-Forwarded-For: 66.249.66.1'  http://localhost:3000/.env    # Googlebot 주소: 앱까지 도달(404)
 ```
 
-요청이 사설 주소(내 컴퓨터)에서 오기 때문에, 엔진은 그 주소를 헤더를 덧붙인 프록시로 봅니다. 그래서 가능한 방법입니다. 인터넷의 클라이언트는 프록시 구성이 허용하지 않는 한 같은 일을 할 수 없습니다(아래 2단계). 연결된 엔진은 루프백과 사설 주소의 클라이언트에 대해 아무것도 보고하지 않으므로, 로컬에서 그냥 `curl` 한 것은 콘솔에 나타나지 않습니다. 위의 문서용 주소는 다른 스캐너와 똑같이 보고됩니다.
+요청이 사설 주소(내 컴퓨터)에서 오기 때문에, 엔진은 그 주소를 헤더를 덧붙인 프록시로 봅니다. 그래서 가능한 방법입니다. 인터넷의 클라이언트는 프록시 구성이 허용하지 않는 한 같은 일을 할 수 없습니다(아래 2단계). 연결된 엔진은 루프백과 사설 주소의 클라이언트에 대해 아무것도 보고하지 않으므로, 로컬에서 그냥 `curl` 한 것은 콘솔에 나타나지 않습니다. 위의 문서용 주소는 다른 스캐너와 똑같이 보고됩니다. Redme 클라우드에 연결했다면 콘솔의 [설치 확인하기](#콘솔에서-설치-확인하기)에서도 한 줄 명령으로 연결 여부를 바로 확인할 수 있습니다.
 
 ### 키를 직접 넣어야 할 때 (서버 · CI · 플랫폼)
 
@@ -554,6 +566,29 @@ go run github.com/ai3inc/redme-shield/go/v7/cmd/redme-shield@latest init    # Go
 서버와 CI 에서는 같은 값을 플랫폼의 비밀 저장소에 넣으세요([키를 직접 넣어야 할 때](#키를-직접-넣어야-할-때-서버--ci--플랫폼)). 키가 없으면 오프라인 오픈소스 엔진으로 돌아갑니다.
 
 연결된 엔진이 클라우드로 보내는 것과 절대 보내지 않는 것은 [SECURITY.md](../SECURITY.md)에 있습니다. 하나 알아 둘 점이 있습니다. 텔레메트리는 URL 단어처럼 보이는 경로 조각(`wp-login.php`, `api`)은 그대로 두고 나머지는 `~길이`로 바꿉니다. 따라서 404가 난 URL에 들어 있던 소문자 사용자명·슬러그·짧은 코드는 원문으로 전송될 수 있습니다. 경로 단어를 전혀 보내지 않으려면 `REDME_SHIELD_TELEMETRY_PATHS=shape`, 의존성 목록(패키지 이름·버전) 보고를 끄려면 `REDME_SHIELD_SBOM=0`을 설정하세요.
+
+### 콘솔에서 설치 확인하기
+
+Shield를 설치하고 연결한 직후에는 `npx redme-shield selftest`나 `npx redme-shield doctor` 외에도 Redme 콘솔([redme.ai/app?tab=shield](https://redme.ai/app?tab=shield))의 Shield 화면에 있는 **「설치 확인하기」** 로 실제 보고 경로까지 한 번에 확인할 수 있습니다. 화면에 안내되는 한 줄짜리 터미널 확인 명령을 복사해 내 컴퓨터나 서버에서 실행하면, 테스트 이벤트가 도착하는 즉시 콘솔 상태가 **「연결됐어요」** 로 바뀝니다.
+
+- Redme 서버가 고객 서비스 URL로 먼저 시험 요청이나 스캔 트래픽을 보내는 일은 없습니다. 직접 실행한 명령으로만 확인합니다.
+- 설치 확인용 이벤트는 연결 여부만 확인하고 끝나며, 탐지 통계·공용 위협 목록·규칙 학습에서는 자동으로 제외됩니다.
+
+### 「이 IP는 왜 막혔나」 통합 조회와 즉시 해제
+
+사용자에게서 「접속이 안 돼요」라는 문의가 들어왔을 때, 콘솔 Shield 화면의 **「이 IP는 왜 막혔나」** 조회 칸에 해당 IP 주소(IPv4 또는 IPv6)를 입력하면 차단 원인을 한곳에서 확인할 수 있습니다. 내 워크스페이스의 탐지·차단 판단, 공용 위협 IP 목록, CIDR·대역 규칙, 같은 워크스페이스의 다른 서버가 공유한 차단 중 어디에 걸렸는지 바로 보여 주며, 그 자리에서 차단을 해제하거나 허용 목록에 추가할 수 있습니다. 콘솔에서 해제·허용한 내용은 연결된 엔진의 다음 서명된 규칙 갱신 때 반영됩니다(코드에서 바로 당겨 오려면 `refreshNow()` / `refresh_now()` / `RefreshNow(ctx)`를 호출할 수 있습니다).
+
+**알아 둘 한계(프로세스 안의 임시 격리).** 개별 앱 프로세스 메모리에만 잠시 잡혀 있는 로컬 임시 격리는 엔진이 오프라인이거나, 보고가 아직 전송되기 전이거나, 서버에 보고하지 않는 로컬 전용 규칙으로 막혔다면 콘솔 조회에 나타나지 않을 수 있습니다.
+
+- **확인하는 법:** 실행 중인 앱의 `shield.blocked({ ip })`(Python·Ruby `blocked(ip=…)`, Go `Blocked(…)`, PHP `blocked(['ip' => …])`), `stats().recent`, `onEvent` 콜백, 분당 한 줄 요약 로그에서 해당 주소가 로컬 격리에 걸렸는지 확인합니다.
+- **바로 푸는 법:** `REDME_SHIELD_ALLOW_IPS`(코드에서는 `allowIps`)에 그 주소를 넣거나, 잠시 `REDME_SHIELD_MODE=observe`로 전환해 거절을 멈추거나, 메모리에 격리를 들고 있는 워커 프로세스를 재시작하면 즉시 풀립니다. PHP 엔진이나 `REDME_SHIELD_STATE_DIR`을 켠 Ruby 엔진은 지정한 상태 폴더의 파일에 격리 만료 시각을 기록하므로, 해당 폴더의 격리 항목이 만료되거나 정리되면 해제됩니다.
+
+### Slack·Teams 알림과 Shield 웹훅
+
+콘솔의 알림 설정에서 우선순위가 높은 Shield 탐지 알림을 **Slack**·**Microsoft Teams** 수신 웹훅(Incoming Webhook) URL이나 **서명된 HTTP 웹훅** 엔드포인트로 보낼 수 있습니다.
+
+- 탐지가 한꺼번에 몰리는 구간에서는 알림을 자동으로 묶어서 보내므로 채팅방이나 수신 서버가 알림으로 도배되지 않습니다.
+- 채팅 메시지와 알림에는 요약 정보와 콘솔 바로가기 링크만 담고, 민감한 대상 경로·자격 증명·원문 증거 데이터는 채팅에 노출하지 않습니다.
 
 ---
 
