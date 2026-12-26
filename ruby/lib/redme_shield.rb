@@ -58,10 +58,13 @@ module RedmeShield
     # key files of cloud and AI tools
     ['env', %r~/\.config/gcloud/|/application_default_credentials\.json\z|/\.composer/auth\.json\z|/\.(?:s3cfg|boto)\z|/\.env[0-9]{1,2}\z|/\.claude/\.credentials\.json\z|/\.codex/auth\.json\z|\A/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json\z~]
   ].freeze
-  NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)~.freeze
+  NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)|%(?:c0%(?:af|ae|2f)|e0%80%(?:af|ae)|c1%9c)~.freeze
   # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
   # HTTP clients send as it stands.
   NEVER_CLIMB_RX = %r~\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\z|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))\z)|/run/secrets/|(?:win|boot)\.ini\z~.freeze
+  # Traversal inside a deep application prefix targeting a system file (even when the prefix keeps depth >= 0).
+  NEVER_DOTDOT_SEG_RX = %r~(?:\A|[/\\]|%2f|%5c)\.\.(?:[/\\;]|%2f|%5c|%3b|\z)~.freeze
+  NEVER_SYS_TARGET_RX = %r~(?:[/\\]|%2f|%5c)(?:etc(?:[/\\]|%2f|%5c)(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\z|etc(?:[/\\]|%2f|%5c)(?:nginx|apache2|ssh|mysql)(?:[/\\]|%2f|%5c)|proc(?:[/\\]|%2f|%5c)(?:self(?:[/\\]|%2f|%5c)|(?:version|cpuinfo|[0-9]+(?:[/\\]|%2f|%5c)(?:environ|cmdline|maps))\z)|run(?:[/\\]|%2f|%5c)secrets(?:[/\\]|%2f|%5c)|(?:win|boot)\.ini\z)~.freeze
   # Link previews and search engines fetch whatever address somebody posted.
   NEVER_PREVIEW_RX = %r~facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot~i.freeze
   LEGACY_KINDS = { 'git' => 'git_config', 'aws' => 'aws_credentials', 'backup' => 'env', 'actuator' => 'actuator_env' }.freeze
@@ -106,7 +109,7 @@ module RedmeShield
   OFF_WORDS = %w[off 0 false no].freeze
   # A path with a `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control
   # character, or one of them percent-encoded (lower case).
-  UNSETTLED_PATH_RX = %r{/\.{1,2}(?:[/;]|\z)|//|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f}
+  UNSETTLED_PATH_RX = %r{/\.{1,2}(?:[/;]|\z)|//|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f|%c0%(?:af|ae|2f)|%e0%80%(?:af|ae)|%c1%9c|%ef%bc%8f|\uff0f}
   ETAG_RX = /\A[\x21-\x7e]{1,128}\z/
   CREDENTIAL_HEADER_RX = /auth|key|token|secret|passw|credential/
   CDN_MARKER_HEADERS = %w[cf-ray cf-connecting-ip cdn-loop x-amz-cf-id x-vercel-id fastly-client-ip true-client-ip x-azure-fdid x-akamai-edgescape].freeze
@@ -403,6 +406,13 @@ module RedmeShield
     # initials.
     WORDS = { 'privesc' => true }.freeze
     ROLES = { 'victim' => true, 'attacker' => true }.freeze # count only with a number after them
+    CONSUMER_ROOTS = %w[
+      gmail.com googlemail.com outlook.com hotmail.com live.com msn.com naver.com daum.net hanmail.net kakao.com nate.com
+      proton.me protonmail.com pm.me icloud.com me.com mac.com yahoo.com ymail.com aol.com gmx.com gmx.net gmx.de
+      qq.com 163.com 126.com mail.ru yandex.ru yandex.com mail.com zohomail.com fastmail.com
+    ].to_h { |d| [d, true] }.freeze
+    ORDINARY_3D = %w[100 200 247 300 360 365 400 500 600 700 800 900].to_h { |d| [d, true] }.freeze
+    SEQS = '0123456789012345678909876543210'
     UPPER = (0x41..0x5a).freeze
     LOWER = (0x61..0x7a).freeze
 
@@ -534,6 +544,104 @@ module RedmeShield
       end
       table[key] = [[me, now], *seen.first(keep - 1)]
       seen.length
+    end
+
+    def alnum_words(str)
+      str.scan(/[0-9A-Za-z]+/).map { |w| w.downcase(:ascii) }
+    end
+
+    def has_digit_letter?(str)
+      str.match?(/[0-9][a-z]/)
+    end
+
+    def ordinary3?(d)
+      return true if d.chars.uniq.length <= 2 || SEQS.include?(d) || ORDINARY_3D.key?(d)
+
+      d.length == 4 && (d.start_with?('19') || d.start_with?('20'))
+    end
+
+    def random_token?(tok)
+      return false if tok.length < 6 || !has_digit_letter?(tok)
+
+      r = runs(tok)
+      return false if r.any? { |x| x.length == 4 && (x.start_with?('19') || x.start_with?('20')) }
+
+      letters = tok.delete('^a-z')
+      return false if letters.length < 2
+      return true if r.length >= 2
+
+      vowels_y = vowels = cons = max_cons = 0
+      letters.each_byte do |b|
+        if b == 97 || b == 101 || b == 105 || b == 111 || b == 117
+          vowels += 1
+          vowels_y += 1
+          cons = 0
+        elsif b == 121
+          vowels_y += 1
+          cons = 0
+        else
+          cons += 1
+          max_cons = cons if cons > max_cons
+        end
+      end
+      (letters.length >= 5 && vowels_y.zero?) || max_cons >= 5 || (letters.length >= 7 && vowels <= 1 && max_cons >= 4)
+    end
+
+    def token_echo?(base, fields)
+      lp = plain(base)
+      return false if lp.length < 6 || runs(lp).empty? || !lp.match?(/[a-z]/)
+
+      fields.each do |f|
+        fws = alnum_words(f)
+        next if fws.include?(lp)
+
+        fws.each do |fw|
+          next if fw.length < 6 || fw == lp || runs(fw).empty? || !fw.match?(/[a-z]/)
+
+          i = 0
+          while i <= lp.length - 6
+            unless fw.include?(lp[i, 6])
+              i += 1
+              next
+            end
+            e = i + 6
+            e += 1 while e < lp.length && fw.include?(lp[i, e - i + 1])
+            tok = lp[i...e]
+            return true if random_token?(tok)
+
+            if tok.length >= 8 && lp.end_with?(tok) && fw.end_with?(tok) && lp.length > tok.length && fw.length > tok.length && has_digit_letter?(tok)
+              lp_pref = lp[0, lp.length - tok.length]
+              fw_pref = fw[0, fw.length - tok.length]
+              if lp_pref != fw_pref && lp_pref.match?(/\A[a-z]+\z/) && fw_pref.match?(/\A[a-z]+\z/)
+                return true if runs(tok).any? { |x| x.length >= 3 && !ordinary3?(x) }
+              end
+            end
+            i = e - 5
+          end
+          m = /\A([a-z]([0-9]{4,6}))[a-z]+\z/.match(fw)
+          next unless m
+
+          pref = m[1]
+          dig = m[2]
+          if !ordinary3?(dig) && lp.start_with?(pref)
+            tail = lp[pref.length..]
+            return true if tail.length >= 5 && !runs(tail).empty? && has_digit_letter?(tail)
+          end
+        end
+      end
+      false
+    end
+
+    def spoofed_domain?(mail)
+      at = mail.rindex('@')
+      return false if at.nil?
+
+      dom = trim(mail[(at + 1)..]).sub(/\.+\z/, '').downcase(:ascii)
+      return false if dom.empty?
+      return true if dom.length >= 2 && dom.start_with?('[') && dom.end_with?(']')
+
+      parts = dom.split('.', -1)
+      parts.length >= 3 && parts.none?(&:empty?) && CONSUMER_ROOTS.key?("#{parts[-2]}.#{parts[-1]}")
     end
   end
 end
