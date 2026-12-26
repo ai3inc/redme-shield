@@ -1516,15 +1516,17 @@ module RedmeShield
           burst = Signup.others(@signup_nets, net, me, now, 3) >= 2 if net
         end
       end
+      token_echo = Signup.token_echo?(base, fields)
+      spoofed_domain = Signup.spoofed_domain?(mail)
       words = [*fields, local].flat_map { |t| Signup.wording(t) }
       wording = !words.empty?
-      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'test_wording' => wording, 'address_burst' => burst }
+      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'token_echo' => token_echo, 'spoofed_domain' => spoofed_domain, 'test_wording' => wording, 'address_burst' => burst }
       reasons = found.select { |_, hit| hit }.keys
       # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
       # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
       box |= echoed
       two = wording && !box.empty? && (words | box).length > 1
-      high = fresh || two || (burst && (wording || old || echo))
+      high = fresh || token_echo || spoofed_domain || two || (burst && (wording || old || echo))
       { level: high ? 'high' : (reasons.empty? ? 'none' : 'review'), reasons: reasons }
     end
     private :signup_judge
@@ -1741,7 +1743,7 @@ module RedmeShield
     end
 
     def never_path(pl)
-      return 'env' if NEVER_ANYWHERE_RX.match?(pl) || (NEVER_CLIMB_RX.match?(pl) && climbs_out?(pl))
+      return 'env' if NEVER_ANYWHERE_RX.match?(pl) || (NEVER_CLIMB_RX.match?(pl) && climbs_out?(pl)) || (NEVER_DOTDOT_SEG_RX.match?(pl) && NEVER_SYS_TARGET_RX.match?(pl))
 
       hit = NEVER_FILES.find { |f| f[1].match?(pl) }
       hit && !NEVER_SHOWN_RX.match?(pl) ? hit[0] : nil
