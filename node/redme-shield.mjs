@@ -47,7 +47,7 @@ const EDGE_DECOYS = DECOY_SPEC.paths;
 // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
 const NEVER_SHOWN_RX = /^\/_next\/data\/[^\/]+\/(?:[^\/.][^\/]*\/)*[^\/.][^\/]*\.json$|^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/-\/(?:raw|blob|blame|edit|tree|commits?)\/|\/repos\/[^\/]+\/[^\/]+\/(?:raw|media|contents|archive)\/|\/(?:contents|repository\/files)\/|\/v[0-9]+\/objects?\/|\/\.env\.(?:example|sample|dist|template)$|\/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$/;
 const NEVER_FILES = [
-  ['env', /\/\.env(?:[._-][a-z0-9_.-]*)?~?$/],
+  ['env', /\/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?~?(?:;[^\/]*)?(?:\/|%20|[ \t])*$|\/[a-z0-9_-]+\.env(?:[._-](?:bak|backup|old|orig|save|swp|tmp|local|dev|prod|production|staging|example|sample|dist|[0-9]+))?~?(?:;[^\/]*)?(?:\/|%20|[ \t])*$/],
   ['git_config', /\/\.git\/?$|\/\.git\/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:\/|$)|^\/\.git\/(?:head|objects|packed-refs|fetch_head|refs)(?:\/|$)/],
   ['ssh', /\/\.ssh\/|\/id_(?:rsa|dsa|ecdsa|ed25519)$/],
   ['aws_credentials', /\/\.aws\//],
@@ -63,7 +63,7 @@ const NEVER_FILES = [
   // key files of cloud and AI tools
   ['env', /\/\.config\/gcloud\/|\/application_default_credentials\.json$|\/\.composer\/auth\.json$|\/\.(?:s3cfg|boto)$|\/\.env[0-9]{1,2}$|\/\.claude\/\.credentials\.json$|\/\.codex\/auth\.json$|^\/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$/],
 ];
-const NEVER_ANYWHERE_RX = /^\/etc\/(?:passwd|shadow)-?$|^\/proc\/(?:self\/|[0-9]+\/(?:environ|cmdline|maps)$)|^\/(?:c:\/)?(?:windows\/)?(?:win|boot)\.ini$|^\/run\/secrets\/|(?:169\.254\.169\.254|metadata\.google\.internal)\/(?:latest|computemetadata|metadata|opc|openstack)(?:\/|$)|%(?:c0%(?:af|ae|2f)|e0%80%(?:af|ae)|c1%9c)/;
+const NEVER_ANYWHERE_RX = /^\/etc\/(?:passwd|shadow)-?$|^\/proc\/(?:self\/|[0-9]+\/(?:environ|cmdline|maps)$)|^\/(?:c:\/)?(?:windows\/)?(?:win|boot)\.ini$|^\/run\/secrets\/|(?:169\.254\.169\.254|metadata\.google\.internal)\/(?:latest|computemetadata|metadata|opc|openstack)(?:\/|$)|%(?:c0%(?:af|ae|2f|5c)|e0%80%(?:af|ae|2f)|c1%(?:9c|1c|af)|ef%bc%8e%ef%bc%8e)|\uff0e\uff0e|(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+(?:'|%27)?(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+|(?:^|[^a-z0-9_]|%20)union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t]|\/)|(?:^|[^a-z0-9_]|%20)(?:pg_sleep|benchmark|extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)|(?:%7b|\{){2}(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-\/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}){2}|(?:\$|%24)(?:%7b|\{)(?:%20|\+|[ \t])*(?:jndi:|[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-\/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}))/;
 // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 // HTTP clients send as it stands.
 const NEVER_CLIMB_RX = /\.\.(?:\\|%2f|%5c)|\/etc\/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|\/etc\/(?:nginx|apache2|ssh|mysql)\/|\/proc\/(?:self\/|(?:version|cpuinfo|[0-9]+\/(?:environ|cmdline|maps))$)|\/run\/secrets\/|(?:win|boot)\.ini$/;
@@ -83,7 +83,7 @@ function climbsOut(pl) {
   return false;
 }
 // Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
-const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk|%c0%|%e0%80%|%c1%9c/;
+const NEVER_HINT_RX = /\/\.|\.env|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk|%c0%|%e0%80%|%c1%|%ef%bc%8e|\uff0e|'|%27|union|pg_sleep|benchmark|extractvalue|updatexml|\{\{|%7b%7b|\$\{|\$%7b|%24%7b/;
 function neverPath(pl) {
   if (!NEVER_HINT_RX.test(pl)) return '';
   if (NEVER_ANYWHERE_RX.test(pl) || (NEVER_CLIMB_RX.test(pl) && climbsOut(pl)) || (NEVER_DOTDOT_SEG_RX.test(pl) && NEVER_SYS_TARGET_RX.test(pl))) return 'env';
@@ -659,6 +659,12 @@ function signupTokenEcho(base, fields) {
     }
   }
   return false;
+}
+
+const SIGNUP_INJECTION_RX = /\{\{[^}]{0,120}\}\}|\$\{[^}]{0,120}\}|<%[^%]{0,120}%>|#\{[^}]{0,120}\}|(?:^|[\s'"(\[])(?:or|and)\s+['"]?[0-9a-z]+['"]?\s*=\s*['"]?[0-9a-z]+['"]?|['"]\s*(?:or|and)\s+['"]?[0-9a-z]+['"]?\s*(?:=|!=|<>|<|>|like|is)\s*|\bunion\s+(?:all\s+)?select\b|\bselect\s+.{1,40}\s+from\b|\b(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|['";]\s*--\s*$|<\s*\/?\s*(?:script|iframe|svg|img|object|embed)\b|\bon(?:error|load|click|mouseover|focus)\s*=|\bjavascript\s*:/i;
+
+function signupInjectionPayload(text) {
+  return Boolean(text && SIGNUP_INJECTION_RX.test(text));
 }
 
 function signupSpoofedDomain(mail) {
@@ -2646,17 +2652,19 @@ export class Shield {
         burst = signupOthers(this._signupNets, this._h(`su|n|${net64}`).slice(0, 24), me, now, 3) >= 2;
       }
     }
-    const tokenEcho = signupTokenEcho(base, fields);
+    const plusIdx = local.indexOf('+');
+    const tokenEcho = signupTokenEcho(base, fields) || (plusIdx >= 0 && signupTokenEcho(local.slice(plusIdx + 1), fields));
     const spoofedDomain = signupSpoofedDomain(mail);
+    const injectionPayload = [...fields, local].some((t) => signupInjectionPayload(t));
     const words = new Set();
     for (const text of [...fields, local]) signupWording(text, words);
     const wording = words.size > 0;
-    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['token_echo', tokenEcho], ['spoofed_domain', spoofedDomain], ['test_wording', wording], ['address_burst', burst]];
+    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['token_echo', tokenEcho], ['spoofed_domain', spoofedDomain], ['injection_payload', injectionPayload], ['test_wording', wording], ['address_burst', burst]];
     const reasons = found.filter((r) => r[1]).map((r) => r[0]);
     // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a role
     // and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
     const two = wording && box.size > 0 && new Set([...words, ...box]).size > 1;
-    const high = fresh || tokenEcho || spoofedDomain || two || (burst && (wording || old || echo));
+    const high = fresh || tokenEcho || spoofedDomain || injectionPayload || two || (burst && (wording || old || echo));
     return { level: high ? 'high' : reasons.length ? 'review' : 'none', reasons };
   }
 

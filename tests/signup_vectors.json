@@ -624,6 +624,19 @@
     {"email": "alice@outlook.com.", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}},
     {"email": "alice@privaterelay.appleid.com", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}},
     {"email": "alice@mail.corp.example", "name": "Alice", "org": "North", "want": {"level": "none", "reasons": []}}
+  ]},
+  {"name": "injection payloads in signup fields or mailbox are high risk", "steps": [
+    {"email": "tq12237d@mail.example", "name": "{{7*7}}", "org": "Probe {{7*7}} ${7*7}", "want": {"level": "high", "reasons": ["injection_payload"]}},
+    {"email": "probe-zz1@mail.example", "name": "Probe", "org": "x' OR '1'='1", "want": {"level": "high", "reasons": ["injection_payload"]}},
+    {"email": "alice@mail.example", "name": "Alice", "org": "<script>alert(1)</script>", "want": {"level": "high", "reasons": ["injection_payload"]}},
+    {"email": "alice@mail.example", "name": "Alice", "org": "UNION SELECT 1,2", "want": {"level": "high", "reasons": ["injection_payload"]}},
+    {"email": "alice+{{7*7}}@mail.example", "name": "Alice", "org": "North", "want": {"level": "high", "reasons": ["injection_payload"]}},
+    {"email": "alice+u0qh13uyk@mail.example", "name": "Alice", "org": "Co0qh13uyk", "want": {"level": "high", "reasons": ["token_echo"]}}
+  ]},
+  {"name": "ordinary punctuation, apostrophes and dashes are not injection_payload", "steps": [
+    {"email": "alice@mail.example", "name": "Sean O'Brien", "org": "D'Angelo & Sons", "want": {"level": "none", "reasons": []}},
+    {"email": "alice@mail.example", "name": "Kim", "org": "---", "want": {"level": "none", "reasons": []}},
+    {"email": "alice+work@mail.example", "name": "Minseo Park", "org": "Aurora Labs", "want": {"level": "none", "reasons": []}}
   ]}
  ]
 }

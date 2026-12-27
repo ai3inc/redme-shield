@@ -142,7 +142,7 @@ var neverFiles = []struct {
 	kind string
 	rx   *regexp.Regexp
 }{
-	{"env", regexp.MustCompile(`/\.env(?:[._-][a-z0-9_.-]*)?~?$`)},
+	{"env", regexp.MustCompile(`/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?~?(?:;[^/]*)?(?:/|%20|[ \t])*$|/[a-z0-9_-]+\.env(?:[._-](?:bak|backup|old|orig|save|swp|tmp|local|dev|prod|production|staging|example|sample|dist|[0-9]+))?~?(?:;[^/]*)?(?:/|%20|[ \t])*$`)},
 	{"git_config", regexp.MustCompile(`/\.git/?$|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|$)|^/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|$)`)},
 	{"ssh", regexp.MustCompile(`/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)$`)},
 	{"aws_credentials", regexp.MustCompile(`/\.aws/`)},
@@ -158,7 +158,7 @@ var neverFiles = []struct {
 	// key files of cloud and AI tools
 	{"env", regexp.MustCompile(`/\.config/gcloud/|/application_default_credentials\.json$|/\.composer/auth\.json$|/\.(?:s3cfg|boto)$|/\.env[0-9]{1,2}$|/\.claude/\.credentials\.json$|/\.codex/auth\.json$|^/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$`)},
 }
-var neverAnywhereRx = regexp.MustCompile(`^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)|%(?:c0%(?:af|ae|2f)|e0%80%(?:af|ae)|c1%9c)`)
+var neverAnywhereRx = regexp.MustCompile(`^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)|%(?:c0%(?:af|ae|2f|5c)|e0%80%(?:af|ae|2f)|c1%(?:9c|1c|af)|ef%bc%8e%ef%bc%8e)|．．|(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+(?:'|%27)?(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+|(?:^|[^a-z0-9_]|%20)union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t]|/)|(?:^|[^a-z0-9_]|%20)(?:pg_sleep|benchmark|extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)|(?:%7b|\{){2}(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}){2}|(?:\$|%24)(?:%7b|\{)(?:%20|\+|[ \t])*(?:jndi:|[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}))`)
 
 // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 // HTTP clients send as it stands.
@@ -172,8 +172,8 @@ var neverSysTargetRx = regexp.MustCompile(`(?:[/\\]|%2f|%5c)(?:etc(?:[/\\]|%2f|%
 var neverPreviewRx = regexp.MustCompile(`(?i)(?:facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot)`)
 
 // Every pattern above needs one of these; looking for them is cheaper than running the patterns on ordinary paths.
-// The first seven have no dot.
-var neverHints = []string{"%c0%", "%e0%80%", "%c1%9c", "/id_", "/etc/", "/proc/", "/run/", "/.", "..", ".sql", "wp-config", ".ini", "169.254.", "metadata.", "sftp-config", "credential", "service-account", "service_account", "serviceaccount", "adminsdk"}
+// The first 21 have no dot.
+var neverHints = []string{"%c0%", "%e0%80%", "%c1%", "%ef%bc%8e", "．．", "'", "%27", "union", "pg_sleep", "benchmark", "extractvalue", "updatexml", "{{", "%7b%7b", "${", "$%7b", "%24%7b", "/id_", "/etc/", "/proc/", "/run/", "/.", ".env", "..", ".sql", "wp-config", ".ini", "169.254.", "metadata.", "sftp-config", "credential", "service-account", "service_account", "serviceaccount", "adminsdk"}
 
 var neverSep = strings.NewReplacer("\\", "/", "%2f", "/", "%5c", "/")
 
@@ -201,11 +201,11 @@ func neverMethod(m string) bool {
 }
 
 func neverPath(pl string) string {
-	// Most paths have no dot, and then only seven of the hints can stand in them.
+	// Most paths have no dot, and then only the first 21 hints can stand in them.
 	hint := false
 	hints := neverHints
 	if strings.IndexByte(pl, '.') < 0 {
-		hints = neverHints[:7]
+		hints = neverHints[:21]
 	}
 	for _, h := range hints {
 		if strings.Contains(pl, h) {
@@ -5040,6 +5040,12 @@ func signupTokenEcho(base string, fields []string) bool {
 	return false
 }
 
+var signupInjectionRx = regexp.MustCompile(`(?i)\{\{[^}]{0,120}\}\}|\$\{[^}]{0,120}\}|<%[^%]{0,120}%>|#\{[^}]{0,120}\}|(?:^|[\s'"(\[])(?:or|and)\s+['"]?[0-9a-z]+['"]?\s*=\s*['"]?[0-9a-z]+['"]?|['"]\s*(?:or|and)\s+['"]?[0-9a-z]+['"]?\s*(?:=|!=|<>|<|>|like|is)\s*|\bunion\s+(?:all\s+)?select\b|\bselect\s+.{1,40}\s+from\b|\b(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|['";]\s*--\s*$|<\s*/?\s*(?:script|iframe|svg|img|object|embed)\b|\bon(?:error|load|click|mouseover|focus)\s*=|\bjavascript\s*:`)
+
+func signupInjectionPayload(text string) bool {
+	return text != "" && signupInjectionRx.MatchString(text)
+}
+
 func signupSpoofedDomain(mail string) bool {
 	at := strings.LastIndexByte(mail, '@')
 	if at < 0 {
@@ -5283,7 +5289,13 @@ func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
 		}()
 	}
 	tokenEcho := signupTokenEcho(base, []string{name, org})
+	if !tokenEcho {
+		if plus := strings.IndexByte(local, '+'); plus >= 0 {
+			tokenEcho = signupTokenEcho(local[plus+1:], []string{name, org})
+		}
+	}
 	spoofedDomain := signupSpoofedDomain(mail)
+	injectionPayload := signupInjectionPayload(name) || signupInjectionPayload(org) || signupInjectionPayload(local)
 	words := map[string]bool{}
 	for _, text := range []string{name, org, local} {
 		signupWording(text, words)
@@ -5293,7 +5305,7 @@ func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
 	for _, r := range []struct {
 		name string
 		hit  bool
-	}{{"timestamped_mailbox", fresh}, {"timestamped_mailbox_old", old}, {"counter_echo", echo}, {"counter_shared", shared}, {"token_echo", tokenEcho}, {"spoofed_domain", spoofedDomain}, {"test_wording", wording}, {"address_burst", burst}} {
+	}{{"timestamped_mailbox", fresh}, {"timestamped_mailbox_old", old}, {"counter_echo", echo}, {"counter_shared", shared}, {"token_echo", tokenEcho}, {"spoofed_domain", spoofedDomain}, {"injection_payload", injectionPayload}, {"test_wording", wording}, {"address_burst", burst}} {
 		if r.hit {
 			risk.Reasons = append(risk.Reasons, r.name)
 			risk.Level = "review"
@@ -5305,7 +5317,7 @@ func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
 	for w := range words {
 		two = two || len(box) > 1 || len(box) == 1 && !box[w]
 	}
-	if fresh || tokenEcho || spoofedDomain || two || burst && (wording || old || echo) {
+	if fresh || tokenEcho || spoofedDomain || injectionPayload || two || burst && (wording || old || echo) {
 		risk.Level = "high"
 	}
 	return risk

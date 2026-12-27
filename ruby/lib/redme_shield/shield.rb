@@ -1516,17 +1516,19 @@ module RedmeShield
           burst = Signup.others(@signup_nets, net, me, now, 3) >= 2 if net
         end
       end
-      token_echo = Signup.token_echo?(base, fields)
+      plus_idx = local.index('+')
+      token_echo = Signup.token_echo?(base, fields) || (!plus_idx.nil? && Signup.token_echo?(local[(plus_idx + 1)..], fields))
       spoofed_domain = Signup.spoofed_domain?(mail)
+      injection_payload = [*fields, local].any? { |t| Signup.injection_payload?(t) }
       words = [*fields, local].flat_map { |t| Signup.wording(t) }
       wording = !words.empty?
-      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'token_echo' => token_echo, 'spoofed_domain' => spoofed_domain, 'test_wording' => wording, 'address_burst' => burst }
+      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'token_echo' => token_echo, 'spoofed_domain' => spoofed_domain, 'injection_payload' => injection_payload, 'test_wording' => wording, 'address_burst' => burst }
       reasons = found.select { |_, hit| hit }.keys
       # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
       # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
       box |= echoed
       two = wording && !box.empty? && (words | box).length > 1
-      high = fresh || token_echo || spoofed_domain || two || (burst && (wording || old || echo))
+      high = fresh || token_echo || spoofed_domain || injection_payload || two || (burst && (wording || old || echo))
       { level: high ? 'high' : (reasons.empty? ? 'none' : 'review'), reasons: reasons }
     end
     private :signup_judge
