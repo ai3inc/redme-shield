@@ -42,7 +42,7 @@ module RedmeShield
   # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
   NEVER_SHOWN_RX = %r~\A/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json\z|\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\z~.freeze
   NEVER_FILES = [
-    ['env', %r~/\.env(?:[._-][a-z0-9_.-]*)?\~?\z~],
+    ['env', %r~/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?\~?(?:;[^/]*)?(?:/|%20|[ \t])*\z|/[a-z0-9_-]+\.env(?:[._-](?:bak|backup|old|orig|save|swp|tmp|local|dev|prod|production|staging|example|sample|dist|[0-9]+))?\~?(?:;[^/]*)?(?:/|%20|[ \t])*\z~],
     ['git_config', %r~/\.git/?\z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\z)~],
     ['ssh', %r~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)\z~],
     ['aws_credentials', %r~/\.aws/~],
@@ -58,7 +58,7 @@ module RedmeShield
     # key files of cloud and AI tools
     ['env', %r~/\.config/gcloud/|/application_default_credentials\.json\z|/\.composer/auth\.json\z|/\.(?:s3cfg|boto)\z|/\.env[0-9]{1,2}\z|/\.claude/\.credentials\.json\z|/\.codex/auth\.json\z|\A/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json\z~]
   ].freeze
-  NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)|%(?:c0%(?:af|ae|2f)|e0%80%(?:af|ae)|c1%9c)~.freeze
+  NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)|%(?:c0%(?:af|ae|2f|5c)|e0%80%(?:af|ae|2f)|c1%(?:9c|1c|af)|ef%bc%8e%ef%bc%8e)|\uFF0E\uFF0E|(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+(?:'|%27)?(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+|(?:\A|[^a-z0-9_]|%20)union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t]|/)|(?:\A|[^a-z0-9_]|%20)(?:pg_sleep|benchmark|extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)|(?:%7b|\{){2}(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}){2}|(?:\$|%24)(?:%7b|\{)(?:%20|\+|[ \t])*(?:jndi:|[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}))~.freeze
   # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
   # HTTP clients send as it stands.
   NEVER_CLIMB_RX = %r~\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\z|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))\z)|/run/secrets/|(?:win|boot)\.ini\z~.freeze
@@ -630,6 +630,12 @@ module RedmeShield
         end
       end
       false
+    end
+
+    INJECTION_RX = %r~(?i)\{\{[^}]{0,120}\}\}|\$\{[^}]{0,120}\}|<%[^%]{0,120}%>|#\{[^}]{0,120}\}|(?:\A|[\s'"(\[])(?:or|and)\s+['"]?[0-9a-z]+['"]?\s*=\s*['"]?[0-9a-z]+['"]?|['"]\s*(?:or|and)\s+['"]?[0-9a-z]+['"]?\s*(?:=|!=|<>|<|>|like|is)\s*|\bunion\s+(?:all\s+)?select\b|\bselect\s+.{1,40}\s+from\b|\b(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|['";]\s*--\s*\z|<\s*/?\s*(?:script|iframe|svg|img|object|embed)\b|\bon(?:error|load|click|mouseover|focus)\s*=|\bjavascript\s*:~.freeze
+
+    def injection_payload?(text)
+      !text.nil? && !text.empty? && INJECTION_RX.match?(text)
     end
 
     def spoofed_domain?(mail)

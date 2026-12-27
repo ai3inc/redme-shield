@@ -98,7 +98,7 @@ _EDGE_DECOYS = _DECOY_SPEC["paths"]
 # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
 _NEVER_SHOWN_RX = re.compile(r"\A/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json\Z|\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\Z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\Z")
 _NEVER_FILES = (
-    ("env", re.compile(r"/\.env(?:[._-][a-z0-9_.-]*)?~?\Z")),
+    ("env", re.compile(r"/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?~?(?:;[^/]*)?(?:/|%20|[ \t])*\Z|/[a-z0-9_-]+\.env(?:[._-](?:bak|backup|old|orig|save|swp|tmp|local|dev|prod|production|staging|example|sample|dist|[0-9]+))?~?(?:;[^/]*)?(?:/|%20|[ \t])*\Z")),
     ("git_config", re.compile(r"/\.git/?\Z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\Z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\Z)")),
     ("ssh", re.compile(r"/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)\Z")),
     ("aws_credentials", re.compile(r"/\.aws/")),
@@ -114,7 +114,16 @@ _NEVER_FILES = (
     # key files of cloud and AI tools
     ("env", re.compile(r"/\.config/gcloud/|/application_default_credentials\.json\Z|/\.composer/auth\.json\Z|/\.(?:s3cfg|boto)\Z|/\.env[0-9]{1,2}\Z|/\.claude/\.credentials\.json\Z|/\.codex/auth\.json\Z|\A/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json\Z")),
 )
-_NEVER_ANYWHERE_RX = re.compile(r"\A/etc/(?:passwd|shadow)-?\Z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\Z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\Z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\Z)|%(?:c0%(?:af|ae|2f)|e0%80%(?:af|ae)|c1%9c)")
+_NEVER_ANYWHERE_RX = re.compile(
+    r"\A/etc/(?:passwd|shadow)-?\Z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\Z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\Z|\A/run/secrets/|"
+    r"(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\Z)|"
+    r"%(?:c0%(?:af|ae|2f|5c)|e0%80%(?:af|ae|2f)|c1%(?:9c|1c|af)|ef%bc%8e%ef%bc%8e)|\uff0e\uff0e|"
+    r"(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+(?:'|%27)?(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+|"
+    r"(?:\A|[^a-z0-9_]|%20)union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t]|/)|"
+    r"(?:\A|[^a-z0-9_]|%20)(?:pg_sleep|benchmark|extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)|"
+    r"(?:%7b|\{){2}(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}){2}|"
+    r"(?:\$|%24)(?:%7b|\{)(?:%20|\+|[ \t])*(?:jndi:|[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}))"
+)
 # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 # HTTP clients send as it stands.
 _NEVER_CLIMB_RX = re.compile(r"\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\Z|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))\Z)|/run/secrets/|(?:win|boot)\.ini\Z")
@@ -143,7 +152,7 @@ def _climbs_out(pl: str) -> bool:
 
 
 # Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
-_NEVER_HINT_RX = re.compile(r"/\.|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini\Z|/run/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk|%c0%|%e0%80%|%c1%9c")
+_NEVER_HINT_RX = re.compile(r"/\.|\.env|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini\Z|/run/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk|%c0%|%e0%80%|%c1%|%ef%bc%8e|\uff0e|'|%27|union|pg_sleep|benchmark|extractvalue|updatexml|\{\{|%7b%7b|\$\{|\$%7b|%24%7b")
 
 
 def _never_path(pl: str) -> str:
@@ -690,6 +699,22 @@ def _signup_token_echo(base: str, fields: tuple) -> bool:
                         if len(tail) >= 5 and _signup_runs(tail) and _signup_has_digit_letter(tail):
                             return True
     return False
+
+
+_SIGNUP_INJECTION_RX = re.compile(
+    r"\{\{[^}]{0,120}\}\}|\$\{[^}]{0,120}\}|<%[^%]{0,120}%>|#\{[^}]{0,120}\}"
+    r"|(?:^|[\s'\"(\[])(?:or|and)\s+['\"]?[0-9a-z]+['\"]?\s*=\s*['\"]?[0-9a-z]+['\"]?"
+    r"|['\"]\s*(?:or|and)\s+['\"]?[0-9a-z]+['\"]?\s*(?:=|!=|<>|<|>|like|is)\s*"
+    r"|\bunion\s+(?:all\s+)?select\b|\bselect\s+.{1,40}\s+from\b"
+    r"|\b(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\("
+    r"|['\";]\s*--\s*$|<\s*/?\s*(?:script|iframe|svg|img|object|embed)\b"
+    r"|\bon(?:error|load|click|mouseover|focus)\s*=|\bjavascript\s*:",
+    re.I,
+)
+
+
+def _signup_injection_payload(text: str) -> bool:
+    return bool(text and _SIGNUP_INJECTION_RX.search(text))
 
 
 def _signup_spoofed_domain(mail: str) -> bool:
@@ -3455,17 +3480,18 @@ class Shield:
                     if self._signup_others(self._signup_counters, k, me, now, 2) >= 1:
                         shared.add(c)
                 burst = bool(net) and self._signup_others(self._signup_nets, net, me, now, 3) >= 2
-        token_echo = _signup_token_echo(base, fields)
+        token_echo = _signup_token_echo(base, fields) or ("+" in local and _signup_token_echo(local.split("+", 1)[1], fields))
         spoofed_domain = _signup_spoofed_domain(mail)
+        injection_payload = any(_signup_injection_payload(t) for t in (*fields, local))
         wording = set().union(*(_signup_wording(f) for f in (*fields, local)))
         old = set() if fresh else stamps
         found = (("timestamped_mailbox", fresh), ("timestamped_mailbox_old", old), ("counter_echo", echo),
                  ("counter_shared", shared), ("token_echo", token_echo), ("spoofed_domain", spoofed_domain),
-                 ("test_wording", wording), ("address_burst", burst))
+                 ("injection_payload", injection_payload), ("test_wording", wording), ("address_burst", burst))
         # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
         # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
         box = old | echo | shared
-        high = fresh or token_echo or spoofed_domain or (wording and (burst or (box and len(wording | box) > 1))) or (burst and (old or echo))
+        high = fresh or token_echo or spoofed_domain or injection_payload or (wording and (burst or (box and len(wording | box) > 1))) or (burst and (old or echo))
         reasons = [r for r, hit in found if hit]
         return {"level": "high" if high else "review" if reasons else "none", "reasons": reasons}
 

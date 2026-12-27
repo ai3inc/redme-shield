@@ -372,6 +372,14 @@ final class Signup
         return false;
     }
 
+    private const INJECTION_RX = '~\{\{[^}]{0,120}\}\}|\$\{[^}]{0,120}\}|<%[^%]{0,120}%>|#\{[^}]{0,120}\}|(?:^|[\s\'"(\[])(?:or|and)\s+[\'"]?[0-9a-z]+[\'"]?\s*=\s*[\'"]?[0-9a-z]+[\'"]?|[\'"]\s*(?:or|and)\s+[\'"]?[0-9a-z]+[\'"]?\s*(?:=|!=|<>|<|>|like|is)\s*|\bunion\s+(?:all\s+)?select\b|\bselect\s+.{1,40}\s+from\b|\b(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|[\'";]\s*--\s*$|<\s*/?\s*(?:script|iframe|svg|img|object|embed)\b|\bon(?:error|load|click|mouseover|focus)\s*=|\bjavascript\s*:~iD';
+
+    /** True when text carries SSTI/EL, SQLi, or XSS probe syntax. */
+    public static function injectionPayload(string $text): bool
+    {
+        return $text !== '' && preg_match(self::INJECTION_RX, $text) === 1;
+    }
+
     /** True when the mail domain is an IP literal or a subdomain of a consumer mail provider. */
     public static function spoofedDomain(string $mail): bool
     {
