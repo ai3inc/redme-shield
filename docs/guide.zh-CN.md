@@ -313,6 +313,20 @@ REDME_SHIELD_MODE=observe      # 继续统计，停止拒绝
 REDME_SHIELD_DISABLED=1        # 紧急开关：完全透传，不执行任何规则，不联网
 ```
 
+#### 把事件送到 SIEM
+
+从 7.1.0 起，`formatEcs` 会把事件转换成 [Elastic Common Schema](https://www.elastic.co/guide/en/ecs/8.11/index.html) 8.11 文档，并附上 Wazuh 级别(`wazuh_rule_level`)。它本身不发送任何内容，请把这一行写到日志采集工具读取的位置。
+
+```javascript
+import { redmeShield, formatEcs } from 'redme-shield';
+
+app.use(redmeShield({
+  onEvent: (e) => console.log(JSON.stringify(formatEcs(e, { service: 'billing-api' }))),
+}));
+```
+
+Python 和 Ruby 用 `format_ecs(event, service=…)` / `RedmeShield.format_ecs(event, service: …)`，Go 用 `FormatECS(ev, ECSOptions{Service: …})`，PHP 用 `Shield::formatEcs($event, ['service' => …])`。开启 `maskIps` 后，被遮盖的地址只写入 `source.address`，不会有 `source.ip`。
+
 ### 2. 声明代理拓扑
 
 客户端地址有多可信，取决于报告它的那一跳。没有任何设置时，Shield 对直连的客户端使用套接字地址。位于私有地址代理之后时，它使用 `X-Forwarded-For` 最右边的一项，也就是你的代理添加的那一项。再往左的内容是别人写的，所以 Shield 只把它当作声明。声明可以把拦截范围缩小到被转发的单个客户端，这样通过共享代理或 CDN 边缘节点发来的一次扫描，不会把它后面的所有人都挡在门外。但声明绝不会被当作身份来信任，不会被加入白名单，也不会单凭它拦截某个地址。
@@ -349,7 +363,7 @@ app.use(redmeShield({
   isProtected: (req) => Boolean(req.user?.id),           // 已验证的登录/付费用户：只上报，永不拦截
   allowPaths: ['/webhooks/', '/healthz'],                // 支付回调、健康检查：跳过所有规则
   allowIps: ['203.0.113.0/24'],                          // 办公网络、监控、你自己的扫描器(见下面的说明)
-  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, scanner_ua, burst, crawler_pass, cloud_degraded, …
+  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, quarantine_evicted, scanner_ua, burst, crawler_pass, cloud_degraded, …
 }));
 ```
 

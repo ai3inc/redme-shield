@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { Shield, canonicalEmail, emailHash, ruleIsTooBroad, shapePath, SDK_VERSION, VERSION, collectRuntimeSbom, collectRuntimeSbomAsync } from '../node/redme-shield.mjs';
+import { EDITION, Shield, canonicalEmail, emailHash, formatEcs, ruleIsTooBroad, shapePath, SDK_VERSION, VERSION, collectRuntimeSbom, collectRuntimeSbomAsync } from '../node/redme-shield.mjs';
 import { scanProjectSbom } from '../cli/redme-shield.mjs';
 import os from 'node:os';
 import path from 'node:path';
@@ -282,6 +282,19 @@ test('response signature: verified when present, tampering rejected, requireSign
     tamper = false; sign = false;
     assert.equal(await h.s.refreshNow(), false);
     assert.equal(h.s.lastError, 'UNSIGNED_LISTS_REJECTED');
+  } finally { h.restore(); }
+});
+
+test('response signature: non-ASCII 64-char header is rejected cleanly without RangeError', async () => {
+  const h = cloudShield(() => new Response(JSON.stringify({ version: 'v1', ip: ['198.51.100.9'] }), {
+    status: 200,
+    headers: { 'x-shield-resp-sig': '\u00e9'.repeat(64) },
+  }), { sign: false });
+  try {
+    await tickAsync();
+    assert.equal(await h.s.refreshNow(), false);
+    assert.equal(h.s.lastError, 'BAD_RESPONSE_SIGNATURE');
+    assert.equal(h.s.blocked({ ip: '198.51.100.9' }), false);
   } finally { h.restore(); }
 });
 
@@ -1594,4 +1607,112 @@ test('key material is not shown when an instance is printed or serialised', asyn
     assert.equal(seeded.decideRequest({ path: '/.env', clientIp: '203.0.113.10', headers: { 'x-redme-shield-test': TEST } }).status, 200);
     assert.equal(seeded.stats().testRequests, 1);
   } finally { globalThis.fetch = realFetch; delete process.env.REDME_SHIELD_SBOM; }
+});
+
+test('a flood of one kind of report never pushes the other kind out, and what is dropped is counted', async () => {
+  const sent = [];
+  let status = 200;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/v1/probes')) sent.push(JSON.parse(init.body).items);
+    return new Response('{}', { status });
+  };
+  process.env.REDME_SHIELD_SBOM = '0';
+  const make = () => {
+    const s = new Shield({ url: 'https://rules.invalid', keyId: 'sk_test_000000000000', secret: 'shs_probe_room_secret_0123456789' });
+    s.close();
+    s._cloud.state = 'ok';
+    return s;
+  };
+  const decoy = (s, i) => s._recordProbe('decoy_hit', 'GET', 'app.test', '/.env', '', 200, `198.51.${i >> 8}.${i & 255}`, 'curl/8');
+  const recon = (s, i) => s._recordProbe('recon_404', 'GET', 'app.test', '/wp-login.php', '', 404, `203.0.${i >> 8}.${i & 255}`, 'curl/8');
+  const count = (list, stage) => [...list].filter((p) => p.stage === stage).length;
+  try {
+    // unknown paths flood the queue: the decoys stay
+    let s = make();
+    for (let i = 0; i < 10; i++) decoy(s, i);
+    for (let i = 0; i < 1000; i++) recon(s, i);
+    assert.equal(s._pendingProbes.size, 256);
+    assert.equal(count(s._pendingProbes.values(), 'decoy_hit'), 10);
+    assert.equal(s.stats().cloud.droppedProbes, 754);
+    assert.equal(await s.flushProbes(), 100);
+    assert.equal(count(sent[0], 'decoy_hit'), 10);
+    assert.equal(s.stats().cloud.droppedProbes, 754 + 156);
+    // decoys flood the queue: unknown paths keep a quarter of the queue and of the call
+    s = make();
+    for (let i = 0; i < 1000; i++) decoy(s, i);
+    for (let i = 0; i < 200; i++) recon(s, i);
+    for (let i = 1000; i < 1200; i++) decoy(s, i);
+    assert.equal(s._pendingProbes.size, 256);
+    assert.equal(count(s._pendingProbes.values(), 'recon_404'), 64);
+    assert.equal(s._reconProbes, 64);
+    assert.equal(await s.flushProbes(), 100);
+    assert.equal(count(sent[1], 'recon_404'), 25);
+    assert.equal(s._reconProbes, 0);
+    // after an unknown-path flood, decoys take their part back
+    s = make();
+    for (let i = 0; i < 300; i++) recon(s, i);
+    for (let i = 0; i < 300; i++) decoy(s, i);
+    assert.equal(count(s._pendingProbes.values(), 'recon_404'), 64);
+    assert.equal(count(s._pendingProbes.values(), 'decoy_hit'), 192);
+    // a call that fails loses its lines: they are counted
+    s = make();
+    status = 500;
+    for (let i = 0; i < 5; i++) decoy(s, i);
+    assert.equal(await s.flushProbes(), 0);
+    assert.equal(s.stats().cloud.droppedProbes, 5);
+  } finally { globalThis.fetch = realFetch; delete process.env.REDME_SHIELD_SBOM; }
+});
+
+test('live quarantine eviction is counted in stats() and emits rate-limited local warning', () => {
+  const events = [];
+  const logs = [];
+  const s = new Shield({
+    seed: 'unit-test-seed-0123456789',
+    onEvent: (ev) => events.push(ev),
+    logger: (level, msg, meta) => logs.push({ level, msg, code: meta.code }),
+  });
+  s.close();
+  // Seed 2049 live scoped entries -> next scoped insert triggers live eviction of ceil(2048/4)=512 entries
+  const exp = Date.now() + 600_000;
+  for (let i = 0; i < 2049; i++) s._quarantineScoped.set(`198.51.100.1|203.0.${Math.floor(i / 250)}.${(i % 250) + 1}`, exp);
+  assert.equal(s.stats().quarantine.evictions, 0);
+  s._quarantineIp('198.51.100.1', 600_000, '198.51.100.99');
+  assert.equal(s.stats().quarantine.evictions, 512);
+  const evs = events.filter((e) => e.type === 'quarantine_evicted');
+  assert.equal(evs.length, 1);
+  assert.deepEqual(evs[0], { type: 'quarantine_evicted', count: 512, table: 'scoped' });
+  assert.ok(events.some((e) => e.type === 'log' && e.code === 'quarantine_evicted'));
+  // Triggering another live eviction immediately stays rate-limited for events, while counter keeps increasing
+  for (let i = 0; i < 600; i++) s._quarantineScoped.set(`198.51.100.2|203.1.${Math.floor(i / 250)}.${(i % 250) + 1}`, exp);
+  s._quarantineIp('198.51.100.2', 600_000, '198.51.100.98');
+  assert.equal(s.stats().quarantine.evictions, 1024);
+  assert.equal(events.filter((e) => e.type === 'quarantine_evicted').length, 1);
+});
+
+test('no control or direction character of a path reaches onEvent, recent or observe.topPaths', () => {
+  const events = [];
+  const s = new Shield({ mode: 'observe', mirageMode: 'observe', onEvent: (ev) => events.push(ev) });
+  s.close();
+  const dirty = '/app/\u009b31m\u202e\u2066\u061c\r\n/.env';
+  s.decideRequest({ path: dirty, clientIp: '198.51.100.10', headers: { 'user-agent': 'curl/8.0' } });
+  const ev = events.find((e) => e.type === 'decoy_hit');
+  assert.ok(ev);
+  assert.equal(ev.path, '/app/?31m?????/.env', 'each one is a ?');
+  assert.equal(s.stats().recent[0].path, '/app/?31m?????/.env');
+  assert.equal(s.stats().observe.topPaths[0].path, '/app/?31m?????/.env');
+});
+
+test('formatEcs gives the document of the shared vectors', () => {
+  const { cases } = JSON.parse(fs.readFileSync(new URL('./ecs_vectors.json', import.meta.url), 'utf8'));
+  const allowed = { intrusion_detection: ['allowed', 'denied', 'info'], web: ['access', 'error', 'info'], configuration: ['access', 'change', 'creation', 'deletion', 'info'] };
+  for (const c of cases) {
+    const want = { ...c.expect, redme_shield: { edition: EDITION, sdk_version: SDK_VERSION, ...c.expect.redme_shield } };
+    const got = formatEcs(c.event, c.options);
+    assert.deepEqual(got, want, c.name);
+    assert.ok(allowed[got.event.category[0]].includes(got.event.type[0]), 'a pair the schema allows');
+  }
+  for (const odd of [undefined, null, 'x', 7, { type: 5, path: {}, ip: [], count: '3' }]) assert.equal(formatEcs(odd, null).event.action, 'log');
+  assert.equal(formatEcs({ type: 'decoy_hit', path: '/\ud83d x \ude00' }).url.path, '/? x ?');
+  assert.equal(formatEcs({ type: 'decoy_hit', path: '/\u{1f600}' }).url.path, '/\u{1f600}');
 });

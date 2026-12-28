@@ -70,6 +70,26 @@ module RedmeShield
       }.freeze
     end
 
+    # Room for one more report in the queue (256 lines), with the lock held. When it is full, reports of unknown paths
+    # (`recon_404`) keep a quarter of it and the rest keeps three quarters: a flood of one kind never pushes the other
+    # one out. A report of the kind that is over its part is dropped; otherwise it takes the place of the oldest one of
+    # the other kind.
+    def probe_room(stage)
+      recon = stage == 'recon_404'
+      if @pending_probes.size >= 256
+        @c[:dropped_probes] += 1
+        return false if recon ? @recon_probes >= 64 : @recon_probes <= 64
+
+        oldest = @pending_probes.find { |_k, v| (v[:stage] == 'recon_404') != recon }
+        return false unless oldest
+
+        @pending_probes.delete(oldest[0])
+        @recon_probes -= 1 unless recon
+      end
+      @recon_probes += 1 if recon
+      true
+    end
+
     def record_probe(stage, method, host, path, query, status_code, client_ip, ua)
       return unless @cloud_enabled
 
@@ -86,7 +106,8 @@ module RedmeShield
           cur[:n] += 1
           return
         end
-        @pending_probes.delete(@pending_probes.first[0]) if @pending_probes.size >= 256
+        return unless probe_room(stage)
+
         q_keys = query.to_s.b[0, 1024].split('&').first(16)
                       .select { |kv| (kv.index('=') || 0).positive? } # a bare `?value` is data, not a key name
                       .map { |kv| kv.split('=', 2)[0].strip.downcase[0, 32] }
@@ -373,15 +394,23 @@ module RedmeShield
       items = @lock.synchronize do
         next [] if @pending_probes.empty?
 
-        list = @pending_probes.values.first(100)
+        all = @pending_probes.values
         @pending_probes.clear
-        list
+        @recon_probes = 0
+        next all if all.length <= 100
+
+        # One call carries 100 lines: a quarter of them is for unknown paths when there are that many.
+        recon, rest = all.partition { |p| p[:stage] == 'recon_404' }
+        rest = rest.first(100 - [recon.length, 25].min)
+        @c[:dropped_probes] += all.length - 100
+        rest + recon.first(100 - rest.length)
       end
       return 0 if items.empty?
 
       signed_call('POST', '/v1/probes', JSON.generate({ items: items }))
       items.length
     rescue StandardError
+      @lock.synchronize { @c[:dropped_probes] += items.length } if items
       0
     end
 

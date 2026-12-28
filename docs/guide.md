@@ -313,6 +313,20 @@ REDME_SHIELD_MODE=observe      # keep counting, stop refusing
 REDME_SHIELD_DISABLED=1        # emergency switch: pure pass-through, no rules, no network
 ```
 
+#### Send events to your SIEM
+
+From 7.1.0 `formatEcs` turns an event into an [Elastic Common Schema](https://www.elastic.co/guide/en/ecs/8.11/index.html) 8.11 document that also carries a Wazuh level (`wazuh_rule_level`). It sends nothing itself: write the line where your log shipper reads it.
+
+```javascript
+import { redmeShield, formatEcs } from 'redme-shield';
+
+app.use(redmeShield({
+  onEvent: (e) => console.log(JSON.stringify(formatEcs(e, { service: 'billing-api' }))),
+}));
+```
+
+Python and Ruby: `format_ecs(event, service=…)` / `RedmeShield.format_ecs(event, service: …)`. Go: `FormatECS(ev, ECSOptions{Service: …})`. PHP: `Shield::formatEcs($event, ['service' => …])`. With `maskIps` on, the masked address is in `source.address` and there is no `source.ip`.
+
 ### 2. Tell it where your proxies are
 
 A client address is only as trustworthy as the hop that reported it. With no settings, Shield uses the socket address for direct clients. Behind a proxy with a private address, it uses the right-most `X-Forwarded-For` entry, the one your proxy added. Anything further left was written by someone else, so Shield treats it as a claim. A claim can narrow a block to one forwarded client, so a scan through a shared proxy or CDN edge never locks out everyone behind it. But a claim is never trusted as an identity, never allow-listed, and never gets an address blocked on its own.
@@ -349,7 +363,7 @@ app.use(redmeShield({
   isProtected: (req) => Boolean(req.user?.id),           // VERIFIED signed-in / paying users: report, never block
   allowPaths: ['/webhooks/', '/healthz'],                // payment webhooks, health checks: bypass every rule
   allowIps: ['203.0.113.0/24'],                          // office, monitoring, your own scanners (see note below)
-  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, scanner_ua, burst, crawler_pass, cloud_degraded, …
+  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, quarantine_evicted, scanner_ua, burst, crawler_pass, cloud_degraded, …
 }));
 ```
 

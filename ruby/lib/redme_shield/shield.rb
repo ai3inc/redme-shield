@@ -97,9 +97,12 @@ module RedmeShield
       @quarantine_wide = {} # a whole IPv6 /56 or /48 that is quarantined (see q_store)
       @q_sub = Hash.new(0)
       @q_swept = nil
+      @q_evicted = 0
+      @q_evict_logged = nil
       @imported = {} # entries taken from the shared state => when their file was last looked at
       @imported_old = {} # of them, the ones taken from a file that 6.4.1 wrote (their name is the old one)
       @pending_probes = {}
+      @recon_probes = 0 # how many of them are `recon_404`
       @etag = ''
       @last_error = nil
       @sbom_sent_at = 0
@@ -540,13 +543,38 @@ module RedmeShield
     # ---- quarantine ------------------------------------------------------------------------------------------------
 
     def q_evict(map, cap)
-      return if map.size <= cap
+      return 0 if map.size <= cap
 
       now = now_ms
       map.each { |k, exp| q_delete(map, k) if exp <= now }
       # Still full: drop the oldest quarter (insertion order) instead of wiping every entry at once.
       drop = map.size > cap ? (cap / 4.0).ceil : 0
-      map.keys.first(drop).each { |k| q_delete(map, k) }
+      evicted = 0
+      map.keys.first(drop).each do |k|
+        q_delete(map, k)
+        evicted += 1
+      end
+      @q_evicted += evicted if evicted.positive?
+      evicted
+    end
+
+    def log_evicted(ev_info)
+      return unless ev_info && ev_info[0].positive?
+      return if @shared # the shared folder still holds these blocks: they stay in force
+
+      count, table, cap = ev_info
+      emit = @lock.synchronize do
+        now = now_ms
+        next false if @q_evict_logged && now - @q_evict_logged < 300_000
+
+        @q_evict_logged = now
+        @warned.delete('quarantine_evicted')
+        true
+      end
+      return unless emit
+
+      log('warn', 'quarantine_evicted', "Quarantine table (#{table}) reached its capacity (#{cap}); #{count} live entries were evicted to keep memory bounded.")
+      notify({ type: 'quarantine_evicted', count: count, table: table })
     end
 
     def q_delete(map, key)
@@ -615,7 +643,7 @@ module RedmeShield
       end
       # The address itself was tested above; from here on it goes by the name it is quarantined under (see Net.quarantine_key).
       name = Net.quarantine_key(ip)
-      fresh, widened = @lock.synchronize do
+      fresh, widened, ev_info = @lock.synchronize do
         if @escalate
           # Optional: first offence 2 minutes, second 10 minutes, then the full duration.
           n = @strikes[name] || 0
@@ -626,18 +654,19 @@ module RedmeShield
         if scoped
           key = "#{name}|#{scope_name(scope)}"
           fresh = !q_hit(@quarantine_scoped, key)
-          q_evict(@quarantine_scoped, 2048)
+          ev_n = q_evict(@quarantine_scoped, 2048)
           @quarantine_scoped[key] = now_ms + ttl
           @shared&.put(key, ttl)
-          next [fresh, nil]
+          next [fresh, nil, ev_n.positive? ? [ev_n, 'scoped', 2048] : nil]
         end
         q_store(name, ttl)
       end
+      log_evicted(ev_info) if ev_info
       log_widened(widened) if widened
       fresh
     end
 
-    # Stores the quarantine of an address that is quarantined by itself, under `name`. Returns [fresh, widened]: whether
+    # Stores the quarantine of an address that is quarantined by itself, under `name`. Returns [fresh, widened, ev_info]: whether
     # the client was not quarantined before (false too when nothing could be stored), and '56' or '48' when the network
     # that now holds it is that one.
     #
@@ -654,10 +683,11 @@ module RedmeShield
         if live
           @quarantine_wide[live] = now_ms + ttl
           @shared&.put_wide(live, ttl)
-          return [false, nil]
+          return [false, nil, nil]
         end
       end
       fresh = !@quarantine.key?(name)
+      ev_info = nil
       if fresh
         subs = q_counters(name)
         unless subs.empty?
@@ -666,22 +696,23 @@ module RedmeShield
           if q_full?(subs.last, MAX_PER_SUBNET)
             return q_store_wide(wide[1], ttl, '48') if wide && @widen == '48'
 
-            return [false, nil]
+            return [false, nil, nil]
           end
           subs.each { |sub| @q_sub[sub] += 1 }
         end
-        q_evict(@quarantine, 4096)
+        ev_n = q_evict(@quarantine, 4096)
+        ev_info = [ev_n, 'ips', 4096] if ev_n.positive?
       end
       @quarantine[name] = now_ms + ttl
       @shared&.put(name, ttl)
-      [fresh, nil]
+      [fresh, nil, ev_info]
     end
 
     def q_store_wide(key, ttl, step)
-      q_evict(@quarantine_wide, 1024)
+      ev_n = q_evict(@quarantine_wide, 1024)
       @quarantine_wide[key] = now_ms + ttl
       @shared&.put_wide(key, ttl)
-      [true, step]
+      [true, step, ev_n.positive? ? [ev_n, 'wide', 1024] : nil]
     end
 
     # At most once a minute, in plain words and without an address.
@@ -973,12 +1004,9 @@ module RedmeShield
       notify(evt) if evt
     end
 
-    CONTROL_RX = /[\x00-\x1f\x7f]/
-    private_constant :CONTROL_RX
-
-    # The first 120 characters of a path, with each control character replaced by `?`.
+    # The first 120 characters of a path, safe to show (see RedmeShield.plain_path).
     def event_path(path)
-      RedmeShield.bin(path.to_s[0, 120]).gsub(CONTROL_RX, '?')
+      RedmeShield.plain_path(path)
     end
 
     def arm_summary
@@ -1812,7 +1840,7 @@ module RedmeShield
           observe: {
             would_block: @c[:would_block],
             by_rule: @would_by_rule.dup,
-            top_paths: @top_paths.sort_by { |_p, k| -k }.first(10).map { |p, k| { path: p, n: k } },
+            top_paths: @top_paths.sort_by { |_p, k| -k }.first(10).map { |p, k| { path: event_path(p), n: k } },
             likely_legit: @c[:likely_legit],
             likely_legit_pct: @c[:would_block].zero? ? 0 : (@c[:likely_legit] * 100.0 / @c[:would_block]).round(1)
           },
@@ -1829,7 +1857,7 @@ module RedmeShield
           test_requests: @c[:tests],
           real_path_skipped: @c[:real_path],
           overhead: { samples: n, p50_us: pick.call(0.5), p99_us: pick.call(0.99), max_us: n.zero? ? nil : sorted[-1].round(2) },
-          quarantine: { ips: @quarantine.size, scoped: @quarantine_scoped.size, ttl_ms: @quarantine_ttl_ms, shared: !@shared.nil? },
+          quarantine: { ips: @quarantine.size, scoped: @quarantine_scoped.size, ttl_ms: @quarantine_ttl_ms, shared: !@shared.nil?, evictions: @q_evicted },
           # Networks wider than a /64 that are quarantined now (the live ones, in this process)
           quarantine_wide: { '56' => @quarantine_wide.count { |k, exp| exp > now && k.end_with?('/56') }, '48' => @quarantine_wide.count { |k, exp| exp > now && k.end_with?('/48') } },
           crawlers: crawler_stats,
@@ -1845,7 +1873,8 @@ module RedmeShield
             signed_lists: cl[:signed_lists],
             clock_skew_s: cl[:skew_s],
             rejected_rules: @lists[:rejected],
-            dropped_events: @c[:dropped_events]
+            dropped_events: @c[:dropped_events],
+            dropped_probes: @c[:dropped_probes]
           },
           warnings: @warned.keys - ['rules_rejected'] # that one is a note, counted in cloud[:rejected_rules]
         }

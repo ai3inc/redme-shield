@@ -61,6 +61,10 @@ jobs:
         run: node bench/facts.mjs
       - name: Crawler snapshot guard (the three engines embed the same published-range snapshot)
         run: python3 tools/gen_crawlers.py --check
+      - name: Version sync guard (all five engines, CLI and manifests share the exact SDK version, wire tag and edition)
+        run: python3 tools/check_version_sync.py
+      - name: Static security guard (zero third-party deps, zero dangerous exec, zero hardcoded secrets, documented URL allowlist across all 5 languages)
+        run: python3 tools/security_static_check.py
       - name: Plans guard (the help of the five command lines shows the plans and prices of the README table)
         env:
           PHP_IMAGE: php:8.3-cli@sha256:a59cecda6bd7ba9b117d3f1047963fdd6e04f8a87012401831ef3caf44324f9a

@@ -313,6 +313,20 @@ REDME_SHIELD_MODE=observe      # 집계는 계속, 거절만 중지
 REDME_SHIELD_DISABLED=1        # 비상 스위치: 규칙·네트워크 없이 전부 통과
 ```
 
+#### 이벤트를 SIEM으로 보내기
+
+7.1.0부터 `formatEcs`가 이벤트를 [Elastic Common Schema](https://www.elastic.co/guide/en/ecs/8.11/index.html) 8.11 문서로 바꿔 줍니다. Wazuh 등급(`wazuh_rule_level`)도 함께 들어갑니다. 직접 전송하지는 않으니, 쓰고 있는 로그 수집기가 읽는 곳에 한 줄로 남기세요.
+
+```javascript
+import { redmeShield, formatEcs } from 'redme-shield';
+
+app.use(redmeShield({
+  onEvent: (e) => console.log(JSON.stringify(formatEcs(e, { service: 'billing-api' }))),
+}));
+```
+
+Python·Ruby는 `format_ecs(event, service=…)` / `RedmeShield.format_ecs(event, service: …)`, Go는 `FormatECS(ev, ECSOptions{Service: …})`, PHP는 `Shield::formatEcs($event, ['service' => …])`입니다. `maskIps`를 켜면 가린 주소는 `source.address`에만 들어가고 `source.ip`는 없습니다.
+
 ### 2. 프록시 구성 알려 주기
 
 클라이언트 주소는 그 값을 전달한 홉을 믿을 수 있을 때만 믿을 수 있습니다. 아무 설정이 없으면 직접 접속은 소켓 주소를 씁니다. 사설 주소의 프록시 뒤에서는 `X-Forwarded-For`의 맨 오른쪽 항목, 곧 내 프록시가 덧붙인 값을 씁니다. 그보다 왼쪽 값은 다른 사람이 쓴 것이므로 「주장」으로만 봅니다. 주장은 차단 범위를 전달된 클라이언트 한 명으로 좁히는 데 쓰입니다. 그래서 공유 프록시나 CDN 엣지를 거친 스캔 때문에 그 뒤의 사용자 전원이 막히지 않습니다. 하지만 주장을 신원으로 믿거나 허용 목록과 대조하지는 않고, 그 값만으로 주소를 차단하지도 않습니다.
@@ -349,7 +363,7 @@ app.use(redmeShield({
   isProtected: (req) => Boolean(req.user?.id),           // 검증된 로그인·유료 사용자: 차단 대신 알림
   allowPaths: ['/webhooks/', '/healthz'],                // 결제 웹훅, 헬스 체크: 모든 규칙 제외
   allowIps: ['203.0.113.0/24'],                          // 사무실, 모니터링, 자체 스캐너(아래 참고)
-  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, scanner_ua, burst, crawler_pass, cloud_degraded, …
+  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, quarantine_evicted, scanner_ua, burst, crawler_pass, cloud_degraded, …
 }));
 ```
 

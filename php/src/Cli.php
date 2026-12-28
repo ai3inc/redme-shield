@@ -907,7 +907,7 @@ final class Cli
         }
         $s = $this->engine($cwd, [], $o);
         $did = $s->tick();
-        $gc = $s->store()->gc();
+        $gc = $s->gc();
         if ($o['json']) {
             $this->say((string) json_encode($did + ['store' => $gc]));
         } else {

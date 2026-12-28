@@ -2438,5 +2438,90 @@ class TestProbeReportAddress(unittest.TestCase):
         self.assertEqual((len(n), [(r[0], r[6]) for r in records]), (1, [("recon_404", "198.51.100.42")]))
 
 
+class ReportQueueAndLogTests(unittest.TestCase):
+    def test_a_flood_of_one_kind_never_pushes_the_other_out(self):
+        def decoy(s, i):
+            s._record_probe("decoy_hit", "GET", "app.test", "/.env", "", 200, f"198.51.{i >> 8}.{i & 255}", "curl/8")
+
+        def recon(s, i):
+            s._record_probe("recon_404", "GET", "app.test", "/wp-login.php", "", 404, f"203.0.{i >> 8}.{i & 255}", "curl/8")
+
+        def count(items, stage):
+            return sum(1 for p in items if p["stage"] == stage)
+
+        s = paired_shield(seed="unit-test-seed-0123456789")
+        for i in range(10):
+            decoy(s, i)
+        for i in range(1000):
+            recon(s, i)
+        self.assertEqual(count(s._pending_probes.values(), "decoy_hit"), 10)
+        self.assertEqual(s.stats()["cloud"]["dropped_probes"], 754)
+        items = s._drain_probes()
+        self.assertEqual((len(items), count(items, "decoy_hit")), (100, 10))
+        self.assertEqual(s.stats()["cloud"]["dropped_probes"], 754 + 156)
+        s = paired_shield(seed="unit-test-seed-0123456789")
+        for i in range(1000):
+            decoy(s, i)
+        for i in range(200):
+            recon(s, i)
+        self.assertEqual((len(s._pending_probes), count(s._pending_probes.values(), "recon_404"), s._recon_probes), (256, 64, 64))
+        items = s._drain_probes()
+        self.assertEqual((len(items), count(items, "recon_404"), s._recon_probes), (100, 25, 0))
+        s = paired_shield(seed="unit-test-seed-0123456789")
+        for i in range(300):
+            recon(s, i)
+        for i in range(300):
+            decoy(s, i)
+        self.assertEqual((count(s._pending_probes.values(), "recon_404"), count(s._pending_probes.values(), "decoy_hit")), (64, 192))
+
+    def test_live_quarantine_eviction_visibility_and_rate_limit(self):
+        events, logs = [], []
+
+        def on_ev(ev):
+            # Must never deadlock when calling stats() inside on_event
+            _ = s.stats()
+            events.append(ev)
+
+        s = rs.Shield(seed="unit-test-seed-0123456789", on_event=on_ev, logger=lambda lv, msg, meta: logs.append(meta["code"]))
+        exp = time.monotonic() + 600.0
+        for i in range(2049):
+            s._scoped_quarantine[f"198.51.100.1|203.0.{i // 250}.{(i % 250) + 1}"] = exp
+        self.assertEqual(s.stats()["quarantine"]["evictions"], 0)
+        s._quarantine_ip("198.51.100.1", 600.0, "198.51.100.99")
+        self.assertEqual(s.stats()["quarantine"]["evictions"], 512)
+        ev_list = [e for e in events if e.get("type") == "quarantine_evicted"]
+        self.assertEqual(ev_list, [{"type": "quarantine_evicted", "count": 512, "table": "scoped"}])
+        self.assertTrue(any(e.get("type") == "log" and e.get("code") == "quarantine_evicted" for e in events))
+        # Second immediate eviction increments counter without spamming events
+        for i in range(600):
+            s._scoped_quarantine[f"198.51.100.2|203.1.{i // 250}.{(i % 250) + 1}"] = exp
+        s._quarantine_ip("198.51.100.2", 600.0, "198.51.100.98")
+        self.assertEqual(s.stats()["quarantine"]["evictions"], 1024)
+        self.assertEqual(len([e for e in events if e.get("type") == "quarantine_evicted"]), 1)
+
+    def test_no_control_or_direction_character_reaches_the_operator(self):
+        events = []
+        s = rs.Shield(mode="observe", mirage_mode="observe", on_event=events.append)
+        dirty = "/app/\u009b31m\u202e\u2066\u061c\r\n/.env"
+        s.decide_request("GET", dirty, client_ip="198.51.100.10", headers={"user-agent": "curl/8.0"})
+        ev = next(e for e in events if e.get("type") == "decoy_hit")
+        self.assertEqual(ev["path"], "/app/?31m?????/.env")
+        self.assertEqual(s.stats()["recent"][0]["path"], "/app/?31m?????/.env")
+        self.assertEqual(s.stats()["observe"]["top_paths"][0]["path"], "/app/?31m?????/.env")
+
+    def test_format_ecs_shared_vectors(self):
+        import redme_shield
+        self.assertIs(redme_shield.format_ecs, rs.format_ecs)
+        with open(os.path.join(os.path.dirname(__file__), "ecs_vectors.json"), encoding="utf-8") as fh:
+            cases = json.load(fh)["cases"]
+        for c in cases:
+            want = {**c["expect"], "redme_shield": {"edition": rs.EDITION, "sdk_version": rs.SDK_VERSION, **c["expect"]["redme_shield"]}}
+            self.assertEqual(rs.format_ecs(c["event"], **c["options"]), want, c["name"])
+        for odd in (None, "x", 7, {"type": 5, "path": {}, "ip": [], "count": True}):
+            self.assertEqual(rs.format_ecs(odd)["event"]["action"], "log")
+        # half of a surrogate pair cannot be written as UTF-8: it must not cost the whole log line
+        json.dumps(rs.format_ecs({"type": "decoy_hit", "path": "/a\udce2b"}), ensure_ascii=False).encode("utf-8")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -136,7 +136,7 @@ export interface ShieldOptions {
   quarantineTtlMs?: number;
   /** Lists received from the cloud are dropped after this long without a successful update (default 24 h, 0 = never). */
   listsMaxStaleMs?: number;
-  /** Refuse list updates that do not carry a valid response signature (default false). */
+  /** Refuse list updates that do not carry a valid response signature (default true since 6.4.1; set false to allow unsigned lists). */
   requireSignedLists?: boolean;
   /** `'off'` ignores the plan and policy a paired rule server sends (also `REDME_SHIELD_POLICY=off`). */
   policy?: 'on' | 'off';
@@ -193,7 +193,7 @@ export interface ShieldOptions {
 }
 
 export interface ShieldLocalEvent {
-  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'scanner_ua' | 'headless_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'lists_expired' | 'protected_hit' | 'log';
+  type: 'decoy_hit' | 'canary_trip' | 'canary_seen' | 'quarantine' | 'quarantine_evicted' | 'scanner_ua' | 'headless_ua' | 'burst' | 'crawler_pass' | 'crawler_verified' | 'cloud_degraded' | 'cloud_recovered' | 'cloud_paused' | 'policy_rejected' | 'lists_expired' | 'protected_hit' | 'log';
   [key: string]: unknown;
 }
 
@@ -224,7 +224,7 @@ export interface ShieldStats {
   testRequests: number;
   /** Self-measured decision time, sampled 1 in 32 requests, in microseconds. */
   overhead: { samples: number; p50Us: number | null; p99Us: number | null; maxUs: number | null };
-  quarantine: { ips: number; scoped: number; ttlMs: number };
+  quarantine: { ips: number; scoped: number; ttlMs: number; evictions: number };
   /** /56 and /48 networks that are quarantined whole at this moment (see `quarantineWiden`). */
   quarantineWide: { 56: number; 48: number };
   /** Known crawlers: what is in use, and how many requests matched a rule and were let through. */
@@ -253,6 +253,7 @@ export interface ShieldStats {
     clockSkewS: number | null;
     rejectedRules: number;
     droppedEvents: number;
+    droppedProbes: number;
     /** Plan and policy received from the rule server: what is in force and what did not pass the local checks. */
     policy: {
       enabled: boolean;
@@ -396,6 +397,48 @@ export interface PolicyReport {
 
 /** Checks the plan and policy keys of a rules document the way the engine does, without applying anything. */
 export function inspectPolicy(doc: unknown, options?: { signed?: boolean; now?: number; rev?: number | null; enabled?: Set<string> | null }): PolicyReport;
+
+/** Options for `formatEcs()`. */
+export interface EcsOptions {
+  host?: string;
+  service?: string;
+  at?: string;
+}
+
+/** Elastic Common Schema (ECS 8.11.0) + Wazuh document produced by `formatEcs()`. */
+export interface EcsDocument {
+  '@timestamp': string;
+  ecs: { version: '8.11.0' };
+  event: {
+    kind: 'alert' | 'event';
+    category: string[];
+    type: string[];
+    module: 'redme_shield';
+    dataset: 'redme_shield.event';
+    action: string;
+    severity: number;
+  };
+  rule: { id: string; ruleset: 'redme-shield' };
+  source?: { address: string; ip?: string };
+  url?: { path: string };
+  host?: { name: string };
+  service?: { name: string };
+  message?: string;
+  redme_shield: {
+    edition: 'pro' | 'oss';
+    sdk_version: string;
+    crawler?: string;
+    count?: number;
+    table?: string;
+    section?: string;
+    reason?: string;
+  };
+  wazuh_rule_level: number;
+  tags: string[];
+}
+
+/** Formats a local `onEvent` / `stats().recent` entry as an ECS 8.11.0 + Wazuh JSON object (pure, offline, zero I/O). */
+export function formatEcs(event: ShieldLocalEvent | Record<string, unknown>, options?: EcsOptions): EcsDocument;
 
 export function redmeShield(opts?: ShieldOptions): ShieldExpressMiddleware;
 /** Build a 5-minute HMAC-signed `x-redme-shield-bypass` header (`v1.<ts>.<hmac>`) without sending the raw secret. */

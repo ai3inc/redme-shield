@@ -1,0 +1,543 @@
+{
+ "description": "formatEcs in every engine: the same event gives the same document. `redme_shield.edition` and `redme_shield.sdk_version` are the engine's own and are added by the tests.",
+ "cases": [
+  {
+   "name": "a canary that came back",
+   "event": {
+    "type": "canary_trip",
+    "ip": "203.0.113.10",
+    "path": "/api/login",
+    "rule": "planted:crm-admin"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z",
+    "host": "edge-01",
+    "service": "billing-api"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "alert",
+     "category": [
+      "intrusion_detection"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "canary_trip",
+     "severity": 12
+    },
+    "rule": {
+     "id": "planted:crm-admin",
+     "ruleset": "redme-shield"
+    },
+    "source": {
+     "address": "203.0.113.10",
+     "ip": "203.0.113.10"
+    },
+    "url": {
+     "path": "/api/login"
+    },
+    "host": {
+     "name": "edge-01"
+    },
+    "service": {
+     "name": "billing-api"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 12,
+    "tags": [
+     "redme-shield",
+     "redme-shield-canary_trip"
+    ]
+   }
+  },
+  {
+   "name": "a quarantine is a refusal, IPv6",
+   "event": {
+    "type": "quarantine",
+    "ip": "2001:db8::7",
+    "path": "/.env",
+    "rule": "env"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "alert",
+     "category": [
+      "intrusion_detection"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "quarantine",
+     "severity": 10
+    },
+    "rule": {
+     "id": "env",
+     "ruleset": "redme-shield"
+    },
+    "source": {
+     "address": "2001:db8::7",
+     "ip": "2001:db8::7"
+    },
+    "url": {
+     "path": "/.env"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 10,
+    "tags": [
+     "redme-shield",
+     "redme-shield-quarantine"
+    ]
+   }
+  },
+  {
+   "name": "a masked address is not an IP",
+   "event": {
+    "type": "decoy_hit",
+    "ip": "198.51.100.x",
+    "path": "/.env",
+    "rule": "env"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "alert",
+     "category": [
+      "intrusion_detection"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "decoy_hit",
+     "severity": 8
+    },
+    "rule": {
+     "id": "env",
+     "ruleset": "redme-shield"
+    },
+    "source": {
+     "address": "198.51.100.x"
+    },
+    "url": {
+     "path": "/.env"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 8,
+    "tags": [
+     "redme-shield",
+     "redme-shield-decoy_hit"
+    ]
+   }
+  },
+  {
+   "name": "a masked IPv6 address is not an IP",
+   "event": {
+    "type": "decoy_hit",
+    "ip": "2001:db8:1::x",
+    "rule": "env"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "alert",
+     "category": [
+      "intrusion_detection"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "decoy_hit",
+     "severity": 8
+    },
+    "rule": {
+     "id": "env",
+     "ruleset": "redme-shield"
+    },
+    "source": {
+     "address": "2001:db8:1::x"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 8,
+    "tags": [
+     "redme-shield",
+     "redme-shield-decoy_hit"
+    ]
+   }
+  },
+  {
+   "name": "control characters, separators and direction marks",
+   "event": {
+    "type": "decoy_hit",
+    "ip": "198.51.100.7",
+    "path": "/.env\u009b31m\u202efake\r\n\u2028\u2066\u061c\ud55c\uae00",
+    "rule": "env"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "alert",
+     "category": [
+      "intrusion_detection"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "decoy_hit",
+     "severity": 8
+    },
+    "rule": {
+     "id": "env",
+     "ruleset": "redme-shield"
+    },
+    "source": {
+     "address": "198.51.100.7",
+     "ip": "198.51.100.7"
+    },
+    "url": {
+     "path": "/.env?31m?fake?????\ud55c\uae00"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 8,
+    "tags": [
+     "redme-shield",
+     "redme-shield-decoy_hit"
+    ]
+   }
+  },
+  {
+   "name": "a long path is cut by characters",
+   "event": {
+    "type": "scanner_ua",
+    "path": "/\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00",
+    "rule": "ua"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "alert",
+     "category": [
+      "intrusion_detection"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "scanner_ua",
+     "severity": 6
+    },
+    "rule": {
+     "id": "ua",
+     "ruleset": "redme-shield"
+    },
+    "url": {
+     "path": "/\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00\uac00"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 6,
+    "tags": [
+     "redme-shield",
+     "redme-shield-scanner_ua"
+    ]
+   }
+  },
+  {
+   "name": "a full quarantine table",
+   "event": {
+    "type": "quarantine_evicted",
+    "count": 1024,
+    "table": "ips"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "alert",
+     "category": [
+      "intrusion_detection"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "quarantine_evicted",
+     "severity": 10
+    },
+    "rule": {
+     "id": "quarantine_evicted",
+     "ruleset": "redme-shield"
+    },
+    "redme_shield": {
+     "count": 1024,
+     "table": "ips"
+    },
+    "wazuh_rule_level": 10,
+    "tags": [
+     "redme-shield",
+     "redme-shield-quarantine_evicted"
+    ]
+   }
+  },
+  {
+   "name": "a crawler that was let through",
+   "event": {
+    "type": "crawler_pass",
+    "ip": "66.249.66.1",
+    "path": "/.env",
+    "rule": "env",
+    "crawler": "googlebot"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "event",
+     "category": [
+      "web"
+     ],
+     "type": [
+      "access"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "crawler_pass",
+     "severity": 3
+    },
+    "rule": {
+     "id": "env",
+     "ruleset": "redme-shield"
+    },
+    "source": {
+     "address": "66.249.66.1",
+     "ip": "66.249.66.1"
+    },
+    "url": {
+     "path": "/.env"
+    },
+    "redme_shield": {
+     "crawler": "googlebot"
+    },
+    "wazuh_rule_level": 3,
+    "tags": [
+     "redme-shield",
+     "redme-shield-crawler_pass"
+    ]
+   }
+  },
+  {
+   "name": "a policy section that was not taken",
+   "event": {
+    "type": "policy_rejected",
+    "section": "crawlers",
+    "reason": "bad_type"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "event",
+     "category": [
+      "configuration"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "policy_rejected",
+     "severity": 6
+    },
+    "rule": {
+     "id": "policy_rejected",
+     "ruleset": "redme-shield"
+    },
+    "redme_shield": {
+     "section": "crawlers",
+     "reason": "bad_type"
+    },
+    "wazuh_rule_level": 6,
+    "tags": [
+     "redme-shield",
+     "redme-shield-policy_rejected"
+    ]
+   }
+  },
+  {
+   "name": "a log line keeps its code",
+   "event": {
+    "type": "log",
+    "level": "warn",
+    "code": "no_seed",
+    "message": " said once "
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "event",
+     "category": [
+      "configuration"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "log",
+     "severity": 3
+    },
+    "rule": {
+     "id": "no_seed",
+     "ruleset": "redme-shield"
+    },
+    "message": "said once",
+    "redme_shield": {},
+    "wazuh_rule_level": 3,
+    "tags": [
+     "redme-shield",
+     "redme-shield-log"
+    ]
+   }
+  },
+  {
+   "name": "an unknown event",
+   "event": {
+    "type": "Some Thing!"
+   },
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "event",
+     "category": [
+      "configuration"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "something",
+     "severity": 3
+    },
+    "rule": {
+     "id": "something",
+     "ruleset": "redme-shield"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 3,
+    "tags": [
+     "redme-shield",
+     "redme-shield-something"
+    ]
+   }
+  },
+  {
+   "name": "an empty event",
+   "event": {},
+   "options": {
+    "at": "2026-12-28T12:00:00Z"
+   },
+   "expect": {
+    "@timestamp": "2026-12-28T12:00:00Z",
+    "ecs": {
+     "version": "8.11.0"
+    },
+    "event": {
+     "kind": "event",
+     "category": [
+      "configuration"
+     ],
+     "type": [
+      "info"
+     ],
+     "module": "redme_shield",
+     "dataset": "redme_shield.event",
+     "action": "log",
+     "severity": 3
+    },
+    "rule": {
+     "id": "log",
+     "ruleset": "redme-shield"
+    },
+    "redme_shield": {},
+    "wazuh_rule_level": 3,
+    "tags": [
+     "redme-shield",
+     "redme-shield-log"
+    ]
+   }
+  }
+ ]
+}

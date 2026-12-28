@@ -313,6 +313,20 @@ REDME_SHIELD_MODE=observe      # 数えるのは続け、拒否だけを止め�
 REDME_SHIELD_DISABLED=1        # 緊急スイッチ: すべて素通しにします。ルールも通信もなし
 ```
 
+#### イベントを SIEM に送る
+
+7.1.0 から、`formatEcs` がイベントを [Elastic Common Schema](https://www.elastic.co/guide/en/ecs/8.11/index.html) 8.11 のドキュメントに変換します。Wazuh のレベル(`wazuh_rule_level`)も入ります。送信はしないので、お使いのログ収集ツールが読む場所に 1 行で書き出してください。
+
+```javascript
+import { redmeShield, formatEcs } from 'redme-shield';
+
+app.use(redmeShield({
+  onEvent: (e) => console.log(JSON.stringify(formatEcs(e, { service: 'billing-api' }))),
+}));
+```
+
+Python・Ruby は `format_ecs(event, service=…)` / `RedmeShield.format_ecs(event, service: …)`、Go は `FormatECS(ev, ECSOptions{Service: …})`、PHP は `Shield::formatEcs($event, ['service' => …])` です。`maskIps` を有効にすると、伏せたアドレスは `source.address` だけに入り、`source.ip` は付きません。
+
 ### 2. プロキシ構成を宣言する
 
 クライアントのアドレスは、それを伝えたホップを信頼できる範囲でしか、信頼できません。設定がない場合、Shield は、直接接続のクライアントにはソケットのアドレスを使います。プライベートアドレスのプロキシの背後では、`X-Forwarded-For` の一番右のエントリ、つまり自社のプロキシが追記した値を使います。それより左の値は、ほかの誰かが書いたものなので、Shield は「申告」として扱います。申告は、ブロックの範囲を、転送されてきた個々のクライアントに絞るために使います。そのため、共有プロキシや CDN のエッジ経由のスキャンで、その背後の全員が締め出されることはありません。ただし、申告を身元として信頼することも、許可リストに載せることも、申告だけでアドレスをブロックすることもありません。
@@ -349,7 +363,7 @@ app.use(redmeShield({
   isProtected: (req) => Boolean(req.user?.id),           // 検証済みのログイン中・有料ユーザー: 報告のみで、ブロックはしない
   allowPaths: ['/webhooks/', '/healthz'],                // 決済の Webhook、ヘルスチェック: すべてのルールの対象外
   allowIps: ['203.0.113.0/24'],                          // オフィス、監視、自社のスキャナー(下の注を参照)
-  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, scanner_ua, burst, crawler_pass, cloud_degraded, …
+  onEvent: (e) => log.warn('redme-shield', e),           // decoy_hit, canary_trip, canary_seen, quarantine, quarantine_evicted, scanner_ua, burst, crawler_pass, cloud_degraded, …
 }));
 ```
 

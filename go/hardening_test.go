@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
@@ -1467,5 +1468,152 @@ func TestSentByBrowserOnlyForTheFormABrowserWrites(t *testing.T) {
 	}
 	if agree < 2000 {
 		t.Fatalf("only %d of the random Origins had the form: the test does not reach it", agree)
+	}
+}
+
+func TestLiveQuarantineEvictionVisibilityAndUAQuarterDrop(t *testing.T) {
+	var events []Event
+	var s *Shield
+	s = NewWithOptions(Options{
+		Seed:            "unit-test-seed-0123456789",
+		QuarantineScope: "ip+ua",
+		OnEvent: func(ev Event) {
+			// Verify calling Stats() inside OnEvent never deadlocks
+			_ = s.Stats()
+			events = append(events, ev)
+		},
+	})
+
+	exp := time.Now().Add(10 * time.Minute)
+	s.mu.Lock()
+	for i := 0; i < 2049; i++ {
+		s.uaQ[fmt.Sprintf("198.51.100.%d|ua~%04d", (i%200)+1, i)] = exp
+	}
+	s.mu.Unlock()
+
+	if got := s.Stats().Quarantine.Evictions; got != 0 {
+		t.Fatalf("expected 0 initial evictions, got %d", got)
+	}
+	s.quarantineKey(netip.MustParseAddr("198.51.100.99"), netip.Addr{}, "ua~trigger", 10*time.Minute)
+	st := s.Stats()
+	if st.Quarantine.Evictions != 512 {
+		t.Fatalf("expected 512 live uaQ evictions (quarter drop, not full wipe), got %d", st.Quarantine.Evictions)
+	}
+	if st.Quarantine.Scoped < 1500 {
+		t.Fatalf("expected remaining live uaQ entries preserved (~1538), got %d", st.Quarantine.Scoped)
+	}
+	evCount := 0
+	for _, ev := range events {
+		if ev.Type == "quarantine_evicted" {
+			evCount++
+			if ev.Count != 512 || ev.Table != "scoped" {
+				t.Fatalf("unexpected quarantine_evicted event: %+v", ev)
+			}
+		}
+	}
+	if evCount != 1 {
+		t.Fatalf("expected 1 quarantine_evicted event, got %d", evCount)
+	}
+}
+
+func TestPlainPathStripsC1AndUnicodeBidi(t *testing.T) {
+	dirty := "/admin\u009b31m\u202e\u2066\u061c\r\n/한글"
+	if got, want := plainPath(dirty), "/admin?31m?????/한글"; got != want {
+		t.Fatalf("plainPath(%q) = %q, want %q", dirty, got, want)
+	}
+	for in, want := range map[string]string{
+		"/a\x9b31m":              "/a?31m", // a lone byte an 8-bit terminal takes for a control sequence
+		"/a\u202eb\x9b\xffc":     "/a?b??c",
+		"/a\u2028b":              "/a?b",
+		"/한글 \U0001f600 ok":      "/한글 \U0001f600 ok",
+		"/cut\xed\x95":           "/cut??",
+		"/replacement \ufffd ok": "/replacement \ufffd ok",
+	} {
+		if got := plainPath(in); got != want {
+			t.Fatalf("plainPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if n := testing.AllocsPerRun(100, func() { plainPath("/an/ordinary/path") }); n != 0 {
+		t.Fatalf("an ordinary path costs %v allocations", n)
+	}
+	var events []Event
+	s := NewWithOptions(Options{
+		Mode:       "observe",
+		MirageMode: "observe",
+		OnEvent:    func(ev Event) { events = append(events, ev) },
+	})
+	r := httptest.NewRequest("GET", "http://app.example.com/", nil)
+	r.URL.Path = "/app/\u009b31m\u202e\u2066\u061c\r\n/.env"
+	r.RemoteAddr = "198.51.100.10:12345"
+	r.Header.Set("User-Agent", "curl/8.0")
+	s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })).ServeHTTP(httptest.NewRecorder(), r)
+	found := false
+	for _, ev := range events {
+		if ev.Type == "decoy_hit" {
+			found = true
+			if ev.Path != "/app/?31m?????/.env" {
+				t.Fatalf("event path = %q, want %q", ev.Path, "/app/?31m?????/.env")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected decoy_hit event")
+	}
+	st := s.Stats()
+	if len(st.Observe.TopPaths) == 0 || st.Observe.TopPaths[0].Path != "/app/?31m?????/.env" {
+		t.Fatalf("Observe.TopPaths = %+v", st.Observe.TopPaths)
+	}
+}
+
+func TestFormatECSSharedVectors(t *testing.T) {
+	raw, err := os.ReadFile("../tests/ecs_vectors.json")
+	if err != nil {
+		t.Fatalf("read ecs_vectors.json: %v", err)
+	}
+	var doc struct {
+		Cases []struct {
+			Name    string         `json:"name"`
+			Event   map[string]any `json:"event"`
+			Options struct {
+				Host    string `json:"host"`
+				Service string `json:"service"`
+				At      string `json:"at"`
+			} `json:"options"`
+			Expect map[string]any `json:"expect"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal ecs_vectors.json: %v", err)
+	}
+	str := func(m map[string]any, k string) string {
+		if v, ok := m[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	for _, c := range doc.Cases {
+		ev := Event{
+			Type:    str(c.Event, "type"),
+			IP:      str(c.Event, "ip"),
+			Path:    str(c.Event, "path"),
+			Rule:    str(c.Event, "rule"),
+			Crawler: str(c.Event, "crawler"),
+			Section: str(c.Event, "section"),
+			Reason:  str(c.Event, "reason"),
+			Table:   str(c.Event, "table"),
+			Message: str(c.Event, "message"),
+			Code:    str(c.Event, "code"),
+		}
+		if n, ok := c.Event["count"].(float64); ok {
+			ev.Count = int(n)
+		}
+		got := FormatECS(ev, ECSOptions{Host: c.Options.Host, Service: c.Options.Service, At: c.Options.At})
+		gotB, _ := json.Marshal(got)
+		own := c.Expect["redme_shield"].(map[string]any)
+		own["edition"], own["sdk_version"] = Edition, SDKVersion
+		wantB, _ := json.Marshal(c.Expect)
+		if string(gotB) != string(wantB) {
+			t.Fatalf("%s:\n got: %s\nwant: %s", c.Name, string(gotB), string(wantB))
+		}
 	}
 }
