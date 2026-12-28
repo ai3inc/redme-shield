@@ -28,8 +28,10 @@ final class Shield
 {
     /** Wire-compatible family tag sent in payloads. */
     public const VERSION = '6-oss';
+    /** Which engine this is: 'oss' (MIT open-source package). */
+    public const EDITION = 'oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '7.0.1';
+    public const SDK_VERSION = '7.1.0';
 
     // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
     // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed
@@ -2837,6 +2839,23 @@ final class Shield
             $this->store->set($key, $value, $ttlS);
         } catch (\Throwable $e) {
             $this->storeFail($e);
+            return;
+        }
+        $this->noteStoreEvictions();
+    }
+
+    private function noteStoreEvictions(): void
+    {
+        if (!($this->store instanceof FileStore)) {
+            return;
+        }
+        $ev = $this->store->takeQuarantineEvicted();
+        if ($ev <= 0) {
+            return;
+        }
+        $this->bump('c', 'quarantineEvictions', $ev);
+        if ($this->log('warn', 'quarantine_evicted', "Quarantine store reached its capacity; {$ev} live quarantine entries were evicted to keep disk usage bounded.", 300000)) {
+            $this->notify(['type' => 'quarantine_evicted', 'count' => $ev, 'table' => 'store']);
         }
     }
 
@@ -2852,7 +2871,7 @@ final class Shield
     private function supd(string $key, callable $fn, int $ttlS)
     {
         try {
-            return $this->store->update($key, $fn, $ttlS);
+            $res = $this->store->update($key, $fn, $ttlS);
         } catch (\Throwable $e) {
             $this->storeFail($e);
             try {
@@ -2861,6 +2880,8 @@ final class Shield
                 return null;
             }
         }
+        $this->noteStoreEvictions();
+        return $res;
     }
 
     private function notify(array $evt): void
@@ -3092,11 +3113,20 @@ final class Shield
         }
     }
 
-    /** A path as it is handed to callbacks and shown by stats(): control characters (0x00-0x1f, 0x7f) become `?`. */
+    /**
+     * A path as it is handed to callbacks and shown by stats(). What must not reach a terminal or a log viewer from a
+     * request becomes `?`: C0 and C1 control characters, line and paragraph separators, the marks that turn the
+     * reading direction, and every byte that is not UTF-8 (one of those must not switch the rest of this off).
+     */
     private static function plainPath(string $path): string
     {
-        $t = preg_replace('/[\x00-\x1f\x7f]/', '?', $path);
-        return is_string($t) ? $t : '';
+        if (!preg_match('/[^\x20-\x7e]/', $path)) {
+            return $path;
+        }
+        if (!preg_match('//u', $path)) {
+            $path = (string) preg_replace('/(?:[\x00-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})(*SKIP)(*FAIL)|./s', '?', $path);
+        }
+        return (string) preg_replace('/[\x{00}-\x{1f}\x{7f}-\x{9f}\x{061c}\x{200e}\x{200f}\x{2028}-\x{202e}\x{2066}-\x{2069}]/u', '?', $path);
     }
 
     /** An address as it is shown when maskIps is on: the last group of an IPv4 address and the end of an IPv6 address left out. */
@@ -3162,7 +3192,7 @@ final class Shield
         arsort($top);
         $topPaths = [];
         foreach (array_slice($top, 0, 10, true) as $p => $k) {
-            $topPaths[] = ['path' => (string) $p, 'n' => is_numeric($k) ? (int) $k : 0];
+            $topPaths[] = ['path' => self::plainPath((string) $p), 'n' => is_numeric($k) ? (int) $k : 0];
         }
         $now = $this->nowMs();
         $cv = (array) ($d['cv'] ?? []);
@@ -3202,12 +3232,12 @@ final class Shield
             'allowlisted' => $n($c, 'allowlisted'),
             'testRequests' => $n($c, 'tests'),
             'realPathSkipped' => $n($c, 'realPath'),
-            'quarantine' => ['ttlMs' => $this->quarantineTtlMs],
+            'quarantine' => ['ttlMs' => $this->quarantineTtlMs, 'evictions' => $n($c, 'quarantineEvictions')],
             // Entries that hold a whole /56 or /48 (see quarantineIp), as far as the index kept for it knows.
             'quarantineWide' => $this->wideStats(),
             'crawlers' => $this->crawlerStats($d),
             'clientIp' => ['explicit' => $this->explicitProxy, 'trustProxy' => $this->trustProxy, 'hops' => $this->trustProxyHops, 'trustedProxies' => $this->trustedProxies ? $this->trustedProxies->size() : 0, 'header' => $this->clientIpHeader !== '' ? $this->clientIpHeader : null],
-            'cloud' => $this->cloudStats($n($c, 'droppedEvents')),
+            'cloud' => $this->cloudStats($n($c, 'droppedEvents'), $n($c, 'droppedProbes')),
             // `rules_rejected` is a note, counted in cloud.rejectedRules.
             'warnings' => array_values(array_diff(array_map('strval', array_keys($this->warnedDoc())), ['rules_rejected'])),
         ];
@@ -4339,17 +4369,38 @@ final class Shield
         $this->out = ['probes' => [], 'events' => []];
         $now = $this->nowMs();
         $dropped = 0;
-        $this->supd('cloud/out', static function ($cur) use ($out, $now, &$dropped) {
+        $droppedProbes = 0;
+        $this->supd('cloud/out', static function ($cur) use ($out, $now, &$dropped, &$droppedProbes) {
             $dropped = 0;
+            $droppedProbes = 0;
             $cur = (is_array($cur) ? $cur : []) + ['probes' => [], 'events' => [], 'evSeen' => [], 'evTokens' => 20, 'evRefill' => $now];
+            $recon = 0;
+            foreach ($cur['probes'] as $pv) {
+                $recon += ($pv['stage'] ?? '') === 'recon_404' ? 1 : 0;
+            }
             foreach ($out['probes'] as $key => $item) {
                 if (isset($cur['probes'][$key])) {
                     $cur['probes'][$key]['n'] += $item['n'];
                     continue;
                 }
+                // When the queue is full, reports of unknown paths (`recon_404`) keep a quarter of it and the rest keeps
+                // three quarters: a flood of one kind never pushes the other one out. A report of the kind that is over
+                // its part is dropped; otherwise it takes the place of the oldest one of the other kind.
+                $isRecon = ($item['stage'] ?? '') === 'recon_404';
                 if (count($cur['probes']) >= 256) {
-                    array_shift($cur['probes']);
+                    $droppedProbes++;
+                    if ($isRecon ? $recon >= 64 : $recon <= 64) {
+                        continue;
+                    }
+                    foreach ($cur['probes'] as $pk => $pv) {
+                        if ((($pv['stage'] ?? '') === 'recon_404') !== $isRecon) {
+                            unset($cur['probes'][$pk]);
+                            break;
+                        }
+                    }
+                    $recon -= $isRecon ? 0 : 1;
                 }
+                $recon += $isRecon ? 1 : 0;
                 $cur['probes'][$key] = $item;
             }
             foreach ($out['events'] as $e) {
@@ -4384,6 +4435,9 @@ final class Shield
         if ($dropped) {
             $this->bump('c', 'droppedEvents', $dropped);
         }
+        if ($droppedProbes) {
+            $this->bump('c', 'droppedProbes', $droppedProbes);
+        }
         $this->bgWanted = true;
     }
 
@@ -4406,10 +4460,20 @@ final class Shield
         if ($due) {
             try {
                 $this->store->gc();
+                $this->noteStoreEvictions();
             } catch (\Throwable $e) {
                 $this->storeFail($e);
             }
         }
+    }
+
+    /** Cleans the store now, and counts and reports what had to be given up. Returns what the store says it did. */
+    public function gc(): array
+    {
+        $res = $this->store->gc();
+        $this->noteStoreEvictions();
+        $this->flush();
+        return is_array($res) ? $res : [];
     }
 
     /**
@@ -4429,6 +4493,7 @@ final class Shield
             }
             $this->cleanStore();
             if (!$this->cloudEnabled) {
+                $this->flush();
                 return $did;
             }
             $now = $this->nowMs();
@@ -4439,6 +4504,7 @@ final class Shield
             }, 30);
             if ($busy) {
                 $did['busy'] = true;
+                $this->flush();
                 return $did;
             }
             $this->cloudDoc = null;
@@ -4463,7 +4529,17 @@ final class Shield
             $out = $this->sget('cloud/out');
             $out = is_array($out) ? $out : [];
             if (!$failed && !empty($out['probes']) && $this->cloudReady() && $this->nowMs() - $cl['probesAt'] >= 3000) {
-                $items = array_slice(array_values($out['probes']), 0, 100);
+                $items = array_values($out['probes']);
+                $total = count($items);
+                if ($total > 100) {
+                    // One call carries 100 lines: a quarter of them is for unknown paths when there are that many.
+                    $isRecon = static function ($p) { return ($p['stage'] ?? '') === 'recon_404'; };
+                    $recon = array_values(array_filter($items, $isRecon));
+                    $rest = array_values(array_filter($items, static function ($p) use ($isRecon) { return !$isRecon($p); }));
+                    $rest = array_slice($rest, 0, 100 - min(count($recon), 25));
+                    $items = array_merge($rest, array_slice($recon, 0, 100 - count($rest)));
+                    $this->bump('c', 'droppedProbes', $total - count($items));
+                }
                 $this->supd('cloud/out', static function ($cur) {
                     if (is_array($cur)) {
                         $cur['probes'] = [];
@@ -4475,6 +4551,7 @@ final class Shield
                     $this->signedCall('POST', '/v1/probes', (string) json_encode(['items' => $items], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE));
                     $did['probes'] = count($items);
                 } catch (\Throwable $e) {
+                    $this->bump('c', 'droppedProbes', count($items));
                     $failed = true;
                 }
             }
@@ -4692,7 +4769,107 @@ final class Shield
         ];
     }
 
-    private function cloudStats(int $dropped): array
+    /**
+     * What each event becomes in a SIEM: [severity, category, type]. Categories and types are pairs that the Elastic
+     * Common Schema 8.11 allows together. An event that is not listed is a notice (3, configuration, info).
+     */
+    private const ECS_KINDS = [
+        'canary_trip' => [12, 'intrusion_detection', 'info'],
+        'quarantine' => [10, 'intrusion_detection', 'info'],
+        'quarantine_evicted' => [10, 'intrusion_detection', 'info'],
+        'decoy_hit' => [8, 'intrusion_detection', 'info'],
+        'canary_seen' => [8, 'intrusion_detection', 'info'],
+        'burst' => [8, 'intrusion_detection', 'info'],
+        'refused' => [6, 'intrusion_detection', 'denied'],
+        'scanner_ua' => [6, 'intrusion_detection', 'info'],
+        'headless_ua' => [6, 'intrusion_detection', 'info'],
+        'protected_hit' => [6, 'intrusion_detection', 'info'],
+        'policy_rejected' => [6, 'configuration', 'info'],
+        'lists_expired' => [6, 'configuration', 'info'],
+        'cloud_degraded' => [6, 'configuration', 'info'],
+        'crawler_pass' => [3, 'web', 'access'],
+        'crawler_verified' => [3, 'web', 'access'],
+    ];
+
+    /** The first $max characters of a text, safe to show, without spaces around it. */
+    private static function ecsText($v, int $max = 120): string
+    {
+        if (!is_string($v)) {
+            return '';
+        }
+        $s = self::plainPath(substr($v, 0, $max * 4)); // UTF-8 from here on
+        return trim(preg_match('/^.{0,' . $max . '}/us', $s, $m) ? $m[0] : '', ' ');
+    }
+
+    /**
+     * An `onEvent` / `stats()['recent']` entry as an Elastic Common Schema (ECS 8.11.0) document with a Wazuh level.
+     * Nothing is sent or written: hand the result to the log shipper you already have.
+     */
+    public static function formatEcs(array $event, array $opts = []): array
+    {
+        $text = static function (string $k, int $max = 120) use ($event): string {
+            return self::ecsText($event[$k] ?? null, $max);
+        };
+        $first = static function (string ...$all): string {
+            foreach ($all as $s) {
+                if ($s !== '') {
+                    return $s;
+                }
+            }
+            return '';
+        };
+        $action = $first((string) preg_replace('/[^a-z0-9_.-]/', '', strtolower($text('type', 64))), 'log');
+        [$severity, $category, $type] = self::ECS_KINDS[$action] ?? [3, 'configuration', 'info'];
+        $doc = [
+            '@timestamp' => $first(self::ecsText($opts['at'] ?? null, 64), $text('at', 64), gmdate('Y-m-d\TH:i:s\Z')),
+            'ecs' => ['version' => '8.11.0'],
+            'event' => [
+                'kind' => $category === 'intrusion_detection' ? 'alert' : 'event',
+                'category' => [$category],
+                'type' => [$type],
+                'module' => 'redme_shield',
+                'dataset' => 'redme_shield.event',
+                'action' => $action,
+                'severity' => $severity,
+            ],
+            'rule' => ['id' => $first($text('rule'), $text('code'), $action), 'ruleset' => 'redme-shield'],
+        ];
+        // `source.ip` only takes an address; a masked one goes to `source.address` alone.
+        $address = $text('ip', 64);
+        if ($address !== '') {
+            $doc['source'] = ['address' => $address];
+            if (filter_var($address, FILTER_VALIDATE_IP) !== false) {
+                $doc['source']['ip'] = $address;
+            }
+        }
+        if ($text('path') !== '') {
+            $doc['url'] = ['path' => $text('path')];
+        }
+        foreach (['host', 'service'] as $k) {
+            $name = self::ecsText($opts[$k] ?? null, 128);
+            if ($name !== '') {
+                $doc[$k] = ['name' => $name];
+            }
+        }
+        if ($text('message', 240) !== '') {
+            $doc['message'] = $text('message', 240);
+        }
+        $own = ['edition' => self::EDITION, 'sdk_version' => self::SDK_VERSION];
+        if (is_int($event['count'] ?? null) && $event['count'] > 0) {
+            $own['count'] = $event['count'];
+        }
+        foreach (['crawler' => 64, 'table' => 32, 'section' => 64, 'reason' => 120] as $k => $max) {
+            if ($text($k, $max) !== '') {
+                $own[$k] = $text($k, $max);
+            }
+        }
+        $doc['redme_shield'] = $own;
+        $doc['wazuh_rule_level'] = $severity;
+        $doc['tags'] = ['redme-shield', 'redme-shield-' . $action];
+        return $doc;
+    }
+
+    private function cloudStats(int $dropped, int $droppedProbes = 0): array
     {
         $cl = $this->cloud();
         $now = $this->nowMs();
@@ -4712,6 +4889,7 @@ final class Shield
             'clockSkewS' => is_numeric($cl['skewS']) ? (int) $cl['skewS'] : null,
             'rejectedRules' => $l !== null && is_numeric($l->meta['rejected']) ? (int) $l->meta['rejected'] : 0,
             'droppedEvents' => $dropped,
+            'droppedProbes' => $droppedProbes,
             'background' => $this->background,
             'lastTickAgoS' => $num($cl['lastTick']) > 0 ? (int) round(($now - $num($cl['lastTick'])) / 1000) : null,
         ];

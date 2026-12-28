@@ -881,7 +881,7 @@ test('CLI: help shows the three plans of the README with their prices and the po
         foreach (['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'] as $want) {
             T::ok(strpos($h, $want) !== false, $want);
         }
-        T::eq(strpos($h, 'Redme Shield CLI v7.0.1 (PHP) — open-source AI hacking shield'), 0);
+        T::eq(strpos($h, 'Redme Shield CLI v7.1.0 (PHP) — open-source AI hacking shield'), 0);
         T::ok(strpos($h, "\n  Latest prices: https://redme.ai\n\n") !== false);
         $end = "\n\nCloud connection: see https://redme.ai";
         T::eq(substr_compare(rtrim($h), $end, -strlen($end)), 0, 'the help ends with the pointer');
@@ -3498,5 +3498,173 @@ test('canary: a planted canary is derived from the seed of the project and writt
     } finally {
         rm_rf($dir);
     }
+});
+
+test('a flood of one kind of report never pushes the other kind out, and what is dropped is counted', static function () {
+    $store = new MemoryStore();
+    $sentProbes = [];
+    $clock = 1700000000000.0;
+    $transport = static function (string $method, string $url, array $headers, string $body) use (&$sentProbes) {
+        if (strpos($url, '/v1/probes') !== false) {
+            $sentProbes[] = json_decode($body, true);
+        }
+        return ['status' => 200, 'headers' => [], 'body' => '{}', 'error' => ''];
+    };
+    $s = new Shield([
+        'url' => 'https://rules.invalid',
+        'keyId' => 'sk_test_000000000000',
+        'secret' => 'shs_php_probe_priority_secret_0123456789',
+        'requireSignedLists' => false,
+        'store' => $store,
+        'transport' => $transport,
+        'background' => false,
+        'clock' => static function () use (&$clock) { return $clock; },
+    ]);
+    $ref = new ReflectionMethod($s, 'recordProbe');
+    if (PHP_VERSION_ID < 80100) {
+        $ref->setAccessible(true);
+    }
+    for ($i = 0; $i < 10; $i++) {
+        $ref->invoke($s, 'decoy_hit', 'GET', 'app.test', '/.env', '', 200, '198.51.100.' . ($i + 1), 'curl/8');
+    }
+    for ($i = 0; $i < 250; $i++) {
+        $ref->invoke($s, 'recon_404', 'GET', 'app.test', "/miss-{$i}", '', 404, '203.0.113.' . (($i % 200) + 1), 'curl/8');
+    }
+    $s->stats(); // triggers flushOut -> 260 probes capped to 256 (4 recon_404 dropped)
+    T::eq($s->stats()['cloud']['droppedProbes'], 4);
+    $clock += 5000.0;
+    $s->tick();
+    T::eq(count($sentProbes), 1);
+    $decoys = array_filter($sentProbes[0]['items'], static function ($p) { return ($p['stage'] ?? '') === 'decoy_hit'; });
+    T::eq(count($decoys), 10, 'all 10 decoy_hit probes must survive recon_404 flood');
+    T::eq(count($sentProbes[0]['items']), 100);
+    T::eq($s->stats()['cloud']['droppedProbes'], 4 + 156);
+    // decoys flood the queue: unknown paths keep a quarter of the queue and of the call
+    for ($i = 0; $i < 400; $i++) {
+        $ref->invoke($s, 'decoy_hit', 'GET', 'app.test', '/.env', '', 200, '198.51.' . intdiv($i, 250) . '.' . ($i % 250 + 1), 'curl/8');
+    }
+    for ($i = 0; $i < 100; $i++) {
+        $ref->invoke($s, 'recon_404', 'GET', 'app.test', '/wp-login.php', '', 404, '203.0.114.' . ($i + 1), 'curl/8');
+    }
+    $s->stats();
+    $stages = array_count_values(array_column($store->get('cloud/out')['probes'], 'stage'));
+    T::eq($stages['recon_404'], 64);
+    T::eq($stages['decoy_hit'], 192);
+    $clock += 5000.0;
+    $s->tick();
+    $stages = array_count_values(array_column($sentProbes[1]['items'], 'stage'));
+    T::eq($stages['recon_404'], 25);
+    T::eq($stages['decoy_hit'], 75);
+});
+
+test('FileStore live quarantine eviction is counted and emits quarantine_evicted', static function () {
+    $dir = tmp_dir('qevict');
+    try {
+        $store = new FileStore($dir, 256);
+        $events = [];
+        $s = new Shield([
+            'store' => $store,
+            'seed' => 'unit-test-seed-0123456789',
+            'onEvent' => static function ($ev) use (&$events) { $events[] = $ev; },
+        ]);
+        // Seed 260 live quarantine files directly via FileStore to exceed max=256 (auto-gc fires inside set())
+        $expMs = (microtime(true) + 600.0) * 1000.0;
+        for ($i = 0; $i < 260; $i++) {
+            $ip = '198.51.' . intdiv($i, 200) . '.' . (($i % 200) + 1);
+            $store->set('q/' . $ip, [$ip => $expMs], 600);
+        }
+        T::ok($store->takeQuarantineEvicted() > 0, 'FileStore::gc must report live quarantine evictions');
+        // Now trigger via Shield::decideRequest / supd path so Shield records it and emits quarantine_evicted
+        for ($i = 0; $i < 270; $i++) {
+            $ip = '203.0.' . intdiv($i, 200) . '.' . (($i % 200) + 1);
+            $s->decideRequest(['path' => '/.env', 'clientIp' => $ip, 'headers' => ['user-agent' => 'curl/8']]);
+        }
+        $st = $s->stats();
+        T::ok($st['quarantine']['evictions'] > 0, 'stats().quarantine.evictions must be > 0');
+        $evHits = array_values(array_filter($events, static function ($e) { return ($e['type'] ?? '') === 'quarantine_evicted'; }));
+        T::eq(count($evHits), 1, 'rate-limited quarantine_evicted event emitted once');
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('the eviction notice stays rate-limited while the store keeps overflowing, and a tick saves what it counted', static function () {
+    $dir = tmp_dir('qevict2');
+    try {
+        $events = [];
+        $opts = ['store' => new FileStore($dir, 256), 'seed' => 'unit-test-seed-0123456789', 'onEvent' => static function ($ev) use (&$events) { $events[] = $ev; }];
+        $s = new Shield($opts);
+        for ($i = 0; $i < 1500; $i++) {
+            $s->decideRequest(['path' => '/.env', 'clientIp' => '45.' . (10 + intdiv($i, 200)) . '.' . ($i % 200) . '.7', 'headers' => ['user-agent' => 'curl/8']]);
+        }
+        $n = count(array_filter($events, static function ($e) { return ($e['type'] ?? '') === 'quarantine_evicted'; }));
+        T::eq($n, 1, 'one notice, however often the store is cleaned');
+        $before = $s->stats()['quarantine']['evictions'];
+        T::ok($before > 256, 'every eviction is counted');
+
+        $expMs = (microtime(true) + 600.0) * 1000.0;
+        $other = new FileStore($dir, 100000);
+        for ($i = 0; $i < 300; $i++) {
+            $other->set("q/198.18.{$i}", ["198.18.{$i}.1" => $expMs], 600);
+        }
+        $t = new Shield($opts);
+        $t->gc();
+        $after = (new Shield($opts))->stats()['quarantine']['evictions'];
+        T::ok($after > $before, "a clean-up from the command line is counted for the next process ({$before} -> {$after})");
+    } finally {
+        rm_rf($dir);
+    }
+});
+
+test('no control or direction character of a path reaches the operator, whatever else is in the path', static function () {
+    $events = [];
+    $s = new Shield([
+        'store' => new MemoryStore(),
+        'mode' => 'observe',
+        'mirageMode' => 'observe',
+        'onEvent' => static function ($ev) use (&$events) { $events[] = $ev; },
+    ]);
+    $dirty = "/app/\u{009b}31m\u{202e}\u{2066}\u{061c}\r\n/.env";
+    $s->decideRequest(['path' => $dirty, 'clientIp' => '198.51.100.10', 'headers' => ['user-agent' => 'curl/8']]);
+    $st = $s->stats();
+    $ev = array_values(array_filter($events, static function ($e) { return ($e['type'] ?? '') === 'decoy_hit'; }))[0] ?? null;
+    T::ok($ev !== null);
+    T::eq($ev['path'], '/app/?31m?????/.env');
+    T::eq($st['recent'][0]['path'], '/app/?31m?????/.env');
+    T::eq($st['observe']['topPaths'][0]['path'], '/app/?31m?????/.env');
+    // Invalid raw UTF-8 byte falls back safely without losing the path
+    $s->decideRequest(['path' => "/bad\xff\n/.env", 'clientIp' => '198.51.100.11', 'headers' => ['user-agent' => 'curl/8']]);
+    $st2 = $s->stats();
+    $badEv = array_values(array_filter($st2['recent'], static function ($e) { return ($e['ip'] ?? '') === '198.51.100.11'; }))[0] ?? null;
+    T::eq($badEv['path'], '/bad??/.env');
+    $plain = new ReflectionMethod(Shield::class, 'plainPath');
+    if (PHP_VERSION_ID < 80100) {
+        $plain->setAccessible(true);
+    }
+    foreach ([
+        "/a\u{202e}b\xff" => '/a?b?', // one bad byte must not switch the rest off
+        "/a\x9b31m" => '/a?31m',
+        "/a\u{9b}31m\u{2028}\xed\x95" => '/a?31m???',
+        "/한글 \u{1f600}" => "/한글 \u{1f600}",
+        "/a\xed\xa0\x80b" => '/a???b',
+    ] as $in => $want) {
+        T::eq($plain->invoke(null, $in), $want, bin2hex($in));
+    }
+});
+
+test('Shield::formatEcs matches shared ECS 8.11.0 vectors', static function () {
+    $ecsV = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/tests/ecs_vectors.json'), true);
+    foreach ($ecsV['cases'] as $c) {
+        $got = Shield::formatEcs($c['event'], $c['options'] ?? []);
+        $want = $c['expect'];
+        $want['redme_shield'] += ['edition' => Shield::EDITION, 'sdk_version' => Shield::SDK_VERSION];
+        $sorted = static function (array $a) use (&$sorted) {
+            ksort($a);
+            return array_map(static function ($v) use (&$sorted) { return is_array($v) ? $sorted($v) : $v; }, $a);
+        };
+        T::eq($sorted($got), $sorted($want), $c['name']);
+    }
+    T::eq(Shield::formatEcs(['type' => 5, 'path' => [], 'ip' => null, 'count' => '3'])['event']['action'], 'log');
+    T::ok(json_encode(Shield::formatEcs(['type' => 'decoy_hit', 'path' => "/a\xff"])) !== false, 'one bad byte must not cost the whole log line');
 });
 

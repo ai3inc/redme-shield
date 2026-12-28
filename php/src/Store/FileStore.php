@@ -36,6 +36,7 @@ final class FileStore implements StoreInterface
     private $max;
     private $create;
     private $checked = false;
+    private $evictedQuarantine = 0;
 
     /**
      * $create false: a directory that does not exist is not made (the command line asks for this: the directory is
@@ -347,8 +348,9 @@ final class FileStore implements StoreInterface
                         }
                     } elseif (!$tmp) {
                         // Sort key: reporting state goes before everything else, then by expiry. A quarantine document
-                        // is ranked again below, when the store is over its cap, by whether it holds a live address.
-                        $kept[$p] = (isset(self::EXPENDABLE[$ns]) ? 0 : 1) * 1.0e12 + $m;
+                        // is ranked again below, when the store is over its cap, by whether it holds a live address. The engine's
+                        // own notes (`meta`, a handful of fixed names) go last: they hold the counters and what was already said.
+                        $kept[$p] = ($ns === 'meta' ? 2 : (isset(self::EXPENDABLE[$ns]) ? 0 : 1)) * 1.0e12 + $m;
                         if (isset(self::QUARANTINE[$ns])) {
                             $held[$p] = $m;
                         }
@@ -356,12 +358,18 @@ final class FileStore implements StoreInterface
                 }
             }
         }
+        $qEvicted = 0;
         if (count($kept) > $this->max) {
             // Over the cap. A quarantine document in which every address has expired counts as expired: it is given up
             // with the reporting state, before anything else. One with a live address stays in the rank it had.
             $nowMs = $now * 1000.0;
+            $liveQ = [];
             foreach ($held as $p => $m) {
-                $kept[$p] = ($this->hasLiveMember($p, $nowMs) ? 1 : 0) * 1.0e12 + $m;
+                $live = $this->hasLiveMember($p, $nowMs);
+                if ($live) {
+                    $liveQ[$p] = true;
+                }
+                $kept[$p] = ($live ? 1 : 0) * 1.0e12 + $m;
             }
             asort($kept);
             $drop = count($kept) - intdiv($this->max * 3, 4);
@@ -371,13 +379,27 @@ final class FileStore implements StoreInterface
                 }
                 if (@unlink($p)) {
                     $removed++;
+                    if (isset($liveQ[$p])) {
+                        $qEvicted++;
+                    }
                     unset($kept[$p]);
                 }
             }
         }
+        if ($qEvicted > 0) {
+            $this->evictedQuarantine += $qEvicted;
+        }
         $this->tally(0, count($kept));
         clearstatcache();
-        return ['kept' => count($kept), 'removed' => $removed];
+        return ['kept' => count($kept), 'removed' => $removed, 'quarantineEvicted' => $qEvicted];
+    }
+
+    /** Returns and clears the count of live quarantine documents evicted by gc() since the last call. */
+    public function takeQuarantineEvicted(): int
+    {
+        $n = $this->evictedQuarantine;
+        $this->evictedQuarantine = 0;
+        return $n;
     }
 
     /** True when a quarantine document holds an address that has not expired (its values are expiry times in milliseconds). */

@@ -26,7 +26,7 @@ import path from 'node:path';
 export const VERSION = '6-oss';
 // Which engine this is: 'pro' (commercial, delivered from the Redme console) or 'oss' (MIT, from the public registries).
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.0.1';
+export const SDK_VERSION = '7.1.0';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -161,7 +161,9 @@ const BASIC_RX = /^basic /i;
 // A `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control character,
 // or one of them percent-encoded.
 const UNSETTLED_PATH_RX = /\/\.{1,2}(?:[\/;]|$)|\/\/|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f/;
-const CONTROL_CHAR_RX = /[\x00-\x1f\x7f]/g;
+// What must not reach a terminal or a log viewer from a request: C0 and C1 control characters, line and paragraph
+// separators, the marks that turn the reading direction, and half of a surrogate pair (it is not text).
+const CONTROL_CHAR_RX = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
 const plainPath = (p) => p.slice(0, 120).replace(CONTROL_CHAR_RX, '?');
 const ETAG_RX = /^[\x21-\x7e]{1,128}$/;
 
@@ -1238,8 +1240,11 @@ export class Shield {
     this._qWide = new Map();       // quarantines of a whole /56 or /48 (see quarantineWide), name -> end time
     this._qWideSwept = -Infinity;
     this._qWideLogged = -Infinity;
+    this._qEvicted = 0;
+    this._qEvictLogged = -Infinity;
     this._qSwept = -Infinity;
     this._pendingProbes = new Map();
+    this._reconProbes = 0;         // how many of them are `recon_404`
     this._etag = '';
     this.lastError = null;
     this._sbomSentAt = 0;
@@ -1251,7 +1256,7 @@ export class Shield {
     this._evTokens = 20;
     this._evRefill = nowMs();
     this._evSeen = new Map();
-    this._c = { requests: 0, passed: 0, blocked: 0, deceived: 0, wouldBlock: 0, likelyLegit: 0, protectedHits: 0, allowlisted: 0, tests: 0, droppedEvents: 0, sampleN: 0 };
+    this._c = { requests: 0, passed: 0, blocked: 0, deceived: 0, wouldBlock: 0, likelyLegit: 0, protectedHits: 0, allowlisted: 0, tests: 0, droppedEvents: 0, droppedProbes: 0, sampleN: 0 };
     this._byRule = { canary: 0, quarantine: 0, blocklist: 0, ua: 0, decoy: 0 };
     this._wouldByRule = { canary: 0, quarantine: 0, blocklist: 0, ua: 0, decoy: 0 };
     this._topPaths = new Map();
@@ -1620,9 +1625,21 @@ export class Shield {
     for (const [k, exp] of map) if (exp <= now) this._qDelete(map, k);
     // Still full: drop the oldest quarter (insertion order) instead of wiping every entry at once.
     let drop = map.size > cap ? Math.ceil(cap / 4) : 0;
+    let evicted = 0;
     for (const k of map.keys()) {
       if (drop-- <= 0) break;
       this._qDelete(map, k);
+      evicted++;
+    }
+    if (evicted > 0) {
+      const table = map === this._quarantine ? 'ips' : map === this._qWide ? 'wide' : 'scoped';
+      this._qEvicted += evicted;
+      if (now - this._qEvictLogged >= 300_000) {
+        this._qEvictLogged = now;
+        this._warned.delete('quarantine_evicted');
+        this._log('warn', 'quarantine_evicted', `Quarantine table (${table}) reached its capacity (${cap}); ${evicted} live entries were evicted to keep memory bounded.`);
+        this._notify({ type: 'quarantine_evicted', count: evicted, table });
+      }
     }
   }
 
@@ -2856,7 +2873,7 @@ export class Shield {
       allowlisted: this._c.allowlisted,
       testRequests: this._c.tests,
       overhead: { samples: n, p50Us: pick(0.5), p99Us: pick(0.99), maxUs: n ? Number(sorted[n - 1].toFixed(2)) : null },
-      quarantine: { ips: this._quarantine.size, scoped: this._quarantineScoped.size, ttlMs: this.quarantineTtlMs },
+      quarantine: { ips: this._quarantine.size, scoped: this._quarantineScoped.size, ttlMs: this.quarantineTtlMs, evictions: this._qEvicted },
       quarantineWide: this._quarantineWideStats(now),
       crawlers: this._crawlerStats(),
       clientIp: { observed: { singleHop: this._obs.single, chain: this._obs.chain, distinctClients: this._obs.distinct.size, cdnHeaders: this._obs.cdn }, explicit: this._explicitProxy, trustProxy: this.trustProxy, hops: this.trustProxyHops, trustedProxies: this._trustedProxies ? this._trustedProxies.size : 0, header: this.clientIpHeader || null },
@@ -2872,6 +2889,7 @@ export class Shield {
         clockSkewS: cl.skewS,
         rejectedRules: this._lists.rejected,
         droppedEvents: this._c.droppedEvents,
+        droppedProbes: this._c.droppedProbes,
         policy: this._policyStats(),
         usage: { enabled: this._use.on, reports: this._use.sent },
       },
@@ -2896,6 +2914,25 @@ export class Shield {
     };
   }
 
+  // Room for one more report in the queue (256 lines). When it is full, reports of unknown paths (`recon_404`) keep a
+  // quarter of it and the rest keeps three quarters: a flood of one kind never pushes the other one out. A report of
+  // the kind that is over its part is dropped; otherwise it takes the place of the oldest one of the other kind.
+  _probeRoom(stage) {
+    const recon = stage === 'recon_404';
+    if (this._pendingProbes.size >= 256) {
+      this._c.droppedProbes++;
+      if (recon ? this._reconProbes >= 64 : this._reconProbes <= 64) return false;
+      for (const [k, v] of this._pendingProbes) {
+        if ((v.stage === 'recon_404') === recon) continue;
+        this._pendingProbes.delete(k);
+        if (!recon) this._reconProbes--;
+        break;
+      }
+    }
+    if (recon) this._reconProbes++;
+    return true;
+  }
+
   _recordProbe(stage, method, host, path, query, statusCode, clientIp, ua, sig = '') {
     if (!this.cloudEnabled) return;
     const now = Math.trunc(Date.now() / 1000);
@@ -2905,7 +2942,7 @@ export class Shield {
     const key = `${Math.floor(now / 60)}|${cip}|${stage}|${method}|${pClean}|${statusCode}`;
     const cur = this._pendingProbes.get(key);
     if (cur) { cur.n++; return; }
-    if (this._pendingProbes.size >= 256) this._pendingProbes.delete(this._pendingProbes.keys().next().value);
+    if (!this._probeRoom(stage)) return;
     const qKeys = String(query || '').slice(0, 1024).split('&').slice(0, 16)
       .filter((kv) => kv.indexOf('=') > 0) // a bare `?value` is data, not a key name
       .map((kv) => kv.split('=')[0].trim().toLowerCase().slice(0, 32))
@@ -3016,7 +3053,8 @@ export class Shield {
       let ok304 = false;
       if (sig304) {
         const want = crypto.createHmac('sha256', this._sec).update(`resp\n${nonce}\n304\n${crypto.createHash('sha256').update('').digest('hex')}`).digest('hex');
-        ok304 = sig304.length === want.length && crypto.timingSafeEqual(Buffer.from(sig304), Buffer.from(want));
+        const sigBuf = Buffer.from(sig304, 'utf8'), wantBuf = Buffer.from(want, 'utf8');
+        ok304 = sigBuf.length === wantBuf.length && crypto.timingSafeEqual(sigBuf, wantBuf);
         if (!ok304) { if (!aux) this._cloudFail('http', 'bad response signature'); throw new Error('BAD_RESPONSE_SIGNATURE'); }
       }
       this._cloudOk();
@@ -3049,7 +3087,8 @@ export class Shield {
     let signed = false;
     if (rsig) {
       const want = crypto.createHmac('sha256', this._sec).update(`resp\n${nonce}\n${r.status}\n${crypto.createHash('sha256').update(txt).digest('hex')}`).digest('hex');
-      if (rsig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(rsig), Buffer.from(want))) {
+      const sigBuf = Buffer.from(rsig, 'utf8'), wantBuf = Buffer.from(want, 'utf8');
+      if (sigBuf.length !== wantBuf.length || !crypto.timingSafeEqual(sigBuf, wantBuf)) {
         if (!aux) this._cloudFail('http', 'bad response signature');
         throw new Error('BAD_RESPONSE_SIGNATURE');
       }
@@ -3293,12 +3332,22 @@ export class Shield {
   async flushProbes() {
     if (!this.cloudEnabled || this._pendingProbes.size === 0) return 0;
     if (!this._cloudReady()) return 0;
-    const items = [...this._pendingProbes.values()].slice(0, 100);
+    const all = [...this._pendingProbes.values()];
     this._pendingProbes.clear();
+    this._reconProbes = 0;
+    let items = all;
+    if (all.length > 100) {
+      // One call carries 100 lines: a quarter of them is for unknown paths when there are that many.
+      const recon = all.filter((p) => p.stage === 'recon_404');
+      const rest = all.filter((p) => p.stage !== 'recon_404').slice(0, 100 - Math.min(recon.length, 25));
+      items = rest.concat(recon.slice(0, 100 - rest.length));
+      this._c.droppedProbes += all.length - items.length;
+    }
     try {
       await this._signedCall('POST', '/v1/probes', JSON.stringify({ items }));
       return items.length;
     } catch {
+      this._c.droppedProbes += items.length;
       return 0;
     }
   }
@@ -3519,6 +3568,77 @@ export function collectRuntimeSbom(startDir = process.cwd()) {
     found = step.value;
   } catch { /* report nothing rather than fail the app */ }
   return inventoryDocument(found);
+}
+
+// What each event becomes in a SIEM: [severity, category, type]. Categories and types are pairs that the Elastic Common
+// Schema 8.11 allows together. An event that is not listed is a notice (3, configuration, info).
+const ECS_KINDS = new Map([
+  ['canary_trip', [12, 'intrusion_detection', 'info']],
+  ['quarantine', [10, 'intrusion_detection', 'info']],
+  ['quarantine_evicted', [10, 'intrusion_detection', 'info']],
+  ['decoy_hit', [8, 'intrusion_detection', 'info']],
+  ['canary_seen', [8, 'intrusion_detection', 'info']],
+  ['burst', [8, 'intrusion_detection', 'info']],
+  ['refused', [6, 'intrusion_detection', 'denied']],
+  ['scanner_ua', [6, 'intrusion_detection', 'info']],
+  ['headless_ua', [6, 'intrusion_detection', 'info']],
+  ['protected_hit', [6, 'intrusion_detection', 'info']],
+  ['policy_rejected', [6, 'configuration', 'info']],
+  ['lists_expired', [6, 'configuration', 'info']],
+  ['cloud_degraded', [6, 'configuration', 'info']],
+  ['crawler_pass', [3, 'web', 'access']],
+  ['crawler_verified', [3, 'web', 'access']],
+]);
+
+function ecsText(v, maxLen = 120) {
+  if (typeof v !== 'string') return '';
+  return Array.from(v.slice(0, maxLen * 2)).slice(0, maxLen).join('').replace(CONTROL_CHAR_RX, '?').replace(/^ +| +$/g, '');
+}
+
+/**
+ * An `onEvent` / `stats().recent` entry as an Elastic Common Schema (ECS 8.11.0) document with a Wazuh level.
+ * Nothing is sent or written: hand the result to the log shipper you already have.
+ */
+export function formatEcs(event, options = {}) {
+  const ev = event && typeof event === 'object' ? event : {};
+  const opts = options && typeof options === 'object' ? options : {};
+  const action = ecsText(ev.type, 64).toLowerCase().replace(/[^a-z0-9_.-]/g, '') || 'log';
+  const [severity, category, type] = ECS_KINDS.get(action) || [3, 'configuration', 'info'];
+  const doc = {
+    '@timestamp': ecsText(opts.at, 64) || ecsText(ev.at, 64) || new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    ecs: { version: '8.11.0' },
+    event: {
+      kind: category === 'intrusion_detection' ? 'alert' : 'event',
+      category: [category],
+      type: [type],
+      module: 'redme_shield',
+      dataset: 'redme_shield.event',
+      action,
+      severity,
+    },
+    rule: { id: ecsText(ev.rule) || ecsText(ev.code) || action, ruleset: 'redme-shield' },
+  };
+  // `source.ip` only takes an address; a masked one (`maskIps`) goes to `source.address` alone.
+  const address = ecsText(ev.ip, 64);
+  if (address) doc.source = net.isIP(address) && !address.includes('%') ? { address, ip: address } : { address };
+  const path = ecsText(ev.path);
+  if (path) doc.url = { path };
+  const host = ecsText(opts.host, 128);
+  if (host) doc.host = { name: host };
+  const service = ecsText(opts.service, 128);
+  if (service) doc.service = { name: service };
+  const message = ecsText(ev.message, 240);
+  if (message) doc.message = message;
+  const own = { edition: EDITION, sdk_version: SDK_VERSION };
+  if (Number.isInteger(ev.count) && ev.count > 0) own.count = ev.count;
+  for (const [k, n] of [['crawler', 64], ['table', 32], ['section', 64], ['reason', 120]]) {
+    const v = ecsText(ev[k], n);
+    if (v) own[k] = v;
+  }
+  doc.redme_shield = own;
+  doc.wazuh_rule_level = severity;
+  doc.tags = ['redme-shield', `redme-shield-${action}`];
+  return doc;
 }
 
 export function redmeShield(opts = {}) {

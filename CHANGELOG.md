@@ -1,5 +1,33 @@
 # Changelog
 
+## 7.1.0 — events for your SIEM, and nothing is dropped without being counted
+
+Nothing has to be configured, and ordinary requests are answered as in 7.0.1.
+
+### New (all five engines)
+
+- **`formatEcs(event)`** (Python and Ruby `format_ecs`, Go `FormatECS`, PHP `Shield::formatEcs`) turns an event (what
+  `onEvent` receives) into an Elastic Common Schema 8.11 document with a Wazuh level. It sends and writes nothing: hand
+  the result to the log shipper you already have. An address masked with `maskIps` goes to `source.address`, because
+  `source.ip` takes only a real address ([example](docs/guide.md#send-events-to-your-siem)).
+- **A full block table is reported.** The table of blocked addresses has a fixed size. When it is full, up to
+  a quarter of the blocks end early (the oldest ones; in Go, any). That is now counted in `stats().quarantine.evictions` and said by the event `quarantine_evicted`, at most
+  once in five minutes.
+- **Reports that could not be sent are counted** in `stats().cloud.droppedProbes` (Node.js, Python, PHP, Ruby; only when
+  connected).
+
+### Fixed
+
+- **A flood of one kind of report no longer hides the other kind** (Node.js, Python, PHP, Ruby; only when connected).
+  Requests for unknown paths and requests for decoys share one queue. Each kind now keeps a part of it.
+- **Paths in events and statistics can no longer change how your terminal or log viewer shows them.** Next to the ASCII
+  control characters, these become `?`: C1 control characters, line and paragraph separators, characters that turn the
+  reading direction, and bytes that are not UTF-8.
+- **Go, `QuarantineScope: "ip+ua"`:** a full table lost every block at once. It now gives up a quarter at most, like
+  the other tables.
+- **Node.js:** a rule server answer whose signature header held characters outside ASCII was refused with an exception
+  instead of the ordinary `BAD_RESPONSE_SIGNATURE`. It was never accepted.
+
 ## 7.0.1 — a link in a mail or a chat message no longer gets an office blocked
 
 Upgrade is recommended for every install. Nothing has to be configured, and ordinary requests are answered as in 7.0.0.

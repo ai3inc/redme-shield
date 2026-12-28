@@ -53,6 +53,7 @@ from email.utils import formatdate, parsedate_to_datetime
 
 __all__ = [
     "Shield", "ShieldMiddleware", "ShieldWSGIMiddleware", "canonical_email", "collect_runtime_sbom", "email_hash",
+    "format_ecs",
     "rule_is_too_broad", "crawler_operators", "fetch_crawler_ranges", "CRAWLER_SNAPSHOT", "SDK_VERSION", "VERSION",
     "__version__", "EDITION",
 ]
@@ -60,7 +61,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "7.0.1"
+SDK_VERSION = "7.1.0"
 # Which engine this is: "pro" (commercial, from the Redme console) or "oss" (MIT, the public package).
 EDITION = "oss"
 __version__ = SDK_VERSION
@@ -237,7 +238,9 @@ _PLANTED_TAIL_RX = re.compile(r"(?:[0-9a-f]{2}){2,25}")
 # A path in one of these forms is not settled: a dot segment (also one that ends at a `;`), a doubled or encoded
 # slash, a backslash, an encoded dot, or a control character (as it is or encoded). Applied to the lower-case path.
 _UNSETTLED_PATH_RX = re.compile(r"/\.{1,2}(?:[/;]|\Z)|//|\\|%2f|%5c|%2e|[\x00-\x1f\x7f]|%[01][0-9a-f]|%7f")
-_CTL_RX = re.compile(r"[\x00-\x1f\x7f]")
+# What must not reach a terminal or a log viewer from a request: C0 and C1 control characters, line and paragraph
+# separators, the marks that turn the reading direction, and half of a surrogate pair (it cannot be written as UTF-8).
+_CTL_RX = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 _Q_SUB_MAX = 64    # quarantined addresses per IPv4 /24, and quarantined IPv6 /64s per /48
 _Q_WIDE_56_AFTER = 8  # quarantined /64s of one /56 after which the whole /56 is quarantined
 _Q_WIDE_MAX = 1024    # wide quarantines held at once
@@ -1640,10 +1643,13 @@ class Shield:
         self._wide_quarantine: dict[str, float] = {}
         self._q_sub: dict[str, int] = {}
         self._q_swept = float("-inf")
+        self._q_evicted = 0
+        self._q_evict_logged = float("-inf")
         self._logged_at: dict[str, float] = {}
         self._etag: str | None = None
         self._q: queue.Queue = queue.Queue(maxsize=256)
         self._pending_probes: dict[str, dict] = {}
+        self._recon_probes = 0  # how many of them are `recon_404`
         self._world: dict | None = None
         self.last_error = None  # text of the most recent background failure, for diagnostics
         self.last_refresh: float = 0.0
@@ -1656,7 +1662,7 @@ class Shield:
         self._ev_refill = time.monotonic()
         self._ev_seen: dict[str, float] = {}
         self._c = {"requests": 0, "passed": 0, "blocked": 0, "deceived": 0, "would_block": 0, "likely_legit": 0,
-                   "protected_hits": 0, "allowlisted": 0, "tests": 0, "dropped_events": 0, "sample_n": 0}
+                   "protected_hits": 0, "allowlisted": 0, "tests": 0, "dropped_events": 0, "dropped_probes": 0, "sample_n": 0}
         self._by_rule = dict.fromkeys(_RULES, 0)
         self._would_by_rule = dict.fromkeys(_RULES, 0)
         self._top_paths: dict[str, int] = {}
@@ -2085,16 +2091,35 @@ class Shield:
                 for name in _q_wide_names(a):
                     self._q_delete(self._wide_quarantine, name)
 
-    def _q_evict(self, store: dict, cap: int) -> None:
+    def _q_evict(self, store: dict, cap: int) -> int:
         if len(store) <= cap:
-            return
+            return 0
         now_m = time.monotonic()
         for k in [k for k, exp in store.items() if exp <= now_m]:
             self._q_delete(store, k)
+        evicted = 0
         if len(store) > cap:
             # Still full: drop the oldest quarter (insertion order) instead of wiping every entry at once.
             for k in list(store)[:max(1, cap // 4)]:
                 self._q_delete(store, k)
+                evicted += 1
+        if evicted > 0:
+            self._q_evicted += evicted
+        return evicted
+
+    def _tell_evicted(self, evicted: int, table: str, cap: int) -> None:
+        if evicted <= 0:
+            return
+        now_m = time.monotonic()
+        should_emit = False
+        with self._lock:
+            if now_m - self._q_evict_logged >= 300.0:
+                self._q_evict_logged = now_m
+                self._warned.discard("quarantine_evicted")
+                should_emit = True
+        if should_emit:
+            self._log("warn", "quarantine_evicted", f"Quarantine table ({table}) reached its capacity ({cap}); {evicted} live entries were evicted to keep memory bounded.")
+            self._notify({"type": "quarantine_evicted", "count": evicted, "table": table})
 
     def _quarantine_ip(self, ip: str | None, ttl: float | None = None, scope: str | None = None) -> bool:
         """`scope` narrows the quarantine to one forwarded client behind a shared address (CDN edge, corporate proxy)
@@ -2124,6 +2149,7 @@ class Shield:
             self._log("warn", "proxy_not_quarantined", "The client of a request that was to be quarantined resolved to an address inside the ranges declared in trusted_proxies, so the proxy stood for the client. No quarantine was set, because it would refuse everything that proxy forwards. Check the header your proxy sets (client_ip_header, X-Forwarded-For).")
             return False
         step = ""
+        ev_info = (0, "", 0)
         with self._lock:
             if self._escalate:
                 # Optional: first offence 2 minutes, second 10 minutes, then the full duration.
@@ -2136,10 +2162,14 @@ class Shield:
             if narrowed:
                 key = f"{qa}|{ssc}"
                 fresh = not (self._scoped_quarantine.get(key, 0.0) > now_m)
-                self._q_evict(self._scoped_quarantine, 2048)
+                ev_n = self._q_evict(self._scoped_quarantine, 2048)
                 self._scoped_quarantine[key] = now_m + ttl
-                return fresh
-            fresh, step = self._q_store(qa, a, now_m, ttl)
+                if ev_n > 0:
+                    ev_info = (ev_n, "scoped", 2048)
+            else:
+                fresh, step, ev_info = self._q_store(qa, a, now_m, ttl)
+        if ev_info[0] > 0:
+            self._tell_evicted(*ev_info)
         if step == "56":
             self._log("warn", "quarantine_widened", f"A whole IPv6 /56 network is quarantined now: {_Q_WIDE_56_AFTER} of its /64 networks were already quarantined, so one client seems to hold the whole /56. Set quarantine_widen / REDME_SHIELD_QUARANTINE_WIDEN to \"off\" to keep quarantines to single /64 networks.", 60.0)
         elif step == "48":
@@ -2147,7 +2177,7 @@ class Shield:
         return fresh
 
     def _q_store(self, qa: str, a, now_m: float, ttl: float) -> tuple:
-        """Records an unscoped quarantine, with the lock held. Returns (new, step): `new` is False when the client was
+        """Records an unscoped quarantine, with the lock held. Returns (new, step, ev_info): `new` is False when the client was
         quarantined already or cannot be; `step` is "56" or "48" when a whole network was quarantined in place of the
         /64 (see quarantine_widen).
 
@@ -2164,11 +2194,11 @@ class Shield:
                 if exp is not None:
                     if exp > now_m:
                         wide[name] = now_m + ttl  # a client that is quarantined already keeps its quarantine running
-                        return False, ""
+                        return False, "", (0, "", 0)
                     self._q_delete(wide, name)
         if qa in self._local_quarantine:
             self._local_quarantine[qa] = now_m + ttl
-            return False, ""
+            return False, "", (0, "", 0)
         sub = _q_net(qa)
         sub56 = ""
         if sub:
@@ -2180,27 +2210,28 @@ class Shield:
                 if n56 >= _Q_WIDE_56_AFTER:
                     self._q_sweep(now_m)
                     if self._q_sub.get(sub56, 0) >= _Q_WIDE_56_AFTER:
-                        self._q_put_wide(sub56, now_m + ttl)
-                        return True, "56"
+                        ev_n = self._q_put_wide(sub56, now_m + ttl)
+                        return True, "56", (ev_n, "wide", _Q_WIDE_MAX) if ev_n else (0, "", 0)
             n = self._q_sub.get(sub, 0)
             if n >= _Q_SUB_MAX:
                 self._q_sweep(now_m)
                 n = self._q_sub.get(sub, 0)
                 if n >= _Q_SUB_MAX:
                     if names and self._widen == "48":
-                        self._q_put_wide(names[1], now_m + ttl)
-                        return True, "48"
-                    return False, ""
+                        ev_n = self._q_put_wide(names[1], now_m + ttl)
+                        return True, "48", (ev_n, "wide", _Q_WIDE_MAX) if ev_n else (0, "", 0)
+                    return False, "", (0, "", 0)
             self._q_sub[sub] = n + 1
             if sub56:
                 self._q_sub[sub56] = self._q_sub.get(sub56, 0) + 1
-        self._q_evict(self._local_quarantine, 4096)
+        ev_n = self._q_evict(self._local_quarantine, 4096)
         self._local_quarantine[qa] = now_m + ttl
-        return True, ""
+        return True, "", (ev_n, "ips", 4096) if ev_n else (0, "", 0)
 
-    def _q_put_wide(self, name: str, until: float) -> None:
-        self._q_evict(self._wide_quarantine, _Q_WIDE_MAX)
+    def _q_put_wide(self, name: str, until: float) -> int:
+        ev_n = self._q_evict(self._wide_quarantine, _Q_WIDE_MAX)
         self._wide_quarantine[name] = until
+        return ev_n
 
     def _q_wide_hit(self, a) -> bool:
         """Whether the /56 or the /48 of this client is quarantined as a whole at this moment. Called only while a
@@ -3401,7 +3432,7 @@ class Shield:
             "observe": {
                 "would_block": wb,
                 "by_rule": dict(self._would_by_rule),
-                "top_paths": [{"path": p, "n": k} for p, k in sorted(self._top_paths.items(), key=lambda kv: -kv[1])[:10]],
+                "top_paths": [{"path": _event_path(p), "n": k} for p, k in sorted(self._top_paths.items(), key=lambda kv: -kv[1])[:10]],
                 "likely_legit": c["likely_legit"],
                 "likely_legit_pct": round(c["likely_legit"] / wb * 100, 1) if wb else 0,
             },
@@ -3417,7 +3448,7 @@ class Shield:
             "allowlisted": c["allowlisted"],
             "test_requests": c["tests"],
             "overhead": {"samples": n, "p50_us": pick(0.5), "p99_us": pick(0.99), "max_us": round(srt[-1], 2) if n else None},
-            "quarantine": {"ips": len(self._local_quarantine), "scoped": len(self._scoped_quarantine), "ttl_s": self.quarantine_ttl},
+            "quarantine": {"ips": len(self._local_quarantine), "scoped": len(self._scoped_quarantine), "ttl_s": self.quarantine_ttl, "evictions": self._q_evicted},
             "quarantine_wide": self._q_wide_stats(now),
             "crawlers": self._crawler_stats(),
             "client_ip": {"observed": {"single_hop": self._obs["single"], "chain": self._obs["chain"], "distinct_clients": len(self._obs["distinct"]), "cdn_headers": self._obs["cdn"]}, "explicit": self._explicit_proxy, "trust_proxy": self.trust_proxy, "hops": self.trust_proxy_hops,
@@ -3435,11 +3466,32 @@ class Shield:
                 "clock_skew_s": cl["skew_s"],
                 "rejected_rules": self._lists["rejected"],
                 "dropped_events": c["dropped_events"],
+                "dropped_probes": c["dropped_probes"],
                 "policy": self._policy_stats(),
                 "usage": {"enabled": self._use["on"], "reports": self._use["sent"]},
             },
             "warnings": sorted(self._warned - {"rules_rejected"}),  # that one is a note, counted in cloud.rejected_rules
         }
+
+    def _probe_room(self, stage: str) -> bool:
+        """Room for one more report in the queue (256 lines), with the lock held. When it is full, reports of unknown
+        paths (`recon_404`) keep a quarter of it and the rest keeps three quarters: a flood of one kind never pushes
+        the other one out. A report of the kind that is over its part is dropped; otherwise it takes the place of the
+        oldest one of the other kind."""
+        recon = stage == "recon_404"
+        if len(self._pending_probes) >= 256:
+            self._c["dropped_probes"] += 1
+            if self._recon_probes >= 64 if recon else self._recon_probes <= 64:
+                return False
+            oldest = next((k for k, v in self._pending_probes.items() if (v["stage"] == "recon_404") != recon), None)
+            if oldest is None:
+                return False
+            del self._pending_probes[oldest]
+            if not recon:
+                self._recon_probes -= 1
+        if recon:
+            self._recon_probes += 1
+        return True
 
     def _record_probe(self, stage: str, method: str, host: str, path: str, query: str,
                       status_code: int, client_ip: str | None, ua: str, sig: str = "") -> None:
@@ -3458,8 +3510,8 @@ class Shield:
             if waiting is not None:
                 waiting["n"] += 1
                 return
-            if len(self._pending_probes) >= 256:
-                del self._pending_probes[next(iter(self._pending_probes))]
+            if not self._probe_room(stage):
+                return
             self._pending_probes[same] = {
                 "ts": now, "n": 1, "ip": cip, "stage": stage, "method": (method or "GET")[:10],
                 "host": (host or "")[:120], "path": p_clean, "query_keys": _scrub_query_keys(query),
@@ -4023,22 +4075,116 @@ class Shield:
             except Exception as e:
                 self._failed("event", e)
 
+    def _drain_probes(self) -> list[dict]:
+        with self._lock:
+            if not self._pending_probes:
+                return []
+            items = [*self._pending_probes.values()]
+            self._pending_probes.clear()
+            self._recon_probes = 0
+            if len(items) > 100:
+                # One call carries 100 lines: a quarter of them is for unknown paths when there are that many.
+                recon = [p for p in items if p["stage"] == "recon_404"]
+                rest = [p for p in items if p["stage"] != "recon_404"][:100 - min(len(recon), 25)]
+                self._c["dropped_probes"] += len(items) - 100
+                items = rest + recon[:100 - len(rest)]
+            return items
+
     def _probe_loop(self) -> None:
         while True:
             time.sleep(3.0)
             if not self._cloud_ready():
                 continue
-            with self._lock:
-                if not self._pending_probes:
-                    continue
-                items = [*self._pending_probes.values()][:100]
-                self._pending_probes.clear()
+            items = self._drain_probes()
+            if not items:
+                continue
             try:
                 self._call("POST", "/v1/probes", json.dumps({"items": items}).encode(), timeout=4.0)
             except Exception as e:
+                with self._lock:
+                    self._c["dropped_probes"] += len(items)
                 self._failed("probes", e)
 
 
+# What each event becomes in a SIEM: (severity, category, type). Categories and types are pairs that the Elastic Common
+# Schema 8.11 allows together. An event that is not listed is a notice (3, configuration, info).
+_ECS_KINDS = {
+    "canary_trip": (12, "intrusion_detection", "info"),
+    "quarantine": (10, "intrusion_detection", "info"),
+    "quarantine_evicted": (10, "intrusion_detection", "info"),
+    "decoy_hit": (8, "intrusion_detection", "info"),
+    "canary_seen": (8, "intrusion_detection", "info"),
+    "burst": (8, "intrusion_detection", "info"),
+    "refused": (6, "intrusion_detection", "denied"),
+    "scanner_ua": (6, "intrusion_detection", "info"),
+    "headless_ua": (6, "intrusion_detection", "info"),
+    "protected_hit": (6, "intrusion_detection", "info"),
+    "policy_rejected": (6, "configuration", "info"),
+    "lists_expired": (6, "configuration", "info"),
+    "cloud_degraded": (6, "configuration", "info"),
+    "crawler_pass": (3, "web", "access"),
+    "crawler_verified": (3, "web", "access"),
+}
+_ECS_ACTION_STRIP = re.compile(r"[^a-z0-9_.-]")
+
+
+def _ecs_text(val, max_len: int = 120) -> str:
+    return _CTL_RX.sub("?", val[:max_len]).strip(" ") if isinstance(val, str) else ""
+
+
+def _is_plain_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s)
+    except ValueError:
+        return False
+    return "%" not in s
+
+
+def format_ecs(event: dict | None, *, host: str | None = None, service: str | None = None, at: str | None = None) -> dict:
+    """An `on_event` / `stats()["recent"]` entry as an Elastic Common Schema (ECS 8.11.0) document with a Wazuh level.
+    Nothing is sent or written: hand the result to the log shipper you already have."""
+    ev = event if isinstance(event, dict) else {}
+    action = _ECS_ACTION_STRIP.sub("", _ecs_text(ev.get("type"), 64).lower()) or "log"
+    severity, category, kind = _ECS_KINDS.get(action, (3, "configuration", "info"))
+    doc: dict = {
+        "@timestamp": _ecs_text(at, 64) or _ecs_text(ev.get("at"), 64) or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ecs": {"version": "8.11.0"},
+        "event": {
+            "kind": "alert" if category == "intrusion_detection" else "event",
+            "category": [category],
+            "type": [kind],
+            "module": "redme_shield",
+            "dataset": "redme_shield.event",
+            "action": action,
+            "severity": severity,
+        },
+        "rule": {"id": _ecs_text(ev.get("rule")) or _ecs_text(ev.get("code")) or action, "ruleset": "redme-shield"},
+    }
+    # `source.ip` only takes an address; a masked one (`mask_ips`) goes to `source.address` alone.
+    address = _ecs_text(ev.get("ip"), 64)
+    if address:
+        doc["source"] = {"address": address, "ip": address} if _is_plain_ip(address) else {"address": address}
+    path = _ecs_text(ev.get("path"))
+    if path:
+        doc["url"] = {"path": path}
+    for key, value in (("host", _ecs_text(host, 128)), ("service", _ecs_text(service, 128))):
+        if value:
+            doc[key] = {"name": value}
+    message = _ecs_text(ev.get("message"), 240)
+    if message:
+        doc["message"] = message
+    own: dict = {"edition": EDITION, "sdk_version": SDK_VERSION}
+    count = ev.get("count")
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        own["count"] = count
+    for key, cap in (("crawler", 64), ("table", 32), ("section", 64), ("reason", 120)):
+        value = _ecs_text(ev.get(key), cap)
+        if value:
+            own[key] = value
+    doc["redme_shield"] = own
+    doc["wazuh_rule_level"] = severity
+    doc["tags"] = ["redme-shield", f"redme-shield-{action}"]
+    return doc
 
 
 _REASONS = {200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 503: "Service Unavailable"}

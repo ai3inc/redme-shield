@@ -170,7 +170,8 @@ async function probeCloud(url, keyId, secret, caps = '') {
     const rsig = r.headers.get('x-shield-resp-sig');
     if (rsig) {
       const want = crypto.createHmac('sha256', secret).update(`resp\n${nonce}\n${r.status}\n${crypto.createHash('sha256').update(txt).digest('hex')}`).digest('hex');
-      signed = rsig.length === want.length && crypto.timingSafeEqual(Buffer.from(rsig), Buffer.from(want));
+      const sigBuf = Buffer.from(rsig, 'utf8'), wantBuf = Buffer.from(want, 'utf8');
+      signed = sigBuf.length === wantBuf.length && crypto.timingSafeEqual(sigBuf, wantBuf);
     }
     try { doc = JSON.parse(txt); } catch { doc = null; }
   }

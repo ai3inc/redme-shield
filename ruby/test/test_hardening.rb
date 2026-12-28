@@ -1136,4 +1136,89 @@ class HttpLimitsTest < Minitest::Test
     refute head.done?
     assert_raises(RedmeShield::Http::Breach) { head.feed("HTTP/1.1 100 Continue\r\n\r\n") }
   end
+
+  def test_a_flood_of_one_kind_never_pushes_the_other_out
+    sent = []
+    transport = lambda do |_method, url, _headers, body, _timeout, _max|
+      sent << JSON.parse(body) if url.end_with?('/v1/probes')
+      { status: 200, headers: {}, body: '{}', error: '' }
+    end
+    s = RedmeShield::Shield.new(
+      url: 'https://rules.invalid',
+      key_id: 'sk_test_000000000000',
+      secret: 'shs_ruby_probe_priority_secret_0123456789',
+      background: false,
+      transport: transport
+    )
+    s.instance_variable_get(:@cloud)[:state] = 'ok'
+    10.times { |i| s.send(:record_probe, 'decoy_hit', 'GET', 'app.test', '/.env', '', 200, "198.51.100.#{i + 1}", 'curl/8') }
+    250.times { |i| s.send(:record_probe, 'recon_404', 'GET', 'app.test', "/miss-#{i}", '', 404, "203.0.113.#{(i % 200) + 1}", 'curl/8') }
+    assert_equal 256, s.instance_variable_get(:@pending_probes).size
+    assert_equal 4, s.stats[:cloud][:dropped_probes]
+    assert_equal 10, s.instance_variable_get(:@pending_probes).values.count { |p| p[:stage] == 'decoy_hit' }
+    flushed = s.flush_probes
+    assert_equal 100, flushed
+    assert_equal 1, sent.size
+    assert_equal 10, sent[0]['items'].count { |p| p['stage'] == 'decoy_hit' }
+    assert_equal 4 + 156, s.stats[:cloud][:dropped_probes]
+    # decoys flood the queue: unknown paths keep a quarter of the queue and of the call
+    400.times { |i| s.send(:record_probe, 'decoy_hit', 'GET', 'app.test', '/.env', '', 200, "198.51.#{i / 250}.#{(i % 250) + 1}", 'curl/8') }
+    100.times { |i| s.send(:record_probe, 'recon_404', 'GET', 'app.test', '/wp-login.php', '', 404, "203.0.114.#{i + 1}", 'curl/8') }
+    kinds = s.instance_variable_get(:@pending_probes).values.group_by { |p| p[:stage] }.transform_values(&:size)
+    assert_equal({ 'decoy_hit' => 192, 'recon_404' => 64 }, kinds)
+    s.flush_probes
+    assert_equal 25, sent[1]['items'].count { |p| p['stage'] == 'recon_404' }
+    assert_equal 0, s.instance_variable_get(:@recon_probes)
+  end
+
+  def test_live_quarantine_eviction_visibility_and_no_deadlock
+    events = []
+    s = nil
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', background: false, on_event: ->(ev) { s.stats; events << ev })
+    exp = s.send(:now_ms) + 600_000
+    scoped = s.instance_variable_get(:@quarantine_scoped)
+    2049.times { |i| scoped["198.51.100.1|203.0.#{i / 250}.#{(i % 250) + 1}"] = exp }
+    assert_equal 0, s.stats[:quarantine][:evictions]
+    s.send(:quarantine_ip, '198.51.100.1', 600_000, '198.51.100.99')
+    assert_equal 512, s.stats[:quarantine][:evictions]
+    ev_list = events.select { |e| e[:type] == 'quarantine_evicted' }
+    assert_equal [{ type: 'quarantine_evicted', count: 512, table: 'scoped' }], ev_list
+    # Second immediate eviction increments counter while local alert stays rate-limited
+    600.times { |i| scoped["198.51.100.2|203.1.#{i / 250}.#{(i % 250) + 1}"] = exp }
+    s.send(:quarantine_ip, '198.51.100.2', 600_000, '198.51.100.98')
+    assert_equal 1024, s.stats[:quarantine][:evictions]
+    assert_equal 1, events.count { |e| e[:type] == 'quarantine_evicted' }
+  end
+
+  def test_no_control_or_direction_character_reaches_the_operator
+    events = []
+    s = RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', background: false, mode: 'observe', mirage_mode: 'observe', on_event: ->(ev) { events << ev })
+    dirty = "/app/\u009b31m\u202e\u2066\u061c\r\n/.env"
+    s.decide_request(path: dirty, client_ip: '198.51.100.10', headers: { 'user-agent' => 'curl/8.0' })
+    ev = events.find { |e| e[:type] == 'decoy_hit' }
+    refute_nil ev
+    assert_equal '/app/?31m?????/.env', ev[:path]
+    assert_equal '/app/?31m?????/.env', s.stats[:recent][0][:path]
+    assert_equal '/app/?31m?????/.env', s.stats[:observe][:top_paths][0][:path]
+    # Rack hands over binary strings, and one bad byte must not switch the rest off
+    { "/a\u202eb".b => '/a?b', "/a\u202eb\xFF".b => '/a?b?', "/a\x9B31m".b => '/a?31m', "/한글\u2028".b => '/한글?', "/\u{1f600}" => "/\u{1f600}" }.each do |raw, want|
+      got = RedmeShield.plain_path(raw)
+      assert_equal want, got
+      assert_equal Encoding::UTF_8, got.encoding
+    end
+  end
+
+  def test_format_ecs_shared_vectors
+    ecs_v = JSON.parse(File.read(File.expand_path('../../tests/ecs_vectors.json', __dir__), encoding: 'UTF-8'))
+    ecs_v['cases'].each do |c|
+      opts = c['options'] || {}
+      got = RedmeShield.format_ecs(c['event'], host: opts['host'], service: opts['service'], at: opts['at'])
+      want = c['expect'].merge('redme_shield' => { 'edition' => RedmeShield::EDITION, 'sdk_version' => RedmeShield::SDK_VERSION }.merge(c['expect']['redme_shield']))
+      assert_equal want, got, c['name']
+    end
+    assert_equal({ 'address' => '203.0.113.7:443' }, RedmeShield.format_ecs({ type: 'decoy_hit', ip: '203.0.113.7:443' })['source'])
+    assert_equal '2001:db8::7', RedmeShield.format_ecs({ type: 'decoy_hit', ip: '2001:db8::7' })['source']['ip']
+    assert_equal 'log', RedmeShield.format_ecs({ type: 5, path: {}, ip: [], count: '3' })['event']['action']
+    JSON.generate(RedmeShield.format_ecs({ type: 'decoy_hit', path: "/a\xFF".b }))
+  end
 end

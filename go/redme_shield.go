@@ -52,7 +52,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "7.0.1"
+	SDKVersion = "7.1.0"
 )
 
 // Edition says which engine this is: "pro" (commercial, delivered from the Redme console) or "oss" (MIT, the public module).
@@ -1763,7 +1763,7 @@ type compiledLists struct {
 }
 
 // Event is delivered to Options.OnEvent: detections, "crawler_pass", "crawler_verified", "cloud_degraded",
-// "cloud_recovered", "cloud_paused", "lists_expired", "policy_rejected", "protected_hit" or "log".
+// "cloud_recovered", "cloud_paused", "lists_expired", "policy_rejected", "protected_hit", "quarantine_evicted" or "log".
 type Event struct {
 	Type    string
 	Level   string
@@ -1775,6 +1775,8 @@ type Event struct {
 	Reason  string
 	Crawler string // crawler_pass, crawler_verified: the operator id
 	Section string // policy_rejected: the policy section that did not pass the local checks (Reason says why)
+	Count   int    // quarantine_evicted: how many quarantines were given up before their time
+	Table   string // quarantine_evicted: the table that was full ("ips", "scoped" or "wide")
 }
 
 // Options configures a Shield. The zero value of every field keeps the 6.0 default.
@@ -1955,6 +1957,7 @@ type Shield struct {
 	qWide        map[netip.Prefix]time.Time // a whole /56 or /48 that is quarantined (see quarantineKey)
 	qWideEnd     time.Time                  // no wide quarantine runs past this moment
 	qWideLog     time.Time
+	qEvictLog    time.Time
 	qSwept       time.Time
 	etag         string
 	warned       map[string]bool
@@ -1978,6 +1981,7 @@ type Shield struct {
 	cAllowlisted atomic.Int64
 	cTests       atomic.Int64
 	cDropped     atomic.Int64
+	cQEvicted    atomic.Int64
 	obsSingle    atomic.Int64
 	obsChain     atomic.Int64
 	obsFirst     atomic.Int64
@@ -3307,8 +3311,10 @@ func (s *Shield) qWideDropLocked(now time.Time) {
 	}
 }
 
-// qWideSetLocked quarantines a whole /56 or /48 until exp. Caller holds s.mu.
-func (s *Shield) qWideSetLocked(p netip.Prefix, now, exp time.Time) {
+// qWideSetLocked quarantines a whole /56 or /48 until exp. Caller holds s.mu. Returns how many live entries were
+// forcibly evicted because the table was full.
+func (s *Shield) qWideSetLocked(p netip.Prefix, now, exp time.Time) int {
+	evicted := 0
 	if _, had := s.qWide[p]; !had && len(s.qWide) >= quarantineWideMax {
 		s.qWideDropLocked(now)
 		drop := 0
@@ -3321,12 +3327,14 @@ func (s *Shield) qWideSetLocked(p netip.Prefix, now, exp time.Time) {
 			}
 			delete(s.qWide, k)
 			drop--
+			evicted++
 		}
 	}
 	s.qWide[p] = exp
 	if exp.After(s.qWideEnd) {
 		s.qWideEnd = exp
 	}
+	return evicted
 }
 
 // unquarantineAddr lifts the local quarantine of an address: its own entry (for an IPv6 address the one of its /64, and
@@ -3400,7 +3408,11 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 		scope = qKey(scope)
 	}
 	widened := "" // the step taken when a /56 or a /48 was quarantined as a whole; told once the lock is released
+	evicted, evTable, evCap := 0, "", 0
 	defer func() {
+		if evicted > 0 {
+			s.tellEvicted(evicted, evTable, evCap, now)
+		}
 		if widened != "" {
 			s.tellWidened(widened, now)
 		}
@@ -3432,8 +3444,21 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 					delete(s.uaQ, k)
 				}
 			}
+			drop := 0
 			if len(s.uaQ) > 2048 {
-				s.uaQ = make(map[string]time.Time)
+				drop = 512
+			}
+			for k := range s.uaQ {
+				if drop <= 0 {
+					break
+				}
+				delete(s.uaQ, k)
+				drop--
+				evicted++
+			}
+			if evicted > 0 {
+				s.cQEvicted.Add(int64(evicted))
+				evTable, evCap = "scoped", 2048
 			}
 		}
 		s.uaQ[key] = now.Add(ttl)
@@ -3456,6 +3481,11 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 				}
 				delete(s.scopedQ, k)
 				drop--
+				evicted++
+			}
+			if evicted > 0 {
+				s.cQEvicted.Add(int64(evicted))
+				evTable, evCap = "scoped", 2048
 			}
 		}
 		key := [2]netip.Addr{a, scope}
@@ -3472,7 +3502,10 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 		for _, p := range [2]netip.Prefix{p48, p56} {
 			if exp, ok := s.qWide[p]; ok {
 				if now.Before(exp) {
-					s.qWideSetLocked(p, now, now.Add(ttl))
+					if n := s.qWideSetLocked(p, now, now.Add(ttl)); n > 0 {
+						s.cQEvicted.Add(int64(n))
+						evicted, evTable, evCap = n, "wide", quarantineWideMax
+					}
 					return false
 				}
 				delete(s.qWide, p)
@@ -3487,13 +3520,19 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 				s.qSweepLocked(now)
 			}
 			if up56() {
-				s.qWideSetLocked(p56, now, now.Add(ttl))
+				if n := s.qWideSetLocked(p56, now, now.Add(ttl)); n > 0 {
+					s.cQEvicted.Add(int64(n))
+					evicted, evTable, evCap = n, "wide", quarantineWideMax
+				}
 				widened = "56"
 				return true
 			}
 			if s.qSub[sub] >= quarantinePerSubnet {
 				if wide && s.widen48 {
-					s.qWideSetLocked(p48, now, now.Add(ttl))
+					if n := s.qWideSetLocked(p48, now, now.Add(ttl)); n > 0 {
+						s.cQEvicted.Add(int64(n))
+						evicted, evTable, evCap = n, "wide", quarantineWideMax
+					}
 					widened = "48"
 					return true
 				}
@@ -3521,12 +3560,30 @@ func (s *Shield) quarantineKey(a, scope netip.Addr, uaKey string, ttl time.Durat
 				}
 				s.qDeleteLocked(k)
 				drop--
+				evicted++
+			}
+			if evicted > 0 {
+				s.cQEvicted.Add(int64(evicted))
+				evTable, evCap = "ips", 4096
 			}
 		}
 	}
 	_, existed := s.quarantine[a]
 	s.quarantine[a] = now.Add(ttl)
 	return !existed
+}
+
+// tellEvicted says, at most once every 5 minutes, that live quarantines were forcibly evicted due to table capacity.
+func (s *Shield) tellEvicted(count int, table string, cap int, now time.Time) {
+	s.mu.Lock()
+	if !s.qEvictLog.IsZero() && now.Sub(s.qEvictLog) < 5*time.Minute && !now.Before(s.qEvictLog) {
+		s.mu.Unlock()
+		return
+	}
+	s.qEvictLog = now
+	s.mu.Unlock()
+	s.emitLog("warn", "quarantine_evicted", fmt.Sprintf("Quarantine table (%s) reached its capacity (%d); %d live entries were evicted to keep memory bounded.", table, cap, count))
+	s.notify(Event{Type: "quarantine_evicted", Count: count, Table: table})
 }
 
 // tellWidened says, at most once a minute, that a whole /56 or /48 was quarantined. No address is named.
@@ -4244,19 +4301,33 @@ func (s *Shield) shownIP(ip string) string {
 	return ip
 }
 
-// plainPath is a path as OnEvent and Stats().Recent show it: every control character (0x00-0x1F, 0x7F) is a `?`. A
-// path without one is returned as it is.
+// unsafeLogRune: what must not reach a terminal or a log viewer from a request. C0 and C1 control characters, line and
+// paragraph separators, and the marks that turn the reading direction.
+func unsafeLogRune(r rune) bool {
+	return r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x061c || r == 0x200e || r == 0x200f ||
+		(r >= 0x2028 && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
+}
+
+// plainPath is a path as OnEvent and Stats().Recent show it: every character of unsafeLogRune, and every byte that is
+// not UTF-8 (a lone 0x9b is a control sequence to an 8-bit terminal), is a `?`. A plain ASCII path is returned as it is.
 func plainPath(p string) string {
 	for i := 0; i < len(p); i++ {
-		if p[i] < 0x20 || p[i] == 0x7f {
-			b := []byte(p)
-			for j := i; j < len(b); j++ {
-				if b[j] < 0x20 || b[j] == 0x7f {
-					b[j] = '?'
-				}
-			}
-			return string(b)
+		if p[i] >= 0x20 && p[i] < 0x7f {
+			continue
 		}
+		var b strings.Builder
+		b.Grow(len(p))
+		b.WriteString(p[:i])
+		for i < len(p) {
+			r, n := utf8.DecodeRuneInString(p[i:])
+			if (r == utf8.RuneError && n == 1) || unsafeLogRune(r) {
+				b.WriteByte('?')
+			} else {
+				b.WriteString(p[i : i+n])
+			}
+			i += n
+		}
+		return b.String()
 	}
 	return p
 }
@@ -5442,9 +5513,10 @@ type Stats struct {
 		MaxUs   float64 `json:"max_us"`
 	} `json:"overhead"`
 	Quarantine struct {
-		IPs    int     `json:"ips"`
-		Scoped int     `json:"scoped"`
-		TTLS   float64 `json:"ttl_s"`
+		IPs       int     `json:"ips"`
+		Scoped    int     `json:"scoped"`
+		TTLS      float64 `json:"ttl_s"`
+		Evictions int64   `json:"evictions"`
 	} `json:"quarantine"`
 	// QuarantineWide: the IPv6 networks that are quarantined as a whole at this moment, a /56 each or a /48 each.
 	QuarantineWide struct {
@@ -5494,14 +5566,14 @@ func (s *Shield) Stats() Stats {
 		st.Observe.ByRule[k] = v
 	}
 	for p, n := range s.topPaths {
-		st.Observe.TopPaths = append(st.Observe.TopPaths, PathCount{p, n})
+		st.Observe.TopPaths = append(st.Observe.TopPaths, PathCount{plainPath(p), n})
 	}
 	n := s.sampleN
 	if n > 512 {
 		n = 512
 	}
 	samples := append([]float64(nil), s.samples[:n]...)
-	st.Quarantine.IPs, st.Quarantine.Scoped = len(s.quarantine), len(s.scopedQ)+len(s.uaQ)
+	st.Quarantine.IPs, st.Quarantine.Scoped, st.Quarantine.Evictions = len(s.quarantine), len(s.scopedQ)+len(s.uaQ), s.cQEvicted.Load()
 	if len(s.qWide) > 0 {
 		now := time.Now()
 		for p, exp := range s.qWide {
@@ -6802,6 +6874,140 @@ func CollectRuntimeSBOM() map[string]any {
 // CollectRuntimeSBOM is the same inventory as the package-level function.
 func (sh *Shield) CollectRuntimeSBOM() map[string]any {
 	return CollectRuntimeSBOM()
+}
+
+// ECSOptions configures optional metadata for FormatECS.
+type ECSOptions struct {
+	Host    string
+	Service string
+	At      string
+}
+
+type ecsKind struct {
+	severity       int
+	category, kind string
+}
+
+// What each event becomes in a SIEM. Categories and types are pairs that the Elastic Common Schema 8.11 allows
+// together. An event that is not listed is a notice (3, configuration, info).
+var ecsKinds = map[string]ecsKind{
+	"canary_trip":        {12, "intrusion_detection", "info"},
+	"quarantine":         {10, "intrusion_detection", "info"},
+	"quarantine_evicted": {10, "intrusion_detection", "info"},
+	"decoy_hit":          {8, "intrusion_detection", "info"},
+	"canary_seen":        {8, "intrusion_detection", "info"},
+	"burst":              {8, "intrusion_detection", "info"},
+	"refused":            {6, "intrusion_detection", "denied"},
+	"scanner_ua":         {6, "intrusion_detection", "info"},
+	"headless_ua":        {6, "intrusion_detection", "info"},
+	"protected_hit":      {6, "intrusion_detection", "info"},
+	"policy_rejected":    {6, "configuration", "info"},
+	"lists_expired":      {6, "configuration", "info"},
+	"cloud_degraded":     {6, "configuration", "info"},
+	"crawler_pass":       {3, "web", "access"},
+	"crawler_verified":   {3, "web", "access"},
+}
+
+// ecsText is the first max characters of s, safe to show, without spaces around it.
+func ecsText(s string, max int) string {
+	n := 0
+	for i := range s {
+		if n == max {
+			s = s[:i]
+			break
+		}
+		n++
+	}
+	return strings.Trim(plainPath(s), " ")
+}
+
+func firstText(s ...string) string {
+	for _, v := range s {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// FormatECS is an Event as an Elastic Common Schema (ECS 8.11.0) document with a Wazuh level. Nothing is sent or
+// written: marshal the result to JSON and hand it to the log shipper you already have.
+func FormatECS(ev Event, opts ...ECSOptions) map[string]any {
+	var o ECSOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	action := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			return r
+		}
+		return -1
+	}, strings.ToLower(ecsText(ev.Type, 64)))
+	if action == "" {
+		action = "log"
+	}
+	k, known := ecsKinds[action]
+	if !known {
+		k = ecsKind{3, "configuration", "info"}
+	}
+	at := ecsText(o.At, 64)
+	if at == "" {
+		at = time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	}
+	kind := "event"
+	if k.category == "intrusion_detection" {
+		kind = "alert"
+	}
+	own := map[string]any{"edition": Edition, "sdk_version": SDKVersion}
+	doc := map[string]any{
+		"@timestamp": at,
+		"ecs":        map[string]any{"version": "8.11.0"},
+		"event": map[string]any{
+			"kind":     kind,
+			"category": []string{k.category},
+			"type":     []string{k.kind},
+			"module":   "redme_shield",
+			"dataset":  "redme_shield.event",
+			"action":   action,
+			"severity": k.severity,
+		},
+		"rule":             map[string]any{"id": firstText(ecsText(ev.Rule, 120), ecsText(ev.Code, 120), action), "ruleset": "redme-shield"},
+		"redme_shield":     own,
+		"wazuh_rule_level": k.severity,
+		"tags":             []string{"redme-shield", "redme-shield-" + action},
+	}
+	// source.ip only takes an address; a masked one (MaskIPs) goes to source.address alone.
+	if address := ecsText(ev.IP, 64); address != "" {
+		source := map[string]any{"address": address}
+		if a, err := netip.ParseAddr(address); err == nil && a.Zone() == "" {
+			source["ip"] = address
+		}
+		doc["source"] = source
+	}
+	if path := ecsText(ev.Path, 120); path != "" {
+		doc["url"] = map[string]any{"path": path}
+	}
+	if host := ecsText(o.Host, 128); host != "" {
+		doc["host"] = map[string]any{"name": host}
+	}
+	if service := ecsText(o.Service, 128); service != "" {
+		doc["service"] = map[string]any{"name": service}
+	}
+	if message := ecsText(ev.Message, 240); message != "" {
+		doc["message"] = message
+	}
+	if ev.Count > 0 {
+		own["count"] = ev.Count
+	}
+	for _, f := range []struct {
+		name, value string
+		max         int
+	}{{"crawler", ev.Crawler, 64}, {"table", ev.Table, 32}, {"section", ev.Section, 64}, {"reason", ev.Reason, 120}} {
+		if v := ecsText(f.value, f.max); v != "" {
+			own[f.name] = v
+		}
+	}
+	return doc
 }
 
 func (s *Shield) ReportSBOMNow() error {

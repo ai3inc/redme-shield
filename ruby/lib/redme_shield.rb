@@ -190,6 +190,88 @@ module RedmeShield
     false
   end
 
+  # What must not reach a terminal or a log viewer from a request: C0 and C1 control characters, line and paragraph
+  # separators, and the marks that turn the reading direction.
+  UNSAFE_LOG_RX = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.freeze
+  private_constant :UNSAFE_LOG_RX
+
+  # What each event becomes in a SIEM: [severity, category, type]. Categories and types are pairs that the Elastic
+  # Common Schema 8.11 allows together. An event that is not listed is a notice (3, configuration, info).
+  ECS_KINDS = {
+    'canary_trip' => [12, 'intrusion_detection', 'info'],
+    'quarantine' => [10, 'intrusion_detection', 'info'],
+    'quarantine_evicted' => [10, 'intrusion_detection', 'info'],
+    'decoy_hit' => [8, 'intrusion_detection', 'info'],
+    'canary_seen' => [8, 'intrusion_detection', 'info'],
+    'burst' => [8, 'intrusion_detection', 'info'],
+    'refused' => [6, 'intrusion_detection', 'denied'],
+    'scanner_ua' => [6, 'intrusion_detection', 'info'],
+    'headless_ua' => [6, 'intrusion_detection', 'info'],
+    'protected_hit' => [6, 'intrusion_detection', 'info'],
+    'policy_rejected' => [6, 'configuration', 'info'],
+    'lists_expired' => [6, 'configuration', 'info'],
+    'cloud_degraded' => [6, 'configuration', 'info'],
+    'crawler_pass' => [3, 'web', 'access'],
+    'crawler_verified' => [3, 'web', 'access']
+  }.freeze
+  private_constant :ECS_KINDS
+
+  # The first `max` characters of a path or a text, safe to show: UTF-8, with every character of UNSAFE_LOG_RX and every
+  # byte that is not UTF-8 replaced by `?` (Rack hands over binary strings: they are read as UTF-8 first).
+  def plain_path(str, max = 120)
+    utf8(str.to_s.byteslice(0, max * 4))[0, max].gsub(UNSAFE_LOG_RX, '?')
+  end
+
+  # An `on_event` / `stats[:recent]` entry as an Elastic Common Schema (ECS 8.11.0) document with a Wazuh level.
+  # Nothing is sent or written: hand the result to the log shipper you already have.
+  def format_ecs(event, host: nil, service: nil, at: nil)
+    ev = event.is_a?(Hash) ? event : {}
+    get = ->(k) { ev.key?(k) ? ev[k] : ev[k.to_s] }
+    clean = ->(v, max = 120) { v.is_a?(String) ? plain_path(v, max).gsub(/\A +| +\z/, '') : '' }
+    first = ->(*all) { all.find { |s| !s.empty? } }
+    action = first.call(clean.call(get.call(:type), 64).downcase.gsub(/[^a-z0-9_.-]/, ''), 'log')
+    severity, category, type = ECS_KINDS.fetch(action, [3, 'configuration', 'info'])
+    doc = {
+      '@timestamp' => first.call(clean.call(at, 64), clean.call(get.call(:at), 64), Time.now.utc.strftime('%Y-%m-%dT%H:%M:%SZ')),
+      'ecs' => { 'version' => '8.11.0' },
+      'event' => {
+        'kind' => category == 'intrusion_detection' ? 'alert' : 'event',
+        'category' => [category],
+        'type' => [type],
+        'module' => 'redme_shield',
+        'dataset' => 'redme_shield.event',
+        'action' => action,
+        'severity' => severity
+      },
+      'rule' => { 'id' => first.call(clean.call(get.call(:rule)), clean.call(get.call(:code)), action), 'ruleset' => 'redme-shield' }
+    }
+    # `source.ip` only takes an address; a masked one goes to `source.address` alone.
+    address = clean.call(get.call(:ip), 64)
+    unless address.empty?
+      doc['source'] = { 'address' => address }
+      doc['source']['ip'] = address if /\A[0-9a-fA-F:.]+\z/.match?(address) && address.count(':') != 1 && !Net.clean_ip(address).empty?
+    end
+    path = clean.call(get.call(:path))
+    doc['url'] = { 'path' => path } unless path.empty?
+    { 'host' => host, 'service' => service }.each do |k, v|
+      name = clean.call(v, 128)
+      doc[k] = { 'name' => name } unless name.empty?
+    end
+    message = clean.call(get.call(:message), 240)
+    doc['message'] = message unless message.empty?
+    own = { 'edition' => EDITION, 'sdk_version' => SDK_VERSION }
+    count = get.call(:count)
+    own['count'] = count if count.is_a?(Integer) && count.positive?
+    { crawler: 64, table: 32, section: 64, reason: 120 }.each do |k, max|
+      v = clean.call(get.call(k), max)
+      own[k.to_s] = v unless v.empty?
+    end
+    doc['redme_shield'] = own
+    doc['wazuh_rule_level'] = severity
+    doc['tags'] = ['redme-shield', "redme-shield-#{action}"]
+    doc
+  end
+
   # A copy that is valid UTF-8 whatever the bytes were (Rack hands over binary strings): invalid bytes become "?".
   def utf8(str)
     s = str.to_s
