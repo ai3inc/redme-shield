@@ -45,6 +45,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -52,7 +53,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "7.2.0"
+	SDKVersion = "7.3.0"
 )
 
 // Edition says which engine this is: "pro" (commercial, delivered from the Redme console) or "oss" (MIT, the public module).
@@ -1606,6 +1607,7 @@ func (s *Shield) setupCrawlers(o Options) {
 }
 
 type listsDoc struct {
+	MailSHA         string            `json:"disposable_sha"` // which list of throw-away mailbox providers is current (see readMailList)
 	Version         string            `json:"version"`
 	IP              []string          `json:"ip"`
 	CIDR            []string          `json:"cidr"`
@@ -1645,7 +1647,7 @@ func (d *listsDoc) UnmarshalJSON(b []byte) error {
 		}
 		return out
 	}
-	*d = listsDoc{Version: text("version"), IP: list("ip"), CIDR: list("cidr"), DynamicPrefixes: list("dynamic_prefixes"), DynamicUAs: list("dynamic_uas"), ServerNotice: text("server_notice")}
+	*d = listsDoc{Version: text("version"), IP: list("ip"), CIDR: list("cidr"), DynamicPrefixes: list("dynamic_prefixes"), DynamicUAs: list("dynamic_uas"), ServerNotice: text("server_notice"), MailSHA: text("disposable_sha")}
 	var m map[string]any
 	if len(raw["dynamic_decoys"]) > 0 && json.Unmarshal(raw["dynamic_decoys"], &m) == nil && m != nil {
 		d.DynamicDecoys = make(map[string]string, len(m))
@@ -2053,6 +2055,7 @@ type Shield struct {
 	cSuppressed  atomic.Int64
 	crw          crawlerState
 
+	mail     mailState // the names of throw-away mailbox providers
 	cSkipped atomic.Int64
 	caps     string
 	pol      policyState
@@ -4809,6 +4812,121 @@ type signupTable struct {
 	order list.List // of *signupEntry, newest last
 }
 
+// Throw-away mailbox providers. The names are the rule server's (GET /v1/lists/disposable_domains.txt, one host name a
+// line). The rules document says which list is current: disposable_sha, the first 20 hex digits of its SHA-256. The text is
+// fetched when that changes and used only if it is that text. Read by IsDisposable and SignupRisk, never by the middleware.
+const (
+	mailListPath  = "/v1/lists/disposable_domains.txt"
+	mailListRetry = 10 * time.Minute
+	mailListMax   = 50000
+)
+
+var (
+	mailListSHARx  = regexp.MustCompile(`^[0-9a-f]{20}$`)
+	mailListHostRx = regexp.MustCompile(`^[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63}){1,8}$`)
+)
+
+type mailState struct {
+	mu        sync.RWMutex
+	hosts     map[string]struct{}
+	sha, want string
+	next      time.Time
+}
+
+// readMailList returns the host names of a mail list, or nil when the text is not the one sha names.
+func readMailList(raw []byte, sha string) map[string]struct{} {
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:])[:20] != sha {
+		return nil
+	}
+	hosts := make(map[string]struct{})
+	for _, line := range strings.Split(string(raw), "\n") {
+		h := strings.ToLower(strings.TrimSpace(line))
+		if len(h) <= 253 && len(hosts) < mailListMax && mailListHostRx.MatchString(h) {
+			hosts[h] = struct{}{}
+		}
+	}
+	return hosts
+}
+
+// refreshMailList fetches the list when the rules document names another one. A failure changes nothing else: the list
+// in use stays, and the next attempt is made after ten minutes.
+func (s *Shield) refreshMailList() {
+	m := &s.mail
+	m.mu.Lock()
+	want := m.want
+	if want == "" || want == m.sha || time.Now().Before(m.next) {
+		m.mu.Unlock()
+		return
+	}
+	m.next = time.Now().Add(mailListRetry)
+	m.mu.Unlock()
+	raw, _, _, err := s.signedCallX(http.MethodGet, mailListPath, nil, "", false, false, false, true)
+	if err != nil {
+		return
+	}
+	if hosts := readMailList(raw, want); hosts != nil {
+		m.mu.Lock()
+		m.hosts, m.sha, m.next = hosts, want, time.Time{}
+		m.mu.Unlock()
+	}
+}
+
+// IsDisposable tells whether this is the address of a throw-away mailbox. The names come from the rule server, so
+// without a paired workspace, and until the first rule update, the answer is false. Advice for your own code: nothing is
+// blocked. Safe for concurrent use.
+func (s *Shield) IsDisposable(email string) bool {
+	if s == nil || s.Disabled || len(email) > signupMaxEmail*4 {
+		return false
+	}
+	s.mail.mu.RLock()
+	hosts := s.mail.hosts
+	s.mail.mu.RUnlock()
+	if len(hosts) == 0 {
+		return false
+	}
+	email = mailText(email)
+	if r := []rune(email); len(r) > signupMaxEmail {
+		email = string(r[:signupMaxEmail])
+	}
+	at := strings.LastIndexByte(email, '@')
+	if at < 0 {
+		return false
+	}
+	parts := strings.Split(strings.Trim(email[at+1:], "."), ".")
+	if len(parts) > 8 {
+		parts = parts[len(parts)-8:]
+	}
+	for i := 0; i < len(parts)-1; i++ {
+		if _, ok := hosts[strings.Join(parts[i:], ".")]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// mailText reads an address the way the other engines do, as far as the standard library allows: full-width forms as
+// ASCII, characters that look like a full stop as one, no white space, lower case.
+func mailText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case 0x3002, 0xff61, 0x2027, 0x00b7, 0x30fb, 0xff65, 0x0701, 0x0702, 0x2024, 0xfe52:
+			return '.'
+		case 0xfe6b:
+			return '@'
+		case 0xfeff:
+			return -1
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			r -= 0xfee0
+		}
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, s)
+}
+
 type signupState struct {
 	mu             sync.Mutex
 	nets, counters signupTable
@@ -5055,7 +5173,8 @@ func signupWording(text string, out map[string]bool) {
 // organisation), counter_shared (another mailbox used that number within 24 hours), test_wording (a word of security
 // testing, "PrivEsc", or "Victim" with a number), address_burst (at least two other mailboxes from the same IPv4 /24 or
 // IPv6 /64 within 24 hours).
-// injection_payload (an expression such as {{7*7}} in a name) is a note: "review", never part of "high".
+// injection_payload (an expression such as {{7*7}} in a name) and disposable_mailbox (see IsDisposable) are notes:
+// "review", never part of "high".
 // Two reasons of different families (the mailbox, the wording, the network) make "high", one
 // family makes "review"; counter_shared with nothing but address_burst stays "review". On a shared network one more
 // reason is enough, so "high" also meets ordinary people: do not refuse anybody on it alone.
@@ -5165,7 +5284,7 @@ func (s *Shield) SignupRisk(in Signup) (risk SignupRisk) {
 	for _, r := range []struct {
 		name string
 		hit  bool
-	}{{"timestamped_mailbox", fresh}, {"timestamped_mailbox_old", old}, {"counter_echo", echo}, {"counter_shared", shared}, {"test_wording", wording}, {"address_burst", burst}, {"injection_payload", payload}} {
+	}{{"timestamped_mailbox", fresh}, {"timestamped_mailbox_old", old}, {"counter_echo", echo}, {"counter_shared", shared}, {"test_wording", wording}, {"address_burst", burst}, {"injection_payload", payload}, {"disposable_mailbox", s.IsDisposable(in.Email)}} {
 		if r.hit {
 			risk.Reasons = append(risk.Reasons, r.name)
 			risk.Level = "review"
@@ -5568,6 +5687,7 @@ type Stats struct {
 		ClockSkewS          int64       `json:"clock_skew_s"`
 		RejectedRules       int         `json:"rejected_rules"`
 		DroppedEvents       int64       `json:"dropped_events"`
+		MailList            int         `json:"mail_list"` // throw-away mailbox providers in the rule server's list
 		Policy              PolicyStats `json:"policy"`
 		Usage               struct {
 			Enabled bool  `json:"enabled"`
@@ -5661,6 +5781,9 @@ func (s *Shield) Stats() Stats {
 	}
 	st.Cloud.ListsExpired, st.Cloud.SignedLists, st.Cloud.ClockSkewS = c.expired, c.signed, c.skewS
 	c.mu.Unlock()
+	s.mail.mu.RLock()
+	st.Cloud.MailList = len(s.mail.hosts)
+	s.mail.mu.RUnlock()
 	st.Cloud.Policy = s.policyStats()
 	st.Cloud.Usage.Enabled, st.Cloud.Usage.Reports = s.use.on, s.use.sent.Load()
 	return st
@@ -6474,6 +6597,13 @@ func (s *Shield) signedCallX(method, path string, body []byte, etag string, prob
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, resp.StatusCode, false, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
+		if method == http.MethodGet {
+			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
+			if rerr == nil && len(raw) > maxRespBytes {
+				rerr = errors.New("response too large")
+			}
+			return raw, resp.StatusCode, false, rerr
+		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
 		return nil, resp.StatusCode, false, nil
 	}
@@ -6790,12 +6920,20 @@ func (s *Shield) RefreshNow() bool {
 				s.etag = d.Version
 			}
 			s.mu.Unlock()
+			if signed && mailListSHARx.MatchString(d.MailSHA) {
+				s.mail.mu.Lock()
+				s.mail.want = d.MailSHA
+				s.mail.mu.Unlock()
+			}
 			s.policyAccept(raw, signed)
 			if cl.rejected > 0 {
 				s.logOnce("info", "rules_rejected", fmt.Sprintf("%d rule(s) from the cloud were not applied locally: %d address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, %d path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.", cl.rejected, cl.rejectedRanges, cl.rejected-cl.rejectedRanges))
 			}
 			ok = true
 		}
+	}
+	if ok {
+		s.refreshMailList()
 	}
 	c.mu.Lock()
 	if ok && !unconfirmed {

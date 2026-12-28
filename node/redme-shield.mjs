@@ -26,7 +26,7 @@ import path from 'node:path';
 export const VERSION = '6-oss';
 // Which engine this is: 'pro' (commercial, delivered from the Redme console) or 'oss' (MIT, from the public registries).
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.2.0';
+export const SDK_VERSION = '7.3.0';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -271,6 +271,10 @@ function headerShape(headers) {
   if (headers.cookie !== undefined) bits.push('ck');
   return bits.join('|');
 }
+// `ip:ok`, one more word of the same list, on reports of unknown paths only: the address in the line is the client's own.
+// Either nothing in the request says that a proxy handed it on, or the operator declared the proxies and exactly one
+// address was handed on. Without the word the address may belong to a CDN, and others may be behind it.
+const HANDED_ON_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip', 'x-client-ip', 'via'];
 const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
 
 // Server-pushed rules are refused when they are generic enough to match ordinary traffic.
@@ -966,6 +970,27 @@ export async function fetchCrawlerRanges({ timeoutMs = 5000 } = {}) {
   return { format: 1, updated: new Date().toISOString(), ops, failed };
 }
 
+// ---- Throw-away mailbox providers ------------------------------------------------------------------------------------
+// The names are the rule server's (`GET /v1/lists/disposable_domains.txt`, one host name a line). The rules document says
+// which list is current: `disposable_sha`, the first 20 hex digits of its SHA-256. The text is fetched when that changes
+// and used only if it is that text. Read by isDisposable() and signupRisk(), never by the middleware.
+const MAIL_LIST_PATH = '/v1/lists/disposable_domains.txt';
+const MAIL_LIST_RETRY_MS = 600_000;
+const MAIL_LIST_SHA_RX = /^[0-9a-f]{20}$/;
+const MAIL_LIST_HOST_RX = /^[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63}){1,8}$/;
+const MAIL_LIST_MAX = 50000;
+
+/** The host names of a mail list, or null when the text is not the one `sha` names. */
+function readMailList(text, sha) {
+  if (crypto.createHash('sha256').update(text).digest('hex').slice(0, 20) !== sha) return null;
+  const hosts = new Set();
+  for (const line of text.split('\n')) {
+    const h = line.trim().toLowerCase();
+    if (h.length <= 253 && MAIL_LIST_HOST_RX.test(h) && hosts.size < MAIL_LIST_MAX) hosts.add(h);
+  }
+  return hosts;
+}
+
 function compileLists(doc = {}) {
   const block = new IpSet();
   let rejected = 0;
@@ -1247,6 +1272,7 @@ export class Shield {
     hidden(this, '_bypassDigest', bt.length >= 16 ? crypto.createHash('sha256').update(bt).digest() : null);
 
     this._lists = compileLists({});
+    this._mail = { hosts: new Set(), sha: '', want: '', next: -Infinity }; // see readMailList
     this._quarantine = new Map();
     this._quarantineScoped = new Map();
     this._qSub = new Map();
@@ -2143,6 +2169,17 @@ export class Shield {
     }
   }
 
+  // Is `who.ip` the client's own address for certain (see HANDED_ON_HEADERS)?
+  _ownAddress(headers, who, peerRaw) {
+    if (!who.ip || who.scope) return false;
+    const has = (n) => headers[n] !== undefined;
+    if (!HANDED_ON_HEADERS.some(has) && !CDN_MARKER_HEADERS.some(has) && !(this.clientIpHeader && has(this.clientIpHeader))) return true;
+    if (!this._explicitProxy || who.ip === cleanIp(peerRaw)) return false;
+    const v = headers[this.clientIpHeader || 'x-forwarded-for'];
+    const only = Array.isArray(v) ? v.join(',') : String(v ?? '');
+    return only.length <= 64 && !only.includes(',') && cleanIp(only) === who.ip;
+  }
+
   _checkResolved(ip) {
     if (isProtectedIp(ip)) {
       this._log('warn', 'client_private', 'The declared proxy settings resolve client addresses to private/loopback ranges, so IP rules cannot apply. trustProxyHops is probably too high, or trustedProxies lists an address that is not a proxy.');
@@ -2525,7 +2562,8 @@ export class Shield {
   // again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
   // `test_wording` (a word of security testing, "PrivEsc", or "Victim" with a number), `address_burst` (at least two
   // other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours).
-  // `injection_payload` (an expression such as {{7*7}} in a name) is a note: `review`, never part of `high`.
+  // `injection_payload` (an expression such as {{7*7}} in a name) and `disposable_mailbox` (see isDisposable) are notes:
+  // `review`, never part of `high`.
   // Two reasons of different families (the
   // mailbox, the wording, the network) make `high`, one family makes `review`; `counter_shared` with nothing but
   // `address_burst` stays `review`. On a shared network one more reason is enough, so `high` also meets ordinary
@@ -2542,6 +2580,20 @@ export class Shield {
       return this._signupJudge(email, [signupText(name, SIGNUP_MAX_TEXT), signupText(org, SIGNUP_MAX_TEXT)], cleanIp(signupIp(ip)),
         Math.floor((typeof ms === 'number' && Number.isFinite(ms) ? ms : Date.now()) / 1000));
     } catch { return { level: 'none', reasons: [] }; }
+  }
+
+  // Is this the address of a throw-away mailbox? The names come from the rule server, so without a paired workspace, and
+  // until the first rule update, the answer is false. Advice for your own code: nothing is blocked. Never throws.
+  isDisposable(email) {
+    try {
+      const hosts = this._mail.hosts;
+      if (this.disabled || !hosts.size || !email || String(email).length > MAX_EMAIL * 4) return false;
+      const canon = canonicalEmail(email);
+      const parts = canon.slice(canon.lastIndexOf('@') + 1).split('.').slice(-8);
+      if (canon.indexOf('@') < 0) return false;
+      for (let i = 0; i < parts.length - 1; i++) if (hosts.has(parts.slice(i).join('.'))) return true;
+    } catch { /* not an address */ }
+    return false;
   }
 
   _signupJudge(email, fields, ip, now) {
@@ -2580,7 +2632,7 @@ export class Shield {
     for (const text of [...fields, local]) signupWording(text, words);
     const wording = words.size > 0;
     const payload = [...fields, local].some(signupPayload);
-    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['test_wording', wording], ['address_burst', burst], ['injection_payload', payload]];
+    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['test_wording', wording], ['address_burst', burst], ['injection_payload', payload], ['disposable_mailbox', this.isDisposable(email)]];
     const reasons = found.filter((r) => r[1]).map((r) => r[0]);
     // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a role
     // and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
@@ -2805,7 +2857,9 @@ export class Shield {
             if (sc !== 404 && sc !== 401) return;
             this._noteStatus(sc, who.ip, who.scope, pathname, chosenByOthers(headers));
             if (sc === 404 && this.cloudEnabled) {
-              this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), this.cloudEnabled ? headerShape(headers) : '');
+              const own = this._ownAddress(headers, who, req.socket?.remoteAddress || '');
+              const sig = headerShape(headers);
+              this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), own ? `${sig}${sig && '|'}ip:ok` : sig);
             }
           });
         }
@@ -2907,6 +2961,7 @@ export class Shield {
         rejectedRules: this._lists.rejected,
         droppedEvents: this._c.droppedEvents,
         droppedProbes: this._c.droppedProbes,
+        mailList: this._mail.hosts.size,
         policy: this._policyStats(),
         usage: { enabled: this._use.on, reports: this._use.sent },
       },
@@ -3021,7 +3076,7 @@ export class Shield {
 
   // `caps` adds the capability header (rule updates only). `aux` marks a call whose outcome must not change the
   // connection state: a failed usage report never pauses rule updates or events.
-  async _signedCall(method, path, bodyStr = '', etag = '', { probe = false, caps = false, aux = false } = {}) {
+  async _signedCall(method, path, bodyStr = '', etag = '', { probe = false, caps = false, aux = false, text = false } = {}) {
     if (!probe && nowMs() < this._cloud.pausedUntil) throw new Error('CLOUD_PAUSED');
     const ts = `${Math.trunc(Date.now() / 1000)}`;
     const nonce = crypto.randomBytes(16).toString('hex');
@@ -3111,6 +3166,7 @@ export class Shield {
       }
       signed = true;
     }
+    if (text) return txt;
     let doc;
     try { doc = JSON.parse(txt); } catch (e) {
       if (!aux) this._cloudFail('http', 'invalid JSON in response');
@@ -3314,6 +3370,7 @@ export class Shield {
         // The version comes back in a request header: anything that is not a short printable token is not kept.
         this._etag = typeof doc.version === 'string' && ETAG_RX.test(doc.version) ? doc.version : '';
         cl.signedLists = Boolean(doc.__signed);
+        if (doc.__signed && typeof doc.disposable_sha === 'string' && MAIL_LIST_SHA_RX.test(doc.disposable_sha)) this._mail.want = doc.disposable_sha;
         this._policyAccept(doc, Boolean(doc.__signed));
         if (this._lists.rejected) this._log('info', 'rules_rejected', `${this._lists.rejected} rule(s) from the cloud were not applied locally: ${this._lists.rejectedRanges} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, ${this._lists.rejected - this._lists.rejectedRanges} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.`);
       } else {
@@ -3339,11 +3396,28 @@ export class Shield {
       if (this.lastError === 'UNSIGNED_LISTS_REJECTED') this._log('warn', 'unsigned_lists', 'The rule server answered without a valid signature; the update was not applied and the rules in use stay in force. Rules documents must be signed unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 (requireSignedLists: false) is set.');
       if (this.lastError === 'STALE_LISTS_REJECTED') this._log('info', 'stale_lists', 'The rule server answered with a rules document older than the one in use; it was not applied.');
     }
+    if (ok) await this._refreshMailList();
     // Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
     const every = this._pol.refreshMs || this.refreshMs;
     const backoff = cl.fails > 0 ? Math.min(300_000, this.refreshMs * 2 ** Math.min(cl.fails, 6)) : every;
     cl.nextRefresh = nowMs() + backoff * (cl.fails > 0 ? 0.75 + Math.random() * 0.5 : 1) - 50;
     return ok;
+  }
+
+  // Fetches the list of throw-away mailbox providers when the rules document names another one. A failure changes
+  // nothing else: the list in use stays, and the next attempt is made after ten minutes.
+  async _refreshMailList() {
+    const m = this._mail;
+    if (!m.want || m.want === m.sha || nowMs() < m.next) return;
+    m.next = nowMs() + MAIL_LIST_RETRY_MS;
+    try {
+      const want = m.want;
+      const hosts = readMailList(await this._signedCall('GET', MAIL_LIST_PATH, '', '', { aux: true, text: true }), want);
+      if (hosts === null) return;
+      m.hosts = hosts;
+      m.sha = want;
+      m.next = -Infinity;
+    } catch { /* tried again later */ }
   }
 
   async flushProbes() {

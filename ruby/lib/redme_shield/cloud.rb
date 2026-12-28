@@ -171,7 +171,8 @@ module RedmeShield
 
     # One signed call. Returns [document, signed?], or [nil, signed?] for 304 (signed? says whether this answer carried a
     # signature of its own). Raises on every failure. With `object`, a document that is not a JSON object is a failure.
-    def signed_call(method, path, body_str = '', etag = '', probe: false, object: false)
+    # With `text`, the answer is the text itself, and a failure does not change the state of the connection.
+    def signed_call(method, path, body_str = '', etag = '', probe: false, object: false, text: false)
       raise 'CLOUD_PAUSED' if !probe && now_ms < @cloud[:paused_until]
 
       ts = Time.now.to_i.to_s
@@ -189,6 +190,11 @@ module RedmeShield
       status = r[:status].to_i
       hdr = r[:headers] || {}
       txt = r[:body].to_s
+      if text
+        raise "HTTP_#{status}" unless status.between?(200, 299) && txt.bytesize <= MAX_RESP_BYTES
+
+        return [txt, false]
+      end
       if status.zero?
         raise 'RESPONSE_TOO_LARGE' if r[:error] == 'RESPONSE_TOO_LARGE'
 
@@ -336,7 +342,7 @@ module RedmeShield
       refresh_now if now >= cl[:next_refresh] && now >= cl[:paused_until]
     end
 
-    # Fetches the lists now (blocking, at most timeout_ms). True when the rule server answered.
+    # Fetches the lists now (blocking, at most timeout_ms for each of the two calls it may take). True when the rule server answered.
     def refresh_now
       return false unless @cloud_enabled
 
@@ -354,6 +360,8 @@ module RedmeShield
           version = doc['version']
           @etag = version.is_a?(String) && ETAG_RX.match?(version) ? version : ''
           cl[:signed_lists] = signed
+          sha = doc['disposable_sha']
+          @mail[:want] = sha if signed && sha.is_a?(String) && MAIL_LIST_SHA_RX.match?(sha)
           if @lists[:rejected].positive?
             log('info', 'rules_rejected', "#{@lists[:rejected]} rule(s) from the cloud were not applied locally: #{@lists[:rejected_ranges]} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, #{@lists[:rejected] - @lists[:rejected_ranges]} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.")
           end
@@ -382,10 +390,51 @@ module RedmeShield
         @last_error = e.message.to_s[0, 120]
         log('warn', 'unsigned_lists', 'The rule server answered without a valid signature, and rule updates must be signed (require_signed_lists is on by default; REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 switches it off); the update was not applied.') if @last_error == 'UNSIGNED_LISTS_REJECTED'
       end
+      refresh_mail_list if ok
       # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
       backoff = cl[:fails].positive? ? [300_000, @refresh_ms * (2**[cl[:fails], 6].min)].min : @refresh_ms
       cl[:next_refresh] = now_ms + (backoff * (cl[:fails].positive? ? 0.75 + (rand * 0.5) : 1)) - 50
       ok
+    end
+
+    # Throw-away mailbox providers. The names are the rule server's (GET /v1/lists/disposable_domains.txt, one host name a
+    # line). The rules document says which list is current: disposable_sha, the first 20 hex digits of its SHA-256. The
+    # text is fetched when that changes and used only if it is that text. Read by disposable? and signup_risk, never by
+    # the middleware.
+    MAIL_LIST_PATH = '/v1/lists/disposable_domains.txt'
+    MAIL_LIST_RETRY_MS = 600_000
+    MAIL_LIST_SHA_RX = /\A[0-9a-f]{20}\z/
+    MAIL_LIST_HOST_RX = /\A[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63}){1,8}\z/
+    MAIL_LIST_MAX = 50_000
+
+    # The host names of a mail list, or nil when the text is not the one `sha` names.
+    def self.read_mail_list(text, sha)
+      return nil unless OpenSSL::Digest::SHA256.hexdigest(text)[0, 20] == sha
+
+      hosts = {}
+      text.dup.force_encoding(Encoding::UTF_8).scrub('?').split("\n").each do |line|
+        h = line.strip.downcase
+        hosts[h] = true if h.length <= 253 && hosts.size < MAIL_LIST_MAX && MAIL_LIST_HOST_RX.match?(h)
+      end
+      hosts
+    end
+
+    # Fetches the list when the rules document names another one. A failure changes nothing else: the list in use stays,
+    # and the next attempt is made after ten minutes.
+    def refresh_mail_list
+      want = @mail[:want]
+      return if want.empty? || want == @mail[:sha] || now_ms < @mail[:next]
+
+      @mail[:next] = now_ms + MAIL_LIST_RETRY_MS
+      text, = signed_call('GET', MAIL_LIST_PATH, text: true)
+      hosts = Cloud.read_mail_list(text, want)
+      return if hosts.nil?
+
+      @mail[:hosts] = hosts
+      @mail[:sha] = want
+      @mail[:next] = -Float::INFINITY
+    rescue StandardError
+      nil # tried again later
     end
 
     def flush_probes
@@ -443,6 +492,7 @@ module RedmeShield
       @lock.synchronize do
         return if @closed || (@bg_pid == Process.pid && @bg&.alive?)   # (a close may have come while this waited)
 
+        @mail[:next] = -Float::INFINITY if @bg_pid && @bg_pid != Process.pid   # a fork while the parent was fetching the mail list
         @bg_pid = Process.pid
         @sending = false   # a new thread: nothing is on its way (a forked process may have copied the parent's mark)
         @bg = Thread.new { background_loop }

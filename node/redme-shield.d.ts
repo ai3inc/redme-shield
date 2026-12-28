@@ -254,6 +254,8 @@ export interface ShieldStats {
     rejectedRules: number;
     droppedEvents: number;
     droppedProbes: number;
+    /** How many throw-away mailbox providers the rule server's list names (0: no list yet, or not connected). */
+    mailList: number;
     /** Plan and policy received from the rule server: what is in force and what did not pass the local checks. */
     policy: {
       enabled: boolean;
@@ -284,7 +286,7 @@ export interface ShieldDecision {
 /** The answer of `signupRisk()`. */
 export interface SignupRisk {
   level: 'none' | 'review' | 'high';
-  reasons: ('timestamped_mailbox' | 'timestamped_mailbox_old' | 'counter_echo' | 'counter_shared' | 'test_wording' | 'address_burst' | 'injection_payload')[];
+  reasons: ('timestamped_mailbox' | 'timestamped_mailbox_old' | 'counter_echo' | 'counter_shared' | 'test_wording' | 'address_burst' | 'injection_payload' | 'disposable_mailbox')[];
 }
 
 export type ShieldExpressMiddleware = ((
@@ -333,6 +335,8 @@ export class Shield {
    * edge runtime the level is always `none`.
    */
   signupRisk(signup: { email?: string | null; name?: string | null; org?: string | null; ip?: string | null }, opts?: { now?: number | Date }): SignupRisk;
+  /** Is this the address of a throw-away mailbox? The names come from the rule server: always false without a paired workspace. Never throws. */
+  isDisposable(email: string | null | undefined): boolean;
   blocked(input: { ip?: string; email?: string; scope?: string }): boolean;
   /** Applies the proxy trust boundary. `scope` is set when `ip` may be a shared intermediary. */
   resolveClient(peerAddress: string, headers?: Record<string, string | string[] | undefined>, frameworkIp?: string): { ip: string; scope: string };

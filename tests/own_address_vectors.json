@@ -1,0 +1,183 @@
+{
+ "note": "is the address of a 404 report the client's own? shared by the Node.js and Python tests",
+ "cases": [
+  {
+   "name": "nothing in front",
+   "opts": {},
+   "peer": "203.0.113.9",
+   "headers": {},
+   "own": true
+  },
+  {
+   "name": "nothing in front, a proxy declared",
+   "opts": {
+    "trustProxyHops": 1
+   },
+   "peer": "203.0.113.9",
+   "headers": {},
+   "own": true
+  },
+  {
+   "name": "undeclared CDN",
+   "opts": {},
+   "peer": "173.245.48.5",
+   "headers": {
+    "x-forwarded-for": "203.0.113.9"
+   },
+   "own": false
+  },
+  {
+   "name": "undeclared CDN that names itself only",
+   "opts": {},
+   "peer": "173.245.48.5",
+   "headers": {
+    "cf-ray": "1"
+   },
+   "own": false
+  },
+  {
+   "name": "undeclared CDN, via only",
+   "opts": {},
+   "peer": "13.32.1.1",
+   "headers": {
+    "via": "1.1 x.cloudfront.example"
+   },
+   "own": false
+  },
+  {
+   "name": "undeclared load balancer",
+   "opts": {},
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "203.0.113.9"
+   },
+   "own": false
+  },
+  {
+   "name": "undeclared CDN and load balancer",
+   "opts": {},
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "203.0.113.9, 173.245.48.5"
+   },
+   "own": false
+  },
+  {
+   "name": "one declared proxy",
+   "opts": {
+    "trustProxyHops": 1
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "203.0.113.9"
+   },
+   "own": true
+  },
+  {
+   "name": "one declared proxy, an address the client wrote",
+   "opts": {
+    "trustProxyHops": 1
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "198.51.100.7, 203.0.113.9"
+   },
+   "own": false
+  },
+  {
+   "name": "one declared proxy, not used",
+   "opts": {
+    "trustProxyHops": 1
+   },
+   "peer": "203.0.113.9",
+   "headers": {
+    "x-forwarded-for": "198.51.100.7"
+   },
+   "own": false
+  },
+  {
+   "name": "only the load balancer declared, a CDN in front",
+   "opts": {
+    "trustedProxies": [
+     "private"
+    ]
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "203.0.113.9, 173.245.48.5"
+   },
+   "own": false
+  },
+  {
+   "name": "declared CDN",
+   "opts": {
+    "trustedProxies": [
+     "private",
+     "173.245.48.0/20"
+    ],
+    "clientIpHeader": "cf-connecting-ip"
+   },
+   "peer": "173.245.48.5",
+   "headers": {
+    "cf-connecting-ip": "203.0.113.9",
+    "x-forwarded-for": "203.0.113.9",
+    "cf-ray": "1"
+   },
+   "own": true
+  },
+  {
+   "name": "declared CDN, two values",
+   "opts": {
+    "trustedProxies": [
+     "private",
+     "173.245.48.0/20"
+    ],
+    "clientIpHeader": "cf-connecting-ip"
+   },
+   "peer": "173.245.48.5",
+   "headers": {
+    "cf-connecting-ip": "198.51.100.7, 203.0.113.9",
+    "x-forwarded-for": "203.0.113.9"
+   },
+   "own": false
+  },
+  {
+   "name": "declared CDN, an edge outside the declared ranges",
+   "opts": {
+    "trustedProxies": [
+     "private",
+     "173.245.48.0/20"
+    ],
+    "clientIpHeader": "cf-connecting-ip"
+   },
+   "peer": "104.16.0.1",
+   "headers": {
+    "cf-connecting-ip": "203.0.113.9",
+    "x-forwarded-for": "203.0.113.9"
+   },
+   "own": false
+  },
+  {
+   "name": "a header of its own",
+   "opts": {
+    "clientIpHeader": "x-visitor"
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-visitor": "203.0.113.9"
+   },
+   "own": true
+  },
+  {
+   "name": "forwarded headers ignored",
+   "opts": {
+    "trustProxy": false
+   },
+   "peer": "173.245.48.5",
+   "headers": {
+    "x-forwarded-for": "203.0.113.9"
+   },
+   "own": false
+  }
+ ]
+}

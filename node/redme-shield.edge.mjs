@@ -7,7 +7,7 @@
 // (Next.js: proxy.js, or a route handler / custom server on the Node.js runtime).
 export const VERSION = '6-oss';
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.2.0';
+export const SDK_VERSION = '7.3.0';
 export const CRAWLER_SNAPSHOT = '';
 export const UNSUPPORTED_RUNTIME = true;
 export const POLICY_CAPS = '';
@@ -55,6 +55,7 @@ export class Shield {
   verifyCanary() { return false; }
   isDecoyCredential() { return false; }
   signupRisk() { return { level: 'none', reasons: [] }; }
+  isDisposable() { return false; }
   upgradeMiddleware() { return (req, socket, head, next) => (typeof next === 'function' ? next(req, socket, head) : undefined); }
   async refreshNow() { return false; }
   async flushProbes() { return 0; }

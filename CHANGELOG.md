@@ -1,5 +1,20 @@
 # Changelog
 
+## 7.3.0 — throw-away mailboxes
+
+Nothing has to be configured, and nobody is blocked by this. It needs a paired workspace; the free plan has it too.
+
+### New (all five engines)
+
+- **`signupRisk()` has a new reason, `disposable_mailbox`**: the mailbox belongs to a throw-away mailbox provider. It is a
+  note for you (`review`) and never counts towards `high`: ordinary people use such mailboxes too.
+- **`isDisposable(email)`** asks for this alone (`is_disposable` in Python, `IsDisposable` in Go, `disposable?` in Ruby).
+- The list of providers comes from the rule server and is kept up to date with your rules. It is used only when it is the
+  one that a signed rule update names. The mailbox itself is looked up in your own process and is not sent anywhere.
+- **Reports of a 404 say whether the address is the client's own** (`ip:ok`, Node.js and Python), so that a CDN you have not declared
+  is never taken for one visitor. No address and no header value is added to the report. See SECURITY.md.
+- `stats()` shows how many providers the list names (`cloud.mailList`; `mail_list` in Python, Go and Ruby).
+
 ## 7.2.0 — expressions in a path
 
 Nothing has to be configured. The rules are narrow on purpose: a path that holds only a part of such an expression goes to

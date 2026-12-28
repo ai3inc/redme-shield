@@ -271,6 +271,7 @@ Python `signup_risk(email=…, name=…, org=…, ip=…)`, Go `SignupRisk(redme
 | `test_wording` | "PrivEsc" 가 온전한 단어로 있거나, "Victim" 또는 "Attacker" 뒤에 숫자가 붙음("Victim 8"). "Test", "QA", "Tester", "demo" 는 세지 않으며, IDOR, SSRF, CSRF, XSS, "exploit", "pentest" 도 실제 조직 이름에 쓰이므로 세지 않음 | 용어 |
 | `address_burst` | 같은 IPv4 /24 또는 IPv6 /64 에서 24시간 안에 다른 메일함이 둘 이상 가입함 | 네트워크 |
 | `injection_payload` | 7.2.0부터: 이름, 조직, 메일 이름에 데이터베이스·템플릿·웹 페이지가 실행할 만한 식이 있음(`{{7*7}}`, `x' OR '1'='1`, `<script>`) | `review`, `high` 계산에는 넣지 않음 |
+| `disposable_mailbox` | 7.3.0부터: 일회용 메일 서비스의 주소임. 서비스 이름 목록은 규칙 서버가 보내므로 워크스페이스를 연결해야 함(무료 플랜 포함). 이것만 물어볼 때는 `isDisposable(email)` | `review`, `high` 계산에는 넣지 않음 |
 
 서로 다른 묶음의 이유가 둘이면 `high`, 한 묶음뿐이면 `review` 입니다. 예외가 하나 있습니다. `counter_shared` 와 `address_burst` 만 함께 나오면 `review` 에 머무릅니다. 동료 몇 명이나 오타를 고치는 한 사람만으로도 둘 다 나오기 때문입니다. 같은 숫자 하나도 한 번만 셉니다. `victim6094735@…` 에 이름이 "Victim6094735 Nair" 이면 `review` 에 머무릅니다.
 

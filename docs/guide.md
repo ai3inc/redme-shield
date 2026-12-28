@@ -271,6 +271,7 @@ Python `signup_risk(email=…, name=…, org=…, ip=…)`, Go `SignupRisk(redme
 | `test_wording` | "PrivEsc" as a whole word, or "Victim" or "Attacker" with a number after it ("Victim 8"). "Test", "QA", "Tester" and "demo" do not count, nor do IDOR, SSRF, CSRF, XSS, "exploit" and "pentest": real organisations are called so | wording |
 | `address_burst` | at least two other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours | network |
 | `injection_payload` | from 7.2.0: an expression that a database, a template or a page would run stands in the name, the organisation or the mailbox (`{{7*7}}`, `x' OR '1'='1`, `<script>`) | `review`, never counts towards `high` |
+| `disposable_mailbox` | from 7.3.0: the mailbox belongs to a throw-away mailbox provider. The rule server sends the list of names, so a paired workspace is needed (the free plan has it too). `isDisposable(email)` asks for this alone | `review`, never counts towards `high` |
 
 Reasons of two families make `high`, reasons of one family make `review`. One pair is an exception: `counter_shared` with nothing but `address_burst` stays `review`, because a few colleagues, or one person who corrects a typing error, cause both. One number also counts once: `victim6094735@…` with the name "Victim6094735 Nair" stays `review`.
 

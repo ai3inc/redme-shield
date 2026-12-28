@@ -271,6 +271,7 @@ Python `signup_risk(email=…, name=…, org=…, ip=…)`、Go `SignupRisk(redm
 | `test_wording` | "PrivEsc" が独立した単語として現れるか、"Victim" か "Attacker" の後に数字が付く("Victim 8")。"Test"、"QA"、"Tester"、"demo" は数えない。IDOR、SSRF、CSRF、XSS、"exploit"、"pentest" も、実在する組織の名前に使われているため数えない | 用語 |
 | `address_burst` | 同じ IPv4 /24 または IPv6 /64 から 24 時間以内に別のメールアドレスが 2 件以上登録した | ネットワーク |
 | `injection_payload` | 7.2.0 から: 名前、組織、メールボックス名に、データベース・テンプレート・Web ページが実行しうる式がある(`{{7*7}}`、`x' OR '1'='1`、`<script>`) | `review`。`high` の判定には数えない |
+| `disposable_mailbox` | 7.3.0 から: 使い捨てメールサービスのアドレス。サービス名の一覧はルールサーバーが送るため、ワークスペースの接続が必要(無料プランも対象)。これだけを調べるときは `isDisposable(email)` | `review`。`high` の判定には数えない |
 
 異なる 2 系統の理由がそろうと `high`、1 系統だけなら `review` です。例外が一つあります。`counter_shared` と `address_burst` だけの組み合わせは `review` のままです。同僚が数人いるだけでも、一人が入力ミスを直すだけでも、両方が出るからです。同じ数字も一度しか数えません。`victim6094735@…` で名前が "Victim6094735 Nair" なら `review` のままです。
 

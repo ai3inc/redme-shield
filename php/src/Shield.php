@@ -31,7 +31,7 @@ final class Shield
     /** Which engine this is: 'oss' (MIT open-source package). */
     public const EDITION = 'oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '7.2.0';
+    public const SDK_VERSION = '7.3.0';
 
     // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
     // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed
@@ -88,6 +88,7 @@ final class Shield
     public const MAX_AUTH = 4096;
     public const MAX_QUERY = 4096;
     public const MAX_EMAIL = 320;
+    public const MAIL_LIST_RETRY_MS = 600000;
     public const MAX_XFF = 1024;
     public const MAX_RESP_BYTES = 4194304;
     public const CANARY_SCAN_BYTES = 65536;
@@ -1956,7 +1957,8 @@ final class Shield
      * again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
      * `test_wording` (a word of security testing, "PrivEsc", or "Victim" with a number), `address_burst` (at least two
      * other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours).
-     * `injection_payload` (an expression such as {{7*7}} in a name) is a note: `review`, never part of `high`.
+     * `injection_payload` (an expression such as {{7*7}} in a name) and `disposable_mailbox` (see isDisposable) are notes:
+     * `review`, never part of `high`.
      * Two reasons of different families (the
      * mailbox, the wording, the network) make `high`, one family makes `review`; `counter_shared` with nothing but
      * `address_burst` stays `review`. On a shared network one more reason is enough, so `high` also meets ordinary
@@ -1981,6 +1983,58 @@ final class Shield
             return $this->signupJudge($signup['email'] ?? '', [Signup::text($signup['name'] ?? '', Signup::MAX_TEXT), Signup::text($signup['org'] ?? '', Signup::MAX_TEXT)], Ip::clean(Signup::ip($signup['ip'] ?? '')), (int) floor($now));
         } catch (\Throwable $e) {
             return ['level' => 'none', 'reasons' => []];
+        }
+    }
+
+    /**
+     * Is this the address of a throw-away mailbox? The names come from the rule server, so without a paired workspace,
+     * and until the first rule update, the answer is false. Advice for your own code: nothing is blocked. Never throws.
+     */
+    public function isDisposable($email): bool
+    {
+        try {
+            if ($this->disabled || !$this->cloudEnabled || $this->store === null || !is_string($email) || $email === '' || strlen((string) preg_replace('/[\x80-\xBF]+/', '', $email)) > self::MAX_EMAIL * 4 || (int) ($this->mail()['n'] ?? 0) <= 0) {
+                return false;
+            }
+            $canon = self::canonicalEmail($email);
+            $at = strrpos($canon, '@');
+            $parts = $at === false ? [] : array_slice(explode('.', substr($canon, $at + 1)), -8);
+            for ($i = 0; $i < count($parts) - 1; $i++) {
+                if (Lists::hasMail(implode('.', array_slice($parts, $i)), $this->store)) {
+                    return true;
+                }
+            }
+        } catch (\Throwable $e) {
+            // not an address, or the store cannot be read
+        }
+        return false;
+    }
+
+    /** What is kept about the list of throw-away mailbox providers: `sha` and `n` of the one in use, `want` the one the rules document names, `next` when to try again. */
+    private function mail(): array
+    {
+        $m = $this->sget('mail/meta');
+        return is_array($m) ? $m : [];
+    }
+
+    /** Fetches the list when the rules document names another one. A failure changes nothing else: the list in use stays, and the next attempt is made after ten minutes. */
+    private function refreshMailList(string $want): void
+    {
+        try {
+            $m = $this->mail();
+            $want = $want !== '' ? $want : (string) ($m['want'] ?? '');
+            if ($want === '' || $this->store === null || $want === ($m['sha'] ?? '') || ($want === ($m['want'] ?? '') && $this->nowMs() < (float) ($m['next'] ?? 0))) {
+                return;
+            }
+            $m = ['want' => $want, 'next' => $this->nowMs() + self::MAIL_LIST_RETRY_MS] + $m;
+            $this->sset('mail/meta', $m, 0);
+            $doc = $this->signedCall('GET', '/v1/lists/disposable_domains.txt', '', '', false, true);
+            $n = Lists::keepMail((string) ($doc['text'] ?? ''), $want, $this->store);
+            if ($n !== null) {
+                $this->sset('mail/meta', ['sha' => $want, 'want' => $want, 'n' => $n, 'next' => 0], 0);
+            }
+        } catch (\Throwable $e) {
+            // tried again later
         }
     }
 
@@ -2038,7 +2092,7 @@ final class Shield
         $words = array_merge(Signup::wording($fields[0]), Signup::wording($fields[1]), Signup::wording($local));
         $wording = $words !== [];
         $payload = Signup::payload($fields[0]) || Signup::payload($fields[1]) || Signup::payload($local);
-        $reasons = array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'test_wording' => $wording, 'address_burst' => $burst, 'injection_payload' => $payload]));
+        $reasons = array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'test_wording' => $wording, 'address_burst' => $burst, 'injection_payload' => $payload, 'disposable_mailbox' => $this->isDisposable($email)]));
         // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
         // role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
         $two = $wording && $box !== [] && count(array_unique(array_merge($words, $box))) > 1;
@@ -4126,8 +4180,11 @@ final class Shield
         }
     }
 
-    /** One signed call. Returns the decoded document, or null for 304. Throws on every failure. */
-    private function signedCall(string $method, string $path, string $bodyStr = '', string $etag = '', bool $probe = false): ?array
+    /**
+     * One signed call. Returns the decoded document, or null for 304. Throws on every failure. With $text the answer is
+     * ['text' => the body itself], and a failure does not change the state of the connection.
+     */
+    private function signedCall(string $method, string $path, string $bodyStr = '', string $etag = '', bool $probe = false, bool $text = false): ?array
     {
         if (!$probe && $this->nowMs() < $this->cloud()['pausedUntil']) {
             throw new \RuntimeException('CLOUD_PAUSED');
@@ -4160,6 +4217,12 @@ final class Shield
         $status = (int) ($r['status'] ?? 0);
         $h = isset($r['headers']) && is_array($r['headers']) ? $r['headers'] : [];
         $txt = (string) ($r['body'] ?? '');
+        if ($text) {
+            if ($status < 200 || $status > 299 || strlen($txt) > self::MAX_RESP_BYTES) {
+                throw new \RuntimeException("HTTP_{$status}");
+            }
+            return ['text' => $txt];
+        }
         if ($status === 0) {
             if (($r['error'] ?? '') === 'RESPONSE_TOO_LARGE') {
                 throw new \RuntimeException('RESPONSE_TOO_LARGE');
@@ -4234,7 +4297,7 @@ final class Shield
         return $doc;
     }
 
-    /** Fetches the lists now (blocking, at most timeoutMs). True when the rule server answered. */
+    /** Fetches the lists now (blocking, at most timeoutMs for each of the two calls it may take). True when the rule server answered. */
     public function refreshNow(): bool
     {
         if (!$this->cloudEnabled) {
@@ -4246,8 +4309,9 @@ final class Shield
             $prev = $this->sget('lists/meta');
             $prev = is_array($prev) ? $prev : [];
             // Lists kept in an older layout are not read (see Lists::has): the whole document is asked for. So are lists
-            // kept from an unsigned document where signatures are required: only a signed answer replaces them.
-            $stale = $this->cloudDoc['listsExpired'] || !isset($prev['gen']) || (int) ($prev['fmt'] ?? 0) !== Lists::FMT || ($this->requireSignedLists && ($prev['signed'] ?? false) !== true);
+            // kept from an unsigned document where signatures are required: only a signed answer replaces them. And lists
+            // that a release before 7.3.0 kept: it did not read which list of throw-away mailboxes is current.
+            $stale = $this->cloudDoc['listsExpired'] || !isset($prev['gen']) || (int) ($prev['fmt'] ?? 0) !== Lists::FMT || ($this->requireSignedLists && ($prev['signed'] ?? false) !== true) || !isset($prev['mail']);
             $doc = $this->signedCall('GET', '/v1/lists', '', $stale ? '' : (string) ($prev['version'] ?? ''), $this->nowMs() >= $this->cloudDoc['pausedUntil']);
             $now = $this->nowMs();
             // Where rules documents must be signed (the default), an unsigned answer confirms and changes nothing.
@@ -4263,6 +4327,7 @@ final class Shield
                 $meta = Lists::compile($doc, $this->store, $prev);
                 $meta['signed'] = $this->lastSigned;
                 $meta['listsOk'] = $now;
+                $meta['mail'] = 1;
                 $this->sset('lists/meta', $meta, 0);
                 $this->cloudDoc['signedLists'] = $this->lastSigned;
                 if ($meta['rejected']) {
@@ -4302,6 +4367,8 @@ final class Shield
             }
             $this->lastError = null;
             $ok = true;
+            $sha = $doc !== null && $this->lastSigned ? ($doc['disposable_sha'] ?? '') : '';
+            $this->refreshMailList(is_string($sha) && preg_match('/^[0-9a-f]{20}$/D', $sha) === 1 ? $sha : '');
         } catch (\Throwable $e) {
             $this->lastError = substr($e->getMessage(), 0, 120);
             if ($this->lastError === 'UNSIGNED_LISTS_REJECTED') {
@@ -4906,6 +4973,7 @@ final class Shield
             'rejectedRules' => $l !== null && is_numeric($l->meta['rejected']) ? (int) $l->meta['rejected'] : 0,
             'droppedEvents' => $dropped,
             'droppedProbes' => $droppedProbes,
+            'mailList' => (int) ($this->mail()['n'] ?? 0),
             'background' => $this->background,
             'lastTickAgoS' => $num($cl['lastTick']) > 0 ? (int) round(($now - $num($cl['lastTick'])) / 1000) : null,
         ];

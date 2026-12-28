@@ -6,5 +6,5 @@ module RedmeShield
   # Which engine this is: 'oss' (MIT open-source package).
   EDITION = 'oss'
   # The exact release, reported in the User-Agent so a paired console can flag outdated installs.
-  SDK_VERSION = '7.2.0'
+  SDK_VERSION = '7.3.0'
 end

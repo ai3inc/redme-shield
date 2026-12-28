@@ -271,6 +271,7 @@ Python `signup_risk(email=…, name=…, org=…, ip=…)`，Go `SignupRisk(redm
 | `test_wording` | "PrivEsc" 作为完整单词出现，或 "Victim"、"Attacker" 后面跟着数字("Victim 8")。"Test"、"QA"、"Tester"、"demo" 不算；IDOR、SSRF、CSRF、XSS、"exploit"、"pentest" 也不算，因为真实组织的名称会用到它们 | 用语 |
 | `address_burst` | 24 小时内同一 IPv4 /24 或 IPv6 /64 有至少两个其他邮箱注册 | 网络 |
 | `injection_payload` | 从 7.2.0 起：姓名、组织或邮箱名中含有数据库、模板或网页可能执行的表达式(`{{7*7}}`、`x' OR '1'='1`、`<script>`) | `review`，不计入 `high` |
+| `disposable_mailbox` | 从 7.3.0 起：该邮箱属于一次性邮箱服务。服务名单由规则服务器下发，因此需要连接工作区(免费版也包含)。只想查询这一项时使用 `isDisposable(email)` | `review`，不计入 `high` |
 
 两个不同类别的原因同时出现为 `high`，只有一个类别为 `review`。有一个例外：只有 `counter_shared` 和 `address_burst` 时仍为 `review`，因为几位同事，或者一个人更正输入错误，就会同时引起这两个原因。同一个数字也只算一次：`victim6094735@…` 加上姓名 "Victim6094735 Nair" 仍为 `review`。
 

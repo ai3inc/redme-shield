@@ -36,7 +36,7 @@ class HardeningTest < Minitest::Test
     map = {
       'SIGNUP_MAX_TEXT' => RedmeShield::Signup::MAX_TEXT, 'SIGNUP_MAX_ENTRIES' => RedmeShield::Signup::MAX_ENTRIES, 'SIGNUP_WINDOW_S' => RedmeShield::Signup::WINDOW_S,
       'SIGNUP_STAMP_S' => RedmeShield::Signup::STAMP_S, 'SIGNUP_OLD_STAMP_S' => RedmeShield::Signup::OLD_STAMP_S, 'SIGNUP_MAX_COUNTERS' => RedmeShield::Signup::MAX_COUNTERS,
-      'MAX_PATH' => RedmeShield::MAX_PATH, 'MAX_UA' => RedmeShield::MAX_UA, 'MAX_AUTH' => RedmeShield::MAX_AUTH, 'MAX_EMAIL' => RedmeShield::MAX_EMAIL, 'MAX_XFF' => RedmeShield::MAX_XFF,
+      'MAX_PATH' => RedmeShield::MAX_PATH, 'MAX_UA' => RedmeShield::MAX_UA, 'MAX_AUTH' => RedmeShield::MAX_AUTH, 'MAX_EMAIL' => RedmeShield::MAX_EMAIL, 'MAIL_LIST_MAX' => RedmeShield::Cloud::MAIL_LIST_MAX, 'MAIL_LIST_RETRY_MS' => RedmeShield::Cloud::MAIL_LIST_RETRY_MS, 'MAX_XFF' => RedmeShield::MAX_XFF,
       'MAX_RESP_BYTES' => RedmeShield::MAX_RESP_BYTES, 'CANARY_SCAN_BYTES' => RedmeShield::CANARY_SCAN_BYTES, 'CANARY_MAX_WINDOWS' => RedmeShield::CANARY_MAX_WINDOWS,
       'CANARY_MAX_CHECKS' => RedmeShield::CANARY_MAX_CHECKS, 'CANARY_MAX_HEADERS' => RedmeShield::CANARY_MAX_HEADERS, 'CANARY_MAX_PREFIXES' => RedmeShield::CANARY_MAX_PREFIXES,
       'CRAWLER_MIN_V4' => c::MIN_V4, 'CRAWLER_MIN_V6' => c::MIN_V6, 'CRAWLER_MAX_BYTES' => c::MAX_BYTES, 'CRAWLER_MAX_ENTRIES' => c::MAX_ENTRIES,

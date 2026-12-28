@@ -61,7 +61,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "7.2.0"
+SDK_VERSION = "7.3.0"
 # Which engine this is: "pro" (commercial, from the Redme console) or "oss" (MIT, the public package).
 EDITION = "oss"
 __version__ = SDK_VERSION
@@ -395,6 +395,10 @@ def _chosen_by_others(hdr: dict) -> bool:
     return _sent_by_browser(hdr) or _reader_program(hdr)
 
 
+# `ip:ok`, one more word of the same list, on reports of unknown paths only: the address in the line is the client's own.
+# Either nothing in the request says that a proxy handed it on, or the operator declared the proxies and exactly one
+# address was handed on. Without the word the address may belong to a CDN, and others may be behind it.
+_HANDED_ON_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "x-client-ip", "via")
 _CDN_MARKER_HEADERS = ("cf-ray", "cf-connecting-ip", "cdn-loop", "x-amz-cf-id", "x-vercel-id", "fastly-client-ip", "true-client-ip", "x-azure-fdid", "x-akamai-edgescape")
 _HOST_RX = re.compile(r"[A-Za-z0-9.-]{1,253}\Z")
 _NO_STORE = [("Cache-Control", "private, no-store")]
@@ -539,6 +543,29 @@ def canonical_email(address: str) -> str:
 def email_hash(address: str) -> str:
     """SHA-256 of the canonical spelling, lower-case hex: the form in which addresses appear in a blocklist."""
     return hashlib.sha256(canonical_email(address).encode()).hexdigest()
+
+
+# ---- throw-away mailbox providers -------------------------------------------------------------------------------------
+# The names are the rule server's (`GET /v1/lists/disposable_domains.txt`, one host name a line). The rules document says
+# which list is current: `disposable_sha`, the first 20 hex digits of its SHA-256. The text is fetched when that changes
+# and used only if it is that text. Read by is_disposable() and signup_risk(), never by the middleware.
+_MAIL_LIST_PATH = "/v1/lists/disposable_domains.txt"
+_MAIL_LIST_RETRY_S = 600.0
+_MAIL_LIST_SHA_RX = re.compile(r"[0-9a-f]{20}")
+_MAIL_LIST_HOST_RX = re.compile(r"[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63}){1,8}")
+_MAIL_LIST_MAX = 50000
+
+
+def _read_mail_list(raw: bytes, sha: str) -> frozenset | None:
+    """The host names of a mail list, or None when the text is not the one `sha` names."""
+    if hashlib.sha256(raw).hexdigest()[:20] != sha:
+        return None
+    hosts: set = set()
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        h = line.strip().lower()
+        if len(h) <= 253 and _MAIL_LIST_HOST_RX.fullmatch(h) and len(hosts) < _MAIL_LIST_MAX:
+            hosts.add(h)
+    return frozenset(hosts)
 
 
 # ---- sign-up risk (see Shield.signup_risk) -----------------------------------------------------------------------------
@@ -1655,7 +1682,8 @@ class Shield:
 
         self._lock = threading.Lock()
         self._lists = _compile_lists({})
-        self._disposable = set()  # host names of throw-away mailbox providers, from the paired lists
+        self._disposable: frozenset = frozenset()  # host names of throw-away mailbox providers (see _read_mail_list)
+        self._mail = {"sha": "", "want": "", "next": float("-inf")}
         self._local_quarantine: dict[str, float] = {}
         self._scoped_quarantine: dict[str, float] = {}
         # Quarantines of a whole /56 or /48 (see _quarantine_ip). Not counted anywhere; looked at only while not empty.
@@ -2333,11 +2361,18 @@ class Shield:
         self.last_error = area + ": " + str(exc)
 
     def is_disposable(self, address: str) -> bool:
-        dom = canonical_email(address).rpartition("@")[2]
-        if not dom:
+        """Is this the address of a throw-away mailbox? The names come from the rule server, so without a paired
+        workspace, and until the first rule update, the answer is False. Advice for your own code: nothing is blocked.
+        Never raises."""
+        try:
+            hosts = self._disposable
+            if self.disabled or not hosts or not address or len(str(address)) > _MAX_EMAIL * 4:
+                return False
+            _, at, dom = canonical_email(str(address)).rpartition("@")
+            parts = dom.split(".")[-8:] if at else []
+            return any(".".join(parts[i:]) in hosts for i in range(len(parts) - 1))
+        except Exception:
             return False
-        parts = dom.split(".")[-8:]
-        return any(".".join(parts[i:]) in self._disposable for i in range(len(parts) - 1))
 
     def _decoy_world(self) -> dict:
         """The made-up facts every decoy of this installation agrees on: the name of the database host, its user and
@@ -2537,6 +2572,23 @@ class Shield:
         intermediary (undeclared proxy/CDN): quarantine then covers only that forwarded client."""
         a, sc = self._resolve(peer_raw, headers or {}, framework_ip)
         return (str(a) if a is not None else ""), (str(sc) if sc is not None else "")
+
+    def _own_address(self, headers: dict, who, peer_raw) -> bool:
+        """Is `who` (what `_resolve` returned) the client's own address for certain (see _HANDED_ON_HEADERS)?"""
+        if who[0] is None or who[1] is not None:
+            return False
+        if not any(n in headers for n in _HANDED_ON_HEADERS + _CDN_MARKER_HEADERS) and (self.client_ip_header or "") not in headers:
+            return True
+        if not self._explicit_proxy or who[0] == _parse_ip(peer_raw):
+            return False
+        only = str(headers.get(self.client_ip_header or "x-forwarded-for") or "")
+        return len(only) <= 64 and "," not in only and _parse_ip(only) == who[0]
+
+    def _report_404(self, method, host, path, query, headers: dict, who, peer_raw) -> None:
+        sig = _header_shape(headers)
+        if self._own_address(headers, who, peer_raw):
+            sig += "|ip:ok" if sig else "ip:ok"
+        self._record_probe("recon_404", method, host, path, query, 404, str(who[0]) if who[0] is not None else "", headers.get("user-agent", ""), sig)
 
     def _resolve(self, peer_raw, headers: dict, framework_ip=None):
         pa = _parse_ip(peer_raw)
@@ -3350,7 +3402,8 @@ class Shield:
         again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
         `test_wording` (a word of security testing, "PrivEsc", or "Victim" with a number), `address_burst` (at least
         two other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours).
-        `injection_payload` (an expression such as {{7*7}} in a name) is a note: `review`, never part of `high`.
+        `injection_payload` (an expression such as {{7*7}} in a name) and `disposable_mailbox` (see `is_disposable`) are
+        notes: `review`, never part of `high`.
         Two reasons of different families (the
         mailbox, the wording, the network) make `high`, one family makes `review`; `counter_shared` with nothing but
         `address_burst` stays `review`. On a shared network one more reason is enough, so `high` also meets ordinary
@@ -3401,7 +3454,8 @@ class Shield:
         payload = any(_signup_payload(f) for f in (*fields, local))
         old = set() if fresh else stamps
         found = (("timestamped_mailbox", fresh), ("timestamped_mailbox_old", old), ("counter_echo", echo),
-                 ("counter_shared", shared), ("test_wording", wording), ("address_burst", burst), ("injection_payload", payload))
+                 ("counter_shared", shared), ("test_wording", wording), ("address_burst", burst), ("injection_payload", payload),
+                 ("disposable_mailbox", self.is_disposable(email)))
         # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
         # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
         box = old | echo | shared
@@ -3489,6 +3543,7 @@ class Shield:
                 "rejected_rules": self._lists["rejected"],
                 "dropped_events": c["dropped_events"],
                 "dropped_probes": c["dropped_probes"],
+                "mail_list": len(self._disposable),
                 "policy": self._policy_stats(),
                 "usage": {"enabled": self._use["on"], "reports": self._use["sent"]},
             },
@@ -3935,6 +3990,8 @@ class Shield:
                     self._lists = compiled
                     self._etag = ver if isinstance(ver, str) and _ETAG_RX.match(ver) else None
                 cl["signed_lists"] = signed
+                if signed:
+                    self._mail_want(doc)
                 self._policy_accept(doc, signed)
                 if compiled["rejected"]:
                     self._log("info", "rules_rejected", f"{compiled['rejected']} rule(s) from the cloud were not applied locally: {compiled['rejected_ranges']} address range(s) broader than /20 (IPv4) or /48 (IPv6) or covering private addresses, {compiled['rejected'] - compiled['rejected_ranges']} path or User-Agent rule(s) broad enough to match ordinary traffic. This is the engine's own safety limit; nothing needs to be done.")
@@ -3972,11 +4029,35 @@ class Shield:
                 self._log("warn", "unsigned_lists", "The rule server answered without a valid signature; the update was not applied and the rules in use stay in force. Rules documents must be signed unless REDME_SHIELD_REQUIRE_SIGNED_LISTS=0 (require_signed_lists=False) is set.")
             if "stale_lists_rejected" in str(e):
                 self._log("info", "stale_lists", "The rule server answered with a rules document older than the one in use; it was not applied.")
+        if ok:
+            self._refresh_mail_list()
         # Healthy: steady cadence. Failing: exponential backoff (capped at 5 min) with jitter; the next attempt is the probe.
         fails = cl["fails"]
         backoff = min(300.0, self.refresh * (2 ** min(fails, 6))) if fails > 0 else (self._pol["refresh"] or self.refresh)
         cl["next_refresh"] = time.monotonic() + backoff * ((0.75 + random.random() * 0.5) if fails > 0 else 1.0)
         return ok
+
+    def _mail_want(self, doc: dict) -> None:
+        sha = doc.get("disposable_sha")
+        if isinstance(sha, str) and _MAIL_LIST_SHA_RX.fullmatch(sha):
+            self._mail["want"] = sha
+
+    def _refresh_mail_list(self) -> None:
+        """Fetches the list of throw-away mailbox providers when the rules document names another one. A failure changes
+        nothing else: the list in use stays, and the next attempt is made after ten minutes."""
+        m = self._mail
+        want = m["want"]
+        if not want or want == m["sha"] or time.monotonic() < m["next"]:
+            return
+        m["next"] = time.monotonic() + _MAIL_LIST_RETRY_S
+        try:
+            raw, _ = self._call2("GET", _MAIL_LIST_PATH, timeout=5.0, aux=True)
+            hosts = _read_mail_list(raw, want)
+            if hosts is not None:
+                self._disposable = hosts
+                m["sha"], m["next"] = want, float("-inf")
+        except Exception:
+            pass  # tried again later
 
     # ---- the saved copy of the rules --------------------------------------------------------------------------------
     # A file in a folder that others may reach is not a source of rules unless it proves where it came from: the
@@ -4049,6 +4130,8 @@ class Shield:
             if age < -86400 or (self.lists_max_stale and age > self.lists_max_stale):
                 return
             self._lists = _compile_lists(doc)
+            if box.get("signed") is True:
+                self._mail_want(doc)
             self._cloud["lists_ok"] = time.monotonic() - max(0.0, age)
         except Exception:
             pass
@@ -4310,7 +4393,7 @@ class ShieldMiddleware:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
             try:
-                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""), _header_shape(headers))
+                sh._report_404(method, host, path, query, headers, pre, peer_ip)
             except Exception:
                 pass
 
@@ -4409,7 +4492,7 @@ class ShieldWSGIMiddleware:
                 pass
         if status_holder[0] == 404 and sh.cloud_enabled:
             try:
-                sh._record_probe("recon_404", method, host, path, query, 404, client_ip, headers.get("user-agent", ""), _header_shape(headers))
+                sh._report_404(method, host, path, query, headers, pre, environ.get("REMOTE_ADDR", "") or "")
             except Exception:
                 pass
         return resp

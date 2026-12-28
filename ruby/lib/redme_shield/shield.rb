@@ -53,6 +53,7 @@ module RedmeShield
       @signup_clock = -> { Time.now } # the tests set it
       @signup_nets = {}
       @signup_counters = {}
+      @mail = { hosts: {}, sha: '', want: '', next: -Float::INFINITY } # see Cloud.read_mail_list
       # Emergency switch: REDME_SHIELD_DISABLED=1 turns the middleware into a pass-through (no rules, no network).
       @disabled = opts[:disabled] == true || RedmeShield.env_flag(env['REDME_SHIELD_DISABLED'])
       @cloud_enabled = !@base.empty? && !@key_id.empty? && !@sec.empty? && !@disabled
@@ -1474,6 +1475,21 @@ module RedmeShield
     end
     alias is_decoy_credential decoy_credential?
 
+    # Is this the address of a throw-away mailbox? The names come from the rule server, so without a paired workspace, and
+    # until the first rule update, the answer is false. Advice for your own code: nothing is blocked. Never raises.
+    def disposable?(email)
+      hosts = @mail[:hosts]
+      return false if @disabled || hosts.empty? || email.to_s.empty? || email.to_s.length > MAX_EMAIL * 4
+
+      _, at, dom = RedmeShield.canonical_email(email).rpartition('@')
+      return false if at.empty?
+
+      parts = dom.split('.', -1).last(8)
+      (0...(parts.length - 1)).any? { |i| hosts.key?(parts[i..].join('.')) }
+    rescue StandardError
+      false
+    end
+
     # For your own sign-up handler: does this registration look like a script that is testing the application?
     #
     #   risk = shield.signup_risk(email: email, name: name, org: org, ip: request.remote_ip)
@@ -1490,7 +1506,8 @@ module RedmeShield
     # in the name or the organisation), counter_shared (another mailbox used that number within 24 hours), test_wording
     # (a word of security testing, "PrivEsc", or "Victim" with a number), address_burst (at least two other mailboxes
     # from the same IPv4 /24 or IPv6 /64 within 24 hours).
-    # injection_payload (an expression such as {{7*7}} in a name) is a note: 'review', never part of 'high'.
+    # injection_payload (an expression such as {{7*7}} in a name) and disposable_mailbox (see disposable?) are notes:
+    # 'review', never part of 'high'.
     # Two reasons of different families (the mailbox, the wording,
     # the network) make 'high', one family makes 'review'; counter_shared with nothing but address_burst stays 'review'.
     # On a shared network one more reason is enough, so 'high' also meets ordinary people: do not refuse anybody on it
@@ -1549,7 +1566,7 @@ module RedmeShield
       words = [*fields, local].flat_map { |t| Signup.wording(t) }
       wording = !words.empty?
       payload = [*fields, local].any? { |t| Signup::PAYLOAD_RX.match?(t.downcase(:ascii)) }
-      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'test_wording' => wording, 'address_burst' => burst, 'injection_payload' => payload }
+      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'test_wording' => wording, 'address_burst' => burst, 'injection_payload' => payload, 'disposable_mailbox' => disposable?(email) }
       reasons = found.select { |_, hit| hit }.keys
       # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
       # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
@@ -1877,7 +1894,8 @@ module RedmeShield
             clock_skew_s: cl[:skew_s],
             rejected_rules: @lists[:rejected],
             dropped_events: @c[:dropped_events],
-            dropped_probes: @c[:dropped_probes]
+            dropped_probes: @c[:dropped_probes],
+            mail_list: @mail[:hosts].size
           },
           warnings: @warned.keys - ['rules_rejected'] # that one is a note, counted in cloud[:rejected_rules]
         }

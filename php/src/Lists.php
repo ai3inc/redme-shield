@@ -15,6 +15,7 @@ final class Lists
     private const PAGE = 128;
     /** The layout of the address pages: IPv4 and IPv6 entries are kept in separate tables (b<n> and c<n>). */
     public const FMT = 2;
+    public const MAIL_LIST_MAX = 50000;
 
     /** @var array */
     public $meta;
@@ -384,6 +385,42 @@ final class Lists
             }
         }
         return [$n, array_map('strval', array_keys($by))];
+    }
+
+    /**
+     * The names of a list of throw-away mailbox providers, kept in 16 parts so that one question reads one of them.
+     * Returns how many there are, or null when the text is not the one $sha names (the first 20 hex digits of its SHA-256).
+     */
+    public static function keepMail(string $text, string $sha, StoreInterface $store): ?int
+    {
+        if (substr(hash('sha256', $text), 0, 20) !== $sha) {
+            return null;
+        }
+        $by = [];
+        foreach (str_split('0123456789abcdef') as $c) {
+            $by['p' . $c] = [];
+        }
+        $n = 0;
+        foreach (explode("\n", $text) as $line) {
+            $h = strtolower(trim($line));
+            if ($n < self::MAIL_LIST_MAX && strlen($h) <= 253 && preg_match('/^[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63}){1,8}$/D', $h) === 1) {
+                $part = 'p' . sha1($h)[0];
+                if (!isset($by[$part][$h])) {
+                    $by[$part][$h] = true;
+                    $n++;
+                }
+            }
+        }
+        foreach ($by as $part => $rows) {
+            $store->set("mail/{$part}", "\n" . implode("\n", array_map('strval', array_keys($rows))) . "\n", 0);
+        }
+        return $n;
+    }
+
+    public static function hasMail(string $host, StoreInterface $store): bool
+    {
+        $s = $store->get('mail/p' . sha1($host)[0]);
+        return is_string($s) && strpos($s, "\n" . $host . "\n") !== false;
     }
 
     private static function arr(array $doc, string $key): array

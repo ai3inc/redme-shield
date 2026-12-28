@@ -2089,6 +2089,101 @@ class EngineTest < Minitest::Test
     end
   end
 
+  # ---- throw-away mailbox providers (tests/mail_vectors.json is shared with the other suites) -----------------------
+
+  MAIL = JSON.parse(File.read(File.expand_path('../../tests/mail_vectors.json', __dir__), encoding: 'UTF-8'))
+
+  # The scripted rule server, which also answers for the list.
+  class MailServer < RuleServer
+    attr_accessor :text, :status
+    attr_reader :asked
+
+    def initialize
+      super
+      @text = MAIL['list']
+      @status = 200
+      @asked = 0
+      @doc = { 'version' => 'v1', 'disposable_sha' => sha(@text) }
+    end
+
+    def sha(text)
+      OpenSSL::Digest::SHA256.hexdigest(text)[0, 20]
+    end
+
+    def transport
+      rest = super
+      lambda do |method, url, headers, body, timeout, max|
+        next rest.call(method, url, headers, body, timeout, max) unless URI.parse(url).path == '/v1/lists/disposable_domains.txt'
+
+        @asked += 1
+        raise 'not signed' if method != 'GET' || headers['x-shield-sig'].to_s.empty?
+
+        { status: @status, headers: {}, body: @text.b, error: '' }
+      end
+    end
+  end
+
+  def test_mail_list_the_shared_addresses
+    srv = MailServer.new
+    s = paired(srv)
+    2.times { assert_equal true, s.refresh_now }
+    assert_equal 1, srv.asked, 'the same list is not fetched again'
+    assert_equal MAIL['count'], s.stats[:cloud][:mail_list]
+    MAIL['listed'].each { |a| assert_equal true, s.disposable?(a), a }
+    (MAIL['not_listed'] + [nil, 0, 1.5, true, [], {}, "\0", "\xff@\xfe", '@' * 1_000_000, "a@#{'b.' * 500_000}", "a@#{'.' * 1200}"]).each { |a| assert_equal false, s.disposable?(a), a.to_s[0, 60] }
+    assert_equal false, shield.disposable?('a@throwaway.example'), 'not paired'
+  end
+
+  def test_mail_list_is_a_note_of_signup_risk_never_part_of_high
+    s = paired(MailServer.new)
+    s.refresh_now
+    signup_clock(s, 1_580_000_000)
+    assert_equal({ level: 'review', reasons: ['disposable_mailbox'] }, s.signup_risk(email: 'kim@throwaway.example', ip: '203.0.113.1'))
+    assert_equal({ level: 'review', reasons: %w[injection_payload disposable_mailbox] }, s.signup_risk(email: 'lee@burner.example', name: '{{7*7}}', ip: '198.51.100.1'))
+    assert_equal({ level: 'none', reasons: [] }, s.signup_risk(email: 'kim@one.example', ip: '192.0.2.1'))
+  end
+
+  def test_mail_list_is_replaced_by_another_and_kept_when_a_document_names_none
+    srv = MailServer.new
+    s = paired(srv)
+    s.refresh_now
+    srv.doc = { 'version' => 'v2' }
+    s.refresh_now
+    assert_equal MAIL['count'], s.stats[:cloud][:mail_list]
+    srv.text = MAIL['next']
+    srv.doc = { 'version' => 'v3', 'disposable_sha' => srv.sha(MAIL['next']) }
+    s.refresh_now
+    assert_equal [MAIL['next_count'], true, false], [s.stats[:cloud][:mail_list], s.disposable?('a@other.example'), s.disposable?('a@throwaway.example')]
+  end
+
+  def test_mail_list_that_is_not_the_named_text_is_not_used_and_the_connection_stays_as_it_is
+    [["extra.example\n", 200], ['', 500], ['', 403], ['', 404]].each do |extra, status|
+      srv = MailServer.new
+      srv.text += extra
+      srv.status = status
+      s = paired(srv)
+      assert_equal [true, true, 1], [s.refresh_now, s.refresh_now, srv.asked], 'one attempt in ten minutes'
+      c = s.stats[:cloud]
+      assert_equal ['ok', 0, 0, false], [c[:state], c[:consecutive_failures], c[:mail_list], s.disposable?('a@throwaway.example')]
+      s.instance_variable_get(:@mail)[:next] = -Float::INFINITY # ten minutes later
+      srv.text = MAIL['list']
+      srv.status = 200
+      s.refresh_now
+      assert_equal MAIL['count'], s.stats[:cloud][:mail_list]
+    end
+  end
+
+  def test_mail_list_needs_a_signed_document_and_a_well_formed_name
+    srv = MailServer.new
+    srv.sign = false
+    assert_equal [true, 0], [paired(srv, require_signed_lists: false).refresh_now, srv.asked]
+    [nil, 1, '', 'ABCDEF0123456789abcd', 'a' * 64, "#{'a' * 20}\n", ['a' * 20], {}].each do |x|
+      srv = MailServer.new
+      srv.doc = { 'version' => 'v1', 'disposable_sha' => x }
+      assert_equal [true, 0], [paired(srv).refresh_now, srv.asked], x.inspect
+    end
+  end
+
   # ---- signup_risk (the shared vectors are in test_vectors.rb) -----------------------------------------------------
 
   SIGNUP_NOW = 1_580_000_000
