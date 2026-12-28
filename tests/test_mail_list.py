@@ -132,7 +132,7 @@ class TestMailList(unittest.TestCase):
                     env.update({"HTTP_" + k.upper().replace("-", "_"): v for k, v in c["headers"].items()})
                     list(rs.ShieldWSGIMiddleware(wsgi, shield=s)(env, lambda *a, **k: None))
                 sigs = [p.get("hdr_sig") for p in s._pending_probes.values()]
-                self.assertEqual(sigs, ["ac:any|ip:ok" if c["own"] else "ac:any"], f"{kind}: {c['name']}")
+                self.assertEqual(sigs, ["ac:any|ip:own" if c["own"] else "ac:any"], f"{kind}: {c['name']}")
 
     def test_false_without_a_paired_workspace_and_for_any_input(self):
         self.assertIs(rs.Shield().is_disposable("a@throwaway.example"), False)

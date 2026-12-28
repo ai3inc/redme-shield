@@ -26,7 +26,7 @@ import path from 'node:path';
 export const VERSION = '6-oss';
 // Which engine this is: 'pro' (commercial, delivered from the Redme console) or 'oss' (MIT, from the public registries).
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.3.0';
+export const SDK_VERSION = '7.3.1';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -271,9 +271,10 @@ function headerShape(headers) {
   if (headers.cookie !== undefined) bits.push('ck');
   return bits.join('|');
 }
-// `ip:ok`, one more word of the same list, on reports of unknown paths only: the address in the line is the client's own.
+// `ip:own`, one more word of the same list, on reports of unknown paths only: the address in the line is the client's own.
 // Either nothing in the request says that a proxy handed it on, or the operator declared the proxies and exactly one
-// address was handed on. Without the word the address may belong to a CDN, and others may be behind it.
+// address was handed on. Without the word the address may belong to a CDN, and others may be behind it. A mark of a CDN
+// that the operator has not named (clientIpHeader) withholds it: a proxy behind that CDN may hand on the CDN's address.
 const HANDED_ON_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip', 'x-client-ip', 'via'];
 const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
 
@@ -2175,7 +2176,10 @@ export class Shield {
     const has = (n) => headers[n] !== undefined;
     if (!HANDED_ON_HEADERS.some(has) && !CDN_MARKER_HEADERS.some(has) && !(this.clientIpHeader && has(this.clientIpHeader))) return true;
     if (!this._explicitProxy || who.ip === cleanIp(peerRaw)) return false;
-    const v = headers[this.clientIpHeader || 'x-forwarded-for'];
+    const named = this.clientIpHeader;
+    const known = (n) => n === named || (n === 'cdn-loop' && CDN_MARKER_HEADERS.includes(named) && !String(headers[n]).includes(',')) || (n === 'cf-ray' && named === 'cf-connecting-ip');
+    if (has('via') || CDN_MARKER_HEADERS.some((n) => has(n) && !known(n))) return false;
+    const v = headers[named || 'x-forwarded-for'];
     const only = Array.isArray(v) ? v.join(',') : String(v ?? '');
     return only.length <= 64 && !only.includes(',') && cleanIp(only) === who.ip;
   }
@@ -2859,7 +2863,7 @@ export class Shield {
             if (sc === 404 && this.cloudEnabled) {
               const own = this._ownAddress(headers, who, req.socket?.remoteAddress || '');
               const sig = headerShape(headers);
-              this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), own ? `${sig}${sig && '|'}ip:ok` : sig);
+              this._recordProbe('recon_404', req.method, host, pathname, qStr, 404, who.ip, String(headers['user-agent'] || ''), own ? `${sig}${sig && '|'}ip:own` : sig);
             }
           });
         }

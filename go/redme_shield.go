@@ -53,7 +53,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "7.3.0"
+	SDKVersion = "7.3.1"
 )
 
 // Edition says which engine this is: "pro" (commercial, delivered from the Redme console) or "oss" (MIT, the public module).

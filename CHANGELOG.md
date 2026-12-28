@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.3.1 — whose address a report names
+
+Nothing has to be configured.
+
+### Fixed (Node.js and Python)
+
+- **A report of a 404 no longer calls the address of a CDN the client's own.** 7.3.0 did so in one set-up: a CDN you have not
+  declared, and behind it a proxy of yours that writes `X-Forwarded-For` anew. The mark is now `ip:own`; the one of 7.3.0
+  (`ip:ok`) is not used by anything. A proxy that leaves no trace at all in the request cannot be noticed: declare it.
+
 ## 7.3.0 — throw-away mailboxes
 
 Nothing has to be configured, and nobody is blocked by this. It needs a paired workspace; the free plan has it too.

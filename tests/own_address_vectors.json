@@ -178,6 +178,115 @@
     "x-forwarded-for": "203.0.113.9"
    },
    "own": false
+  },
+  {
+   "name": "private proxies declared, an undeclared CDN in front, a proxy that writes X-Forwarded-For anew",
+   "opts": {
+    "trustedProxies": [
+     "private"
+    ]
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "13.32.1.1",
+    "x-amz-cf-id": "abc",
+    "via": "2.0 x.cloudfront.example"
+   },
+   "own": false
+  },
+  {
+   "name": "the same with the CDN's own mark only",
+   "opts": {
+    "trustedProxies": [
+     "private"
+    ]
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "13.32.1.1",
+    "x-amz-cf-id": "abc"
+   },
+   "own": false
+  },
+  {
+   "name": "the same with Via only",
+   "opts": {
+    "trustProxyHops": 1
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-forwarded-for": "13.32.1.1",
+    "via": "1.1 edge"
+   },
+   "own": false
+  },
+  {
+   "name": "the same with a header of its own",
+   "opts": {
+    "clientIpHeader": "x-real-ip",
+    "trustProxyHops": 1
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "x-real-ip": "173.245.48.5",
+    "cf-ray": "1",
+    "cf-connecting-ip": "203.0.113.9"
+   },
+   "own": false
+  },
+  {
+   "name": "declared CDN with its loop mark",
+   "opts": {
+    "trustedProxies": [
+     "private",
+     "173.245.48.0/20"
+    ],
+    "clientIpHeader": "cf-connecting-ip"
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "cf-connecting-ip": "203.0.113.9",
+    "cf-ray": "1",
+    "cdn-loop": "cloudflare",
+    "x-forwarded-for": "203.0.113.9, 173.245.48.5"
+   },
+   "own": true
+  },
+  {
+   "name": "declared CDN behind another CDN",
+   "opts": {
+    "trustedProxies": [
+     "private",
+     "173.245.48.0/20"
+    ],
+    "clientIpHeader": "cf-connecting-ip"
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "cf-connecting-ip": "13.32.1.1",
+    "cf-ray": "1",
+    "cdn-loop": "other, cloudflare",
+    "x-forwarded-for": "13.32.1.1, 173.245.48.5"
+   },
+   "own": false
+  },
+  {
+   "name": "declared CDN behind another CDN, that one's mark",
+   "opts": {
+    "trustedProxies": [
+     "private",
+     "173.245.48.0/20"
+    ],
+    "clientIpHeader": "cf-connecting-ip"
+   },
+   "peer": "10.0.0.2",
+   "headers": {
+    "cf-connecting-ip": "13.32.1.1",
+    "cf-ray": "1",
+    "x-amz-cf-id": "abc",
+    "x-forwarded-for": "13.32.1.1, 173.245.48.5"
+   },
+   "own": false
   }
  ]
 }

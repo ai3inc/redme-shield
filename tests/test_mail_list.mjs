@@ -109,7 +109,7 @@ test('a 404 report says whether the address is the client\'s own', () => {
     res.statusCode = 404;
     finish();
     const sigs = [...s._pendingProbes.values()].map((p) => p.hdr_sig);
-    assert.deepEqual(sigs, [c.own ? 'ac:any|ip:ok' : 'ac:any'], c.name);
+    assert.deepEqual(sigs, [c.own ? 'ac:any|ip:own' : 'ac:any'], c.name);
   }
 });
 

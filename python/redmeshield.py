@@ -61,7 +61,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "7.3.0"
+SDK_VERSION = "7.3.1"
 # Which engine this is: "pro" (commercial, from the Redme console) or "oss" (MIT, the public package).
 EDITION = "oss"
 __version__ = SDK_VERSION
@@ -395,9 +395,10 @@ def _chosen_by_others(hdr: dict) -> bool:
     return _sent_by_browser(hdr) or _reader_program(hdr)
 
 
-# `ip:ok`, one more word of the same list, on reports of unknown paths only: the address in the line is the client's own.
+# `ip:own`, one more word of the same list, on reports of unknown paths only: the address in the line is the client's own.
 # Either nothing in the request says that a proxy handed it on, or the operator declared the proxies and exactly one
-# address was handed on. Without the word the address may belong to a CDN, and others may be behind it.
+# address was handed on. Without the word the address may belong to a CDN, and others may be behind it. A mark of a CDN
+# that the operator has not named (client_ip_header) withholds it: a proxy behind that CDN may hand on the CDN's address.
 _HANDED_ON_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "x-client-ip", "via")
 _CDN_MARKER_HEADERS = ("cf-ray", "cf-connecting-ip", "cdn-loop", "x-amz-cf-id", "x-vercel-id", "fastly-client-ip", "true-client-ip", "x-azure-fdid", "x-akamai-edgescape")
 _HOST_RX = re.compile(r"[A-Za-z0-9.-]{1,253}\Z")
@@ -2581,13 +2582,21 @@ class Shield:
             return True
         if not self._explicit_proxy or who[0] == _parse_ip(peer_raw):
             return False
-        only = str(headers.get(self.client_ip_header or "x-forwarded-for") or "")
+        named = self.client_ip_header or ""
+        known = {named}
+        if named in _CDN_MARKER_HEADERS and "," not in str(headers.get("cdn-loop") or ""):
+            known.add("cdn-loop")
+        if named == "cf-connecting-ip":
+            known.add("cf-ray")
+        if "via" in headers or any(n in headers and n not in known for n in _CDN_MARKER_HEADERS):
+            return False
+        only = str(headers.get(named or "x-forwarded-for") or "")
         return len(only) <= 64 and "," not in only and _parse_ip(only) == who[0]
 
     def _report_404(self, method, host, path, query, headers: dict, who, peer_raw) -> None:
         sig = _header_shape(headers)
         if self._own_address(headers, who, peer_raw):
-            sig += "|ip:ok" if sig else "ip:ok"
+            sig += "|ip:own" if sig else "ip:own"
         self._record_probe("recon_404", method, host, path, query, 404, str(who[0]) if who[0] is not None else "", headers.get("user-agent", ""), sig)
 
     def _resolve(self, peer_raw, headers: dict, framework_ip=None):
