@@ -31,7 +31,7 @@ final class Shield
     /** Which engine this is: 'oss' (MIT open-source package). */
     public const EDITION = 'oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '7.1.0';
+    public const SDK_VERSION = '7.2.0';
 
     // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
     // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed
@@ -45,9 +45,9 @@ final class Shield
     // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
     // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
     // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-    private const NEVER_SHOWN_RX = '~^/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json$|^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$~D';
+    private const NEVER_SHOWN_RX = '~^/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json$|^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)(?:;[^/]*|(?:%20|[ \t])*)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)(?:;[^/]*|(?:%20|[ \t])*)$~D';
     private const NEVER_FILES = [
-        ['env', '~/\.env(?:[._-][a-z0-9_.-]*)?\~?$~D'],
+        ['env', '~/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?\~?(?:;[^/]*|(?:%20|[ \t])*)$|^/\.env/+$~D'],
         ['git_config', '~/\.git/?$|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|$)|^/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|$)~D'],
         ['ssh', '~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)$~D'],
         ['aws_credentials', '~/\.aws/~D'],
@@ -64,6 +64,14 @@ final class Shield
         ['env', '~/\.config/gcloud/|/application_default_credentials\.json$|/\.composer/auth\.json$|/\.(?:s3cfg|boto)$|/\.env[0-9]{1,2}$|/\.claude/\.credentials\.json$|/\.codex/auth\.json$|^/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$~D'],
     ];
     private const NEVER_ANYWHERE_RX = '~^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)~D';
+    // An expression that breaks out of a query, or that a template or a logger would run. Whole ones only: a search for `credit union select 10,000` is ordinary.
+    private const NEVER_PAYLOAD_RX = '~(?:\'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:\'|%27)[0-9]+(?:\'|%27)(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:\'|%27)[0-9]+(?:$|/|(?:%20|\+|[ \t]){0,4}(?:--|#|%23))|(?:\'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])+[0-9]+(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:--|#|%23)|(?:[0-9]|(?:\'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t])+(?:null(?:(?:,|%2c)|-)|@@|[0-9]{1,2}(?:,|%2c)[0-9]{1,2}(?:[^0-9]|$)|(?:group_concat|concat|version|database|load_file)(?:\(|%28))|(?:;|%3b|(?:\'|%27)|(?:\)|%29)|\|\||%7c%7c)(?:%20|\+|[ \t])*(?:(?:select|and|or)(?:%20|\+|[ \t])+)?pg_sleep(?:%20|\+|[ \t])*(?:\(|%28)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\)|%29)(?:%20|\+|[ \t])*(?:--|#|%23)|(?:;|%3b|(?:[0-9]|(?:\'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}(?:and|or)(?:%20|\+|[ \t]){1,4})benchmark(?:%20|\+|[ \t])*(?:\(|%28)(?:%20|\+|[ \t])*[0-9]{6,}(?:%20|\+|[ \t])*(?:,|%2c)(?:%20|\+|[ \t])*(?:md5|sha1|sha2|encode|rand|now|user|version)(?:\(|%28)|(?:;|%3b|(?:[0-9]|(?:\'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}(?:and|or)(?:%20|\+|[ \t]){1,4})(?:extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)[a-z0-9@ ]{0,20}(?:,|%2c)(?:%20|\+|[ \t])*(?:group_)?concat(?:\(|%28)|(?:;|%3b|(?:\'|%27)|(?:\)|%29))(?:%20|\+|[ \t])*waitfor(?:%20|\+|[ \t])+delay(?:%20|\+|[ \t])+(?:\'|%27)(?:[0-9:.]|%3a)+(?:\'|%27)(?:%20|\+|[ \t])*(?:--|#|%23)|(?:\{\{|%7b%7b)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\}\}|%7d%7d)|(?:\$|%24)(?:\{|%7b)(?:%20|\+|[ \t])*jndi(?::|%3a)(?:ldaps?|rmi|dns|iiop|corba|nds|nis|https?)(?::|%3a)~D';
+    // A path without one of these characters, or one of these words, holds none of them.
+    private const NEVER_SIGN_RX = '~[ \t\'%+({]~';
+    private const NEVER_WORD_RX = '~\'|%27|union|pg_sleep|benchmark|extractvalue|updatexml|waitfor|\{\{|%7b%7b|jndi~';
+    // `..` twice in a row on the way to a file of the system: wrong wherever in the application it starts.
+    private const NEVER_TWICE_RX = '~(?:\.\.(?:[/\\\\]|%2f|%5c)){2}~D';
+    private const NEVER_SYSTEM_RX = '~(?:[/\\\\]|%2f|%5c)(?:etc(?:[/\\\\]|%2f|%5c)(?:passwd|shadow)-?$|proc(?:[/\\\\]|%2f|%5c)self(?:[/\\\\]|%2f|%5c)|(?:win|boot)\.ini$)~D';
     // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
     // HTTP clients send as it stands.
     private const NEVER_CLIMB_RX = '~\.\.(?:\\\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))$)|/run/secrets/|(?:win|boot)\.ini$~D';
@@ -1947,7 +1955,9 @@ final class Shield
      * `timestamped_mailbox_old` (a time of the last or next 30 days), `counter_echo` (a number of the mailbox stands
      * again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
      * `test_wording` (a word of security testing, "PrivEsc", or "Victim" with a number), `address_burst` (at least two
-     * other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the
+     * other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours).
+     * `injection_payload` (an expression such as {{7*7}} in a name) is a note: `review`, never part of `high`.
+     * Two reasons of different families (the
      * mailbox, the wording, the network) make `high`, one family makes `review`; `counter_shared` with nothing but
      * `address_burst` stays `review`. On a shared network one more reason is enough, so `high` also meets ordinary
      * people: do not refuse anybody on it alone.
@@ -2027,7 +2037,8 @@ final class Shield
         }
         $words = array_merge(Signup::wording($fields[0]), Signup::wording($fields[1]), Signup::wording($local));
         $wording = $words !== [];
-        $reasons = array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'test_wording' => $wording, 'address_burst' => $burst]));
+        $payload = Signup::payload($fields[0]) || Signup::payload($fields[1]) || Signup::payload($local);
+        $reasons = array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'test_wording' => $wording, 'address_burst' => $burst, 'injection_payload' => $payload]));
         // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
         // role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
         $two = $wording && $box !== [] && count(array_unique(array_merge($words, $box))) > 1;
@@ -2275,7 +2286,12 @@ final class Shield
 
     private static function neverPath(string $pl): ?string
     {
-        if (preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1 || (preg_match(self::NEVER_CLIMB_RX, $pl) === 1 && self::climbsOut($pl))) {
+        if (preg_match(self::NEVER_SIGN_RX, $pl) === 1 && preg_match(self::NEVER_WORD_RX, $pl) === 1 && preg_match(self::NEVER_PAYLOAD_RX, $pl) === 1
+            && preg_match(self::NEVER_SHOWN_RX, $pl) !== 1) {
+            return 'env';
+        }
+        if (preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1 || (preg_match(self::NEVER_CLIMB_RX, $pl) === 1 && self::climbsOut($pl))
+            || (preg_match(self::NEVER_TWICE_RX, $pl) === 1 && preg_match(self::NEVER_SYSTEM_RX, $pl) === 1 && preg_match(self::NEVER_SHOWN_RX, $pl) !== 1)) {
             return 'env';
         }
         foreach (self::NEVER_FILES as $f) {

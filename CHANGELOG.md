@@ -1,5 +1,23 @@
 # Changelog
 
+## 7.2.0 — expressions in a path
+
+Nothing has to be configured. The rules are narrow on purpose: a path that holds only a part of such an expression goes to
+your application. One that holds a whole expression does not, even in the middle of a sentence. `neverPaths: 'off'` switches
+the path rules off, as before.
+
+### New (all five engines)
+
+- **One request with an expression in its path is enough.** A path that carries what a database, a template
+  or a logger would run (`/shop/1;SELECT pg_sleep(3)--`, `/t/{{7*7}}`) gets a decoy, and its address is blocked.
+  `Benchmark (1).pdf` and a search for `credit union select 10,000` go to your application, and so do the pages of a file
+  browser or a code host.
+- **Climbs that start deep inside the application** and lead to `/etc/passwd`, `/proc/self/` or `win.ini`
+  (`/api/reports/..%2F..%2Fetc%2Fpasswd`) are treated like those that leave the web root.
+- **More spellings of `.env`**: `/.env/`, `/.env%20`, `/.env123`, `/.env;.js`.
+- **`signupRisk()` has a new reason, `injection_payload`**: an expression such as `{{7*7}}` or `<script>` in the name, the
+  organisation or the mailbox. It is a note for you (`review`) and never counts towards `high`.
+
 ## 7.1.0 — events for your SIEM, and nothing is dropped without being counted
 
 Nothing has to be configured, and ordinary requests are answered as in 7.0.1.

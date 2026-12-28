@@ -26,7 +26,7 @@ import path from 'node:path';
 export const VERSION = '6-oss';
 // Which engine this is: 'pro' (commercial, delivered from the Redme console) or 'oss' (MIT, from the public registries).
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.1.0';
+export const SDK_VERSION = '7.2.0';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -45,9 +45,9 @@ const EDGE_DECOYS = DECOY_SPEC.paths;
 // another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
 // A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
 // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-const NEVER_SHOWN_RX = /^\/_next\/data\/[^\/]+\/(?:[^\/.][^\/]*\/)*[^\/.][^\/]*\.json$|^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/-\/(?:raw|blob|blame|edit|tree|commits?)\/|\/repos\/[^\/]+\/[^\/]+\/(?:raw|media|contents|archive)\/|\/(?:contents|repository\/files)\/|\/v[0-9]+\/objects?\/|\/\.env\.(?:example|sample|dist|template)$|\/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$/;
+const NEVER_SHOWN_RX = /^\/_next\/data\/[^\/]+\/(?:[^\/.][^\/]*\/)*[^\/.][^\/]*\.json$|^\/(?:[^\/]+\/){0,3}(?:api\/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)\/|^\/[^\/]+\/[^\/]+\/(?:-\/)?(?:raw|blob|src|browse|edit|tree|commits?)\/|\/-\/(?:raw|blob|blame|edit|tree|commits?)\/|\/repos\/[^\/]+\/[^\/]+\/(?:raw|media|contents|archive)\/|\/(?:contents|repository\/files)\/|\/v[0-9]+\/objects?\/|\/\.env\.(?:example|sample|dist|template)(?:;[^\/]*|(?:%20|[ \t])*)$|\/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)(?:;[^\/]*|(?:%20|[ \t])*)$/;
 const NEVER_FILES = [
-  ['env', /\/\.env(?:[._-][a-z0-9_.-]*)?~?$/],
+  ['env', /\/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?~?(?:;[^\/]*|(?:%20|[ \t])*)$|^\/\.env\/+$/],
   ['git_config', /\/\.git\/?$|\/\.git\/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:\/|$)|^\/\.git\/(?:head|objects|packed-refs|fetch_head|refs)(?:\/|$)/],
   ['ssh', /\/\.ssh\/|\/id_(?:rsa|dsa|ecdsa|ed25519)$/],
   ['aws_credentials', /\/\.aws\//],
@@ -64,6 +64,14 @@ const NEVER_FILES = [
   ['env', /\/\.config\/gcloud\/|\/application_default_credentials\.json$|\/\.composer\/auth\.json$|\/\.(?:s3cfg|boto)$|\/\.env[0-9]{1,2}$|\/\.claude\/\.credentials\.json$|\/\.codex\/auth\.json$|^\/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$/],
 ];
 const NEVER_ANYWHERE_RX = /^\/etc\/(?:passwd|shadow)-?$|^\/proc\/(?:self\/|[0-9]+\/(?:environ|cmdline|maps)$)|^\/(?:c:\/)?(?:windows\/)?(?:win|boot)\.ini$|^\/run\/secrets\/|(?:169\.254\.169\.254|metadata\.google\.internal)\/(?:latest|computemetadata|metadata|opc|openstack)(?:\/|$)/;
+// An expression that breaks out of a query, or that a template or a logger would run. Whole ones only: a search for `credit union select 10,000` is ordinary.
+const NEVER_PAYLOAD_RX = /(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:'|%27)[0-9]+(?:'|%27)(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:'|%27)[0-9]+(?:$|\/|(?:%20|\+|[ \t]){0,4}(?:--|#|%23))|(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])+[0-9]+(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:--|#|%23)|(?:[0-9]|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t])+(?:null(?:(?:,|%2c)|-)|@@|[0-9]{1,2}(?:,|%2c)[0-9]{1,2}(?:[^0-9]|$)|(?:group_concat|concat|version|database|load_file)(?:\(|%28))|(?:;|%3b|(?:'|%27)|(?:\)|%29)|\|\||%7c%7c)(?:%20|\+|[ \t])*(?:(?:select|and|or)(?:%20|\+|[ \t])+)?pg_sleep(?:%20|\+|[ \t])*(?:\(|%28)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\)|%29)(?:%20|\+|[ \t])*(?:--|#|%23)|(?:;|%3b|(?:[0-9]|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}(?:and|or)(?:%20|\+|[ \t]){1,4})benchmark(?:%20|\+|[ \t])*(?:\(|%28)(?:%20|\+|[ \t])*[0-9]{6,}(?:%20|\+|[ \t])*(?:,|%2c)(?:%20|\+|[ \t])*(?:md5|sha1|sha2|encode|rand|now|user|version)(?:\(|%28)|(?:;|%3b|(?:[0-9]|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}(?:and|or)(?:%20|\+|[ \t]){1,4})(?:extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)[a-z0-9@ ]{0,20}(?:,|%2c)(?:%20|\+|[ \t])*(?:group_)?concat(?:\(|%28)|(?:;|%3b|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t])*waitfor(?:%20|\+|[ \t])+delay(?:%20|\+|[ \t])+(?:'|%27)(?:[0-9:.]|%3a)+(?:'|%27)(?:%20|\+|[ \t])*(?:--|#|%23)|(?:\{\{|%7b%7b)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\}\}|%7d%7d)|(?:\$|%24)(?:\{|%7b)(?:%20|\+|[ \t])*jndi(?::|%3a)(?:ldaps?|rmi|dns|iiop|corba|nds|nis|https?)(?::|%3a)/;
+// A path without one of these characters, or one of these words, holds none of them.
+const NEVER_SIGN_RX = /[ \t'%+({]/;
+const NEVER_WORD_RX = /'|%27|union|pg_sleep|benchmark|extractvalue|updatexml|waitfor|\{\{|%7b%7b|jndi/;
+// `..` twice in a row on the way to a file of the system: wrong wherever in the application it starts.
+const NEVER_TWICE_RX = /(?:\.\.(?:[\/\\]|%2f|%5c)){2}/;
+const NEVER_SYSTEM_RX = /(?:[\/\\]|%2f|%5c)(?:etc(?:[\/\\]|%2f|%5c)(?:passwd|shadow)-?$|proc(?:[\/\\]|%2f|%5c)self(?:[\/\\]|%2f|%5c)|(?:win|boot)\.ini$)/;
 // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 // HTTP clients send as it stands.
 const NEVER_CLIMB_RX = /\.\.(?:\\|%2f|%5c)|\/etc\/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|\/etc\/(?:nginx|apache2|ssh|mysql)\/|\/proc\/(?:self\/|(?:version|cpuinfo|[0-9]+\/(?:environ|cmdline|maps))$)|\/run\/secrets\/|(?:win|boot)\.ini$/;
@@ -82,8 +90,10 @@ function climbsOut(pl) {
 // Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
 const NEVER_HINT_RX = /\/\.|\.\.|\/id_|\.sql|wp-config|sftp-config|\/etc\/|\/proc\/|\.ini$|\/run\/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk/;
 function neverPath(pl) {
+  if (NEVER_SIGN_RX.test(pl) && NEVER_WORD_RX.test(pl) && NEVER_PAYLOAD_RX.test(pl) && !NEVER_SHOWN_RX.test(pl)) return 'env';
   if (!NEVER_HINT_RX.test(pl)) return '';
-  if (NEVER_ANYWHERE_RX.test(pl) || (NEVER_CLIMB_RX.test(pl) && climbsOut(pl))) return 'env';
+  if (NEVER_ANYWHERE_RX.test(pl) || (NEVER_CLIMB_RX.test(pl) && climbsOut(pl))
+    || (NEVER_TWICE_RX.test(pl) && NEVER_SYSTEM_RX.test(pl) && !NEVER_SHOWN_RX.test(pl))) return 'env';
   for (let i = 0; i < NEVER_FILES.length; i++) {
     if (NEVER_FILES[i][1].test(pl)) return NEVER_SHOWN_RX.test(pl) ? '' : NEVER_FILES[i][0];
   }
@@ -572,6 +582,10 @@ function signupPlain(text) {
   for (const c of text) if (isLetter(c) || isDigit(c)) out += c;
   return out.toLowerCase();
 }
+
+// An expression that a database, a template or a page would run, in a name. It never makes `high`.
+const SIGNUP_PAYLOAD_RX = /\{\{[ \t]*[0-9]+[ \t]*\*[ \t]*[0-9]+[ \t]*\}\}|\$\{[ \t]*(?:jndi:|[0-9]+[ \t]*\*[ \t]*[0-9]+[ \t]*\})|<[ \t]*(?:script|iframe|svg|img|object|embed)(?:[ \t\/>]|$)|(?:^|[^a-z0-9_])on(?:error|load)[ \t]*=|javascript:[a-z]|['\"][ \t]*(?:or|and)(?:[ \t]+['\"]?|['\"])[0-9a-z]+['\"]?[ \t]*=[ \t]*['\"]?[0-9a-z]|union[ \t]+(?:all[ \t]+)?select[ \t]+(?:null(?:,|-|$)|@@|\*[ \t]+from|[0-9]{1,2},[0-9]{1,2}(?:[^0-9]|$))|pg_sleep[ \t]*\([ \t]*[0-9]/;
+const signupPayload = (text) => SIGNUP_PAYLOAD_RX.test(text.replace(/[A-Z]/g, (c) => c.toLowerCase()));
 
 // What in `text` is test wording: '' for one of the words above, the number for a role with a number (added to `out`).
 // A whole word counts. A word ends where the letters end, or where a new
@@ -2510,7 +2524,9 @@ export class Shield {
   // `timestamped_mailbox_old` (a time of the last or next 30 days), `counter_echo` (a number of the mailbox stands
   // again in the name or the organisation), `counter_shared` (another mailbox used that number within 24 hours),
   // `test_wording` (a word of security testing, "PrivEsc", or "Victim" with a number), `address_burst` (at least two
-  // other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the
+  // other mailboxes from the same IPv4 /24 or IPv6 /64 within 24 hours).
+  // `injection_payload` (an expression such as {{7*7}} in a name) is a note: `review`, never part of `high`.
+  // Two reasons of different families (the
   // mailbox, the wording, the network) make `high`, one family makes `review`; `counter_shared` with nothing but
   // `address_burst` stays `review`. On a shared network one more reason is enough, so `high` also meets ordinary
   // people: do not refuse anybody on it alone.
@@ -2563,7 +2579,8 @@ export class Shield {
     const words = new Set();
     for (const text of [...fields, local]) signupWording(text, words);
     const wording = words.size > 0;
-    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['test_wording', wording], ['address_burst', burst]];
+    const payload = [...fields, local].some(signupPayload);
+    const found = [['timestamped_mailbox', fresh], ['timestamped_mailbox_old', old], ['counter_echo', echo], ['counter_shared', shared], ['test_wording', wording], ['address_burst', burst], ['injection_payload', payload]];
     const reasons = found.filter((r) => r[1]).map((r) => r[0]);
     // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a role
     // and the mailbox when both reasons are the same number ("victim" and its own number, repeated).

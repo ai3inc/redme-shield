@@ -1489,7 +1489,9 @@ module RedmeShield
     # timestamped_mailbox_old (a time of the last or next 30 days), counter_echo (a number of the mailbox stands again
     # in the name or the organisation), counter_shared (another mailbox used that number within 24 hours), test_wording
     # (a word of security testing, "PrivEsc", or "Victim" with a number), address_burst (at least two other mailboxes
-    # from the same IPv4 /24 or IPv6 /64 within 24 hours). Two reasons of different families (the mailbox, the wording,
+    # from the same IPv4 /24 or IPv6 /64 within 24 hours).
+    # injection_payload (an expression such as {{7*7}} in a name) is a note: 'review', never part of 'high'.
+    # Two reasons of different families (the mailbox, the wording,
     # the network) make 'high', one family makes 'review'; counter_shared with nothing but address_burst stays 'review'.
     # On a shared network one more reason is enough, so 'high' also meets ordinary people: do not refuse anybody on it
     # alone.
@@ -1546,7 +1548,8 @@ module RedmeShield
       end
       words = [*fields, local].flat_map { |t| Signup.wording(t) }
       wording = !words.empty?
-      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'test_wording' => wording, 'address_burst' => burst }
+      payload = [*fields, local].any? { |t| Signup::PAYLOAD_RX.match?(t.downcase(:ascii)) }
+      found = { 'timestamped_mailbox' => fresh, 'timestamped_mailbox_old' => old, 'counter_echo' => echo, 'counter_shared' => shared, 'test_wording' => wording, 'address_burst' => burst, 'injection_payload' => payload }
       reasons = found.select { |_, hit| hit }.keys
       # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
       # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
@@ -1769,7 +1772,11 @@ module RedmeShield
     end
 
     def never_path(pl)
-      return 'env' if NEVER_ANYWHERE_RX.match?(pl) || (NEVER_CLIMB_RX.match?(pl) && climbs_out?(pl))
+      if NEVER_SIGN_RX.match?(pl) && NEVER_WORD_RX.match?(pl) && NEVER_PAYLOAD_RX.match?(pl) && !NEVER_SHOWN_RX.match?(pl)
+        return 'env'
+      end
+      return 'env' if NEVER_ANYWHERE_RX.match?(pl) || (NEVER_CLIMB_RX.match?(pl) && climbs_out?(pl)) ||
+                      (NEVER_TWICE_RX.match?(pl) && NEVER_SYSTEM_RX.match?(pl) && !NEVER_SHOWN_RX.match?(pl))
 
       hit = NEVER_FILES.find { |f| f[1].match?(pl) }
       hit && !NEVER_SHOWN_RX.match?(pl) ? hit[0] : nil

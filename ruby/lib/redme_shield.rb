@@ -40,9 +40,9 @@ module RedmeShield
   # another name or in another folder, a path that climbs out of the web root, a system file, the cloud metadata address.
   # A request a browser assembled is left to the application (an image link on any page can make a browser ask), and so are the
   # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
-  NEVER_SHOWN_RX = %r~\A/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json\z|\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\z~.freeze
+  NEVER_SHOWN_RX = %r~\A/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json\z|\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)(?:;[^/]*|(?:%20|[ \t])*)\z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)(?:;[^/]*|(?:%20|[ \t])*)\z~.freeze
   NEVER_FILES = [
-    ['env', %r~/\.env(?:[._-][a-z0-9_.-]*)?\~?\z~],
+    ['env', %r~/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?\~?(?:;[^/]*|(?:%20|[ \t])*)\z|\A/\.env/+\z~],
     ['git_config', %r~/\.git/?\z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\z)~],
     ['ssh', %r~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)\z~],
     ['aws_credentials', %r~/\.aws/~],
@@ -59,6 +59,14 @@ module RedmeShield
     ['env', %r~/\.config/gcloud/|/application_default_credentials\.json\z|/\.composer/auth\.json\z|/\.(?:s3cfg|boto)\z|/\.env[0-9]{1,2}\z|/\.claude/\.credentials\.json\z|/\.codex/auth\.json\z|\A/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json\z~]
   ].freeze
   NEVER_ANYWHERE_RX = %r~\A/etc/(?:passwd|shadow)-?\z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\z)~.freeze
+  # An expression that breaks out of a query, or that a template or a logger would run. Whole ones only: a search for `credit union select 10,000` is ordinary.
+  NEVER_PAYLOAD_RX = %r~(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:'|%27)[0-9]+(?:'|%27)(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:'|%27)[0-9]+(?:\z|/|(?:%20|\+|[ \t]){0,4}(?:--|#|%23))|(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])+[0-9]+(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:--|#|%23)|(?:[0-9]|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t])+(?:null(?:(?:,|%2c)|-)|@@|[0-9]{1,2}(?:,|%2c)[0-9]{1,2}(?:[^0-9]|\z)|(?:group_concat|concat|version|database|load_file)(?:\(|%28))|(?:;|%3b|(?:'|%27)|(?:\)|%29)|\|\||%7c%7c)(?:%20|\+|[ \t])*(?:(?:select|and|or)(?:%20|\+|[ \t])+)?pg_sleep(?:%20|\+|[ \t])*(?:\(|%28)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\)|%29)(?:%20|\+|[ \t])*(?:--|#|%23)|(?:;|%3b|(?:[0-9]|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}(?:and|or)(?:%20|\+|[ \t]){1,4})benchmark(?:%20|\+|[ \t])*(?:\(|%28)(?:%20|\+|[ \t])*[0-9]{6,}(?:%20|\+|[ \t])*(?:,|%2c)(?:%20|\+|[ \t])*(?:md5|sha1|sha2|encode|rand|now|user|version)(?:\(|%28)|(?:;|%3b|(?:[0-9]|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t]){1,4}(?:and|or)(?:%20|\+|[ \t]){1,4})(?:extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)[a-z0-9@ ]{0,20}(?:,|%2c)(?:%20|\+|[ \t])*(?:group_)?concat(?:\(|%28)|(?:;|%3b|(?:'|%27)|(?:\)|%29))(?:%20|\+|[ \t])*waitfor(?:%20|\+|[ \t])+delay(?:%20|\+|[ \t])+(?:'|%27)(?:[0-9:.]|%3a)+(?:'|%27)(?:%20|\+|[ \t])*(?:--|#|%23)|(?:\{\{|%7b%7b)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a)(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\}\}|%7d%7d)|(?:\$|%24)(?:\{|%7b)(?:%20|\+|[ \t])*jndi(?::|%3a)(?:ldaps?|rmi|dns|iiop|corba|nds|nis|https?)(?::|%3a)~.freeze
+  # A path without one of these characters, or one of these words, holds none of them.
+  NEVER_SIGN_RX = %r~[ \t'%+({]~.freeze
+  NEVER_WORD_RX = %r~'|%27|union|pg_sleep|benchmark|extractvalue|updatexml|waitfor|\{\{|%7b%7b|jndi~.freeze
+  # `..` twice in a row on the way to a file of the system: wrong wherever in the application it starts.
+  NEVER_TWICE_RX = %r~(?:\.\.(?:[/\\]|%2f|%5c)){2}~.freeze
+  NEVER_SYSTEM_RX = %r~(?:[/\\]|%2f|%5c)(?:etc(?:[/\\]|%2f|%5c)(?:passwd|shadow)-?\z|proc(?:[/\\]|%2f|%5c)self(?:[/\\]|%2f|%5c)|(?:win|boot)\.ini\z)~.freeze
   # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
   # HTTP clients send as it stands.
   NEVER_CLIMB_RX = %r~\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\z|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))\z)|/run/secrets/|(?:win|boot)\.ini\z~.freeze
@@ -475,6 +483,8 @@ module RedmeShield
   # so the work is bounded by the lengths below.
   module Signup
     MAX_TEXT = 200 # characters of a name or an organisation that are looked at (an e-mail: MAX_EMAIL)
+    # An expression that a database, a template or a page would run, in a name. It never makes `high`.
+    PAYLOAD_RX = %r~\{\{[ \t]*[0-9]+[ \t]*\*[ \t]*[0-9]+[ \t]*\}\}|\$\{[ \t]*(?:jndi:|[0-9]+[ \t]*\*[ \t]*[0-9]+[ \t]*\})|<[ \t]*(?:script|iframe|svg|img|object|embed)(?:[ \t/>]|\z)|(?:\A|[^a-z0-9_])on(?:error|load)[ \t]*=|javascript:[a-z]|['\"][ \t]*(?:or|and)(?:[ \t]+['\"]?|['\"])[0-9a-z]+['\"]?[ \t]*=[ \t]*['\"]?[0-9a-z]|union[ \t]+(?:all[ \t]+)?select[ \t]+(?:null(?:,|-|\z)|@@|\*[ \t]+from|[0-9]{1,2},[0-9]{1,2}(?:[^0-9]|\z))|pg_sleep[ \t]*\([ \t]*[0-9]~.freeze
     MAX_ENTRIES = 4096 # networks, and counters, remembered at a time; the oldest goes first
     WINDOW_S = 86_400 # how long a sign-up is remembered
     STAMP_S = 6 * 3600 # a time this close to now is a stamp made for this sign-up

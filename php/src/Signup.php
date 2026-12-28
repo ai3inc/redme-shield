@@ -29,6 +29,7 @@ final class Signup
     /** These count only with a number after them. */
     private const ROLES = ['victim' => 1, 'attacker' => 1];
     private const DIGITS = '0123456789';
+    private const PAYLOAD_RX = '~\{\{[ \t]*[0-9]+[ \t]*\*[ \t]*[0-9]+[ \t]*\}\}|\$\{[ \t]*(?:jndi:|[0-9]+[ \t]*\*[ \t]*[0-9]+[ \t]*\})|<[ \t]*(?:script|iframe|svg|img|object|embed)(?:[ \t/>]|$)|(?:^|[^a-z0-9_])on(?:error|load)[ \t]*=|javascript:[a-z]|[\'\"][ \t]*(?:or|and)(?:[ \t]+[\'\"]?|[\'\"])[0-9a-z]+[\'\"]?[ \t]*=[ \t]*[\'\"]?[0-9a-z]|union[ \t]+(?:all[ \t]+)?select[ \t]+(?:null(?:,|-|$)|@@|\*[ \t]+from|[0-9]{1,2},[0-9]{1,2}(?:[^0-9]|$))|pg_sleep[ \t]*\([ \t]*[0-9]~D';
     private const LOWER = 'abcdefghijklmnopqrstuvwxyz';
     private const UPPER = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
@@ -133,6 +134,12 @@ final class Signup
             }
         }
         return self::lower($out);
+    }
+
+    /** An expression that a database, a template or a page would run, in a name. It never makes `high`. */
+    public static function payload(string $text): bool
+    {
+        return preg_match(self::PAYLOAD_RX, self::lower($text)) === 1;
     }
 
     /** A to Z only: the same in every engine, and whatever the locale is (strtolower() follows it before PHP 8.2). */
