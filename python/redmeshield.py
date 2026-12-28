@@ -99,7 +99,7 @@ _EDGE_DECOYS = _DECOY_SPEC["paths"]
 # pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
 _NEVER_SHOWN_RX = re.compile(r"\A/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json\Z|\A/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|\A/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)\Z|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)\Z")
 _NEVER_FILES = (
-    ("env", re.compile(r"/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?~?(?:;[^/]*)?(?:/|%20|[ \t])*\Z|/[a-z0-9_-]+\.env(?:[._-](?:bak|backup|old|orig|save|swp|tmp|local|dev|prod|production|staging|example|sample|dist|[0-9]+))?~?(?:;[^/]*)?(?:/|%20|[ \t])*\Z")),
+    ("env", re.compile(r"/\.env(?:[._-][a-z0-9_.-]*)?~?\Z")),
     ("git_config", re.compile(r"/\.git/?\Z|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|\Z)|\A/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|\Z)")),
     ("ssh", re.compile(r"/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)\Z")),
     ("aws_credentials", re.compile(r"/\.aws/")),
@@ -115,22 +115,10 @@ _NEVER_FILES = (
     # key files of cloud and AI tools
     ("env", re.compile(r"/\.config/gcloud/|/application_default_credentials\.json\Z|/\.composer/auth\.json\Z|/\.(?:s3cfg|boto)\Z|/\.env[0-9]{1,2}\Z|/\.claude/\.credentials\.json\Z|/\.codex/auth\.json\Z|\A/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json\Z")),
 )
-_NEVER_ANYWHERE_RX = re.compile(
-    r"\A/etc/(?:passwd|shadow)-?\Z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\Z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\Z|\A/run/secrets/|"
-    r"(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\Z)|"
-    r"%(?:c0%(?:af|ae|2f|5c)|e0%80%(?:af|ae|2f)|c1%(?:9c|1c|af)|ef%bc%8e%ef%bc%8e)|\uff0e\uff0e|"
-    r"(?:'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+(?:'|%27)?(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:'|%27)?[0-9]+|"
-    r"(?:\A|[^a-z0-9_]|%20)union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t]|/)|"
-    r"(?:\A|[^a-z0-9_]|%20)(?:pg_sleep|benchmark|extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)|"
-    r"(?:%7b|\{){2}(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}){2}|"
-    r"(?:\$|%24)(?:%7b|\{)(?:%20|\+|[ \t])*(?:jndi:|[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}))"
-)
+_NEVER_ANYWHERE_RX = re.compile(r"\A/etc/(?:passwd|shadow)-?\Z|\A/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)\Z)|\A/(?:c:/)?(?:windows/)?(?:win|boot)\.ini\Z|\A/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|\Z)")
 # What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
 # HTTP clients send as it stands.
 _NEVER_CLIMB_RX = re.compile(r"\.\.(?:\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\Z|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))\Z)|/run/secrets/|(?:win|boot)\.ini\Z")
-# Traversal inside a deep application prefix targeting a system file (even when the prefix keeps depth >= 0).
-_NEVER_DOTDOT_SEG_RX = re.compile(r"(?:\A|[/\\]|%2f|%5c)\.\.(?:[/\\;]|%2f|%5c|%3b|\Z)")
-_NEVER_SYS_TARGET_RX = re.compile(r"(?:[/\\]|%2f|%5c)(?:etc(?:[/\\]|%2f|%5c)(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?\Z|etc(?:[/\\]|%2f|%5c)(?:nginx|apache2|ssh|mysql)(?:[/\\]|%2f|%5c)|proc(?:[/\\]|%2f|%5c)(?:self(?:[/\\]|%2f|%5c)|(?:version|cpuinfo|[0-9]+(?:[/\\]|%2f|%5c)(?:environ|cmdline|maps))\Z)|run(?:[/\\]|%2f|%5c)secrets(?:[/\\]|%2f|%5c)|(?:win|boot)\.ini\Z)")
 # Link previews and search engines fetch whatever address somebody posted.
 _NEVER_PREVIEW_RX = re.compile(r"facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot", re.I)
 _NEVER_SEP_RX = re.compile(r"[/\\]|%2f|%5c")
@@ -153,13 +141,13 @@ def _climbs_out(pl: str) -> bool:
 
 
 # Every pattern above needs one of these; one look for them is cheaper than all the patterns on an ordinary path.
-_NEVER_HINT_RX = re.compile(r"/\.|\.env|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini\Z|/run/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk|%c0%|%e0%80%|%c1%|%ef%bc%8e|\uff0e|'|%27|union|pg_sleep|benchmark|extractvalue|updatexml|\{\{|%7b%7b|\$\{|\$%7b|%24%7b")
+_NEVER_HINT_RX = re.compile(r"/\.|\.\.|/id_|\.sql|wp-config|sftp-config|/etc/|/proc/|\.ini\Z|/run/|169\.254\.|metadata\.|credential|service[-_]?account|adminsdk")
 
 
 def _never_path(pl: str) -> str:
     if not _NEVER_HINT_RX.search(pl):
         return ""
-    if _NEVER_ANYWHERE_RX.search(pl) or (_NEVER_CLIMB_RX.search(pl) and _climbs_out(pl)) or (_NEVER_DOTDOT_SEG_RX.search(pl) and _NEVER_SYS_TARGET_RX.search(pl)):
+    if _NEVER_ANYWHERE_RX.search(pl) or (_NEVER_CLIMB_RX.search(pl) and _climbs_out(pl)):
         return "env"
     for kind, rx in _NEVER_FILES:
         if rx.search(pl):
@@ -249,7 +237,7 @@ _PLANTED_LABEL_RX = re.compile(r"[a-z0-9][a-z0-9_.-]{0,23}\Z")
 _PLANTED_TAIL_RX = re.compile(r"(?:[0-9a-f]{2}){2,25}")
 # A path in one of these forms is not settled: a dot segment (also one that ends at a `;`), a doubled or encoded
 # slash, a backslash, an encoded dot, or a control character (as it is or encoded). Applied to the lower-case path.
-_UNSETTLED_PATH_RX = re.compile(r"/\.{1,2}(?:[/;]|\Z)|//|\\|%2f|%5c|%2e|[\x00-\x1f\x7f]|%[01][0-9a-f]|%7f|%c0%(?:af|ae|2f)|%e0%80%(?:af|ae)|%c1%9c|%ef%bc%8f|\uff0f")
+_UNSETTLED_PATH_RX = re.compile(r"/\.{1,2}(?:[/;]|\Z)|//|\\|%2f|%5c|%2e|[\x00-\x1f\x7f]|%[01][0-9a-f]|%7f")
 # What must not reach a terminal or a log viewer from a request: C0 and C1 control characters, line and paragraph
 # separators, the marks that turn the reading direction, and half of a surrogate pair (it cannot be written as UTF-8).
 _CTL_RX = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
@@ -555,9 +543,6 @@ _SIGNUP_MAX_COUNTERS = 4        # counters of one mailbox that are looked at
 # test, tester, qa, demo, hacker, exploit, pentest and its forms, and every short form that is also somebody's initials.
 _SIGNUP_WORDS = frozenset(("privesc",))
 _SIGNUP_ROLES = frozenset(("victim", "attacker"))   # count only with a number after them
-_SIGNUP_CONSUMER_ROOTS = frozenset("gmail.com googlemail.com outlook.com hotmail.com live.com msn.com naver.com daum.net hanmail.net kakao.com nate.com proton.me protonmail.com pm.me icloud.com me.com mac.com yahoo.com ymail.com aol.com gmx.com gmx.net gmx.de qq.com 163.com 126.com mail.ru yandex.ru yandex.com mail.com zohomail.com fastmail.com".split())
-_SIGNUP_ORDINARY_3D = frozenset(("100", "200", "247", "300", "360", "365", "400", "500", "600", "700", "800", "900"))
-_SIGNUP_SEQS = "0123456789012345678909876543210"
 
 
 def _signup_text(value, limit: int) -> str:
@@ -611,126 +596,6 @@ def _signup_ordinary(d: str) -> bool:
 def _signup_plain(text: str) -> str:
     """Letters and digits only, lower case."""
     return "".join([c for c in text if c.isalnum()]).lower()
-
-
-def _signup_alnum_words(text: str) -> list:
-    out = []
-    start = -1
-    for i, c in enumerate(text + " "):
-        if ("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9"):
-            if start < 0:
-                start = i
-        elif start >= 0:
-            out.append(text[start:i].translate(_SIGNUP_LOWER))
-            start = -1
-    return out
-
-
-def _signup_has_digit_letter(s: str) -> bool:
-    return any("0" <= s[i] <= "9" and "a" <= s[i + 1] <= "z" for i in range(len(s) - 1))
-
-
-def _signup_ordinary3(d: str) -> bool:
-    return len(set(d)) <= 2 or d in _SIGNUP_SEQS or d in _SIGNUP_ORDINARY_3D or (len(d) == 4 and d[:2] in ("19", "20"))
-
-
-def _signup_random_token(tok: str) -> bool:
-    if len(tok) < 6 or not _signup_has_digit_letter(tok):
-        return False
-    runs = _signup_runs(tok)
-    if any(len(r) == 4 and r[:2] in ("19", "20") for r in runs):
-        return False
-    letters = "".join(c for c in tok if "a" <= c <= "z")
-    if len(letters) < 2:
-        return False
-    if len(runs) >= 2:
-        return True
-    vowels_y = vowels = cons = max_cons = 0
-    for c in letters:
-        if c in "aeiou":
-            vowels += 1
-            vowels_y += 1
-            cons = 0
-        elif c == "y":
-            vowels_y += 1
-            cons = 0
-        else:
-            cons += 1
-            if cons > max_cons:
-                max_cons = cons
-    return (len(letters) >= 5 and vowels_y == 0) or max_cons >= 5 or (len(letters) >= 7 and vowels <= 1 and max_cons >= 4)
-
-
-def _signup_token_echo(base: str, fields: tuple) -> bool:
-    lp = _signup_plain(base)
-    if len(lp) < 6 or not _signup_runs(lp) or not any("a" <= c <= "z" for c in lp):
-        return False
-    for f in fields:
-        fws = _signup_alnum_words(f)
-        if lp in fws:
-            continue
-        for fw in fws:
-            if len(fw) < 6 or fw == lp or not _signup_runs(fw) or not any("a" <= c <= "z" for c in fw):
-                continue
-            i = 0
-            while i <= len(lp) - 6:
-                if lp[i:i + 6] not in fw:
-                    i += 1
-                    continue
-                end = i + 6
-                while end < len(lp) and lp[i:end + 1] in fw:
-                    end += 1
-                tok = lp[i:end]
-                if _signup_random_token(tok):
-                    return True
-                if len(tok) >= 8 and lp.endswith(tok) and fw.endswith(tok) and len(lp) > len(tok) and len(fw) > len(tok) and _signup_has_digit_letter(tok):
-                    lp_pref = lp[:len(lp) - len(tok)]
-                    fw_pref = fw[:len(fw) - len(tok)]
-                    if lp_pref != fw_pref and all("a" <= c <= "z" for c in lp_pref) and all("a" <= c <= "z" for c in fw_pref):
-                        if any(len(r) >= 3 and not _signup_ordinary3(r) for r in _signup_runs(tok)):
-                            return True
-                i = end - 5
-            if "a" <= fw[0] <= "z":
-                k = 0
-                while 1 + k < len(fw) and "0" <= fw[1 + k] <= "9":
-                    k += 1
-                if 4 <= k <= 6 and 1 + k < len(fw) and all("a" <= c <= "z" for c in fw[1 + k:]):
-                    dig = fw[1:1 + k]
-                    pref = fw[:1 + k]
-                    if not _signup_ordinary3(dig) and lp.startswith(pref):
-                        tail = lp[1 + k:]
-                        if len(tail) >= 5 and _signup_runs(tail) and _signup_has_digit_letter(tail):
-                            return True
-    return False
-
-
-_SIGNUP_INJECTION_RX = re.compile(
-    r"\{\{[^}]{0,120}\}\}|\$\{[^}]{0,120}\}|<%[^%]{0,120}%>|#\{[^}]{0,120}\}"
-    r"|(?:^|[\s'\"(\[])(?:or|and)\s+['\"]?[0-9a-z]+['\"]?\s*=\s*['\"]?[0-9a-z]+['\"]?"
-    r"|['\"]\s*(?:or|and)\s+['\"]?[0-9a-z]+['\"]?\s*(?:=|!=|<>|<|>|like|is)\s*"
-    r"|\bunion\s+(?:all\s+)?select\b|\bselect\s+.{1,40}\s+from\b"
-    r"|\b(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\("
-    r"|['\";]\s*--\s*$|<\s*/?\s*(?:script|iframe|svg|img|object|embed)\b"
-    r"|\bon(?:error|load|click|mouseover|focus)\s*=|\bjavascript\s*:",
-    re.I,
-)
-
-
-def _signup_injection_payload(text: str) -> bool:
-    return bool(text and _SIGNUP_INJECTION_RX.search(text))
-
-
-def _signup_spoofed_domain(mail: str) -> bool:
-    at = mail.rfind("@")
-    if at < 0:
-        return False
-    dom = mail[at + 1:].strip(_SIGNUP_EDGE).rstrip(".").translate(_SIGNUP_LOWER)
-    if not dom:
-        return False
-    if len(dom) >= 2 and dom[0] == "[" and dom[-1] == "]":
-        return True
-    parts = dom.split(".")
-    return len(parts) >= 3 and all(parts) and f"{parts[-2]}.{parts[-1]}" in _SIGNUP_CONSUMER_ROOTS
 
 
 _SIGNUP_EDGE = "".join(map(chr, range(33)))               # what is cut off at both ends of an address: U+0000 to U+0020
@@ -3511,18 +3376,14 @@ class Shield:
                     if self._signup_others(self._signup_counters, k, me, now, 2) >= 1:
                         shared.add(c)
                 burst = bool(net) and self._signup_others(self._signup_nets, net, me, now, 3) >= 2
-        token_echo = _signup_token_echo(base, fields) or ("+" in local and _signup_token_echo(local.split("+", 1)[1], fields))
-        spoofed_domain = _signup_spoofed_domain(mail)
-        injection_payload = any(_signup_injection_payload(t) for t in (*fields, local))
         wording = set().union(*(_signup_wording(f) for f in (*fields, local)))
         old = set() if fresh else stamps
         found = (("timestamped_mailbox", fresh), ("timestamped_mailbox_old", old), ("counter_echo", echo),
-                 ("counter_shared", shared), ("token_echo", token_echo), ("spoofed_domain", spoofed_domain),
-                 ("injection_payload", injection_payload), ("test_wording", wording), ("address_burst", burst))
+                 ("counter_shared", shared), ("test_wording", wording), ("address_burst", burst))
         # Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
         # role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
         box = old | echo | shared
-        high = fresh or token_echo or spoofed_domain or injection_payload or (wording and (burst or (box and len(wording | box) > 1))) or (burst and (old or echo))
+        high = fresh or (wording and (burst or (box and len(wording | box) > 1))) or (burst and (old or echo))
         reasons = [r for r, hit in found if hit]
         return {"level": "high" if high else "review" if reasons else "none", "reasons": reasons}
 

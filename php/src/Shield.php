@@ -47,7 +47,7 @@ final class Shield
     // pages of a file browser or a code host, which show such files on purpose, and a published template (.env.example).
     private const NEVER_SHOWN_RX = '~^/_next/data/[^/]+/(?:[^/.][^/]*/)*[^/.][^/]*\.json$|^/(?:[^/]+/){0,3}(?:api/contents|files|edit|tree|lab|view|notebooks|raw|download|dav|webdav|vscode-remote-resource)/|^/[^/]+/[^/]+/(?:-/)?(?:raw|blob|src|browse|edit|tree|commits?)/|/-/(?:raw|blob|blame|edit|tree|commits?)/|/repos/[^/]+/[^/]+/(?:raw|media|contents|archive)/|/(?:contents|repository/files)/|/v[0-9]+/objects?/|/\.env\.(?:example|sample|dist|template)$|/\.env[a-z0-9_.-]*\.(?:[cm]?[jt]s|html?|md)$~D';
     private const NEVER_FILES = [
-        ['env', '~/\.env(?:[0-9]+|[._-][a-z0-9_.-]*)?\~?(?:;[^/]*)?(?:/|%20|[ \t])*$|/[a-z0-9_-]+\.env(?:[._-](?:bak|backup|old|orig|save|swp|tmp|local|dev|prod|production|staging|example|sample|dist|[0-9]+))?\~?(?:;[^/]*)?(?:/|%20|[ \t])*$~D'],
+        ['env', '~/\.env(?:[._-][a-z0-9_.-]*)?\~?$~D'],
         ['git_config', '~/\.git/?$|/\.git/(?:config|index|logs|commit_editmsg|orig_head|description|hooks)(?:/|$)|^/\.git/(?:head|objects|packed-refs|fetch_head|refs)(?:/|$)~D'],
         ['ssh', '~/\.ssh/|/id_(?:rsa|dsa|ecdsa|ed25519)$~D'],
         ['aws_credentials', '~/\.aws/~D'],
@@ -63,13 +63,10 @@ final class Shield
         // key files of cloud and AI tools
         ['env', '~/\.config/gcloud/|/application_default_credentials\.json$|/\.composer/auth\.json$|/\.(?:s3cfg|boto)$|/\.env[0-9]{1,2}$|/\.claude/\.credentials\.json$|/\.codex/auth\.json$|^/(?:gcp|gcloud|google|aws|azure|firebase|vertex(?:-?ai)?|gemini|openai|anthropic)[-_](?:cloud[-_])?(?:credentials?|service[-_]?account|adminsdk)(?:[-_]key)?\.json$~D'],
     ];
-    private const NEVER_ANYWHERE_RX = '~^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)|%(?:c0%(?:af|ae|2f|5c)|e0%80%(?:af|ae|2f)|c1%(?:9c|1c|af)|ef%bc%8e%ef%bc%8e)|\xef\xbc\x8e\xef\xbc\x8e|(?:\'|%27)(?:%20|\+|[ \t])*(?:or|and)(?:%20|\+|[ \t])*(?:\'|%27)?[0-9]+(?:\'|%27)?(?:%20|\+|[ \t])*(?:=|%3d)(?:%20|\+|[ \t])*(?:\'|%27)?[0-9]+|(?:^|[^a-z0-9_]|%20)union(?:%20|\+|[ \t])+(?:all(?:%20|\+|[ \t])+)?select(?:%20|\+|[ \t]|/)|(?:^|[^a-z0-9_]|%20)(?:pg_sleep|benchmark|extractvalue|updatexml)(?:%20|\+|[ \t])*(?:\(|%28)|(?:%7b|\{){2}(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}){2}|(?:\$|%24)(?:%7b|\{)(?:%20|\+|[ \t])*(?:jndi:|[0-9]+(?:%20|\+|[ \t])*(?:\*|%2a|[+\-/])(?:%20|\+|[ \t])*[0-9]+(?:%20|\+|[ \t])*(?:%7d|\}))~D';
+    private const NEVER_ANYWHERE_RX = '~^/etc/(?:passwd|shadow)-?$|^/proc/(?:self/|[0-9]+/(?:environ|cmdline|maps)$)|^/(?:c:/)?(?:windows/)?(?:win|boot)\.ini$|^/run/secrets/|(?:169\.254\.169\.254|metadata\.google\.internal)/(?:latest|computemetadata|metadata|opc|openstack)(?:/|$)~D';
     // What a path that leads above the web root is after. Without one of these it is a wrong link (`/../img/a.png`), which some
     // HTTP clients send as it stands.
     private const NEVER_CLIMB_RX = '~\.\.(?:\\\\|%2f|%5c)|/etc/(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|/etc/(?:nginx|apache2|ssh|mysql)/|/proc/(?:self/|(?:version|cpuinfo|[0-9]+/(?:environ|cmdline|maps))$)|/run/secrets/|(?:win|boot)\.ini$~D';
-    // Traversal inside a deep application prefix targeting a system file (even when the prefix keeps depth >= 0).
-    private const NEVER_DOTDOT_SEG_RX = '~(?:^|[/\\\\]|%2f|%5c)\.\.(?:[/\\\\;]|%2f|%5c|%3b|$)~D';
-    private const NEVER_SYS_TARGET_RX = '~(?:[/\\\\]|%2f|%5c)(?:etc(?:[/\\\\]|%2f|%5c)(?:passwd|shadow|group|hosts|hostname|issue|crontab)-?$|etc(?:[/\\\\]|%2f|%5c)(?:nginx|apache2|ssh|mysql)(?:[/\\\\]|%2f|%5c)|proc(?:[/\\\\]|%2f|%5c)(?:self(?:[/\\\\]|%2f|%5c)|(?:version|cpuinfo|[0-9]+(?:[/\\\\]|%2f|%5c)(?:environ|cmdline|maps))$)|run(?:[/\\\\]|%2f|%5c)secrets(?:[/\\\\]|%2f|%5c)|(?:win|boot)\.ini$)~D';
     // Link previews and search engines fetch whatever address somebody posted.
     private const NEVER_PREVIEW_RX = '~facebookexternalhit|slackbot|slack-imgproxy|kakaotalk-scrap|telegrambot|twitterbot|discordbot|linkedinbot|whatsapp|googlebot|bingbot|yeti/|naverbot|daum|applebot~i';
     public const SCANNER_UA_RX = '/feroxbuster|gobuster|wpscan|whatweb|fuzz faster u fool|nikto|sqlmap|nuclei|dirbuster|wfuzz|masscan|zgrab|nmap scripting engine|\(\) \{ :;/i';
@@ -100,7 +97,7 @@ final class Shield
     public const CANARY_STUFFED = '000000000000';
     // A path with a `.` or `..` segment (also with a `;` parameter after it), a doubled slash, a backslash, an encoded
     // slash or dot, or a control character, raw or encoded (lower-cased path).
-    public const UNSETTLED_PATH_RX = '#/\.{1,2}(?:;[^/]*)?(?:/|$)|//|\\\\|%2f|%5c|%2e|%(?:[01][0-9a-f]|7f)|[\x00-\x1f\x7f]|%c0%(?:af|ae|2f)|%e0%80%(?:af|ae)|%c1%9c|%ef%bc%8f|\xef\xbc\x8f#D';
+    public const UNSETTLED_PATH_RX = '#/\.{1,2}(?:;[^/]*)?(?:/|$)|//|\\\\|%2f|%5c|%2e|%(?:[01][0-9a-f]|7f)|[\x00-\x1f\x7f]#D';
     // The version of a rules document goes back to the rule server in a request header.
     public const ETAG_RX = '/^[\x21-\x7e]{1,128}$/D';
     public const CDN_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cdn-loop', 'x-amz-cf-id', 'x-vercel-id', 'fastly-client-ip', 'true-client-ip', 'x-azure-fdid', 'x-akamai-edgescape'];
@@ -2028,17 +2025,13 @@ final class Shield
                 $burst = $this->signupOthers('gn/' . substr($this->h("su|n|{$net}"), 0, 24), $me, $now, 3) >= 2;
             }
         }
-        $plusPos = strpos($local, '+');
-        $tokenEcho = Signup::tokenEcho($base, $fields) || ($plusPos !== false && Signup::tokenEcho(substr($local, $plusPos + 1), $fields));
-        $spoofedDomain = Signup::spoofedDomain($mail);
-        $injectionPayload = Signup::injectionPayload($fields[0]) || Signup::injectionPayload($fields[1]) || Signup::injectionPayload($local);
         $words = array_merge(Signup::wording($fields[0]), Signup::wording($fields[1]), Signup::wording($local));
         $wording = $words !== [];
-        $reasons = array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'token_echo' => $tokenEcho, 'spoofed_domain' => $spoofedDomain, 'injection_payload' => $injectionPayload, 'test_wording' => $wording, 'address_burst' => $burst]));
+        $reasons = array_keys(array_filter(['timestamped_mailbox' => $fresh, 'timestamped_mailbox_old' => $old, 'counter_echo' => $echo, 'counter_shared' => $shared, 'test_wording' => $wording, 'address_burst' => $burst]));
         // Two families make high. Not a shared number and a burst alone: the same few people are behind both. And not a
         // role and the mailbox when both reasons are the same number ("victim" and its own number, repeated).
         $two = $wording && $box !== [] && count(array_unique(array_merge($words, $box))) > 1;
-        $high = $fresh || $tokenEcho || $spoofedDomain || $injectionPayload || $two || ($burst && ($wording || $old || $echo));
+        $high = $fresh || $two || ($burst && ($wording || $old || $echo));
         return ['level' => $high ? 'high' : ($reasons ? 'review' : 'none'), 'reasons' => $reasons];
     }
 
@@ -2282,7 +2275,7 @@ final class Shield
 
     private static function neverPath(string $pl): ?string
     {
-        if (preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1 || (preg_match(self::NEVER_CLIMB_RX, $pl) === 1 && self::climbsOut($pl)) || (preg_match(self::NEVER_DOTDOT_SEG_RX, $pl) === 1 && preg_match(self::NEVER_SYS_TARGET_RX, $pl) === 1)) {
+        if (preg_match(self::NEVER_ANYWHERE_RX, $pl) === 1 || (preg_match(self::NEVER_CLIMB_RX, $pl) === 1 && self::climbsOut($pl))) {
             return 'env';
         }
         foreach (self::NEVER_FILES as $f) {
