@@ -32,7 +32,7 @@ AI 黑客工具整天都在扫描服务器，寻找暴露在外的密钥、配�
 AI3 自己运营的 50 多个服务也在使用 Redme Shield。这些服务每周会遇到超过 748,000 次 AI 黑客攻击尝试。
 
 <p align="center">
-  <img src="../assets/facts.png" alt="实测，可在自己的机器上复现：20 万个普通请求中拦截 0 个，177 个已知爬虫地址全部通过，每个请求约 1µs（Go 0.81、Node.js 1.24、Python 8.98µs）" width="100%" />
+  <img src="../assets/facts.png" alt="实测，可在自己的机器上复现：20 万个普通请求中拦截 0 个，210 个已知爬虫地址全部通过，每个请求约 1µs（Go 0.81、Node.js 1.24、Python 8.98µs）" width="100%" />
 </p>
 
 ## 安装
@@ -97,6 +97,11 @@ use RedmeShield::Middleware               # Sinatra 等 Rack 应用(Rails 无需
 ```
 
 详见 [Ruby](ruby.md)(英文)。
+
+**Java** (8+：Servlet 容器、Spring MVC、Spring Boot 2 和 3)
+
+目前尚未发布到公共 Maven 仓库。请从[发布页面](https://github.com/ai3inc/redme-shield/releases)下载 jar，或用本仓库自行构建。
+Spring Boot 只需添加依赖；其他情况在 `web.xml` 中加入一个过滤器。详见 [Java](java.md)(英文)。
 
 Flask、Django、Next.js、Fastify、Koa、Gin、Fiber 等框架，请看[各框架的添加方法](guide.zh-CN.md#接入你的框架)。自己注册了 `upgrade` 监听器的 Node.js 服务器(WebSocket)还需要多加一行，同样见那里。
 

@@ -32,7 +32,7 @@ AIハッキングツールは一日中サーバーを探し回り、公開され
 AI3 が運営する50以上のサービスでも Redme Shield を使っています。これらのサービスには、1週間に748,000件を超えるAIハッキングの試行が届きます。
 
 <p align="center">
-  <img src="../assets/facts.png" alt="実測(自分のマシンで再現できます): 通常のリクエスト20万件のうち拒否0件、既知のクローラーのアドレス177件はすべて通過、1リクエストあたり約1µs(Go 0.81、Node.js 1.24、Python 8.98µs)" width="100%" />
+  <img src="../assets/facts.png" alt="実測(自分のマシンで再現できます): 通常のリクエスト20万件のうち拒否0件、既知のクローラーのアドレス210件はすべて通過、1リクエストあたり約1µs(Go 0.81、Node.js 1.24、Python 8.98µs)" width="100%" />
 </p>
 
 ## インストール
@@ -97,6 +97,11 @@ use RedmeShield::Middleware               # Sinatra などの Rack アプリ(Rai
 ```
 
 詳しくは [Ruby](ruby.md)(英語)。
+
+**Java** (8+: サーブレットコンテナ、Spring MVC、Spring Boot 2・3)
+
+公開 Maven リポジトリにはまだありません。[リリースページ](https://github.com/ai3inc/redme-shield/releases)から jar を取得するか、このリポジトリでビルドしてください。
+Spring Boot は依存関係を追加するだけです。それ以外は `web.xml` にフィルターを 1 つ追加します。詳しくは [Java](java.md)(英語)。
 
 Flask、Django、Next.js、Fastify、Koa、Gin、Fiber などは、[フレームワーク別の追加方法](guide.ja.md#フレームワークに組み込む)を見てください。独自の `upgrade` リスナーを持つ Node.js サーバー(WebSocket)には、もう 1 行必要です。同じ場所にあります。
 

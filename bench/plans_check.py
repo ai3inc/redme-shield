@@ -1,12 +1,14 @@
-"""Plans guard: the help of the five command lines (Node.js, Python, Go, PHP, Ruby) shows three plans (open source,
-Pro, Ultra) at the prices of the comparison table in README.md, with the same one-line descriptions in all five. A
+"""Plans guard: the help of the six command lines (Node.js, Python, Go, PHP, Ruby, Java) shows three plans (open source,
+Pro, Ultra) at the prices of the comparison table in README.md, with the same one-line descriptions in all six. A
 price or a condition that is not in the README table must not be in a help text either. When the table or a help
 text is changed alone, this fails.
 
 Run: python3 bench/plans_check.py
 PHP and Ruby run from a local `php` / `ruby`, or, when PHP_IMAGE / RUBY_IMAGE are set, in that container image
-(`docker run --network none`, the checkout mounted read-only). With CI=true a command line that cannot be run
+(`docker run --network none`, the checkout mounted read-only). Java runs the jar in java/target, with a local `java` or,
+when JAVA_IMAGE is set, in that image; build the jar first. With CI=true a command line that cannot be run
 is a failure; elsewhere it is skipped with a message."""
+import glob
 import os
 import re
 import subprocess
@@ -63,6 +65,13 @@ def helps():
     php_image, ruby_image = os.environ.get("PHP_IMAGE"), os.environ.get("RUBY_IMAGE")
     out["php"] = run(docker(php_image, ["php", "php/bin/redme-shield", "--help"])) if php_image else run(["php", os.path.join(ROOT, "php", "bin", "redme-shield"), "--help"], cwd=tmp)
     out["ruby"] = run(docker(ruby_image, ["ruby", "-Iruby/lib", "ruby/exe/redme-shield", "--help"])) if ruby_image else run(["ruby", "-I" + os.path.join(ROOT, "ruby", "lib"), os.path.join(ROOT, "ruby", "exe", "redme-shield"), "--help"], cwd=tmp)
+    java_image, jar = os.environ.get("JAVA_IMAGE"), sorted(glob.glob(os.path.join(ROOT, "java", "target", "redme-shield-*[0-9].jar")))
+    if not jar:
+        out["java"] = 127, "there is no jar in java/target"
+    elif java_image:
+        out["java"] = run(docker(java_image, ["java", "-jar", os.path.relpath(jar[-1], ROOT), "--help"]))
+    else:
+        out["java"] = run(["java", "-jar", jar[-1], "--help"], cwd=tmp)
     return out
 
 

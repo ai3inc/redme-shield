@@ -10,6 +10,7 @@
 /bench              export-ignore
 /cli                export-ignore
 /docs               export-ignore
+/java               export-ignore
 /node               export-ignore
 /python             export-ignore
 /ruby               export-ignore

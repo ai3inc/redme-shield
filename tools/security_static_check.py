@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Static security & supply-chain guard across all five Redme Shield OSS engines and CLIs.
+"""Static security & supply-chain guard across all six Redme Shield OSS engines and CLIs.
 
 Pure Python standard library (zero external dependencies, zero network calls).
 Verifies the core promises in SECURITY.md on every PR:
-  1. Zero third-party runtime dependencies across Node.js, Python, Go, PHP, and Ruby.
+  1. Zero third-party runtime dependencies across Node.js, Python, Go, PHP, Ruby and Java.
   2. Zero dangerous dynamic execution primitives (eval, new Function, shell=True, os.system, etc.).
   3. Zero hardcoded real credentials / private keys / tokens.
   4. Every literal http(s):// host in runtime engine/CLI source belongs to the documented allowlist
@@ -32,6 +32,7 @@ ENGINE_ROOTS: tuple[str, ...] = (
     "php/wordpress",
     "ruby/lib",
     "ruby/exe",
+    "java/src/main/java",
 )
 
 # Documented URL hosts permitted in engine/CLI sources (default cloud URL, published crawler IP feeds,
@@ -50,6 +51,10 @@ ALLOWED_URL_HOSTS: frozenset[str] = frozenset({
     "duckduckgo.com",
     "core.telegram.org",
     "cdn.discordapp.com",
+    "searchadvisor.naver.com",
+    "index.commoncrawl.org",
+    "amzndevresources.com",
+    "mistral.ai",
     # Benign-UA rule-too-broad samples & proxy docs (never contacted)
     "www.google.com",
     "www.facebook.com",
@@ -106,6 +111,16 @@ DANGEROUS_BY_EXT: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
         ("system/exec/spawn/popen", re.compile(r"(?<![.\w:'\"])(?:system|exec|spawn)[ (]\s*['\"\[]|\bIO\.popen\b|\bOpen3\b|%x[{(\[]|(?:=|\breturn|\bputs)\s*`[^`]")),
         ("Marshal.load", re.compile(r"\bMarshal\.load\b")),
     ),
+    ".java": (
+        ("Runtime.exec()", re.compile(r"\.exec\s*\(")),
+        ("ProcessBuilder with a shell", re.compile(r"""ProcessBuilder\s*\([^)]*["'](?:/bin/)?(?:sh|bash|cmd|cmd\.exe|powershell)["']""")),
+        ("ScriptEngine", re.compile(r"\bScriptEngine")),
+        ("ObjectInputStream", re.compile(r"\bObjectInputStream\b|\bXMLDecoder\b")),
+        ("defineClass()", re.compile(r"\bdefineClass\s*\(|\bURLClassLoader\b")),
+        ("JNDI over anything but DNS", re.compile(r"\b(?:ldap|rmi|iiop)s?:|\bInitialContext\s*\(")),
+        ("TLS checks switched off", re.compile(r"\b(?:setHostnameVerifier|setDefaultHostnameVerifier|HostnameVerifier|X509TrustManager|X509ExtendedTrustManager|TrustManager\s*\[|setSSLSocketFactory|setDefaultSSLSocketFactory)")),
+        ("TLS settings of the whole virtual machine", re.compile(r"\bSSLContext\s*\.\s*(?:get|set)Default\b|\bSSLSocketFactory\s*\.\s*getDefault\b|\bHttps?URLConnection\b")),
+    ),
 }
 
 NODE_IMPORT_RE = re.compile(r"""^\s*import\b[^'"]*?\bfrom\s+['"]([^'"]+)['"]|^\s*import\s+['"]([^'"]+)['"]|^\s*export\b[^'"]*?\bfrom\s+['"]([^'"]+)['"]""", re.M)
@@ -114,6 +129,13 @@ GO_IMPORT_BLOCK_RE = re.compile(r"(?ms)^\s*import\s*\((.*?)\)")
 GO_IMPORT_LINE_RE = re.compile(r'"([^"]+)"')
 
 
+JAVA_IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+)", re.M)
+# What an application brings itself: the servlet API for the two filters, Spring for its configuration, nothing for the rest.
+JAVA_PROVIDED = (("Javax", "javax.servlet."), ("Jakarta", "jakarta.servlet."), ("spring/", "org.springframework."))
+# The one file that makes connections, and what it needs to check a certificate against the trust store and the host name.
+# Whatever could weaken that check (a trust manager, a host name verifier) is in DANGEROUS_BY_EXT, for this file too.
+JAVA_TLS_FILE = "Http.java"
+JAVA_TLS = {f"javax.net.ssl.{c}" for c in ("SSLContext", "SSLParameters", "SSLSocket", "SSLSocketFactory", "TrustManagerFactory")}
 RUBY_REQUIRE_RE = re.compile(r"""^\s*(?:begin\s+)?require\s*\(?\s*['"]([^'"]+)['"]""", re.M)
 RUBY_STDLIB = {"digest", "fileutils", "json", "monitor", "net", "openssl", "redme_shield", "resolv", "securerandom", "time", "timeout", "uri"}
 # A check that looked at almost nothing must not pass (a moved folder, a filter that matches too much).
@@ -170,6 +192,14 @@ def check_manifests(findings: list[str]) -> None:
     if re.search(r"\badd_(?:runtime_)?dependency\b", gem):
         findings.append("ruby/redme-shield.gemspec: unexpected runtime dependency")
 
+    # java/pom.xml: every dependency is there to compile against (and optional) or to test with
+    pom = (ROOT / "java" / "pom.xml").read_text(encoding="utf-8")
+    for dep in re.findall(r"(?s)<dependency>(.*?)</dependency>", pom):
+        scope = re.search(r"<scope>(\w+)</scope>", dep)
+        kind = scope.group(1) if scope else "compile"
+        if kind != "test" and not (kind == "provided" and "<optional>true</optional>" in dep):
+            findings.append(f"java/pom.xml: runtime dependency {re.sub(r'<[^>]+>', ' ', dep).split()}")
+
 
 def check_imports(path: Path, text: str, findings: list[str]) -> None:
     rel = path.relative_to(ROOT)
@@ -195,6 +225,13 @@ def check_imports(path: Path, text: str, findings: list[str]) -> None:
         for m in RUBY_REQUIRE_RE.finditer(text):
             if m.group(1).split("/", 1)[0] not in RUBY_STDLIB:
                 findings.append(f"{rel}: non-stdlib Ruby require {m.group(1)!r}")
+    elif path.suffix == ".java":
+        inside = rel.as_posix().split("ai/redme/shield/", 1)[-1]
+        for m in JAVA_IMPORT_RE.finditer(text):
+            name = m.group(1)
+            provided = any(inside.startswith(where) and name.startswith(pkg) for where, pkg in JAVA_PROVIDED) or inside == JAVA_TLS_FILE and name in JAVA_TLS
+            if not provided and not name.startswith(("java.", "javax.crypto.", "javax.naming.", "ai.redme.shield.")):
+                findings.append(f"{rel}: import from outside the JDK {name!r}")
     elif path.suffix == ".go":
         pkgs: list[str] = []
         for m in GO_IMPORT_SINGLE_RE.finditer(text):
@@ -216,7 +253,7 @@ def strip_comments(path: Path, text: str) -> str:
     out = []
     for ln in text.splitlines():
         s = ln.lstrip()
-        if path.suffix in {".mjs", ".go", ".php"} and (s.startswith("//") or s.startswith("*")):
+        if path.suffix in {".mjs", ".go", ".php", ".java"} and (s.startswith("//") or s.startswith("*")):
             out.append("")
         elif path.suffix in {".py", ".rb"} and s.startswith("#"):
             out.append("")
@@ -248,6 +285,8 @@ def main() -> int:
                 findings.append(f"{rel}:{line_no}: forbidden execution primitive ({label})")
         if path.suffix == ".php" and path.name != "Cli.php" and re.search(r"(?<![.\w>])proc_open\s*\(", code):
             findings.append(f"{rel}: proc_open() is forbidden in PHP runtime engine files")
+        if path.suffix == ".java" and path.name != "Cli.java" and "ProcessBuilder" in code:
+            findings.append(f"{rel}: ProcessBuilder is forbidden in Java runtime engine files")
 
         # Outbound URL literal allowlist
         for m in URL_RE.finditer(text):
@@ -259,7 +298,7 @@ def main() -> int:
     if len(files) < MIN_FILES:
         findings.append(f"only {len(files)} files were looked at, expected at least {MIN_FILES}")
     ok = not findings
-    print(f"static security check: {len(files)} runtime/CLI files across 5 languages, {len(findings)} finding(s)")
+    print(f"static security check: {len(files)} runtime/CLI files across 6 languages, {len(findings)} finding(s)")
     for f in findings:
         print(f"  - FAIL: {f}")
     print("SECURITY STATIC CHECK:", "PASS" if ok else "FAIL")

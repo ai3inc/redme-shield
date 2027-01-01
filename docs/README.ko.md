@@ -32,7 +32,7 @@ AI 해킹 도구는 하루 종일 서버를 뒤지며 노출된 키, 설정 파�
 저희가 운영하는 서비스 50곳 이상에도 Redme Shield를 쓰고 있습니다. 이 서비스들에는 한 주에 748,000건이 넘는 AI 해킹 시도가 들어옵니다.
 
 <p align="center">
-  <img src="../assets/facts.png" alt="실측, 내 컴퓨터에서 재현 가능: 일반 요청 20만 건 중 거절 0건, 알려진 크롤러 주소 177개 모두 통과, 요청당 약 1µs(Go 0.81, Node.js 1.24, Python 8.98µs)" width="100%" />
+  <img src="../assets/facts.png" alt="실측, 내 컴퓨터에서 재현 가능: 일반 요청 20만 건 중 거절 0건, 알려진 크롤러 주소 210개 모두 통과, 요청당 약 1µs(Go 0.81, Node.js 1.24, Python 8.98µs)" width="100%" />
 </p>
 
 ## 설치
@@ -97,6 +97,11 @@ use RedmeShield::Middleware               # Sinatra 등 모든 Rack 앱 (Rails�
 ```
 
 자세히: [Ruby](ruby.md) (영문).
+
+**Java** (8+: 서블릿 컨테이너, Spring MVC, Spring Boot 2·3)
+
+아직 공개 Maven 저장소에는 없습니다. [릴리스 페이지](https://github.com/ai3inc/redme-shield/releases)에서 jar를 받거나 이 저장소에서 만드세요.
+Spring Boot는 의존성만 추가하면 되고, 그 밖에는 `web.xml`에 필터 하나를 넣습니다. 자세히: [Java](java.ko.md).
 
 Flask, Django, Next.js, Fastify, Koa, Gin, Fiber 등은 [프레임워크별 추가 방법](guide.ko.md#프레임워크에-장착하기)에 있습니다. `upgrade` 리스너를 따로 둔 Node.js 서버(WebSocket)는 한 줄이 더 필요하며, 같은 곳에 나와 있습니다.
 

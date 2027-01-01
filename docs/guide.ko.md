@@ -410,7 +410,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 ### 4. 검색엔진·링크 미리보기·AI 크롤러는 통과시킵니다
 
-알려진 크롤러의 요청은 어떤 경로를 요청하든, 주소가 공유 차단 목록에 올라 있어도 거절·차단되거나 미끼 응답을 받지 않습니다. 대신 작동했을 규칙이 보고되고(`onEvent` → `crawler_pass`, `stats().crawlers`) 요청은 앱으로 넘어갑니다.
+알려진 크롤러의 요청은 어떤 경로를 요청하든, 주소가 공유 차단 목록에 올라 있어도 거절·차단되거나 미끼 응답을 받지 않습니다. 대신 작동했을 규칙이 보고되고(`onEvent` → `crawler_pass`, `stats().crawlers`) 요청은 앱으로 넘어갑니다. 예외는 하나입니다. 사용자를 대신해 접속하는 ChatGPT처럼 사람이 시킨 URL을 가져오는 서비스는 주소를 차단하지 않지만, 미끼 경로를 요청하면 미끼로 답합니다(이 절의 끝 참조). PHP와 Ruby 엔진에는 이 예외가 없어, 그런 요청도 통과합니다.
 
 **크롤러는 `User-Agent`가 아니라 출발 주소로만 알아봅니다.** Google이 공개한 대역 밖에서 `Googlebot` 이라고 자칭하는 요청은 아무 혜택도 받지 않습니다. 엔진에는 각 운영사가 공개한 대역의 스냅샷(`CRAWLER_SNAPSHOT`, `npx redme-shield crawlers`로 확인)이 들어 있습니다.
 
@@ -426,6 +426,10 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 | `anthropic` | ClaudeBot, Claude-SearchBot, Claude-User | [bots.json](https://claude.com/crawling/bots.json) ([Anthropic](https://support.claude.com/en/articles/8896518)) |
 | `perplexitybot` · `perplexity-user` | PerplexityBot과 Perplexity의 사용자 요청 fetch | [perplexitybot.json](https://www.perplexity.ai/perplexitybot.json) · [perplexity-user.json](https://www.perplexity.ai/perplexity-user.json) ([Perplexity](https://docs.perplexity.ai/guides/bots)) |
 | `duckduckbot` | DuckDuckBot | [duckduckbot.json](https://duckduckgo.com/duckduckbot.json) ([DuckDuckGo](https://duckduckgo.com/duckduckgo-help-pages/results/duckduckbot)) |
+| `naver` | 네이버 (Yeti) | [naverbot.json](https://searchadvisor.naver.com/doc/naverbot.json) ([Naver](https://searchadvisor.naver.com/guide/seo-basic-firewall)) |
+| `ccbot` | CCBot: Common Crawl(여러 AI 모델이 학습에 쓰는 웹 보관소) | [ccbot.json](https://index.commoncrawl.org/ccbot.json) ([Common Crawl](https://commoncrawl.org/ccbot)) |
+| `amazonbot` · `amzn-searchbot` | Amazon(검색, AI 학습) | [amazonbot-ip-addresses.json](https://amzndevresources.com/amazonbot/amazonbot-ip-addresses.json) · [searchbot-ip-addresses.json](https://amzndevresources.com/amazonbot/searchbot-ip-addresses.json) ([Amazon](https://developer.amazon.com/amazonbot)) |
+| `mistral-index` · `mistral-user` | Mistral의 검색 색인과 사용자 요청 fetch | [mistralai-index-ips.json](https://mistral.ai/mistralai-index-ips.json) · [mistralai-user-ips.json](https://mistral.ai/mistralai-user-ips.json) ([Mistral](https://docs.mistral.ai/robots)) |
 | `meta` | facebookexternalhit, meta-externalagent 등 Meta 크롤러(Facebook·Instagram·Threads 링크 미리보기) | 목록 파일 없음. Meta의 [크롤러 문서](https://developers.facebook.com/docs/sharing/webmasters/web-crawlers)는 주소로 허용하라고만 하고 주소를 적어 두지 않았습니다. 그래서 스냅샷에는 Meta가 공개 라우팅 레지스트리에 직접 관리하는 자기 네트워크(AS32934)의 경로 객체를 담았고, 각 블록의 보유 기관을 지역 레지스트리 기록과 대조했습니다. 스냅샷 전용이며 `crawlers update`로 갱신되지 않습니다. |
 | `telegram` | Telegram 링크 미리보기 | [cidr.txt](https://core.telegram.org/resources/cidr.txt) (Telegram [웹훅 안내](https://core.telegram.org/bots/webhooks)에 이 중 두 대역이 적혀 있습니다) |
 | `discord` | Discordbot 링크 미리보기 | [discord.json](https://cdn.discordapp.com/ipranges/discord.json) ([Discord](https://support.discord.com/hc/en-us/articles/42500550752919)) |
@@ -461,9 +465,10 @@ Python: `exclude_crawlers`, `allow_crawler_cidrs`, `known_crawlers="off"`. Go: `
 | `search.msn.com` 아래 모든 이름 | `bingbot` | [Bing](https://blogs.bing.com/webmaster/2012/08/31/how-to-verify-that-bingbot-is-bingbot): 이름이 `search.msn.com`으로 끝나야 함 |
 | `applebot.apple.com` 아래 모든 이름 | `applebot` | [Apple](https://support.apple.com/en-us/119829): 역방향 DNS가 `*.applebot.apple.com` 도메인 |
 | `web.naver.com` 아래 모든 이름 | `naver` (Yeti) | [Naver](https://searchadvisor.naver.com/guide/seo-basic-firewall)는 「`.naver.com`으로 끝나는지」를 안내하고 `crawl.125-209-235-169.web.naver.com`을 예로 듭니다. 규칙은 그 예시의 `web.naver.com` 이름으로 좁혔습니다 |
+| `crawl.commoncrawl.org` 아래 모든 이름 | `ccbot` | [Common Crawl](https://commoncrawl.org/ccbot): IPv4 주소의 역방향 DNS |
 | `yandex.ru`, `yandex.net`, `yandex.com` 아래 모든 이름 | `yandex` | [Yandex](https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots): 「names ending in yandex.ru, yandex.net or yandex.com」 |
 
-Google은 `google.com` 이름을 두 가지 형태로만 문서화했고, 받아들이는 것도 그 둘뿐입니다. `google.com` 바로 아래 라벨 하나가 `google-proxy-` 또는 `rate-limited-proxy-`로 시작하고 주소(숫자, `a`–`f`, `-`)가 이어지는 형태입니다. `mail-sor-f41.google.com`, `ns1.google.com` 등 그 밖의 `google.com` 이름은 크롤러가 아닙니다. 각 규칙은 같은 운영사 대역 목록의 id를 가집니다. 그래서 `excludeCrawlers: ['google-fetchers']`는 그 운영사의 대역과 `google-proxy-*` 이름을 *함께* 끕니다(`google-special`도 같습니다). `naver`와 `yandex`는 이 패키지에 내장한 대역 목록이 없어서, 그 id가 이름 규칙만 끕니다. Yandex는 접미사만 문서화했으므로 **그 아래의 모든 호스트(네임서버·메일 서버 포함)가 확인을 통과합니다.** Naver의 다른 로봇(Ads-Naver, Blueno)은 좁힌 `web.naver.com` 규칙에 포함되지 않습니다. 필요하면 `allowCrawlerCidrs`로 주소를 추가하세요.
+Google은 `google.com` 이름을 두 가지 형태로만 문서화했고, 받아들이는 것도 그 둘뿐입니다. `google.com` 바로 아래 라벨 하나가 `google-proxy-` 또는 `rate-limited-proxy-`로 시작하고 주소(숫자, `a`–`f`, `-`)가 이어지는 형태입니다. `mail-sor-f41.google.com`, `ns1.google.com` 등 그 밖의 `google.com` 이름은 크롤러가 아닙니다. 각 규칙은 같은 운영사 대역 목록의 id를 가집니다. 그래서 `excludeCrawlers: ['google-fetchers']`는 그 운영사의 대역과 `google-proxy-*` 이름을 *함께* 끕니다(`google-special`도 같습니다). `yandex`는 이 패키지에 내장한 대역 목록이 없어서, 그 id가 이름 규칙만 끕니다. Yandex는 접미사만 문서화했으므로 **그 아래의 모든 호스트(네임서버·메일 서버 포함)가 확인을 통과합니다.** Naver의 다른 로봇(Ads-Naver, Blueno)은 좁힌 `web.naver.com` 규칙에 포함되지 않습니다. 필요하면 `allowCrawlerCidrs`로 주소를 추가하세요.
 
 ```javascript
 app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com'] }));   // 도메인을 지정하면 DNS 확인이 켜집니다
@@ -494,7 +499,9 @@ app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com']
 
 - **Slack은 알아볼 수 없습니다.** Slack은 링크 미리보기 로봇의 `User-Agent`만 문서화했습니다([api.slack.com/robots](https://api.slack.com/robots)). 대역도 DNS 확인 방법도 없습니다. 그래서 `slack.com`을 크롤러 도메인으로 넣어도 확인되는 것이 없습니다. Slack의 주소가 Slack 이름을 갖는지 클라우드 사업자 이름을 갖는지는 공개 자료로 확인하지 못했습니다. Slackbot은 다른 클라이언트와 똑같이 처리되며, 미끼 경로를 요청하거나 차단된 주소에서 올 때만 영향이 있습니다. Discord는 대역을 공개합니다(위 표).
 - **임대 서버의 역방향 이름은 받지 않습니다**(위 표 참조). Google Cloud에서 고객 코드가 실행하는 fetcher 목록(`user-triggered-fetchers.json`, 이름 `*.gae.googleusercontent.com`)은 일부러 스냅샷에 넣지 않았습니다. Baidu도 DNS 확인을 안내하지만 시험한 Baiduspider 이름에 정방향 레코드가 없어 기본 목록에 넣지 않았습니다.
-- **누군가 크롤러에게 시킨 fetch도 통과하며, 그중에는 범용 HTTP 클라이언트도 있습니다.** 링크 미리보기, `chatgpt-user`, `perplexity-user`, `google-fetchers`, `google-agents`는 사람이 요청해서 URL을 가져오며, 누구나 요청할 수 있습니다. 페이지만 가져오는 것이 아닌 경우도 있습니다. Google의 사용자 트리거 fetcher 목록에는 Google Apps Script(`UrlFetchApp`), Cloud Tasks, Pub/Sub push가 있고, OpenAI의 `ChatGPT-User`에는 GPT Actions가 포함됩니다. 대상·헤더·본문을 사용자가 정하는 클라이언트입니다. 이를 거쳐 온 스캔은 미끼 대신 앱에 도달합니다(`crawler_pass` 로는 보고됩니다). **기본으로 포함하는 이유:** 빼면 누구에게나 더 싼 공격 수단을 줍니다. 이 서비스들에 내 사이트의 `/.env`를 가져오게 시키면 그 공유 주소가 30분간 차단되고, 그 서비스로 내 사이트에 오는 다른 모든 사용자가 막힙니다. 통과시키는 대가는 이 요청들이 Shield 없는 앱과 같은 응답을 받는다는 것뿐이며, 미끼 경로 33개는 어차피 공개되어 있습니다. 앱이 이런 요청을 신뢰된 입력으로 다룬다면 그 운영사를 빼세요. `excludeCrawlers: ['chatgpt-user']`(또는 `REDME_SHIELD_CRAWLERS_EXCLUDE=chatgpt-user,google-fetchers`). 크롤러 주소에서 재사용된 카나리도 통과시키되 매번 보고합니다. 이 보고는 경보로 다루세요.
+- **누군가 크롤러에게 시킨 fetch도 통과하며, 그중에는 범용 HTTP 클라이언트도 있습니다.** 링크 미리보기, `chatgpt-user`, `perplexity-user`, `google-fetchers`, `google-agents`는 사람이 요청해서 URL을 가져오며, 누구나 요청할 수 있습니다. 페이지만 가져오는 것이 아닌 경우도 있습니다. Google의 사용자 트리거 fetcher 목록에는 Google Apps Script(`UrlFetchApp`), Cloud Tasks, Pub/Sub push가 있고, OpenAI의 `ChatGPT-User`에는 GPT Actions가 포함됩니다. 대상·헤더·본문을 사용자가 정하는 클라이언트입니다. 그래서 스스로 갈 곳을 정하는 크롤러와 다르게 다룹니다. **주소는 격리하거나 거절하지 않습니다.** 공유 차단 목록에 올라 있어도 마찬가지입니다. 그러지 않으면 누구나 이런 서비스에 내 사이트의 `/.env`를 가져오게 시켜, 그 서비스로 내 사이트에 오는 다른 모든 사용자를 막을 수 있습니다. **대신 미끼 경로를 요청하면 그 요청에는 미끼로 답하고**, 카나리 자격 증명을 다시 쓰는 요청은 거절합니다. 그 밖의 요청은 모두 통과합니다. 해당 id는 `google-fetchers`, `google-agents`, `chatgpt-user`, `perplexity-user`, `mistral-user`입니다. 링크 미리보기(`meta`, `telegram`, `discord`)와, ClaudeBot과 Claude-User가 한 목록에 있는 Anthropic은 크롤러처럼 통과합니다. 앱이 이런 요청을 신뢰된 입력으로 다룬다면 그 운영사를 빼세요. `excludeCrawlers: ['chatgpt-user']`(또는 `REDME_SHIELD_CRAWLERS_EXCLUDE=chatgpt-user,google-fetchers`). 크롤러 주소에서 재사용된 카나리는 통과시키되 매번 보고합니다. 이 보고는 경보로 다루세요.
+- **Amazon의 `Amzn-User`는 표에 없습니다.** 공개 목록이 클라우드의 개별 주소 약 천 개인데, 2026-12-31 기준으로 1년 넘게 바뀌지 않았습니다. 그사이 반납된 주소는 누구나 빌릴 수 있습니다.
+- **크롤러를 일부러 오지 않게 하려면** `robots.txt`에 적으세요. `excludeCrawlers`는 차단이 아닙니다. 특별 취급만 없애므로 그 운영사는 다른 클라이언트와 똑같이 처리됩니다.
 - **엔진이 보증할 수 있는 주소여야 합니다.** `allowIps`와 같은 규칙입니다. 프록시 구성을 알려 주지 않은 CDN·프록시 뒤에서는(2단계) 크롤러 주소가 헤더 속 주장일 뿐이라 인정되지 않습니다. 헤더를 쓰는 HTTP 프록시가 없는데 앱이 사설 peer 주소를 보는 구성(NAT, 4계층 로드밸런서, Kubernetes `externalTrafficPolicy: Cluster`. 2단계의 「헤더를 쓰는 주체가 없는 구성」 참조)이나, 앱이 사설망에 있으면서 클라이언트가 직접 닿을 수 있는 구성도 마찬가지입니다. 누구나 헤더에 크롤러 주소를 적어 크롤러인 척할 수 있습니다. 프록시 구성을 알려 주고, 프록시만 원본에 닿게 하세요.
 - **스냅샷은 낡습니다.** `npx redme-shield doctor`가 180일을 넘으면 경고합니다. 그 뒤 새 주소로 옮긴 크롤러는 갱신할 때까지 일반 클라이언트로 처리됩니다.
 
@@ -521,7 +528,7 @@ npx redme-shield doctor          # CI 에서는 --json, 읽기 전용 네트워�
 ### 실측 오버헤드
 
 <p align="center">
-  <img src="../assets/facts.png" alt="무료 버전 실측: Go·Node.js·Python 요청당 비용, 일반 요청 20만 건 중 거절 0, 알려진 크롤러 주소 177개 중 177개 통과 — bench/ 로 재현" width="100%" />
+  <img src="../assets/facts.png" alt="무료 버전 실측: Go·Node.js·Python 요청당 비용, 일반 요청 20만 건 중 거절 0, 알려진 크롤러 주소 210개 중 210개 통과 — bench/ 로 재현" width="100%" />
 </p>
 
 6.2.0의 일반 요청 비용은 6.1.0과 같습니다. 크롤러 표는 규칙이 작동하려는 순간에만 조회하기 때문입니다. 아래 수치는 8 vCPU Linux 한 대에서 두 버전을 번갈아 3회 측정한 값입니다(Node.js·Python은 p50 (p99) µs, Go는 평균 µs).

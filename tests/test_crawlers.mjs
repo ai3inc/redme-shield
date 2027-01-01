@@ -49,6 +49,7 @@ test('shared vectors: which operator an address belongs to', () => {
 
 test('every operator: a request from its range is not deceived, refused or quarantined, and is reported', () => {
   for (const [id, ip] of Object.entries(V.sample)) {
+    if (V.asked.includes(id)) continue; // the next test
     const events = [];
     const s = new Shield({ onEvent: (e) => events.push(e) });
     assert.equal(hit(s, ip, '/.env', { 'user-agent': 'anything' }), 'pass', id);
@@ -65,6 +66,36 @@ test('every operator: a request from its range is not deceived, refused or quara
     assert.deepEqual({ ip: ev[0].ip, rule: ev[0].rule, crawler: ev[0].crawler, path: ev[0].path }, { ip, rule: 'decoy', crawler: id, path: '/.env' });
     assert.equal(st.recent.at(-1).crawler, id);
     s.close();
+  }
+});
+
+test('a service that fetches what people ask for: the decoy for that request, never a quarantine of its address', async () => {
+  for (const id of ['googlebot', 'bingbot', 'naver', 'gptbot', 'oai-searchbot', 'anthropic', 'perplexitybot', 'ccbot', 'amazonbot', 'mistral-index', 'applebot', 'duckduckbot', 'meta']) assert.ok(V.sample[id] && !V.asked.includes(id), id);
+  for (const id of V.asked) {
+    const ip = V.sample[id];
+    const events = [];
+    const s = new Shield({ seed: 'crawler-test-seed-0123456789', onEvent: (e) => events.push(e), requireSignedLists: false });
+    const tok = /[a-z][a-z0-9]{3}_[0-9a-f]{32}/.exec(bodyOf(s, '198.51.100.40'))[0];
+    assert.equal(hit(s, ip, '/.env'), 200, id);
+    assert.equal(hit(s, ip, '/'), 'pass', id);
+    assert.equal(hit(s, ip, '/api/admin', { authorization: `Bearer ${tok}` }), 403, id);
+    assert.equal(hit(s, ip, '/pricing'), 'pass', id);
+    assert.equal(s.blocked({ ip }), false);
+    assert.equal(s._quarantine.has(ip), false);
+    assert.deepEqual(events.filter((e) => e.type === 'decoy_hit' && e.ip === ip).map((e) => e.rule), [`env (${id})`]);
+    assert.equal(events.filter((e) => e.type === 'quarantine' && e.ip === ip).length, 0);
+    // An address of theirs on the shared blocklist still passes: many people share it.
+    s._lists.block.add(ip);
+    assert.equal(hit(s, ip, '/'), 'pass', id);
+    assert.equal(s.stats().crawlers.byRule.blocklist, 1);
+    s.close();
+    const o = new Shield({ mode: 'observe', mirageMode: 'observe' });
+    assert.equal(hit(o, ip, '/.env'), 'pass', id);
+    o.close();
+    const x = new Shield({ excludeCrawlers: [id] });
+    assert.equal(hit(x, ip, '/.env'), 200);
+    assert.equal(hit(x, ip, '/'), 403, 'excluded: an ordinary client');
+    x.close();
   }
 });
 

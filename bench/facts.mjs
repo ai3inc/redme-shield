@@ -36,7 +36,8 @@ for (let i = 0; i < N; i++) {
 const crawlers = new Shield();
 const inRange = V.lookup.filter((c) => c.want);
 let crawlerPassed = 0;
-for (const c of inRange) if (hit(crawlers, c.ip, '/.env', 'x') === 0 && hit(crawlers, c.ip, '/', 'x') === 0) crawlerPassed++;
+// A service that fetches what people ask it to gets the decoy, and its address still passes afterwards.
+for (const c of inRange) if (hit(crawlers, c.ip, '/.env', 'x') === (V.asked.includes(c.want) ? 200 : 0) && hit(crawlers, c.ip, '/', 'x') === 0) crawlerPassed++;
 // 3. Impostors: a crawler User-Agent from 10,000 addresses outside every range asks for a decoy path, then a page.
 //    Each must get the decoy (200) and then be refused (403).
 const impostors = new Shield({ trustProxy: false });

@@ -410,7 +410,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 ### 4. 搜索引擎、链接预览和 AI 爬虫直接放行
 
-来自已知爬虫的请求，无论它请求哪个路径，即使它的地址在共享的拦截列表里，也永远不会被拒绝、拦截，也不会收到诱饵。原本会生效的规则只会被上报(`onEvent` → `crawler_pass`，`stats().crawlers`)，请求则继续交给你的应用。
+来自已知爬虫的请求，无论它请求哪个路径，即使它的地址在共享的拦截列表里，也永远不会被拒绝、拦截，也不会收到诱饵。原本会生效的规则只会被上报(`onEvent` → `crawler_pass`，`stats().crawlers`)，请求则继续交给你的应用。唯一的例外是替人抓取指定 URL 的服务，例如代用户浏览的 ChatGPT：它们的地址不会被拦截，但请求诱饵路径时会得到诱饵(见本节末尾)。
 
 **识别爬虫只看它的来源地址，从不看 `User-Agent`。** 一个自称 `Googlebot`、却来自 Google 公布的地址段之外的请求，得不到任何优待。引擎内置了各运营方所公布地址段的快照(`CRAWLER_SNAPSHOT`，可用 `npx redme-shield crawlers` 查看)：
 
@@ -426,6 +426,10 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 | `anthropic` | ClaudeBot、Claude-SearchBot、Claude-User | [bots.json](https://claude.com/crawling/bots.json) ([Anthropic](https://support.claude.com/en/articles/8896518)) |
 | `perplexitybot` · `perplexity-user` | PerplexityBot，以及 Perplexity 应用户请求发起的抓取 | [perplexitybot.json](https://www.perplexity.ai/perplexitybot.json) · [perplexity-user.json](https://www.perplexity.ai/perplexity-user.json) ([Perplexity](https://docs.perplexity.ai/guides/bots)) |
 | `duckduckbot` | DuckDuckBot | [duckduckbot.json](https://duckduckgo.com/duckduckbot.json) ([DuckDuckGo](https://duckduckgo.com/duckduckgo-help-pages/results/duckduckbot)) |
+| `naver` | Naver (Yeti) | [naverbot.json](https://searchadvisor.naver.com/doc/naverbot.json) ([Naver](https://searchadvisor.naver.com/guide/seo-basic-firewall)) |
+| `ccbot` | CCBot: Common Crawl(许多 AI 模型用来训练的网页存档) | [ccbot.json](https://index.commoncrawl.org/ccbot.json) ([Common Crawl](https://commoncrawl.org/ccbot)) |
+| `amazonbot` · `amzn-searchbot` | Amazon(搜索与模型训练) | [amazonbot-ip-addresses.json](https://amzndevresources.com/amazonbot/amazonbot-ip-addresses.json) · [searchbot-ip-addresses.json](https://amzndevresources.com/amazonbot/searchbot-ip-addresses.json) ([Amazon](https://developer.amazon.com/amazonbot)) |
+| `mistral-index` · `mistral-user` | Mistral 的搜索索引，以及应用户请求发起的抓取 | [mistralai-index-ips.json](https://mistral.ai/mistralai-index-ips.json) · [mistralai-user-ips.json](https://mistral.ai/mistralai-user-ips.json) ([Mistral](https://docs.mistral.ai/robots)) |
 | `meta` | facebookexternalhit、meta-externalagent 以及 Meta 的其他爬虫(Facebook、Instagram、Threads 上的链接预览) | 没有列表文件。Meta 的[爬虫页面](https://developers.facebook.com/docs/sharing/webmasters/web-crawlers)只说应该按地址加入白名单，却没有给出具体的地址，所以快照里收录的是 Meta 自己在公共路由注册库中为其网络(AS32934)维护的路由对象，并逐条与地区注册机构的持有者记录做了核对。只有快照：`crawlers update` 不会更新它。 |
 | `telegram` | Telegram 的链接预览 | [cidr.txt](https://core.telegram.org/resources/cidr.txt) (Telegram 的 [webhook 指南](https://core.telegram.org/bots/webhooks)点名了其中两个地址段) |
 | `discord` | Discordbot 的链接预览 | [discord.json](https://cdn.discordapp.com/ipranges/discord.json) ([Discord](https://support.discord.com/hc/en-us/articles/42500550752919)) |
@@ -461,9 +465,10 @@ Python：`exclude_crawlers`、`allow_crawler_cidrs`、`known_crawlers="off"`。G
 | `search.msn.com` 之下的任意名称 | `bingbot` | [Bing](https://blogs.bing.com/webmaster/2012/08/31/how-to-verify-that-bingbot-is-bingbot)：名称必须以 `search.msn.com` 结尾 |
 | `applebot.apple.com` 之下的任意名称 | `applebot` | [Apple](https://support.apple.com/en-us/119829)：反向 DNS 位于 `*.applebot.apple.com` 域 |
 | `web.naver.com` 之下的任意名称 | `naver` (Yeti) | [Naver](https://searchadvisor.naver.com/guide/seo-basic-firewall) 说明名称应以 `.naver.com` 结尾，并给出示例 `crawl.125-209-235-169.web.naver.com`；本规则收窄到该示例中的 `web.naver.com` 名称 |
+| `crawl.commoncrawl.org` 之下的任意名称 | `ccbot` | [Common Crawl](https://commoncrawl.org/ccbot)：其 IPv4 地址的反向 DNS |
 | `yandex.ru`、`yandex.net` 或 `yandex.com` 之下的任意名称 | `yandex` | [Yandex](https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots)：原文为 “names ending in yandex.ru, yandex.net or yandex.com” |
 
-Google 只以两种形式说明它的 `google.com` 名称，引擎也只接受这两种：`google.com` 之下恰好一个标签，以 `google-proxy-` 或 `rate-limited-proxy-` 开头，后面跟着地址(数字、`a`–`f`、`-`)。`mail-sor-f41.google.com`、`ns1.google.com` 以及其他所有 `google.com` 名称都不是爬虫。每条规则都带有同一运营方地址段列表的 id。所以 `excludeCrawlers: ['google-fetchers']` 会同时关闭该运营方的地址段*和*它的 `google-proxy-*` 名称(`google-special` 同理)。`naver` 和 `yandex` 在这里没有内置地址段列表，所以它们的 id 只会关闭各自的名称规则。Yandex 只说明了后缀，所以**它们之下的每一台主机都能通过验证，包括域名服务器和邮件服务器**。Naver 的其他机器人(Ads-Naver、Blueno)不在范围更窄的 `web.naver.com` 规则之内。如果需要，请用 `allowCrawlerCidrs` 添加它们的地址。
+Google 只以两种形式说明它的 `google.com` 名称，引擎也只接受这两种：`google.com` 之下恰好一个标签，以 `google-proxy-` 或 `rate-limited-proxy-` 开头，后面跟着地址(数字、`a`–`f`、`-`)。`mail-sor-f41.google.com`、`ns1.google.com` 以及其他所有 `google.com` 名称都不是爬虫。每条规则都带有同一运营方地址段列表的 id。所以 `excludeCrawlers: ['google-fetchers']` 会同时关闭该运营方的地址段*和*它的 `google-proxy-*` 名称(`google-special` 同理)。`yandex` 在这里没有内置地址段列表，所以它的 id 只会关闭名称规则。Yandex 只说明了后缀，所以**它们之下的每一台主机都能通过验证，包括域名服务器和邮件服务器**。Naver 的其他机器人(Ads-Naver、Blueno)不在范围更窄的 `web.naver.com` 规则之内。如果需要，请用 `allowCrawlerCidrs` 添加它们的地址。
 
 ```javascript
 app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com'] }));   // 指定域名就会开启 DNS 验证
@@ -494,7 +499,9 @@ app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com']
 
 - **无法识别 Slack。** Slack 只公布了其链接预览机器人的 `User-Agent`([api.slack.com/robots](https://api.slack.com/robots))：没有地址段，也没有 DNS 验证方法。因此把 `slack.com` 设为爬虫域名什么也验证不了；Slack 的地址带的是 Slack 的名称还是云服务商的名称，我们也无法从公开资料确认。Slackbot 与其他客户端同等对待，只有当它请求诱饵路径，或来自被拦截的地址时才有影响。相比之下，Discord 公布了地址段(见上表)。
 - **租用服务器的反向名称不被接受**(见上面的表)。Google 那份列出在 Google Cloud 上运行客户自有代码的抓取器的列表(`user-triggered-fetchers.json`，名称为 `*.gae.googleusercontent.com`)，被有意排除在快照之外。Baidu 也说明了 DNS 验证，但我们试验的 Baiduspider 名称没有正向记录，所以没有内置。
-- **别人让爬虫代为发起的抓取同样会放行，其中有些是通用的 HTTP 客户端。** 链接预览、`chatgpt-user`、`perplexity-user`、`google-fetchers` 和 `google-agents` 抓取某个 URL，是因为有人提出了请求，而任何人都可以提出请求。其中有些不只是页面抓取器：Google 的用户触发抓取器列表里有 Google Apps Script(`UrlFetchApp`)、Cloud Tasks 和 Pub/Sub push，OpenAI 的 `ChatGPT-User` 包含 GPT Actions。这些都是目标、请求头和请求体由用户自己决定的客户端。经由它们转发的扫描，到达的是你的应用，而不是诱饵(仍会以 `crawler_pass` 上报)。**默认包含它们的原因：** 把它们排除在外，等于给任何人提供了成本更低的攻击手段。只要让这类服务去抓取你网站的 `/.env`，它们共用的地址就会被拦截 30 分钟，通过这个服务访问你的其他所有人都会被挡在门外。放行的代价是，这些请求得到的是没有 Shield 时你的应用本来会给出的响应。反正 33 个诱饵路径本来就是公开的。如果你的应用把这类请求当作可信输入，请把该运营方排除：`excludeCrawlers: ['chatgpt-user']`(或 `REDME_SHIELD_CRAWLERS_EXCLUDE=chatgpt-user,google-fetchers`)。来自爬虫地址的金丝雀回传同样会放行，而且每次都会上报。请把这样的上报当作警报。
+- **别人让爬虫代为发起的抓取同样会放行，其中有些是通用的 HTTP 客户端。** 链接预览、`chatgpt-user`、`perplexity-user`、`google-fetchers` 和 `google-agents` 抓取某个 URL，是因为有人提出了请求，而任何人都可以提出请求。其中有些不只是页面抓取器：Google 的用户触发抓取器列表里有 Google Apps Script(`UrlFetchApp`)、Cloud Tasks 和 Pub/Sub push，OpenAI 的 `ChatGPT-User` 包含 GPT Actions。这些都是目标、请求头和请求体由用户自己决定的客户端。所以引擎对它们的处理不同于自行决定去向的爬虫。**它们的地址永远不会被隔离或拒绝**，即使出现在共享拦截列表中也一样。否则任何人都可以让这类服务抓取你网站的 `/.env`，把通过该服务访问你的其他所有人挡在门外。**但它们请求诱饵路径时，得到的就是诱饵**；重复使用金丝雀凭据的请求会被拒绝。其他请求全部放行。对应的 id 是 `google-fetchers`、`google-agents`、`chatgpt-user`、`perplexity-user` 和 `mistral-user`。链接预览(`meta`、`telegram`、`discord`)，以及把 ClaudeBot 和 Claude-User 放在同一份列表里的 Anthropic，与爬虫一样放行。如果你的应用把这类请求当作可信输入，请把该运营方排除：`excludeCrawlers: ['chatgpt-user']`(或 `REDME_SHIELD_CRAWLERS_EXCLUDE=chatgpt-user,google-fetchers`)。来自爬虫地址的金丝雀回传会放行，而且每次都会上报。请把这样的上报当作警报。
+- **Amazon 的 `Amzn-User` 不在表中。** 它公布的是约一千个云上的单个地址，截至 2026-12-31 已有一年多没有更新。期间被归还的地址，任何人都可以租到。
+- **如果不希望某个爬虫访问**，请写在 `robots.txt` 里。`excludeCrawlers` 并不是拦截，它只取消特殊对待，之后该运营方与其他客户端一样处理。
 - **这个地址必须是引擎能够担保的地址**，规则与 `allowIps` 相同。位于你没有声明的 CDN 或代理之后(第 2 步)时，爬虫的地址只是请求头里的一个声称，不会被认可。下面这些情况也一样：应用看到的是私有对端地址，但并没有 HTTP 代理写入请求头(NAT、四层负载均衡器、Kubernetes `externalTrafficPolicy: Cluster`，见第 2 步中的“没有任何东西写入这个请求头”)；或者应用位于私有网络里，而客户端能直接访问它。这时任何人只要在请求头里写上爬虫的地址，就能冒充爬虫通过。请声明你的代理配置，并且只让你的代理访问源站。
 - **快照会过时。** 超过 180 天时，`npx redme-shield doctor` 会发出警告。此后迁移到新地址的爬虫，在你更新之前会被当作普通客户端。
 
@@ -521,7 +528,7 @@ Python(`python -m redme_shield doctor`)和 Go(`go run …/cmd/redme-shield@lates
 ### 实测开销
 
 <p align="center">
-  <img src="../assets/facts.png" alt="免费版的实测结果：Go、Node.js 和 Python 的单请求开销；200,000 个普通请求中被拒绝 0 个；177 个已知爬虫地址中放行 177 个。可用 bench/ 复现。" width="100%" />
+  <img src="../assets/facts.png" alt="免费版的实测结果：Go、Node.js 和 Python 的单请求开销；200,000 个普通请求中被拒绝 0 个；210 个已知爬虫地址中放行 210 个。可用 bench/ 复现。" width="100%" />
 </p>
 
 6.2.0 处理普通请求的开销与 6.1.0 相同：只有在规则即将生效时，才会查询爬虫表。下面的数字是在一台 8 vCPU 的 Linux 机器上测得的，两个版本交替运行三次(Node.js 和 Python：p50 (p99) µs；Go：平均 µs)。

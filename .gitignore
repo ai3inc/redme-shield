@@ -4,6 +4,7 @@ __pycache__/
 dist/
 build/
 node_modules/
+/java/**/target/
 .env
 .env.*
 .DS_Store

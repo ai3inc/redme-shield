@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  MAVEN_IMAGE: maven:3.9.11-eclipse-temurin-21@sha256:6fdc855a6ed81d288ca7ca37ac6ff5e9308b612485c0801d70b25a858c83d237
+
 # Actions are pinned to a commit, not a tag. To update one, change the SHA and the version in the comment together.
 
 jobs:
@@ -61,14 +64,17 @@ jobs:
         run: node bench/facts.mjs
       - name: Crawler snapshot guard (the three engines embed the same published-range snapshot)
         run: python3 tools/gen_crawlers.py --check
-      - name: Version sync guard (all five engines, CLI and manifests share the exact SDK version, wire tag and edition)
+      - name: Version sync guard (all six engines, CLI and manifests share the exact SDK version, wire tag and edition)
         run: python3 tools/check_version_sync.py
-      - name: Static security guard (zero third-party deps, zero dangerous exec, zero hardcoded secrets, documented URL allowlist across all 5 languages)
+      - name: Static security guard (zero third-party deps, zero dangerous exec, zero hardcoded secrets, documented URL allowlist across all 6 languages)
         run: python3 tools/security_static_check.py
-      - name: Plans guard (the help of the five command lines shows the plans and prices of the README table)
+      - name: Build the jar (its command line is one of those the plans guard reads)
+        run: docker run --rm -v "$PWD":/w -w /w/java "$MAVEN_IMAGE" mvn -B -ntp -q package -DskipTests
+      - name: Plans guard (the help of the six command lines shows the plans and prices of the README table)
         env:
           PHP_IMAGE: php:8.3-cli@sha256:a59cecda6bd7ba9b117d3f1047963fdd6e04f8a87012401831ef3caf44324f9a
           RUBY_IMAGE: ruby:3.3-slim@sha256:cda9dadf8f3f78c2e0021dc2932170ddf461ff1269ab96e0f931320a315c7b7c
+          JAVA_IMAGE: eclipse-temurin:17-jre@sha256:7b3f930567d8ba7b2abb76dda6a57a4ee8d626e561358e59913dd10a86284acf
         run: python3 bench/plans_check.py
       - name: Publish dry-run guard (file allow-list, no lifecycle scripts, zero dependencies)
         run: node bench/pack_check.mjs
@@ -126,3 +132,45 @@ jobs:
         if: matrix.ruby == '3.3'
         run: |
           docker run --rm --network none -v "$PWD":/w:ro "${{ matrix.image }}" sh -c 'cp -r /w/ruby /tmp/g && cd /tmp/g && gem build redme-shield.gemspec >/dev/null && tar -xOf redme-shield-*.gem data.tar.gz | tar -tz | sort | tee /tmp/files.txt && test "$(wc -l < /tmp/files.txt)" = 18 && ! grep -E "^(test|tools)/" /tmp/files.txt'
+
+  # Java is built once, on JDK 21, and the same class files are tested on every supported version: the oldest ones cannot
+  # build it. Official images, pinned by digest, started with `docker run`. Everything Maven downloads is compared with
+  # java/.mvn/checksums and java/e2e/.mvn/checksums. The servers of the end-to-end tests listen on loopback in the container.
+  java:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Generated files guard (the tables are those of the Go engine, the jakarta classes are those of javax)
+        run: python3 java/tools/sync_spec.py --check && python3 java/tools/jakarta.py --check
+      - name: Older Java versions
+        run: |
+          mkdir -p "$RUNNER_TEMP/jre"
+          for i in 8-jre@sha256:cba57bb506447fab0e462a01b9ef71b511a0c5cd182c5b05834702daa23cebff 11-jre@sha256:018cce17ccb96115bcdaa2d6d463d776a9342801825f5e60fe55d8adbed3eb95 17-jre@sha256:7b3f930567d8ba7b2abb76dda6a57a4ee8d626e561358e59913dd10a86284acf; do
+            c=$(docker create "eclipse-temurin:$i")
+            docker cp -q "$c:/opt/java/openjdk" "$RUNNER_TEMP/jre/${i%%-*}"
+            docker rm "$c" >/dev/null
+          done
+      - name: Build twice, byte for byte the same, Java 8 class files
+        run: |
+          docker run --rm -v "$PWD":/w -v "$RUNNER_TEMP/m2":/root/.m2 -w /w/java "$MAVEN_IMAGE" sh -ec '
+            mvn -B -ntp -q clean package -DskipTests && sha256sum target/redme-shield-*.jar > /tmp/one
+            mvn -B -ntp -q clean package -DskipTests && sha256sum -c /tmp/one'
+          python3 -I -c '
+          import glob, zipfile
+          jar = zipfile.ZipFile(glob.glob("java/target/redme-shield-*.jar")[0])
+          wrong = [n for n in jar.namelist() if n.endswith(".class") and jar.read(n)[7] != 52]
+          raise SystemExit(f"not Java 8 class files: {wrong}" if wrong else 0)'
+      - name: Unit tests on Java 21, 17, 11 and 8 (incl. shared vectors, adversarial input, command line)
+        run: |
+          docker run --rm -v "$PWD":/w -v "$RUNNER_TEMP/m2":/root/.m2 -v "$RUNNER_TEMP/jre":/jre:ro -w /w/java "$MAVEN_IMAGE" sh -ec '
+            mvn -B -ntp package
+            for j in 17 11 8; do mvn -B -ntp -Djvm=/jre/$j/bin/java surefire:test; done'
+      - name: End-to-end tests in Tomcat 9, 10.1 and 11, Spring Boot 2 and 3
+        run: |
+          docker run --rm -v "$PWD":/w -v "$RUNNER_TEMP/m2":/root/.m2 -v "$RUNNER_TEMP/jre":/jre:ro -w /w/java/e2e "$MAVEN_IMAGE" sh -ec '
+            mvn -B -ntp test
+            mvn -B -ntp -Djvm=/jre/17/bin/java surefire:test
+            mvn -B -ntp -Djvm=/jre/11/bin/java -pl tomcat9,tomcat10,boot2 surefire:test
+            mvn -B -ntp -Djvm=/jre/8/bin/java -pl tomcat9,boot2 surefire:test'

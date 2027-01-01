@@ -1,5 +1,35 @@
 # Changelog
 
+## 7.4.0 — an engine for Java, and more crawlers
+
+Nothing has to be configured.
+
+### New (Java)
+
+- **An engine for Java 8 and later**, with the same decisions, settings and events as the other engines: one jar with a filter
+  for `javax.servlet` and one for `jakarta.servlet`, an auto-configuration for Spring Boot 2 and 3, and the command line
+  (`init`, `doctor`, `selftest`, `status`, `crawlers`, `canary`). It has no dependencies. It is not in a public Maven
+  repository yet: the jar is attached to this release. See [docs/java.md](docs/java.md).
+- `REDME_SHIELD_TRUST_PROXY=0`, known from PHP, works in Java too: an application that is set up in `web.xml` has no code to
+  say it in.
+- `ShieldOptions.noDecoyAt(path)` takes away the decoy at one path your application answers itself. For Spring Boot's
+  `/actuator/env` this happens by itself when the application exposes it.
+
+### Changed (all engines)
+
+- The built-in list of crawler addresses is of 2026-12-31. New on it: Naver, Common Crawl, Amazonbot, Amzn-SearchBot and
+  Mistral AI, from the lists these operators publish. Common Crawl can be verified by DNS as well.
+- A service that fetches whatever a person asks it to (ChatGPT browsing for a user, for example) is still never blocked, but
+  its request for a decoy path gets the decoy (Node.js, Python, Go, Java).
+
+### Fixed (Go, Python)
+
+- With DNS verification of crawlers on (`REDME_SHIELD_CRAWLER_DNS`), a request that was being judged at the moment the lookup
+  ended could leave a quarantine on the verified crawler. The crawler itself was let through; another crawler of the same IPv6
+  /64 was refused until its own lookup had finished. `VerifyCrawler` and `verify_crawler` now answer after that quarantine
+  has been lifted.
+
+
 ## 7.3.1 — whose address a report names
 
 Nothing has to be configured.

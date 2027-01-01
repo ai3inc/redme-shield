@@ -156,6 +156,8 @@ class CrawlerTests(unittest.TestCase):
 
     def test_every_operator_passes_and_is_reported(self):
         for op, ip in V["sample"].items():
+            if op in V["asked"]:
+                continue  # the next test
             events = []
             s = Shield(on_event=events.append)
             self.assertEqual(hit(s, ip, "/.env", {"user-agent": "anything"}), "pass", op)
@@ -169,6 +171,25 @@ class CrawlerTests(unittest.TestCase):
             self.assertEqual(len(ev), 1)
             self.assertEqual({k: ev[0][k] for k in ("ip", "rule", "crawler", "path")}, {"ip": ip, "rule": "decoy", "crawler": op, "path": "/.env"})
             self.assertEqual(st["recent"][-1]["crawler"], op)
+
+    def test_a_service_that_fetches_what_people_ask_for(self):
+        """The decoy for that request, never a quarantine of its address."""
+        for op in V["asked"]:
+            ip, events = V["sample"][op], []
+            s = Shield(seed="crawler-test-seed-0123456789", on_event=events.append)
+            tok = re.search(r"[a-z][a-z0-9]{3}_[0-9a-f]{32}", s.decide_request("GET", "/.env", "", "", "198.51.100.40", {})[2].decode()).group(0)
+            self.assertEqual(hit(s, ip, "/.env"), 200, op)
+            self.assertEqual(hit(s, ip, "/"), "pass", op)
+            self.assertEqual(hit(s, ip, "/api/admin", {"authorization": f"Bearer {tok}"}), 403, op)
+            self.assertEqual(hit(s, ip, "/pricing"), "pass", op)
+            self.assertFalse(s.blocked(ip=ip))
+            self.assertNotIn(ip, s._local_quarantine)
+            self.assertEqual([e["rule"] for e in events if e["type"] == "decoy_hit" and e["ip"] == ip], [f"env ({op})"])
+            self.assertEqual([e for e in events if e["type"] == "quarantine" and e["ip"] == ip], [])
+            s._lists["block"].add(ip)  # on the shared blocklist it still passes: many people share it
+            self.assertEqual(hit(s, ip, "/"), "pass", op)
+            x = Shield(exclude_crawlers=[op])
+            self.assertEqual((hit(x, ip, "/.env"), hit(x, ip, "/")), (200, 403), op)
 
     def test_crawler_user_agent_outside_the_ranges_gets_nothing(self):
         s = Shield()
@@ -289,6 +310,43 @@ class CrawlerTests(unittest.TestCase):
         self.assertEqual((ev["ip"], ev["crawler"], ev["rule"]), (yeti, "naver", "crawl.198-51-100-60.web.naver.com"))
         d = s.stats()["crawlers"]["dns"]
         self.assertEqual((d["lookups"], d["verified"], d["cached"]), (1, 1, 1))
+
+    def test_dns_the_answer_comes_after_the_quarantine_is_lifted(self):
+        bot, name = "198.51.100.61", "crawl-1.googlebot.com"
+        s = patient(Shield(crawler_dns=True, crawler_dns_resolver=Resolver({bot: [name]}, {name: [bot]})))
+        s._quarantine_ip(bot)
+        got = []
+        with s._lock:                                                   # the lookup can answer and cannot lift the quarantine yet
+            s.crawler_of(bot)
+            self.assertTrue(settled(s, lambda d: bot in d["cache"]))
+            t = threading.Thread(target=lambda: got.append(s.verify_crawler(bot)))
+            t.start()
+            t.join(0.1)
+            self.assertEqual(got, [], "answered while the address was still quarantined")
+        t.join(30)
+        self.assertEqual(got, ["googlebot"])
+        self.assertEqual(hit(s, bot, "/"), "pass")
+
+    def test_dns_no_quarantine_is_left_on_a_verified_crawler(self):
+        # Three requests on a decoy while the lookup ends, at a slightly different moment each round. Another crawler of the
+        # same /64, not verified yet, is not refused for what the first one was quarantined for.
+        bot, near, name = "2001:4860:4801:9::1", "2001:4860:4801:9::2", "crawl-1.googlebot.com"
+        was = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            for i in range(1500):
+                r = Resolver({bot: [name]}, {name: [bot]})
+                r.reverse = lambda ip, wait=(i % 60) * 25e-6, ask=r.reverse: (time.sleep(wait), ask(ip))[1]
+                s = patient(Shield(crawler_dns=True, crawler_dns_resolver=r))
+                th = [threading.Thread(target=hit, args=(s, bot)) for _ in range(3)]
+                for t in th:
+                    t.start()
+                for t in th:
+                    t.join()
+                self.assertEqual(s.verify_crawler(bot), "googlebot")
+                self.assertEqual((dict(s._local_quarantine), hit(s, near, "/")), ({}, "pass"), f"round {i}")
+        finally:
+            sys.setswitchinterval(was)
 
     def test_dns_ptr_alone_proves_nothing(self):
         cases = {

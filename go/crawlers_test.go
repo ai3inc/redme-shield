@@ -29,6 +29,7 @@ type crawlerVectors struct {
 	Date      string            `json:"date"`
 	SpecSHA   string            `json:"spec_sha256"`
 	Operators []string          `json:"operators"`
+	Asked     []string          `json:"asked"`
 	Sample    map[string]string `json:"sample"`
 	Lookup    []struct {
 		IP   string `json:"ip"`
@@ -131,6 +132,9 @@ func TestCrawlerSharedVectorsLookup(t *testing.T) {
 func TestCrawlerEveryOperatorPassesAndIsReported(t *testing.T) {
 	v := loadCrawlerVectors(t)
 	for id, ip := range v.Sample {
+		if strings.Contains(" "+strings.Join(v.Asked, " ")+" ", " "+id+" ") {
+			continue // the next test
+		}
 		log := &eventLog{}
 		sh := NewWithOptions(Options{OnEvent: log.add})
 		if c, _ := hitC(sh, ip, "/.env", map[string]string{"user-agent": "anything"}); c != 299 {
@@ -149,6 +153,42 @@ func TestCrawlerEveryOperatorPassesAndIsReported(t *testing.T) {
 		}
 		if st.Recent[len(st.Recent)-1].Crawler != id {
 			t.Fatal(id)
+		}
+	}
+}
+
+// The decoy for that request, never a quarantine of the address.
+func TestCrawlerServiceThatFetchesWhatPeopleAskFor(t *testing.T) {
+	v := loadCrawlerVectors(t)
+	if len(v.Asked) < 5 {
+		t.Fatal(v.Asked)
+	}
+	for _, id := range v.Asked {
+		ip := v.Sample[id]
+		log := &eventLog{}
+		sh := NewWithOptions(Options{Seed: "crawler-test-seed-0123456789", OnEvent: log.add})
+		_, body := hitC(sh, "198.51.100.40", "/.env", nil)
+		tok := regexp.MustCompile(`[a-z][a-z0-9]{3}_[0-9a-f]{32}`).FindString(body)
+		canary, _ := hitC(sh, ip, "/api/admin", map[string]string{"authorization": "Bearer " + tok})
+		if a, b, c := code(sh, ip, "/.env"), code(sh, ip, "/"), code(sh, ip, "/pricing"); a != 200 || b != 299 || c != 299 || canary != 403 || sh.BlockedIP(ip) {
+			t.Fatal(id, a, b, c, canary)
+		}
+		if sh.Stats().Quarantine.IPs != 1 { // only the address that took the decoy first
+			t.Fatal(id, "quarantined")
+		}
+		if ev := log.of("decoy_hit"); len(ev) != 2 || ev[1].IP != ip || ev[1].Rule != "env ("+id+")" {
+			t.Fatalf("%s: %+v", id, ev)
+		}
+		sh.mu.Lock()
+		sh.lists.block = newIPSet()
+		sh.lists.block.add(ip, 0, 0, false)
+		sh.mu.Unlock()
+		if code(sh, ip, "/") != 299 { // on the shared blocklist it still passes: many people share it
+			t.Fatal(id, "blocklist")
+		}
+		x := NewWithOptions(Options{ExcludeCrawlers: []string{id}})
+		if a, b := code(x, ip, "/.env"), code(x, ip, "/"); a != 200 || b != 403 {
+			t.Fatal(id, "excluded", a, b)
 		}
 	}
 }
@@ -405,6 +445,64 @@ func TestCrawlerDNSForwardConfirmedThenUndone(t *testing.T) {
 	if d.Lookups != 1 || d.Verified != 1 || d.Cached != 1 {
 		t.Fatalf("%+v", d)
 	}
+}
+
+// "Verified" is answered only once the quarantine set while the lookup ran is gone.
+func TestCrawlerDNSAnswerComesAfterTheQuarantineIsLifted(t *testing.T) {
+	const bot = "198.51.100.61"
+	name := "crawl-198-51-100-61.googlebot.com"
+	r := &fakeResolver{ptr: map[string][]string{bot: {name}}, fwd: map[string][]string{name: {bot}}}
+	sh := patientDNS(NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: r}))
+	sh.quarantineIP(bot, time.Minute)
+	sh.mu.Lock() // the lookup can answer and cannot lift the quarantine yet
+	sh.CrawlerOf(bot)
+	for sh.CrawlerOf(bot) == "" {
+		time.Sleep(time.Millisecond)
+	}
+	got := make(chan string, 1)
+	go func() { got <- sh.VerifyCrawler(bot) }()
+	select {
+	case id := <-got:
+		sh.mu.Unlock()
+		t.Fatalf("answered %q while the address was still quarantined", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+	sh.mu.Unlock()
+	if id := <-got; id != "googlebot" || code(sh, bot, "/") != 299 {
+		t.Fatalf("answered %q", id)
+	}
+}
+
+// A quarantine set by a request that asked "is this a crawler?" just before the lookup ended does not stay behind.
+func TestCrawlerDNSNoQuarantineIsLeftBehind(t *testing.T) {
+	const bot, neighbour = "2001:4860:4801:9::1", "2001:4860:4801:9::2"
+	name := "crawl-1.googlebot.com"
+	for i := 0; i < 1500; i++ {
+		r := &spinResolver{fakeResolver{ptr: map[string][]string{bot: {name}}, fwd: map[string][]string{name: {bot}}}, time.Duration(i%60) * time.Microsecond}
+		sh := patientDNS(NewWithOptions(Options{CrawlerDNS: true, CrawlerDNSResolver: r}))
+		var g sync.WaitGroup
+		for j := 0; j < 3; j++ {
+			g.Add(1)
+			go func() { defer g.Done(); code(sh, bot, "/.env") }()
+		}
+		g.Wait()
+		if sh.VerifyCrawler(bot) != "googlebot" {
+			t.Fatal("not verified")
+		}
+		if n := sh.Stats().Quarantine.IPs; n != 0 || code(sh, neighbour, "/") != 299 {
+			t.Fatalf("round %d: %d quarantine(s) left on a verified crawler", i, n)
+		}
+	}
+}
+
+type spinResolver struct {
+	fakeResolver
+	wait time.Duration
+}
+
+func (r *spinResolver) LookupAddr(ctx context.Context, a string) ([]string, error) {
+	time.Sleep(r.wait)
+	return r.fakeResolver.LookupAddr(ctx, a)
 }
 
 func TestCrawlerDNSPtrAloneProvesNothing(t *testing.T) {

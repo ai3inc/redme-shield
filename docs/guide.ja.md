@@ -410,7 +410,7 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 
 ### 4. 検索エンジン・リンクプレビュー・AI クローラーは通過させます
 
-既知のクローラーからのリクエストは、どのパスを要求しても、また、そのアドレスが共有ブロックリストに載っていても、拒否もブロックもおとりの応答もしません。代わりに、作動するはずだったルールを報告し(`onEvent` → `crawler_pass`、`stats().crawlers`)、リクエストはアプリに渡します。
+既知のクローラーからのリクエストは、どのパスを要求しても、また、そのアドレスが共有ブロックリストに載っていても、拒否もブロックもおとりの応答もしません。代わりに、作動するはずだったルールを報告し(`onEvent` → `crawler_pass`、`stats().crawlers`)、リクエストはアプリに渡します。例外は 1 つです。ユーザーの代わりに閲覧する ChatGPT のように、人に頼まれた URL を取得するサービスは、アドレスをブロックしませんが、おとりのパスへのリクエストにはおとりを返します(この節の最後を参照)。
 
 **クローラーは、`User-Agent` ではなく、送信元のアドレスで識別します。** Google が公開しているレンジの外から `Googlebot` と名乗るリクエストは、特別扱いされません。エンジンには、各運営者が公開しているレンジのスナップショット(`CRAWLER_SNAPSHOT`。`npx redme-shield crawlers` で表示できます)が入っています。
 
@@ -426,6 +426,10 @@ sh := redmeshield.NewWithOptions(redmeshield.Options{
 | `anthropic` | ClaudeBot、Claude-SearchBot、Claude-User | [bots.json](https://claude.com/crawling/bots.json) ([Anthropic](https://support.claude.com/en/articles/8896518)) |
 | `perplexitybot` · `perplexity-user` | PerplexityBot と、ユーザーの依頼による Perplexity のフェッチ | [perplexitybot.json](https://www.perplexity.ai/perplexitybot.json) · [perplexity-user.json](https://www.perplexity.ai/perplexity-user.json) ([Perplexity](https://docs.perplexity.ai/guides/bots)) |
 | `duckduckbot` | DuckDuckBot | [duckduckbot.json](https://duckduckgo.com/duckduckbot.json) ([DuckDuckGo](https://duckduckgo.com/duckduckgo-help-pages/results/duckduckbot)) |
+| `naver` | Naver (Yeti) | [naverbot.json](https://searchadvisor.naver.com/doc/naverbot.json) ([Naver](https://searchadvisor.naver.com/guide/seo-basic-firewall)) |
+| `ccbot` | CCBot: Common Crawl(多くの AI モデルが学習に使うアーカイブ) | [ccbot.json](https://index.commoncrawl.org/ccbot.json) ([Common Crawl](https://commoncrawl.org/ccbot)) |
+| `amazonbot` · `amzn-searchbot` | Amazon(検索と AI 学習) | [amazonbot-ip-addresses.json](https://amzndevresources.com/amazonbot/amazonbot-ip-addresses.json) · [searchbot-ip-addresses.json](https://amzndevresources.com/amazonbot/searchbot-ip-addresses.json) ([Amazon](https://developer.amazon.com/amazonbot)) |
+| `mistral-index` · `mistral-user` | Mistral の検索インデックスと、ユーザーの依頼によるフェッチ | [mistralai-index-ips.json](https://mistral.ai/mistralai-index-ips.json) · [mistralai-user-ips.json](https://mistral.ai/mistralai-user-ips.json) ([Mistral](https://docs.mistral.ai/robots)) |
 | `meta` | facebookexternalhit、meta-externalagent など、Meta のクローラー(Facebook・Instagram・Threads のリンクプレビュー) | リストファイルはありません。Meta の[クローラーのページ](https://developers.facebook.com/docs/sharing/webmasters/web-crawlers)は、アドレスで許可するよう案内していますが、アドレス自体は示していません。そのためスナップショットには、Meta が自社ネットワーク(AS32934)について公開ルーティングレジストリで自ら管理している経路オブジェクトを収め、それぞれを地域レジストリの保有者の記録と照合しています。スナップショットのみで、`crawlers update` では更新されません。 |
 | `telegram` | Telegram のリンクプレビュー | [cidr.txt](https://core.telegram.org/resources/cidr.txt) (Telegram の [Webhook ガイド](https://core.telegram.org/bots/webhooks)に、このうち 2 つのレンジが載っています) |
 | `discord` | Discordbot のリンクプレビュー | [discord.json](https://cdn.discordapp.com/ipranges/discord.json) ([Discord](https://support.discord.com/hc/en-us/articles/42500550752919)) |
@@ -461,9 +465,10 @@ Python: `exclude_crawlers`、`allow_crawler_cidrs`、`known_crawlers="off"`。Go
 | `search.msn.com` 配下のすべての名前 | `bingbot` | [Bing](https://blogs.bing.com/webmaster/2012/08/31/how-to-verify-that-bingbot-is-bingbot): 名前が `search.msn.com` で終わること |
 | `applebot.apple.com` 配下のすべての名前 | `applebot` | [Apple](https://support.apple.com/en-us/119829): 逆引き DNS が `*.applebot.apple.com` のドメインにあること |
 | `web.naver.com` 配下のすべての名前 | `naver` (Yeti) | [Naver](https://searchadvisor.naver.com/guide/seo-basic-firewall) は、名前が `.naver.com` で終わることを案内し、`crawl.125-209-235-169.web.naver.com` を例示しています。ルールは、その例にある `web.naver.com` の名前に絞っています |
+| `crawl.commoncrawl.org` 配下のすべての名前 | `ccbot` | [Common Crawl](https://commoncrawl.org/ccbot): IPv4 アドレスの逆引き DNS |
 | `yandex.ru`、`yandex.net`、`yandex.com` 配下のすべての名前 | `yandex` | [Yandex](https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots): 「yandex.ru、yandex.net、yandex.com で終わる名前」("names ending in yandex.ru, yandex.net or yandex.com") |
 
-Google は、`google.com` の名前を 2 つの形でしか文書化しておらず、受け入れるのもその 2 つだけです。`google.com` の直下にラベルがちょうど 1 つあり、それが `google-proxy-` または `rate-limited-proxy-` で始まり、アドレス(数字、`a`–`f`、`-`)が続く形です。`mail-sor-f41.google.com`、`ns1.google.com` をはじめ、それ以外の `google.com` の名前は、クローラーではありません。各ルールは、同じ運営者のレンジリストの id を持ちます。そのため、`excludeCrawlers: ['google-fetchers']` は、その運営者のレンジと `google-proxy-*` の名前を、*両方*無効にします(`google-special` も同様です)。`naver` と `yandex` は、ここにレンジリストを同梱していないため、その id は名前のルールを無効にします。Yandex はサフィックスしか文書化していないため、**その配下のすべてのホストが確認を通過します。ネームサーバーやメールサーバーも含みます。** Naver のほかのロボット(Ads-Naver、Blueno)は、絞り込んだ `web.naver.com` のルールの対象外です。必要なら、`allowCrawlerCidrs` でそのアドレスを追加してください。
+Google は、`google.com` の名前を 2 つの形でしか文書化しておらず、受け入れるのもその 2 つだけです。`google.com` の直下にラベルがちょうど 1 つあり、それが `google-proxy-` または `rate-limited-proxy-` で始まり、アドレス(数字、`a`–`f`、`-`)が続く形です。`mail-sor-f41.google.com`、`ns1.google.com` をはじめ、それ以外の `google.com` の名前は、クローラーではありません。各ルールは、同じ運営者のレンジリストの id を持ちます。そのため、`excludeCrawlers: ['google-fetchers']` は、その運営者のレンジと `google-proxy-*` の名前を、*両方*無効にします(`google-special` も同様です)。`yandex` は、ここにレンジリストを同梱していないため、その id は名前のルールを無効にします。Yandex はサフィックスしか文書化していないため、**その配下のすべてのホストが確認を通過します。ネームサーバーやメールサーバーも含みます。** Naver のほかのロボット(Ads-Naver、Blueno)は、絞り込んだ `web.naver.com` のルールの対象外です。必要なら、`allowCrawlerCidrs` でそのアドレスを追加してください。
 
 ```javascript
 app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com'] }));   // ドメインを指定すると有効になります
@@ -494,7 +499,9 @@ app.use(redmeShield({ crawlerDns: true, allowCrawlerDomains: ['example-bot.com']
 
 - **Slack は識別できません。** Slack が文書化しているのは、リンクプレビュー用ロボットの `User-Agent` だけです([api.slack.com/robots](https://api.slack.com/robots))。レンジも、DNS による確認方法もありません。そのため、`slack.com` をクローラーのドメインに指定しても、何も確認できません。また、Slack のアドレスが Slack の名前を持つのか、クラウド事業者の名前を持つのかは、公開資料からは確認できませんでした。Slackbot は、ほかのクライアントと同じに扱われます。影響があるのは、おとりのパスを要求した場合や、ブロックされたアドレスから来た場合だけです。これに対して Discord は、レンジを公開しています(上の表)。
 - **レンタルサーバーの逆引き名は受け付けません**(上の表を参照)。顧客自身のコードが Google Cloud 上で動かすフェッチャーのリスト(`user-triggered-fetchers.json`。名前は `*.gae.googleusercontent.com`)は、意図的にスナップショットに入れていません。Baidu も DNS による確認方法を文書化していますが、試した Baiduspider の名前には正引きレコードがなかったため、組み込んでいません。
-- **誰かがクローラーに依頼したフェッチも通過し、その中には汎用の HTTP クライアントも含まれます。** リンクプレビュー、`chatgpt-user`、`perplexity-user`、`google-fetchers`、`google-agents` は、人に頼まれて URL を取得するもので、誰でも頼めます。ページを取得するだけではないものもあります。Google のユーザー依頼型フェッチャーの一覧には、Google Apps Script(`UrlFetchApp`)、Cloud Tasks、Pub/Sub push が含まれ、OpenAI の `ChatGPT-User` には GPT Actions が含まれます。これらは、宛先・ヘッダー・本文をユーザーが決められるクライアントです。これらを経由して中継されたスキャンは、おとりではなくアプリに届きます(`crawler_pass` としては報告されます)。**既定で含めている理由:** 除外すると、誰にでも、より安上がりな攻撃手段を与えてしまうためです。これらのサービスにあなたのサイトの `/.env` を取得させると、その共有アドレスが 30 分間ブロックされ、そのサービス経由であなたのサイトに来る、ほかの全員が締め出されます。通過させることの代償は、これらのリクエストが、Shield のないアプリと同じ応答を受け取ることです。33 個のおとりのパスは、もともと公開されています。アプリがこうしたリクエストを信頼できる入力として扱っている場合は、その運営者を外してください: `excludeCrawlers: ['chatgpt-user']`(または `REDME_SHIELD_CRAWLERS_EXCLUDE=chatgpt-user,google-fetchers`)。クローラーのアドレスから再利用されたカナリアも通過させますが、毎回報告します。この報告は、警報として扱ってください。
+- **誰かがクローラーに依頼したフェッチも通過し、その中には汎用の HTTP クライアントも含まれます。** リンクプレビュー、`chatgpt-user`、`perplexity-user`、`google-fetchers`、`google-agents` は、人に頼まれて URL を取得するもので、誰でも頼めます。ページを取得するだけではないものもあります。Google のユーザー依頼型フェッチャーの一覧には、Google Apps Script(`UrlFetchApp`)、Cloud Tasks、Pub/Sub push が含まれ、OpenAI の `ChatGPT-User` には GPT Actions が含まれます。これらは、宛先・ヘッダー・本文をユーザーが決められるクライアントです。そのため、行き先を自分で決めるクローラーとは扱いを分けています。**アドレスは、隔離も拒否もしません。** 共有ブロックリストに載っていても同じです。そうしなければ、誰でもこうしたサービスにあなたのサイトの `/.env` を取得させ、そのサービス経由で来るほかの全員を締め出せてしまいます。**その代わり、おとりのパスへのリクエストには、おとりを返します。** カナリアの認証情報を再利用したリクエストは拒否します。それ以外のリクエストはすべて通過します。対象の id は `google-fetchers`、`google-agents`、`chatgpt-user`、`perplexity-user`、`mistral-user` です。リンクプレビュー(`meta`、`telegram`、`discord`)と、ClaudeBot と Claude-User が 1 つのリストに入っている Anthropic は、クローラーと同じく通過します。アプリがこうしたリクエストを信頼できる入力として扱っている場合は、その運営者を外してください: `excludeCrawlers: ['chatgpt-user']`(または `REDME_SHIELD_CRAWLERS_EXCLUDE=chatgpt-user,google-fetchers`)。クローラーのアドレスから再利用されたカナリアは通過させますが、毎回報告します。この報告は、警報として扱ってください。
+- **Amazon の `Amzn-User` は表にありません。** 公開リストはクラウドの個別アドレス約 1,000 個で、2026-12-31 の時点で 1 年以上更新されていませんでした。その間に返却されたアドレスは、誰でも借りられます。
+- **クローラーに来てほしくない場合は**、`robots.txt` に書いてください。`excludeCrawlers` はブロックではありません。特別扱いをやめるだけで、その運営者はほかのクライアントと同じように処理されます。
 - **アドレスは、エンジンが確かだと言えるものでなければなりません。** `allowIps` と同じ規則です。宣言していない CDN やプロキシの背後(ステップ 2)では、クローラーのアドレスは、ヘッダーに書かれた申告にすぎず、認められません。HTTP プロキシがヘッダーを書かないのに、アプリが接続元のプライベートアドレスを見る構成(NAT、レイヤー 4 ロードバランサー、Kubernetes の `externalTrafficPolicy: Cluster`。ステップ 2 の「ヘッダーを書くものがない構成」を参照)や、アプリがプライベートネットワーク上にあるのにクライアントが直接到達できる構成でも同じです。ヘッダーにクローラーのアドレスを書くだけで、誰でもクローラーになりすませてしまいます。プロキシ構成を宣言し、オリジンに到達できるのはそのプロキシだけにしてください。
 - **スナップショットは古くなります。** `npx redme-shield doctor` は、180 日より古くなると警告します。それ以降に新しいアドレスへ移ったクローラーは、更新するまで、通常のクライアントと同じに扱われます。
 
@@ -521,7 +528,7 @@ npx redme-shield doctor          # CI では --json、読み取り専用の通�
 ### 実測オーバーヘッド
 
 <p align="center">
-  <img src="../assets/facts.png" alt="無料版の実測: Go・Node.js・Python の 1 リクエストあたりのコスト。通常のリクエスト 200,000 件中、拒否は 0 件。既知のクローラーのアドレス 177 件中 177 件が通過。bench/ で再現できます。" width="100%" />
+  <img src="../assets/facts.png" alt="無料版の実測: Go・Node.js・Python の 1 リクエストあたりのコスト。通常のリクエスト 200,000 件中、拒否は 0 件。既知のクローラーのアドレス 210 件中 210 件が通過。bench/ で再現できます。" width="100%" />
 </p>
 
 通常のリクエストでは、6.2.0 のコストは 6.1.0 と同じです。クローラーの表は、ルールが作動しようとするときにしか参照しないためです。下の数値は、8 vCPU の Linux マシン 1 台で、2 つのバージョンを交互に 3 回ずつ計測したものです(Node.js と Python は p50 (p99) µs、Go は平均 µs)。

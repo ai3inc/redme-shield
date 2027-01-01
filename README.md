@@ -32,7 +32,7 @@ AI hacking tools scan servers all day, looking for exposed keys, settings files 
 We run Redme Shield in front of more than 50 of our own live services, which receive over 748,000 AI hacking attempts a week.
 
 <p align="center">
-  <img src="assets/facts.png" alt="Measured, and reproducible on your own machine: 0 of 200,000 ordinary requests refused, 177 of 177 known crawler addresses pass, about 1 µs per request (Go 0.81, Node.js 1.24, Python 8.98 µs)" width="100%" />
+  <img src="assets/facts.png" alt="Measured, and reproducible on your own machine: 0 of 200,000 ordinary requests refused, 210 of 210 known crawler addresses pass, about 1 µs per request (Go 0.81, Node.js 1.24, Python 8.98 µs)" width="100%" />
 </p>
 
 ## Install
@@ -98,6 +98,11 @@ use RedmeShield::Middleware               # Sinatra and any Rack app (Rails need
 
 More: [Ruby](docs/ruby.md).
 
+**Java** (8+: servlet containers, Spring MVC, Spring Boot 2 and 3)
+
+There is no package in a public Maven repository yet: take the jar from the [releases page](https://github.com/ai3inc/redme-shield/releases) or build it
+from this repository. With Spring Boot the dependency is all it takes; elsewhere it is one filter in `web.xml`. How: [Java](docs/java.md).
+
 Flask, Django, Next.js, Fastify, Koa, Gin, Fiber and others: see [Adding it to your framework](docs/guide.md#add-it-to-your-framework). A Node.js server with its own `upgrade` listener (WebSocket) needs one more line, shown there.
 
 The engine reads its settings from environment variables, not from the `.env` file itself. If your app does not load `.env`, start it with `node --env-file=.env app.js` (Node.js 20.6+) or [the equivalent for your stack](docs/guide.md#30-second-quickstart).
@@ -142,16 +147,16 @@ The free version blocks common hacking scans on your own server; connect an acco
 | Price | $0 (No account · free forever) | $0 (With an account (Starter)) | $49/mo ($490/yr · 2 months free) | $199/mo ($1,990/yr · 2 months free) |
 | Licence | MIT open source | MIT open source (the same public packages) | Commercial licence | Commercial licence |
 | Where the code is | Public repository (GitHub · npm · PyPI · Go module · Packagist · RubyGems) | Public repository (Plus your account connection) | Not public · Redme Shield Pro engine (Delivered by the console and redme-shield init) | Not public · Redme Shield Pro engine (Delivered by the console and redme-shield init) |
-| Languages | Node.js · Python · Go · PHP · Ruby | Node.js · Python · Go · PHP · Ruby | Paid features: Node.js · Python · Go (PHP and Ruby do not have them yet) | Paid features: Node.js · Python · Go (PHP and Ruby do not have them yet) |
+| Languages | Node.js · Python · Go · PHP · Ruby · Java | Node.js · Python · Go · PHP · Ruby · Java | Paid features: Node.js · Python · Go · Java (PHP and Ruby do not have them yet) | Paid features: Node.js · Python · Go · Java (PHP and Ruby do not have them yet) |
 | Coverage | Unlimited, on your own servers | 2 domains · 1M requests/mo · 5 keys | 5 domains · 5M requests/mo · 20 keys | 15 domains · 20M requests/mo · 20 keys |
 | Decoys and local blocking | Decoys on 33 common paths and their variants (Search and AI crawlers pass · canary replay blocking · sign-up risk check) | Included | Included | Included |
 | Dependency and Dockerfile scan | Run the `scan` command yourself (On your own machine) | Included | Included | Included |
 | Blocking rules | Built-in rules only | Updated from Redme Cloud (Rules updated automatically as new attacks appear) | Same as free connected | Same as free connected |
 | Console · new vulnerability alerts | — | Email when a package you use is affected | Included | Included |
-| Blocking across servers | Each server on its own | Each server on its own | Servers in the same workspace share their blocks (hosting and rented-server addresses only) (Node.js, Python, Go) | Same as Pro |
-| Keys leaking in responses | — | — | Finds keys that slip into responses and alerts you; kinds you choose can be swapped for a replacement value (chosen kind by kind) (Alert by default · turn on in the engine · replacing is also turned on in the console · Node.js, Python, Go) | Same as Pro |
+| Blocking across servers | Each server on its own | Each server on its own | Servers in the same workspace share their blocks (hosting and rented-server addresses only) (Node.js, Python, Go, Java) | Same as Pro |
+| Keys leaking in responses | — | — | Finds keys that slip into responses and alerts you; kinds you choose can be swapped for a replacement value (chosen kind by kind) (Alert by default · turn on in the engine · replacing is also turned on in the console · Node.js, Python, Go, Java) | Same as Pro |
 | Decoys for your service | — | — | Decoys that adapt to your service | Same as Pro |
-| Holding attacking AI (4 layers) | — | — | — | A tool that follows a link in a decoy gets more fake pages (Works once switched on in the console and the engine · Node.js, Python, Go) |
+| Holding attacking AI (4 layers) | — | — | — | A tool that follows a link in a decoy gets more fake pages (Works once switched on in the console and the engine · Node.js, Python, Go, Java) |
 | Tracing attackers | — | — | — | Finds the real server when an attack tool touches a trap |
 | Reporting attackers | — | — | — | Evidence reports for AWS, Cloudflare and ISPs (Only for addresses the Shield server saw itself) |
 

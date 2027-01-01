@@ -158,12 +158,13 @@ export interface ShieldOptions {
   /**
    * Known crawlers (search engines, link previews, AI crawlers), recognised by source address only — a User-Agent
    * or a forwarded claim never counts. "allow" (default): a request from a published crawler range is never
-   * refused, quarantined or answered with a decoy; the matched rule is reported as `crawler_pass`.
+   * refused, quarantined or answered with a decoy; the matched rule is reported as `crawler_pass`. A service that
+   * fetches what a person asks it to (`chatgpt-user`, `google-fetchers` …) is never quarantined, and gets the decoy.
    * "off" (also `REDME_SHIELD_CRAWLERS=off`): the feature is not used at all.
    */
   knownCrawlers?: 'allow' | 'off' | boolean;
   /**
-   * Operator ids (see `crawlerOperators()`, plus `naver` and `yandex`) that get no special treatment. An id also
+   * Operator ids (see `crawlerOperators()`, plus `yandex`) that get no special treatment. An id also
    * switches off the reverse-DNS rule of the same operator (`google-fetchers` covers `google-proxy-*.google.com`).
    * Also `REDME_SHIELD_CRAWLERS_EXCLUDE`.
    */

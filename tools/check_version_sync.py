@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify SDK_VERSION, wire VERSION, and EDITION parity across all five Redme Shield engines and manifests.
+"""Verify SDK_VERSION, wire VERSION, and EDITION parity across all six Redme Shield engines and manifests.
 
 Pure Python standard library (zero third-party dependencies).
 Exit code 0 on PASS, 1 on any mismatch.
@@ -26,6 +26,8 @@ VERSION_LOCATIONS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("php/src/Shield.php", "SDK_VERSION", re.compile(r"public const SDK_VERSION = '([^']+)';")),
     ("php/wordpress/redme-shield.php", "Plugin Version", re.compile(r"(?m)^\s*\*\s*Version:\s*([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)")),
     ("ruby/lib/redme_shield/version.rb", "SDK_VERSION", re.compile(r"(?m)^\s*SDK_VERSION = '([^']+)'")),
+    ("java/pom.xml", "version", re.compile(r"<artifactId>redme-shield</artifactId>\s*<version>([^<]+)</version>")),
+    ("java/src/main/java/ai/redme/shield/Shield.java", "SDK_VERSION", re.compile(r'public static final String SDK_VERSION = "([^"]+)";')),
 )
 
 WIRE_VERSION_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -35,6 +37,7 @@ WIRE_VERSION_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("go/redme_shield.go", re.compile(r'(?m)^\s*Version\s*=\s*"([^"]+)"')),
     ("php/src/Shield.php", re.compile(r"public const VERSION = '([^']+)';")),
     ("ruby/lib/redme_shield/version.rb", re.compile(r"(?m)^\s*VERSION = '([^']+)'")),
+    ("java/src/main/java/ai/redme/shield/Shield.java", re.compile(r'(?m)^\s*(?:public )?static final String VERSION = "([^"]+)";')),
 )
 
 EDITION_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -44,10 +47,11 @@ EDITION_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("go/redme_shield.go", re.compile(r'(?m)^const Edition = "([^"]+)"')),
     ("php/src/Shield.php", re.compile(r"public const EDITION = '([^']+)';")),
     ("ruby/lib/redme_shield/version.rb", re.compile(r"(?m)^\s*EDITION = '([^']+)'")),
+    ("java/src/main/java/ai/redme/shield/Shield.java", re.compile(r'(?m)^\s*public static final String EDITION = "([^"]+)";')),
 )
 
 
-EXPECTED_EDITION = {"node": "oss", "python": "oss", "go": "oss", "php": "oss", "ruby": "oss"}
+EXPECTED_EDITION = {"node": "oss", "python": "oss", "go": "oss", "java": "oss", "php": "oss", "ruby": "oss"}
 
 
 def extract(rel_path: str, rx: re.Pattern[str]) -> str | None:
@@ -59,7 +63,7 @@ def extract(rel_path: str, rx: re.Pattern[str]) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Check version/edition parity across all 5 Redme Shield SDKs.")
+    ap = argparse.ArgumentParser(description="Check version/edition parity across all 6 Redme Shield SDKs.")
     ap.add_argument("--tag", default=None, help="Optional git release tag (e.g. v7.1.0 or go/v7.1.0) to match.")
     ap.add_argument("--json", action="store_true", help="Print JSON summary.")
     args = ap.parse_args(argv)

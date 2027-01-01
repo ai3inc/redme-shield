@@ -47,9 +47,23 @@ SOURCES = [
     ("perplexitybot", "https://www.perplexity.ai/perplexitybot.json"),
     ("perplexity-user", "https://www.perplexity.ai/perplexity-user.json"),
     ("duckduckbot", "https://duckduckgo.com/duckduckbot.json"),
+    ("naver", "https://searchadvisor.naver.com/doc/naverbot.json"),
+    ("ccbot", "https://index.commoncrawl.org/ccbot.json"),
+    ("amazonbot", "https://amzndevresources.com/amazonbot/amazonbot-ip-addresses.json"),
+    ("amzn-searchbot", "https://amzndevresources.com/amazonbot/searchbot-ip-addresses.json"),
+    ("mistral-index", "https://mistral.ai/mistralai-index-ips.json"),
+    ("mistral-user", "https://mistral.ai/mistralai-user-ips.json"),
     ("telegram", "https://core.telegram.org/resources/cidr.txt"),
     ("discord", "https://cdn.discordapp.com/ipranges/discord.json"),
 ]
+# Not included: Amazon's list for Amzn-User. It names about a thousand single addresses of the public cloud and had not
+# changed for over a year when it was looked at (2026-12-31); an address handed back since can be rented by anybody.
+
+# Operators whose requests are made because a person asked for them, right then, and who lets that person choose the URL
+# (some of them the method, headers and body too). Their addresses are never quarantined or refused as an address, like
+# every other operator's: many people share them. But the address says nothing about who asked, so a request of theirs
+# for a decoy path is answered with the decoy, and one that replays a canary credential is refused.
+ASKED = ["google-fetchers", "google-agents", "chatgpt-user", "perplexity-user", "mistral-user"]
 # Built from the routing registry, not from a list file: present in the snapshot, not refreshed at run time.
 META_ID = "meta"
 META_WHOIS = ("whois.radb.net", 43, "-i origin AS32934")
@@ -68,6 +82,7 @@ DNS_RULES = [
     ["search.msn.com", "bingbot", ""],
     ["applebot.apple.com", "applebot", ""],
     ["web.naver.com", "naver", ""],                              # crawl.*.web.naver.com (Naver's own example)
+    ["crawl.commoncrawl.org", "ccbot", ""],                      # 18-97-14-84.crawl.commoncrawl.org
     ["yandex.ru", "yandex", ""],                                 # the documentation names the suffixes only
     ["yandex.net", "yandex", ""],
     ["yandex.com", "yandex", ""],
@@ -271,6 +286,23 @@ def collapse(nets) -> list:
     return v4 + v6
 
 
+def v4_size(nets) -> int:
+    return sum(n.num_addresses for n in nets if n.version == 4)
+
+
+def check_growth(ops: dict, accepted: list) -> None:
+    """Stops when a list covers far more than the snapshot in the engines did. Everybody in a list is let through, so a
+    list that has suddenly grown (a mistake of its operator, a whole cloud in it) is looked at by a person first."""
+    text = embedded(next(iter(ENGINES)))
+    before = {op: [ipaddress.ip_network(c) for c in ranges.split(" ")] for op, _n, ranges in json.loads(text)["ops"]} if text else {}
+    for op, nets in ops.items():
+        if op not in before or op in accepted:
+            continue
+        old, new = before[op], nets
+        if v4_size(new) > 2 * v4_size(old) + 4096 or len(new) > 2 * len(old) + 24:
+            raise SystemExit(f"{op}: {v4_size(old)} -> {v4_size(new)} IPv4 addresses, {len(old)} -> {len(new)} ranges. Look at the list; if the growth is real, run again with --accept-grow {op}")
+
+
 def build_spec(args) -> tuple[dict, dict]:
     ops, raw_counts = {}, {}
     for op, url in SOURCES:
@@ -297,12 +329,14 @@ def build_spec(args) -> tuple[dict, dict]:
     raw_counts[META_ID] = len(blocks)
     ops[META_ID] = blocks
     print(f"  {META_ID:16} {len(routes):5} route objects -> {len(blocks):4} ranges (dropped: {[str(d) for d in dropped] or 'none'})")
+    check_growth(ops, args.accept_grow)
     order = [op for op, _ in SOURCES]
     order.insert(order.index("telegram"), META_ID)
     spec = {
         "date": args.date or datetime.date.today().isoformat(),
         "ops": [[op, raw_counts[op], " ".join(str(n) for n in ops[op])] for op in order],
         "src": dict(SOURCES),
+        "asked": ASKED,
         "dns": DNS_RULES,
         "rented": RENTED_PTR,
         "sld": PUBLIC_SLD,
@@ -378,6 +412,7 @@ def make_vectors(spec: dict, ops: dict) -> dict:
         "date": spec["date"],
         "spec_sha256": hashlib.sha256(json.dumps(spec, separators=(",", ":")).encode()).hexdigest(),
         "operators": list(ops.keys()),
+        "asked": spec["asked"],
         "sample": sample,
         "lookup": lookups,
     }
@@ -399,6 +434,7 @@ def main() -> int:
     ap.add_argument("--from-dir")
     ap.add_argument("--save-dir")
     ap.add_argument("--date")
+    ap.add_argument("--accept-grow", action="append", default=[], metavar="ID")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--policy-only", action="store_true")
     args = ap.parse_args()
@@ -415,8 +451,8 @@ def main() -> int:
         if first is None:
             raise SystemExit("no embedded snapshot found")
         spec = json.loads(first)
-        spec["dns"], spec["rented"], spec["sld"], spec["sldcc"] = DNS_RULES, RENTED_PTR, PUBLIC_SLD, PUBLIC_SLD_CC
-        spec = {k: spec[k] for k in ("date", "ops", "src", "dns", "rented", "sld", "sldcc")}
+        spec["asked"], spec["dns"], spec["rented"], spec["sld"], spec["sldcc"] = ASKED, DNS_RULES, RENTED_PTR, PUBLIC_SLD, PUBLIC_SLD_CC
+        spec = {k: spec[k] for k in ("date", "ops", "src", "asked", "dns", "rented", "sld", "sldcc")}
         ops = None
     else:
         if args.save_dir:
