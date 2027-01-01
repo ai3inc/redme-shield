@@ -27,17 +27,17 @@ The jar is not in a public Maven repository yet. Take it from the [releases page
 compare its SHA-256 with the one in the release notes, and put it in your own repository:
 
 ```bash
-sha256sum redme-shield-7.4.0.jar
+sha256sum redme-shield-7.4.1.jar
 # or upload it to your internal repository (Nexus, Artifactory)
-mvn install:install-file -Dfile=redme-shield-7.4.0.jar \
-  -DgroupId=ai.redme -DartifactId=redme-shield -Dversion=7.4.0 -Dpackaging=jar
+mvn install:install-file -Dfile=redme-shield-7.4.1.jar \
+  -DgroupId=ai.redme -DartifactId=redme-shield -Dversion=7.4.1 -Dpackaging=jar
 ```
 
 Or build it from this repository (JDK 21 and Maven 3.9; the result runs on Java 8):
 
 ```bash
 cd java
-mvn -B clean package          # target/redme-shield-7.4.0.jar, after running its tests
+mvn -B clean package          # target/redme-shield-7.4.1.jar, after running its tests
 mvn -B install                # or: mvn deploy to your internal repository (Nexus, Artifactory)
 ```
 
@@ -50,7 +50,7 @@ Every file Maven downloads for the build is compared with a list of SHA-256 chec
 <dependency>
   <groupId>ai.redme</groupId>
   <artifactId>redme-shield</artifactId>
-  <version>7.4.0</version>
+  <version>7.4.1</version>
 </dependency>
 ```
 
@@ -85,10 +85,10 @@ the ROOT application, so put the filter there as well.
 ### 3. The seed
 
 ```bash
-java -jar redme-shield-7.4.0.jar init --offline   # writes REDME_SHIELD_SEED to .env; no account, no network
-java -jar redme-shield-7.4.0.jar init             # the same, and connects a workspace: approve a code in the browser
-java -jar redme-shield-7.4.0.jar doctor           # checks settings, proxy, clock and rule server
-java -jar redme-shield-7.4.0.jar selftest         # shows a decoy, a quarantine and a returned canary, in memory only
+java -jar redme-shield-7.4.1.jar init --offline   # writes REDME_SHIELD_SEED to .env; no account, no network
+java -jar redme-shield-7.4.1.jar init             # the same, and connects a workspace: approve a code in the browser
+java -jar redme-shield-7.4.1.jar doctor           # checks settings, proxy, clock and rule server
+java -jar redme-shield-7.4.1.jar selftest         # shows a decoy, a quarantine and a returned canary, in memory only
 ```
 
 `init` never prints a secret and never edits your project; it prints what to add. The engine reads the process environment,

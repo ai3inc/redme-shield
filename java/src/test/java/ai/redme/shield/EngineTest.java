@@ -1129,4 +1129,17 @@ public class EngineTest {
         }
         s.close();
     }
+
+    @Test
+    public void aMisspeltSettingIsNamed() {
+        java.util.Map<String, String> env = new java.util.HashMap<String, String>();
+        env.put("REDME_SHIELD_MOED", "observe-me");
+        env.put("REDME_SHIELD_ALOW_IPS", "203.0.113.5");
+        env.put("REDME_SHIELD_MODE", "enforce");
+        env.put("REDME_SHIELD_STATE_DIR", "/x");
+        env.put("REDME_SHIELD_NO_SUCH", "off");
+        env.put("REDME_SHIELD_EMPTY", "");
+        env.put("HOME", "/x");
+        assertEquals(java.util.Arrays.asList("REDME_SHIELD_ALOW_IPS", "REDME_SHIELD_MOED"), Shield.unknownSettings(env));
+    }
 }

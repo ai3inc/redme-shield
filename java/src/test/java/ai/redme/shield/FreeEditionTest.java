@@ -41,6 +41,16 @@ public class FreeEditionTest {
     }
 
     @Test
+    public void anyOtherSettingItDoesNotHaveIsNamed() {
+        Map<String, String> env = new java.util.HashMap<String, String>();
+        env.put("REDME_SHIELD_MOED", "1");
+        env.put("REDME_SHIELD_NO_SUCH", "off");
+        env.put("REDME_SHIELD_DLP", "on");
+        env.put("REDME_SHIELD_MODE", "observe");
+        assertEquals(Collections.singletonList("REDME_SHIELD_MOED"), Shield.unknownSettings(env));
+    }
+
+    @Test
     public void aPlanWithMoreThanThisEngineHasIsSaidOnce() {
         Object[][] cases = {{"pro", true, 1}, {"ultra", true, 1}, {"free", true, 0}, {"pro", false, 0}};
         for (Object[] c : cases) {

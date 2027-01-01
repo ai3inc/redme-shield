@@ -29,17 +29,17 @@ Windows. 서블릿 API가 같으므로 필터는 올라갈 것으로 보이지�
 글에 적힌 SHA-256과 대조한 뒤 사내 저장소에 넣으세요.
 
 ```bash
-sha256sum redme-shield-7.4.0.jar
+sha256sum redme-shield-7.4.1.jar
 # 또는 사내 저장소(Nexus, Artifactory)에 올립니다
-mvn install:install-file -Dfile=redme-shield-7.4.0.jar \
-  -DgroupId=ai.redme -DartifactId=redme-shield -Dversion=7.4.0 -Dpackaging=jar
+mvn install:install-file -Dfile=redme-shield-7.4.1.jar \
+  -DgroupId=ai.redme -DartifactId=redme-shield -Dversion=7.4.1 -Dpackaging=jar
 ```
 
 이 저장소에서 직접 만들어도 됩니다. 만들 때는 JDK 21과 Maven 3.9가 필요하고, 만들어진 jar는 Java 8에서도 돕니다.
 
 ```bash
 cd java
-mvn -B clean package          # 시험을 돌린 뒤 target/redme-shield-7.4.0.jar 를 만듭니다
+mvn -B clean package          # 시험을 돌린 뒤 target/redme-shield-7.4.1.jar 를 만듭니다
 mvn -B install                # 또는 mvn deploy 로 사내 저장소(Nexus, Artifactory)에 올립니다
 ```
 
@@ -51,7 +51,7 @@ mvn -B install                # 또는 mvn deploy 로 사내 저장소(Nexus, Ar
 <dependency>
   <groupId>ai.redme</groupId>
   <artifactId>redme-shield</artifactId>
-  <version>7.4.0</version>
+  <version>7.4.1</version>
 </dependency>
 ```
 
@@ -86,10 +86,10 @@ mvn -B install                # 또는 mvn deploy 로 사내 저장소(Nexus, Ar
 ### 3. 시드
 
 ```bash
-java -jar redme-shield-7.4.0.jar init --offline   # .env 에 REDME_SHIELD_SEED 를 씁니다. 계정도 통신도 필요 없습니다
-java -jar redme-shield-7.4.0.jar init             # 위와 같고, 브라우저에서 코드를 승인해 워크스페이스에 연결합니다
-java -jar redme-shield-7.4.0.jar doctor           # 설정, 프록시, 시계, 규칙 서버를 점검합니다
-java -jar redme-shield-7.4.0.jar selftest         # 미끼, 차단, 되돌아온 카나리를 메모리 안에서 보여 줍니다
+java -jar redme-shield-7.4.1.jar init --offline   # .env 에 REDME_SHIELD_SEED 를 씁니다. 계정도 통신도 필요 없습니다
+java -jar redme-shield-7.4.1.jar init             # 위와 같고, 브라우저에서 코드를 승인해 워크스페이스에 연결합니다
+java -jar redme-shield-7.4.1.jar doctor           # 설정, 프록시, 시계, 규칙 서버를 점검합니다
+java -jar redme-shield-7.4.1.jar selftest         # 미끼, 차단, 되돌아온 카나리를 메모리 안에서 보여 줍니다
 ```
 
 `init`은 비밀 값을 화면에 찍지 않고 프로젝트 파일도 고치지 않습니다. 추가할 내용만 알려 줍니다. 엔진은 `.env`가 아니라 프로세스

@@ -1221,4 +1221,17 @@ class HttpLimitsTest < Minitest::Test
     assert_equal 'log', RedmeShield.format_ecs({ type: 5, path: {}, ip: [], count: '3' })['event']['action']
     JSON.generate(RedmeShield.format_ecs({ type: 'decoy_hit', path: "/a\xFF".b }))
   end
+
+  def test_a_misspelt_setting_is_named_once_and_its_value_never
+    env = { 'REDME_SHIELD_MOED' => 'observe-me', 'REDME_SHIELD_OFLINE' => '1', 'REDME_SHIELD_NO_SUCH' => 'off', 'REDME_SHIELD_STATE_MAX' => '9' }
+    env.each { |k, v| ENV[k] = v }
+    seen = []
+    RedmeShield::Shield.new(seed: 'unit-test-seed-0123456789', on_event: ->(e) { seen << e[:message] if e[:code] == 'setting_unknown' })
+    assert_equal [], RedmeShield.unknown_settings({ "NAME\xff" => '1', "REDME_SHIELD_\xff" => '1' })
+    assert_equal 1, seen.size
+    assert seen[0].start_with?('REDME_SHIELD_MOED, REDME_SHIELD_OFLINE are set, but'), seen[0]
+    refute_includes seen[0], 'observe-me'
+  ensure
+    env.each_key { |k| ENV.delete(k) }
+  end
 end

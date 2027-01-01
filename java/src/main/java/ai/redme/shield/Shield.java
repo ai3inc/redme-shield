@@ -8,6 +8,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -41,7 +42,7 @@ public final class Shield implements Closeable {
      */
     static final String VERSION = "6-oss";
     /** The release of this engine. */
-    public static final String SDK_VERSION = "7.4.0";
+    public static final String SDK_VERSION = "7.4.1";
     /** The edition of this engine. */
     public static final String EDITION = "oss";
     static final String SDK = "java/" + VERSION;
@@ -277,6 +278,15 @@ public final class Shield implements Closeable {
         if (!Arrays.asList("", "48", "56", "off").contains(widen)) {
             logOnce("warn", "bad_quarantine_widen", "Unknown quarantineWiden \"" + B.printable(o.quarantineWiden, 20) + "\" (expected \"48\", \"56\" or \"off\"); using \"56\".");
         }
+        List<String> unknown;
+        try {
+            unknown = unknownSettings(settings());
+        } catch (RuntimeException e) { // a notice never keeps an application from starting
+            unknown = Collections.emptyList();
+        }
+        if (!unknown.isEmpty()) {
+            logOnce("warn", "setting_unknown", B.join(unknown, ", ") + (unknown.size() > 1 ? " are" : " is") + " set, but this engine has no such setting, so it does nothing. Check the spelling, and which edition and version the setting belongs to.");
+        }
         if (!seed.isEmpty() && !seeded) {
             logOnce("warn", "seed_short", "REDME_SHIELD_SEED is shorter than 16 characters and was ignored.");
         }
@@ -315,6 +325,48 @@ public final class Shield implements Closeable {
     private static String pick(String v, String dflt, String... other) {
         String w = B.lower(B.trim(v));
         return Arrays.asList(other).contains(w) ? w : dflt;
+    }
+
+    // A REDME_SHIELD_* name that is none of these does nothing: said once, so that nobody relies on a misspelt setting, or on one of
+    // another edition. The names of all engines are here (one .env often serves several), the same in each (tests/test_settings.mjs).
+    private static final String SETTINGS = " "
+            + "ALLOW_IPS ALLOW_PATHS BACKGROUND BURST BYPASS_TOKEN CACHE CLIENT_IP_HEADER CONFIG CRAWLERS CRAWLERS_EXCLUDE "
+            + "CRAWLERS_FILE CRAWLER_CIDRS CRAWLER_DNS CRAWLER_DOMAINS DECOY_NOTICE DISABLED HEADLESS_UA KEY_ID LISTS_MAX_STALE_MS "
+            + "MASK_IPS MIRAGE MODE NEVER_PATHS PATH POLICY PRESET QUARANTINE_ESCALATE QUARANTINE_SCOPE QUARANTINE_WIDEN QUIET "
+            + "REQUIRE_SIGNED_LISTS SBOM SCANNER_UA SECRET SEED STATE_DIR STATE_MAX STORE TELEMETRY_PATHS TEST_TOKEN TRUSTED_PROXIES "
+            + "TRUST_PROXY TRUST_PROXY_HOPS URL USAGE ";
+
+    /** Names in the environment; a Java system property counts where the environment has no such name. */
+    static List<String> unknownSettings(Map<String, String> env) {
+        String known = SETTINGS;
+        List<String> out = new ArrayList<String>();
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            String k = e.getKey();
+            if (!k.matches("REDME_SHIELD_[A-Za-z0-9_]{1,40}") || known.contains(" " + k.substring(13) + " ") || B.trim(e.getValue()).isEmpty() || off(e.getValue())) {
+                continue;
+            }
+            if (k.equals("REDME_SHIELD_DLP") || k.equals("REDME_SHIELD_MAZE")) {
+                continue;
+            }
+            out.add(k);
+        }
+        Collections.sort(out);
+        return out.size() > 10 ? out.subList(0, 10) : out;
+    }
+
+    private static Map<String, String> settings() {
+        Map<String, String> all = new HashMap<String, String>();
+        try {
+            for (String k : System.getProperties().stringPropertyNames()) {
+                if (k.startsWith("REDME_SHIELD_")) {
+                    all.put(k, System.getProperty(k, ""));
+                }
+            }
+            all.putAll(System.getenv());
+        } catch (SecurityException e) {
+            return all;
+        }
+        return all;
     }
 
     static boolean off(String v) {

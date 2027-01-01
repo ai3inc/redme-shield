@@ -1,5 +1,16 @@
 # Changelog
 
+## 7.4.1 — settings that do nothing are named
+
+Nothing has to be configured.
+
+### Changed (all engines)
+
+- A `REDME_SHIELD_*` variable that no engine knows was ignored without a word, so a misspelt setting looked as if it were on.
+  The engine now names it once at the start (`setting_unknown`), never its value. The same holds for a setting that belongs to
+  another edition. Nothing else changes: such a variable did nothing before and does nothing now.
+
+
 ## 7.4.0 — an engine for Java, and more crawlers
 
 Nothing has to be configured.

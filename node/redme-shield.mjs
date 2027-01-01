@@ -26,7 +26,7 @@ import path from 'node:path';
 export const VERSION = '6-oss';
 // Which engine this is: 'pro' (commercial, delivered from the Redme console) or 'oss' (MIT, from the public registries).
 export const EDITION = 'oss';
-export const SDK_VERSION = '7.4.0';
+export const SDK_VERSION = '7.4.1';
 /** `true` only in the stand-in that edge / worker runtimes resolve (see node/redme-shield.edge.mjs). */
 export const UNSUPPORTED_RUNTIME = false;
 
@@ -1066,6 +1066,22 @@ const USAGE_EVERY_MS = 300_000;
 const USAGE_MAX_HOSTS = 64;
 const EVENT_RESERVE = 5;               // of the 20 automatic reports in a burst, kept for a replayed canary
 const OFF_WORDS = ['off', '0', 'false', 'no'];
+// A REDME_SHIELD_* name that is none of these does nothing: said once, so that nobody relies on a misspelt setting, or on one of
+// another edition. The names of all engines are here (one .env often serves several), the same in each (tests/test_settings.mjs).
+const SETTINGS = new Set((
+  'ALLOW_IPS ALLOW_PATHS BACKGROUND BURST BYPASS_TOKEN CACHE CLIENT_IP_HEADER CONFIG CRAWLERS CRAWLERS_EXCLUDE ' +
+  'CRAWLERS_FILE CRAWLER_CIDRS CRAWLER_DNS CRAWLER_DOMAINS DECOY_NOTICE DISABLED HEADLESS_UA KEY_ID LISTS_MAX_STALE_MS ' +
+  'MASK_IPS MIRAGE MODE NEVER_PATHS PATH POLICY PRESET QUARANTINE_ESCALATE QUARANTINE_SCOPE QUARANTINE_WIDEN QUIET ' +
+  'REQUIRE_SIGNED_LISTS SBOM SCANNER_UA SECRET SEED STATE_DIR STATE_MAX STORE TELEMETRY_PATHS TEST_TOKEN TRUSTED_PROXIES ' +
+  'TRUST_PROXY TRUST_PROXY_HOPS URL USAGE'
+).split(' '));
+function unknownSettings(env) {
+  try {
+    return Object.keys(env).filter((k) => /^REDME_SHIELD_[A-Za-z0-9_]{1,40}$/.test(k) && !SETTINGS.has(k.slice(13))
+      && k !== 'REDME_SHIELD_DLP' && k !== 'REDME_SHIELD_MAZE'
+      && !['', ...OFF_WORDS].includes(String(env[k]).trim().toLowerCase())).sort().slice(0, 10);
+  } catch { return []; }   // a notice never keeps an application from starting
+}
 
 const isRecordObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -1430,6 +1446,8 @@ export class Shield {
         }
       }
     }
+    const unknown = unknownSettings(process.env);
+    if (unknown.length) this._log('warn', 'setting_unknown', `${unknown.join(', ')} ${unknown.length > 1 ? 'are' : 'is'} set, but this engine has no such setting, so it does nothing. Check the spelling, and which edition and version the setting belongs to.`);
     if (this._seedIgnored) this._log('warn', 'seed_short', 'REDME_SHIELD_SEED is shorter than 16 characters and was ignored.');
     if (!this._seeded && !this._sec && !this.disabled) {
       this._log('warn', 'no_seed', 'REDME_SHIELD_SEED is not set: canary tokens are tied to this process, so a token handed out by one worker or before a restart is not recognised by another. Run `npx redme-shield init` (it writes a seed to .env) or set REDME_SHIELD_SEED to a random string of 32+ characters, the same for every instance.');

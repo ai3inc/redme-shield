@@ -52,6 +52,22 @@ function with_env(array $vars, callable $fn): void
 
 // ---- settings ----------------------------------------------------------------------------------------------------
 
+test('a misspelt setting is named once, its value never', static function () {
+    with_env(['REDME_SHIELD_MOED' => 'observe-me', 'REDME_SHIELD_OFLINE' => '1', 'REDME_SHIELD_NO_SUCH' => 'off', 'REDME_SHIELD_STATE_MAX' => '9'], static function () {
+        $seen = [];
+        $o = ['store' => new \RedmeShield\Store\MemoryStore(), 'background' => 'off', 'seed' => 'unit-test-seed-0123456789', 'onEvent' => static function ($e) use (&$seen) {
+            if (($e['code'] ?? '') === 'setting_unknown') {
+                $seen[] = $e['message'];
+            }
+        }];
+        Shield::fromEnv($o);
+        T::eq(count($seen), 1);
+        T::eq(strpos($seen[0], 'REDME_SHIELD_MOED, REDME_SHIELD_OFLINE are set, but'), 0, $seen[0]);
+        T::eq(strpos($seen[0], 'observe-me'), false);
+    });
+    Shield::fromEnv(['store' => new \RedmeShield\Store\MemoryStore(), 'background' => 'off']);
+});
+
 test('settings file: read as data and never executed, whatever it contains', static function () {
     $dir = tmp_dir('cfgdata');
     try {
@@ -881,7 +897,7 @@ test('CLI: help shows the three plans of the README with their prices and the po
         foreach (['Open source', '$0, free forever', 'Stopping common scans', 'Shield Pro', '$49/mo', '$490/yr (2 months free)', 'Live services that handle customer data', 'Shield Ultra', '$199/mo', '$1,990/yr (2 months free)', 'Attacks that keep coming back'] as $want) {
             T::ok(strpos($h, $want) !== false, $want);
         }
-        T::eq(strpos($h, 'Redme Shield CLI v7.4.0 (PHP) — open-source AI hacking shield'), 0);
+        T::eq(strpos($h, 'Redme Shield CLI v7.4.1 (PHP) — open-source AI hacking shield'), 0);
         T::ok(strpos($h, "\n  Latest prices: https://redme.ai\n\n") !== false);
         $end = "\n\nCloud connection: see https://redme.ai";
         T::eq(substr_compare(rtrim($h), $end, -strlen($end)), 0, 'the help ends with the pointer');

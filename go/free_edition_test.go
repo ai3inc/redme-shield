@@ -91,6 +91,13 @@ func TestFreeEditionSaysThatASettingOfTheProEngineDoesNothing(t *testing.T) {
 	}
 }
 
+func TestFreeEditionNamesAnyOtherSettingItDoesNotHave(t *testing.T) {
+	got := unknownSettings([]string{"REDME_SHIELD_MOED=1", "REDME_SHIELD_NO_SUCH=off", "REDME_SHIELD_DLP=on", "REDME_SHIELD_MODE=observe", "HOME=/x"})
+	if strings.Join(got, " ") != "REDME_SHIELD_MOED" {
+		t.Error(got)
+	}
+}
+
 func TestFreeEditionSaysWhenThePlanHasMoreThanThisEngine(t *testing.T) {
 	for _, c := range []struct {
 		plan string

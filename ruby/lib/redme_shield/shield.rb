@@ -179,6 +179,8 @@ module RedmeShield
       dir = (opts.key?(:state_dir) ? opts[:state_dir] : env['REDME_SHIELD_STATE_DIR']).to_s
       @shared = dir.empty? || @disabled ? nil : SharedState.new(dir)
       init_crawlers(opts)
+      unknown = RedmeShield.unknown_settings(ENV.to_h)
+      log('warn', 'setting_unknown', "#{unknown.join(', ')} #{unknown.length > 1 ? 'are' : 'is'} set, but this engine has no such setting, so it does nothing. Check the spelling, and which edition and version the setting belongs to.") unless unknown.empty?
       log('warn', 'seed_short', 'REDME_SHIELD_SEED is shorter than 16 characters and was ignored.') if seed_ignored
       if !@seeded && @sec.empty? && !@disabled
         log('warn', 'no_seed', 'REDME_SHIELD_SEED is not set: canary tokens are tied to this process, so a token handed out by one worker or before a restart is not recognised by another. Run `bundle exec redme-shield init` (it writes a seed to .env) or set REDME_SHIELD_SEED to a random string of 32+ characters, the same for every instance.')

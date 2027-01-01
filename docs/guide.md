@@ -399,7 +399,7 @@ Built-in limits you do not have to configure:
 - Private ranges and networks broader than a /20 are never blocked.
 - A refusal is a plain `403 Forbidden` (`text/plain`; change it with `blockResponse`). It never says why.
 - Rules pushed from the cloud that are broad enough to hit ordinary traffic are dropped locally.
-- When the cloud is slow, down or rate limiting, local rules keep working, and your app is told through `onEvent`.
+- When the cloud is slow, down or rate limiting, local rules keep working, and your app is told through `onEvent`. After a long outage it can take up to about six minutes until the engine connects again by itself.
 
 One limit to know: a block applies to an address, so when one person behind a shared address (office NAT, carrier NAT) touches a decoy, everyone behind that address is refused for the block period. `quarantineScope: 'ip+ua'` and `quarantineEscalate: true` soften that, at the price of making evasion easier.
 

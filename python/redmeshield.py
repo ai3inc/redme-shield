@@ -61,7 +61,7 @@ __all__ = [
 # reported in the User-Agent so a paired console can flag outdated installs. __version__ is the same release under the
 # name Python tools look for (it is the version of the installed package).
 VERSION = "6-oss"
-SDK_VERSION = "7.4.0"
+SDK_VERSION = "7.4.1"
 # Which engine this is: "pro" (commercial, from the Redme console) or "oss" (MIT, the public package).
 EDITION = "oss"
 __version__ = SDK_VERSION
@@ -1290,6 +1290,26 @@ _REFRESH_MAX_S = 300
 _USAGE_EVERY_S = 300.0
 _USAGE_MAX_HOSTS = 64
 _OFF_WORDS = ("off", "0", "false", "no")
+# A REDME_SHIELD_* name that is none of these does nothing: said once, so that nobody relies on a misspelt setting, or on one of
+# another edition. The names of all engines are here (one .env often serves several), the same in each (tests/test_settings.mjs).
+_SETTINGS = set((
+    "ALLOW_IPS ALLOW_PATHS BACKGROUND BURST BYPASS_TOKEN CACHE CLIENT_IP_HEADER CONFIG CRAWLERS CRAWLERS_EXCLUDE "
+    "CRAWLERS_FILE CRAWLER_CIDRS CRAWLER_DNS CRAWLER_DOMAINS DECOY_NOTICE DISABLED HEADLESS_UA KEY_ID LISTS_MAX_STALE_MS "
+    "MASK_IPS MIRAGE MODE NEVER_PATHS PATH POLICY PRESET QUARANTINE_ESCALATE QUARANTINE_SCOPE QUARANTINE_WIDEN QUIET "
+    "REQUIRE_SIGNED_LISTS SBOM SCANNER_UA SECRET SEED STATE_DIR STATE_MAX STORE TELEMETRY_PATHS TEST_TOKEN TRUSTED_PROXIES "
+    "TRUST_PROXY TRUST_PROXY_HOPS URL USAGE"
+).split())
+
+
+def _unknown_settings(env) -> list:
+    try:
+        return sorted(k for k, v in env.items() if re.fullmatch("REDME_SHIELD_[A-Za-z0-9_]{1,40}", k) and k[13:] not in _SETTINGS
+                      and k not in ("REDME_SHIELD_DLP", "REDME_SHIELD_MAZE")
+                      and v.strip().lower() not in ("", *_OFF_WORDS))[:10]
+    except Exception:  # a notice never keeps an application from starting
+        return []
+
+
 _HOST_RX = re.compile(r"[a-z0-9.-]+")
 
 
@@ -1836,6 +1856,9 @@ class Shield:
             self._log("warn", "header_no_ranges", f"client_ip_header={self.client_ip_header} is set without proxy ranges in trusted_proxies: the header is accepted from any private-address peer. This is safe only if your proxy overwrites that header and nothing else can reach the app; otherwise whoever reaches the proxy can name any address as the client. Declare the proxy/CDN ranges in trusted_proxies.")
         if self._explicit_proxy and self._trusted_proxies is None and self.trust_proxy_hops >= 2:
             self._log("warn", "hops_multi", f"trust_proxy_hops={self.trust_proxy_hops} assumes every request passed all {self.trust_proxy_hops} proxies. Anyone who can connect to the last proxy directly can forge the client address (and get a third party quarantined). Let only your CDN reach the origin, or declare its ranges in trusted_proxies instead.")
+        unknown = _unknown_settings(os.environ)
+        if unknown:
+            self._log("warn", "setting_unknown", f"{', '.join(unknown)} {'are' if len(unknown) > 1 else 'is'} set, but this engine has no such setting, so it does nothing. Check the spelling, and which edition and version the setting belongs to.")
         if self._seed_ignored:
             self._log("warn", "seed_short", "REDME_SHIELD_SEED is shorter than 16 characters and was ignored.")
         if not self._seeded and not self._sec and not self.disabled:

@@ -112,6 +112,23 @@ module RedmeShield
   QUARANTINE_WIDE_56_AFTER = 8 # quarantined /64s of one IPv6 /56 after which the whole /56 is quarantined
   MAX_QUARANTINE_MS = 86_400_000 # the longest any quarantine lasts, here and in a shared state directory
   OFF_WORDS = %w[off 0 false no].freeze
+  # A REDME_SHIELD_* name that is none of these does nothing: said once, so that nobody relies on a misspelt setting, or on one of
+  # another edition. The names of all engines are here (one .env often serves several), the same in each (tests/test_settings.mjs).
+  SETTINGS = %w[
+    ALLOW_IPS ALLOW_PATHS BACKGROUND BURST BYPASS_TOKEN CACHE CLIENT_IP_HEADER CONFIG CRAWLERS CRAWLERS_EXCLUDE
+    CRAWLERS_FILE CRAWLER_CIDRS CRAWLER_DNS CRAWLER_DOMAINS DECOY_NOTICE DISABLED HEADLESS_UA KEY_ID LISTS_MAX_STALE_MS
+    MASK_IPS MIRAGE MODE NEVER_PATHS PATH POLICY PRESET QUARANTINE_ESCALATE QUARANTINE_SCOPE QUARANTINE_WIDEN QUIET
+    REQUIRE_SIGNED_LISTS SBOM SCANNER_UA SECRET SEED STATE_DIR STATE_MAX STORE TELEMETRY_PATHS TEST_TOKEN TRUSTED_PROXIES
+    TRUST_PROXY TRUST_PROXY_HOPS URL USAGE
+  ].freeze
+
+  def self.unknown_settings(env)
+    env.select do |k, v|
+      k.valid_encoding? && /\AREDME_SHIELD_[A-Za-z0-9_]{1,40}\z/.match?(k) && !SETTINGS.include?(k[13..]) && !['', *OFF_WORDS].include?(utf8(v).strip.downcase)
+    end.keys.sort.first(10)
+  rescue StandardError # a notice never keeps an application from starting
+    []
+  end
   # A path with a `.` or `..` segment (also when something follows a `;` in it), a doubled slash, a backslash, a control
   # character, or one of them percent-encoded (lower case).
   UNSETTLED_PATH_RX = %r{/\.{1,2}(?:[/;]|\z)|//|\\|[\x00-\x1f\x7f]|%2f|%5c|%2e|%[01][0-9a-f]|%7f}

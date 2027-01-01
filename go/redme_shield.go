@@ -53,7 +53,7 @@ import (
 // reported in the User-Agent so a paired console can flag outdated installs.
 const (
 	Version    = "6-oss"
-	SDKVersion = "7.4.0"
+	SDKVersion = "7.4.1"
 )
 
 // Edition says which engine this is: "pro" (commercial, delivered from the Redme console) or "oss" (MIT, the public module).
@@ -2365,6 +2365,13 @@ func NewWithOptions(o Options) *Shield {
 	default:
 		sh.widen56 = true
 		sh.logOnce("warn", "bad_quarantine_widen", fmt.Sprintf("Unknown QuarantineWiden %q (expected \"48\", \"56\" or \"off\"); using \"56\".", printable(o.QuarantineWiden, 20)))
+	}
+	if unknown := unknownSettings(os.Environ()); len(unknown) > 0 {
+		is := "is"
+		if len(unknown) > 1 {
+			is = "are"
+		}
+		sh.logOnce("warn", "setting_unknown", strings.Join(unknown, ", ")+" "+is+" set, but this engine has no such setting, so it does nothing. Check the spelling, and which edition and version the setting belongs to.")
 	}
 	if seed != "" && !sh.seeded {
 		sh.logOnce("warn", "seed_short", "REDME_SHIELD_SEED is shorter than 16 characters and was ignored.")
@@ -5862,6 +5869,34 @@ var (
 	policyKeyRx  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 	policyNameRx = regexp.MustCompile(`^[a-z][a-z0-9_]{0,23}$`)
 )
+
+// A REDME_SHIELD_* name that is none of these does nothing: said once, so that nobody relies on a misspelt setting, or on one of
+// another edition. The names of all engines are here (one .env often serves several), the same in each (tests/test_settings.mjs).
+const settingNames = " " +
+	"ALLOW_IPS ALLOW_PATHS BACKGROUND BURST BYPASS_TOKEN CACHE CLIENT_IP_HEADER CONFIG CRAWLERS CRAWLERS_EXCLUDE " +
+	"CRAWLERS_FILE CRAWLER_CIDRS CRAWLER_DNS CRAWLER_DOMAINS DECOY_NOTICE DISABLED HEADLESS_UA KEY_ID LISTS_MAX_STALE_MS " +
+	"MASK_IPS MIRAGE MODE NEVER_PATHS PATH POLICY PRESET QUARANTINE_ESCALATE QUARANTINE_SCOPE QUARANTINE_WIDEN QUIET " +
+	"REQUIRE_SIGNED_LISTS SBOM SCANNER_UA SECRET SEED STATE_DIR STATE_MAX STORE TELEMETRY_PATHS TEST_TOKEN TRUSTED_PROXIES " +
+	"TRUST_PROXY TRUST_PROXY_HOPS URL USAGE" + " "
+
+func unknownSettings(environ []string) (out []string) {
+	known := settingNames
+	for _, kv := range environ {
+		k, v, _ := strings.Cut(kv, "=")
+		name, ours := strings.CutPrefix(k, "REDME_SHIELD_")
+		if !ours || len(name) > 40 || !settingRx.MatchString(name) || strings.Contains(known, " "+name+" ") || strings.TrimSpace(v) == "" || isOffWord(v) {
+			continue
+		}
+		if k == "REDME_SHIELD_DLP" || k == "REDME_SHIELD_MAZE" {
+			continue
+		}
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out[:min(len(out), 10)]
+}
+
+var settingRx = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 func isOffWord(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {

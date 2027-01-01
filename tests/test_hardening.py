@@ -2523,5 +2523,19 @@ class ReportQueueAndLogTests(unittest.TestCase):
         json.dumps(rs.format_ecs({"type": "decoy_hit", "path": "/a\udce2b"}), ensure_ascii=False).encode("utf-8")
 
 
+class TestUnknownSettings(unittest.TestCase):
+    def test_a_misspelt_setting_is_named_once_and_its_value_never(self):
+        from unittest import mock
+        from redmeshield import Shield as Engine
+        seen = []
+        env = {"REDME_SHIELD_MOED": "observe-me", "REDME_SHIELD_ALOW_IPS": "203.0.113.5", "REDME_SHIELD_STATE_DIR": "/x", "REDME_SHIELD_NO_SUCH": "off", "REDME_SHIELD_EMPTY": ""}
+        with mock.patch.dict(os.environ, env):
+            Engine(seed="test-seed-not-real-0123456789abcdef", on_event=seen.append)
+        got = [e["message"] for e in seen if e.get("code") == "setting_unknown"]
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].startswith("REDME_SHIELD_ALOW_IPS, REDME_SHIELD_MOED are set, but"), got)
+        self.assertNotIn("observe-me", got[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,13 @@ class TestSettingsOfTheCommercialEngine(unittest.TestCase):
         for word in ("", "off", "0", "false", "no", " OFF "):
             self.assertEqual(self.shield({"REDME_SHIELD_DLP": word, "REDME_SHIELD_MAZE": word})[1], [], repr(word))
 
+    def test_any_other_setting_this_engine_does_not_have_is_named(self):
+        events = []
+        with mock.patch.dict(os.environ, {"REDME_SHIELD_MOED": "1", "REDME_SHIELD_NO_SUCH": "off", "REDME_SHIELD_DLP": "on"}):
+            Shield(on_event=events.append)
+        got = logged(events, "setting_unknown")
+        self.assertEqual([e["message"].split(",")[0] for e in got], ["REDME_SHIELD_MOED is set"])
+
     def test_constructor_options_do_not_stop_the_application_and_are_said(self):
         for kw in ({"maze": "on"}, {"dlp": "swap"}, {"chain": "on", "fleet": True}):
             s, got = self.shield(**kw)

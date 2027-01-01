@@ -3,6 +3,7 @@ package redmeshield
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -142,5 +143,22 @@ func TestCollectRuntimeSBOM(t *testing.T) {
 	}
 	if _, ok := sbom["packages"]; !ok {
 		t.Fatal("expected packages slice in Runtime SBOM")
+	}
+}
+
+func TestAMisspeltSettingIsNamed(t *testing.T) {
+	got := unknownSettings([]string{"REDME_SHIELD_MOED=observe-me", "REDME_SHIELD_ALOW_IPS=203.0.113.5", "REDME_SHIELD_MODE=enforce", "REDME_SHIELD_STATE_DIR=/x", "REDME_SHIELD_NO_SUCH=off", "REDME_SHIELD_EMPTY=", "REDME_SHIELD_A B=1", "HOME=/x"})
+	if strings.Join(got, " ") != "REDME_SHIELD_ALOW_IPS REDME_SHIELD_MOED" {
+		t.Error(got)
+	}
+	t.Setenv("REDME_SHIELD_MOED", "observe-me")
+	var said []string
+	NewWithOptions(Options{Seed: "seed-0123456789abcdef0123456789", OnEvent: func(e Event) {
+		if e.Code == "setting_unknown" {
+			said = append(said, e.Message)
+		}
+	}})
+	if len(said) != 1 || !strings.HasPrefix(said[0], "REDME_SHIELD_MOED is set, but") || strings.Contains(said[0], "observe-me") {
+		t.Error(said)
 	}
 }

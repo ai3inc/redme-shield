@@ -35,6 +35,18 @@ test('a setting of the commercial engine is not silently ignored', () => {
   }
 });
 
+test('any other setting this engine does not have is named, its value never', () => {
+  const env = { REDME_SHIELD_MOED: '1', REDME_SHIELD_ALOW_IPS: 'made-up', REDME_SHIELD_NO_SUCH: 'off', REDME_SHIELD_DLP: 'on' };
+  Object.assign(process.env, env);
+  const events = [];
+  new Shield({ onEvent: (e) => events.push(e) }).close();
+  for (const k of Object.keys(env)) delete process.env[k];
+  const got = events.filter((e) => e.code === 'setting_unknown');
+  assert.equal(got.length, 1);
+  assert.ok(got[0].message.startsWith('REDME_SHIELD_ALOW_IPS, REDME_SHIELD_MOED are set, but'), got[0].message);
+  assert.ok(!got[0].message.includes('made-up'));
+});
+
 test('an option of the commercial engine is said once, and does not stop the application', () => {
   for (const [opts, said] of [[{ dlp: 'swap' }, 'dlp'], [{ maze: 'on', fleet: true }, 'maze, fleet'], [{ dlp: 'off', maze: null, fleet: false, tailored: 'off' }, ''], [{}, '']]) {
     const events = [];

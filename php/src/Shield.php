@@ -31,7 +31,7 @@ final class Shield
     /** Which engine this is: 'oss' (MIT open-source package). */
     public const EDITION = 'oss';
     /** The exact release, reported in the User-Agent so a paired console can flag outdated installs. */
-    public const SDK_VERSION = '7.4.0';
+    public const SDK_VERSION = '7.4.1';
 
     // A planted canary: a value the operator stores where no honest client reads it (a made-up admin row, an unused
     // entry of a secret store). It is a canary followed by its own name in hex, so every server that shares the seed
@@ -349,6 +349,14 @@ final class Shield
         if (self::$configFault !== '') {
             $this->log('warn', 'config_ignored', 'The settings file was ignored: ' . self::$configFault . '. The engine runs with the settings of the environment and its defaults. Run `redme-shield doctor`.');
         }
+        try {
+            $unknown = self::unknownSettings();
+        } catch (\Throwable $e) {
+            $unknown = []; // a notice never keeps an application from starting
+        }
+        if ($unknown) {
+            $this->log('warn', 'setting_unknown', implode(', ', $unknown) . (count($unknown) > 1 ? ' are' : ' is') . ' set, but this engine has no such setting, so it does nothing. Check the spelling, and which edition and version the setting belongs to.');
+        }
         if ($seedIgnored) {
             $this->log('warn', 'seed_short', 'REDME_SHIELD_SEED is shorter than 16 characters and was ignored.');
         }
@@ -473,6 +481,32 @@ final class Shield
             $fault = 'written in the format of an earlier preview (a PHP array); run `redme-shield init` again to rewrite it';
         }
         return $pairs;
+    }
+
+    /** A REDME_SHIELD_* name that is none of these does nothing: said once, so that nobody relies on a misspelt setting, or on one of
+     * another edition. The names of all engines are here (one .env often serves several), the same in each (tests/test_settings.mjs).
+     */
+    private const SETTINGS = 'ALLOW_IPS ALLOW_PATHS BACKGROUND BURST BYPASS_TOKEN CACHE CLIENT_IP_HEADER CONFIG CRAWLERS CRAWLERS_EXCLUDE ' .
+        'CRAWLERS_FILE CRAWLER_CIDRS CRAWLER_DNS CRAWLER_DOMAINS DECOY_NOTICE DISABLED HEADLESS_UA KEY_ID LISTS_MAX_STALE_MS ' .
+        'MASK_IPS MIRAGE MODE NEVER_PATHS PATH POLICY PRESET QUARANTINE_ESCALATE QUARANTINE_SCOPE QUARANTINE_WIDEN QUIET ' .
+        'REQUIRE_SIGNED_LISTS SBOM SCANNER_UA SECRET SEED STATE_DIR STATE_MAX STORE TELEMETRY_PATHS TEST_TOKEN TRUSTED_PROXIES ' .
+        'TRUST_PROXY TRUST_PROXY_HOPS URL USAGE';
+
+    /** @return string[] */
+    private static function unknownSettings(): array
+    {
+        if (self::$envSeen === null) {
+            self::snapshotEnv();
+        }
+        $out = [];
+        foreach (self::$envSeen as $k => $v) {
+            if (preg_match('/\A[A-Za-z0-9_]{14,53}\z/', $k) && strpos(' ' . self::SETTINGS . ' ', ' ' . substr($k, 13) . ' ') === false
+                && !in_array(strtolower(trim($v)), ['', 'off', '0', 'false', 'no'], true)) {
+                $out[] = $k;
+            }
+        }
+        sort($out);
+        return array_slice($out, 0, 10);
     }
 
     /** @var array<string,string>|null REDME_SHIELD_* values found in the environment, collected in one pass */
